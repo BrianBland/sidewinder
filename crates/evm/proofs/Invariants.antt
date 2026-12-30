@@ -1,6 +1,8 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
+from Rattle.std.contracts use collections-hash_set-HashSet-read-Hidden as Sets
+from Rattle.std.contracts use collections-hash_map-map-HashMap-read-Hidden as Maps
 from Rattle.evm.crate.given use
     analysis-analyze-given, analysis-ranks_of-given, analysis-scan-given, analysis-without_unknown-given,
     journal-account-impl-Account-cut-given, journal-account-impl-Account-settle-given, journal-account-seek-given,
@@ -10,17 +12,17 @@ from Rattle.evm.crate.given use
     journal-world-impl-World-revert-given, journal-world-seek_account-given, journal-world-seek_fleeting-given,
     journal-world-unstamp-given
 from Rattle.evm.crate.given use
-    chosen-exec-run_program-given, machine-impl-Machine-drive-given, runahead-run_ahead-given, touches-impl-Journal-D-bury-given,
-    walk-walk-given
+    amsterdam-rendered-given, chosen-exec-run_program-given, interpreter-walk_loop-given, machine-impl-Machine-drive-given, runahead-run_ahead-given, runahead-send_scouts-given,
+    touches-impl-Journal-D-bury-given, traced-run_traced-given, walk-walk-given
 from Rattle.evm.contracts use journal-Journal-invariant-as-written
-from Rattle.evm.types use journal-Slot as Slot, walk-Ended as Ended
+from Rattle.evm.types use journal-Slot as Slot, types-HaltReason as HaltReason, walk-Ended as Ended
 from Rattle.evm.specs use address_tag, value, changed_names, is_dry, merged_all, places_of, rewritten, rewritten_all
 from Rattle.evm.specs use
     Account, Apart, Undoable, account_diff, below, code_diff, cooled, counts, emptied_slot, fleeting_name, gather, gone,
     key_tag, marked, marks, revert, slot_diff, slot_name, still_marked, unstamped
 from Rattle.evm.specs.Lemmas.Acting use Going
 from Rattle.evm.specs.Walking use Dark, Fresh, Held, Setting, Stands, machine
-from Rattle.evm.specs.Instructions use gas_of
+from Rattle.evm.specs.Instructions use gas_of, lit
 from Rattle.evm.specs.Paper use worth
 from Rattle.step.specs.Memory use priceless
 from Rattle.evm.specs.Lemmas.Filing use Left
@@ -28,9 +30,9 @@ from Rattle.evm.specs.Lemmas.Grown use changed_to
 from Rattle.evm.specs.Lemmas.Runs use Covered, Scanned
 from Rattle.evm.specs.Lemmas.Weeding use Weeding
 from Rattle.keyed.specs use left, tags
-from native.List use get_elem?
+from native.List use get_elem?, get_or
 from std.List use map
-from RattleGenerated.Prelude use List, Some, ℕ, false, true, usize_bits, drop, length, take, ⊤, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use List, Some, ℕ, false, true, usize_bits, drop, length, take, ⊤, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌
 
 abbrev pub journal-world-impl-World-revert {𝓁} : journal-world-impl-World-revert-given {𝓁, _}
 journal-world-impl-World-revert = record {
@@ -126,6 +128,11 @@ abbrev pub analysis-scan {𝓁} : analysis-scan-given {𝓁, _}
 analysis-scan = record {
     loop-info = λ now.
       Scanned (take now.len now.padded.now) now.table.now now.start now.pc now.gas now.required now.held now.peak
+        × (now.start ≤ now.pc)
+        × (now.gas ≤ 65535 * (now.pc - now.start))
+        × (now.required ≤ 255 * (now.pc - now.start))
+        × (now.peak ≤ 255 * (now.pc - now.start))
+        × (now.held ≤ 255 * (now.pc - now.start))
 }
 
 abbrev pub analysis-without_unknown {𝓁} : analysis-without_unknown-given {𝓁, _}
@@ -139,12 +146,20 @@ analysis-ranks_of = record {
       (length now.ranks ≤ length now.starts.now)
         × (now.seen ≡ below now.starts.now (64 * length now.ranks))
         × ((i : ℕ) → i < length now.ranks → get_elem? now.ranks i ≡ Some (below now.starts.now (64 * i)))
+        × (now.seen ≤ 64 * length now.ranks)
 }
 
 abbrev pub analysis-analyze {𝓁} : analysis-analyze-given {𝓁, _}
 analysis-analyze = record {
     loop-pc = λ now.
       (length now.starts ≡ now.end / 64 + 1) × Covered (take now.end now.padded.now) now.table.now now.starts now.blocks now.pc
+}
+
+abbrev pub amsterdam-rendered {𝓁} : amsterdam-rendered-given {𝓁, _}
+amsterdam-rendered = record {
+    loop-pc = λ now.
+      (length now.slice.old ≡ length now.padded.now)
+        × ((i : ℕ) → now.end ≤ i → get_or now.slice.old i 0 ≡ get_or now.padded.now i 0)
 }
 
 abbrev pub journal-merge-dry {𝓁} : journal-merge-dry-given {𝓁, _}
@@ -193,7 +208,7 @@ journal-impl-Past-a-undone = record {
     loop-index = λ now. now.index ≤ length now.undo.now
 }
 
-abbrev pub journal-impl-Journal-D-has_collision {𝓁} : (generics : _) → journal-impl-Journal-D-has_collision-given {𝓁, _} generics
+abbrev pub journal-impl-Journal-D-has_collision {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → (generics : _) → journal-impl-Journal-D-has_collision-given {𝓁, _} generics
 journal-impl-Journal-D-has_collision generics = record {
     loop-index = λ now.
       (now.self.old.world ≡ now.args.self.old.world)
@@ -207,37 +222,79 @@ journal-impl-Journal-D-has_collision generics = record {
 abbrev pub walk-walk {𝓁} : (generics : _) → walk-walk-given {𝓁, _} generics
 walk-walk generics = record {
     loop-op = λ now.
-      usize_bits ≡ 64 → (size : ℕ) (rules : _) (table : _) (rest : List ℕ)
-        → Setting generics.O-Outside.does generics.O-Outside.led now.code.now size rules table now.blocks.now.starts now.blocks.now.blocks now.clz → now.amsterdam ≡ false
-        → Stands generics.O-Outside.obeys generics.O-Outside.floor now.base now.args.outside.old now.args.memory.old
-        → Held (take size now.code.now) table now.blocks.now.starts now.args.start now.args.height rest
-        → (now.args.opening ≡ false → Fresh (take size now.code.now) now.args.start rest)
-        → (now.args.opening ≡ true → Dark now.blocks.now.starts now.args.start rest)
-        → worth (machine now.base now.args.memory.old now.args.stack.old now.args.height now.args.start (now.args.given + gas_of table rest)) < priceless
-        → Going {code = take size now.code.now} {rules = rules} {table = table} {starts = now.blocks.now.starts} {base = now.base} {does = generics.O-Outside.does} {way = generics.O-Outside.way}
-            generics.O-Outside.obeys generics.O-Outside.floor generics.O-Outside.led
-            (machine now.base now.args.memory.old now.args.stack.old now.args.height now.args.start (now.args.given + gas_of table rest)) now.args.outside.old now.args.memory.old
-            now.memory.old now.stack.old now.outside.old now.sp now.pc now.gas now.end
+      generics.O-Outside.input_fits now.outside.old
+        × (generics.O-Outside.floor now.outside.old ≡ now.base)
+        × (now.base ≤ length now.memory.old)
+        × ((length now.memory.old - now.base) % 32 ≡ 0)
+        × (now.pc < length now.code.now)
+        × (usize_bits ≡ 64 → (size : ℕ) (rules : _) (table : _) (rest : List ℕ)
+            → Setting generics.O-Outside.does generics.O-Outside.led now.code.now size rules table now.blocks.now.starts now.blocks.now.blocks now.clz → now.amsterdam ≡ false
+            → Stands generics.O-Outside.obeys generics.O-Outside.floor now.base now.args.outside.old now.args.memory.old
+            → Held (take size now.code.now) table now.blocks.now.starts now.args.start now.args.height rest
+            → (now.args.opening ≡ false → Fresh (take size now.code.now) now.args.start rest)
+            → (now.args.opening ≡ true → Dark now.blocks.now.starts now.args.start rest)
+            → worth (machine now.base now.args.memory.old now.args.stack.old now.args.height now.args.start (now.args.given + gas_of table rest)) < priceless
+            → Going {code = take size now.code.now} {rules = rules} {table = table} {starts = now.blocks.now.starts} {base = now.base} {does = generics.O-Outside.does} {way = generics.O-Outside.way}
+                generics.O-Outside.obeys generics.O-Outside.floor generics.O-Outside.led
+                (machine now.base now.args.memory.old now.args.stack.old now.args.height now.args.start (now.args.given + gas_of table rest)) now.args.outside.old now.args.memory.old
+                now.memory.old now.stack.old now.outside.old now.sp now.pc now.gas now.end)
+        × (now.end ≡ Ended.Halt HaltReason.OutOfGas)
+}
+
+abbrev pub interpreter-walk_loop {𝓁} : ⦃the-collections-hash_set-HashSet-read : Sets {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → (generics : _) → interpreter-walk_loop-given {𝓁, _} generics
+interpreter-walk_loop generics = record {
+    loop-resuming = λ now.
+      (now.memory_base ≤ length now.memory.old)
+        × ((length now.memory.old - now.memory_base) % 32 ≡ 0)
+        × (now.around.frame.old.memory_base ≡ now.memory_base)
+        × (now.around.frame.old.input_offset + now.around.frame.old.input_len ≤ now.memory_base)
+        × (now.around.frame.old.account < length now.around.journal.old.world.accounts)
+        × (now.pc < length now.code.now)
+        × journal-Journal-invariant-as-written {𝓁} generics.D.Value now.around.journal.old
+}
+
+abbrev pub traced-run_traced {𝓁} : ⦃the-collections-hash_set-HashSet-read : Sets {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → (generics : _) → traced-run_traced-given {𝓁, _} generics
+traced-run_traced generics = record {
+    loop-parent = λ _. ⊤;
+    loop-inside = λ now.
+      (now.base ≤ length now.memory.old)
+        × ((length now.memory.old - now.base) % 32 ≡ 0)
+        × (now.around.frame.old.memory_base ≡ now.base)
+        × (now.around.frame.old.input_offset + now.around.frame.old.input_len ≤ now.base)
+        × (now.around.frame.old.account < length now.around.journal.old.world.accounts)
+        × journal-Journal-invariant-as-written {𝓁} generics.D.Value now.around.journal.old
 }
 
 -- The interpreters hand the journal on from one step to the next as they got it.
-abbrev pub chosen-exec-run_program {𝓁} : (generics : _) → chosen-exec-run_program-given {𝓁, _} generics
+abbrev pub chosen-exec-run_program {𝓁} : ⦃the-collections-hash_set-HashSet-read : Sets {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → (generics : _) → chosen-exec-run_program-given {𝓁, _} generics
 chosen-exec-run_program generics = record {
     loop-at = λ _. ⊤;
-    loop-inst = λ now. journal-Journal-invariant-as-written {𝓁} generics.D.Value now.journal.old
+    loop-insts = λ now. journal-Journal-invariant-as-written {𝓁} generics.D.Value now.journal.old
 }
 
-abbrev pub machine-impl-Machine-drive {𝓁} : (generics : _) → machine-impl-Machine-drive-given {𝓁, _} generics
+abbrev pub machine-impl-Machine-drive {𝓁} : ⦃the-collections-hash_set-HashSet-read : Sets {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → (generics : _) → machine-impl-Machine-drive-given {𝓁, _} generics
 machine-impl-Machine-drive generics = record {
-    loop-journal = λ now. journal-Journal-invariant-as-written {𝓁} generics.D.Value now.journal.old
+    loop-self = λ now. journal-Journal-invariant-as-written {𝓁} generics.D.Value now.journal.old
 }
 
-abbrev pub runahead-run_ahead {𝓁} : (generics : _) → runahead-run_ahead-given {𝓁, _} generics
+abbrev pub runahead-run_ahead {𝓁} : ⦃the-collections-hash_set-HashSet-read : Sets {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → (generics : _) → runahead-run_ahead-given {𝓁, _} generics
 runahead-run_ahead generics = record {
-    loop-regretted = λ now. journal-Journal-invariant-as-written {𝓁} generics.D.Value now.journal.old
+    loop-regretted = λ now.
+      journal-Journal-invariant-as-written {𝓁} generics.D.Value now.journal.old
+        × (now.journal.old.world ≡ now.args.journal.old.world)
 }
 
-abbrev pub touches-impl-Journal-D-bury {𝓁} : (generics : _) → touches-impl-Journal-D-bury-given {𝓁, _} generics
+abbrev pub runahead-send_scouts {𝓁} : ⦃the-collections-hash_set-HashSet-read : Sets {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → (generics : _) → runahead-send_scouts-given {𝓁, _} generics
+runahead-send_scouts generics = record {
+    loop-depth = λ now.
+      journal-Journal-invariant-as-written {𝓁} generics.D.Value now.journal.old
+        × (now.journal.old.world ≡ now.args.journal.old.world);
+    loop-tries = λ now.
+      journal-Journal-invariant-as-written {𝓁} generics.D.Value now.journal.old
+        × (now.journal.old.world ≡ now.args.journal.old.world)
+}
+
+abbrev pub touches-impl-Journal-D-bury {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → (generics : _) → touches-impl-Journal-D-bury-given {𝓁, _} generics
 touches-impl-Journal-D-bury generics = record {
     loop-index = λ now.
       journal-Journal-invariant-as-written {𝓁} generics.D.Value now.self.old

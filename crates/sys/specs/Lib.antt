@@ -1,0 +1,19 @@
+from RattleGenerated.Prelude use ⊤
+
+-- The standard library lets `Mutex::lock` (and `Condvar::wait`) panic when a thread takes a lock it holds already.
+-- Shut outside this file, so that no tactic uses it for a goal of our own code.
+pub Relocked : Type 0
+Relocked = ⊤
+
+pub relocked : Relocked
+unfolding Relocked
+relocked = tt
+
+-- The standard library lets thread spawning, scoped thread joins and mpsc channels panic on OS or peer failure.
+-- Shut outside this file, so that no tactic uses it for a goal of our own code.
+pub Threaded : Type 0
+Threaded = ⊤
+
+pub threaded : Threaded
+unfolding Threaded
+threaded = tt

@@ -141,7 +141,7 @@ fn open<K: KeyOps>(static_secret: &[u8; 32], received: &[u8], legacy_len: usize,
 }
 
 pub fn read_auth(static_secret: &[u8; 32], received: &[u8]) -> Result<Auth, Error>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
 {
     read_auth_by::<Native>(static_secret, received)
 }
@@ -190,7 +190,7 @@ pub fn read_auth_by<K: KeyOps>(static_secret: &[u8; 32], received: &[u8]) -> Res
 }
 
 pub fn read_ack(static_secret: &[u8; 32], received: &[u8]) -> Result<Ack, Error>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
 {
     read_ack_by::<Native>(static_secret, received)
 }
@@ -237,7 +237,7 @@ fn seal<K: KeyOps>(remote_key: &[u8; 64], random: &Random, body: &mut Vec<u8>, o
 }
 
 pub fn write_auth(static_secret: &[u8; 32], remote_key: &[u8; 64], random: &Random, out: &mut Vec<u8>) -> Result<(), Error>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
 {
     write_auth_by::<Native>(static_secret, remote_key, random, out)
 }
@@ -267,7 +267,7 @@ pub fn write_auth_by<K: KeyOps>(static_secret: &[u8; 32], remote_key: &[u8; 64],
 }
 
 pub fn write_ack(remote_key: &[u8; 64], random: &Random, out: &mut Vec<u8>) -> Result<(), Error>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
 {
     write_ack_by::<Native>(remote_key, random, out)
 }
@@ -302,7 +302,7 @@ pub fn derive_secrets(
     auth_wire: &[u8],
     ack_wire: &[u8],
 ) -> Result<Secrets, Error>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
 {
     derive_secrets_by::<Native>(initiator, ephemeral_secret, remote_ephemeral_key, initiator_nonce, responder_nonce, auth_wire, ack_wire)
 }

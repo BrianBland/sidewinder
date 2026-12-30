@@ -1146,3 +1146,12 @@ fn a_deposit_at_the_nonce_limit_keeps_the_last_nonce() {
         assert!(output.state.accounts.iter().any(|a| a.address == sender && a.info.nonce == u64::MAX && a.info.balance == U256::from_u64(2)));
     }
 }
+
+#[test]
+fn receipts_root_does_not_panic_when_trie_exceeds_receipts_slice() {
+    let mut trie = types::OrderedRoot::new();
+    trie.push(&[0x01]);
+    trie.push(&[0x02]);
+    let root = crate::receipts_root(&trie, &[]);
+    assert_eq!(root, trie.root_with(|_, _| {}));
+}

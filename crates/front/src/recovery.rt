@@ -1,6 +1,6 @@
 #![dialect(Rust)]
-use std::sync::mpsc::Receiver;
-use std::sync::mpsc::Sender;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
@@ -8,6 +8,9 @@ use executor::Roll;
 use txpool::Vetted;
 
 use crate::bell::Bell;
+use crate::feed::feed;
+use crate::feed::Reader;
+use crate::feed::Writer;
 
 #[derive(Clone)]
 pub struct Admitted {
@@ -42,35 +45,59 @@ enum Errand {
     Sign(Arc<Roll>),
 }
 
+struct Lane {
+    writer: Writer<Errand>,
+    bell: Arc<Bell>,
+    stopped: Arc<AtomicBool>,
+}
+
 pub(crate) struct Helpers {
-    queues: Vec<Sender<Errand>>,
+    queues: Vec<Lane>,
     turn: usize,
 }
 
-fn assist<I: Intake>(errands: Receiver<Errand>, intake: Arc<I>, bell: Arc<Bell>) {
+fn assist<I: Intake>(mut reader: Reader<Errand>, wake: Arc<Bell>, stopped: Arc<AtomicBool>, intake: Arc<I>, bell: Arc<Bell>)
+    panics_only_if { bounds-panic ⊎ specs.Unmarked }
+{
     loop {
-        match errands.recv() {
-            Ok(Errand::Admit(slice)) => {
-                slice.admit(&*intake);
-                bell.ring();
+        while let Some(node) = reader.advance() {
+            match node.value() {
+                Some(Errand::Admit(slice)) => {
+                    slice.admit(&*intake);
+                    bell.ring();
+                }
+                Some(Errand::Sign(roll)) => roll.work(),
+                None => {}
             }
-            Ok(Errand::Sign(roll)) => roll.work(),
-            Err(_) => return,
         }
+        if stopped.load(Ordering::Acquire) {
+            return;
+        }
+        wake.wait(-1);
     }
 }
 
 impl Helpers {
-    pub(crate) fn new<I: Intake>(count: usize, intake: &Arc<I>, bell: &Arc<Bell>) -> Helpers {
-        let mut queues: Vec<Sender<Errand>> = Vec::with_capacity(count);
+    pub(crate) fn new<I: Intake>(count: usize, intake: &Arc<I>, bell: &Arc<Bell>) -> Helpers
+        panics_only_if { bounds-panic ⊎ specs.Threaded }
+    {
+        let mut queues: Vec<Lane> = Vec::with_capacity(count);
         let mut index: usize = 0;
         while index < count {
-            let (sender, receiver) = std::sync::mpsc::channel::<Errand>();
-            let intake = intake.clone();
-            let bell = bell.clone();
-            let spawned = std::thread::Builder::new().name(format!("recover{}", index)).spawn(move || assist(receiver, intake, bell));
-            if spawned.is_ok() {
-                queues.push(sender);
+            if let Ok(wake) = Bell::new() {
+                let wake = Arc::new(wake);
+                let stopped = Arc::new(AtomicBool::new(false));
+                let (writer, reader) = feed::<Errand>();
+                let intake = intake.clone();
+                let bell = bell.clone();
+                let worker_wake = wake.clone();
+                let worker_stopped = stopped.clone();
+                let spawned = std::thread::Builder::new()
+                    .name(format!("recover{}", index))
+                    .spawn(move || panics_only_if { specs.Unmarked } { assist(reader, worker_wake, worker_stopped, intake, bell) });
+                if spawned.is_ok() {
+                    queues.push(Lane { writer, bell: wake, stopped });
+                }
             }
             index += 1;
         }
@@ -82,12 +109,24 @@ impl Helpers {
             return false;
         }
         self.turn = self.turn.wrapping_add(1) % self.queues.len();
-        self.queues[self.turn].send(Errand::Admit(slice.clone())).is_ok()
+        self.queues[self.turn].writer.push(Errand::Admit(slice.clone()));
+        self.queues[self.turn].bell.ring();
+        true
     }
 
-    pub(crate) fn sign(&self, roll: &Arc<Roll>) {
-        for queue in self.queues.iter().take(roll.slices()) {
-            let _ = queue.send(Errand::Sign(roll.clone()));
+    pub(crate) fn sign(&mut self, roll: &Arc<Roll>) {
+        for queue in self.queues.iter_mut().take(roll.slices()) {
+            queue.writer.push(Errand::Sign(roll.clone()));
+            queue.bell.ring();
+        }
+    }
+}
+
+impl Drop for Helpers {
+    fn drop(&mut self) {
+        for queue in self.queues.iter() {
+            queue.stopped.store(true, Ordering::Release);
+            queue.bell.ring();
         }
     }
 }

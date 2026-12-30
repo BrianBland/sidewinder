@@ -122,14 +122,27 @@ pub enum Step {
     Astray,
 }
 
+#[never_panics]
 pub fn access_account<D: Database, P: PrecompileSet, N: NativeSet>(
     journal: &mut Journal<D>,
     precompiles: &P,
     natives: &N,
     address: &Address,
-) -> (usize, u64) {
-    let account = journal.load_account(address);
-    (account, access_held(journal, precompiles, natives, account, address))
+) -> Option<(usize, u64)>
+    ensures there { (account : _) (cost : _) → result ≡ Some (account, cost) → account < length journal.new.world.accounts }
+    ensures grew { length journal.old.world.accounts ≤ length journal.new.world.accounts }
+    ensures range { (account : _) (cost : _) → result ≡ Some (account, cost) → (cost ≡ 100) ⊎ (cost ≡ 2600) }
+{
+    let account = match journal.held_account(address) {
+        Some(account) => account,
+        None => {
+            if journal.account_count() >= u32::MAX as usize {
+                return None;
+            }
+            journal.fetch_account(address)
+        }
+    };
+    Some((account, access_held(journal, precompiles, natives, account, address)))
 }
 
 pub fn access_held<D: Database, P: PrecompileSet, N: NativeSet>(
@@ -138,10 +151,46 @@ pub fn access_held<D: Database, P: PrecompileSet, N: NativeSet>(
     natives: &N,
     account: usize,
     address: &Address,
-) -> u64 {
+) -> u64
+    spec {
+        λ run. partial (λ call journal _ _ account _. panics_only_if (bounds-panic call ⊎ (length journal.old.world.accounts ≤ account))) requires run ensures
+    }
+    ensures accounts_len { length journal.new.world.accounts ≡ length journal.old.world.accounts }
+    ensures range { (result ≡ 100) ⊎ (result ≡ 2600) }
+{
     if journal.warm_account(account) && !precompiles.contains(address) && !natives.prewarmed(address) {
         COLD_ACCOUNT_ACCESS
     } else {
         WARM_ACCESS
     }
+}
+
+#[inline(always)]
+#[never_panics]
+pub fn grow_region(memory: &mut Vec<u8>, base: usize, gas: u64, offset: U256, len: U256) -> Option<(usize, usize, u64)>
+    ensures in_bounds { (s : _) (l : _) (g : _) → result ≡ Some (s, l, g) → s + l ≤ length memory.new }
+    ensures aligned {
+        base ≤ length memory.old → (length memory.old - base) % 32 ≡ 0
+            → (base ≤ length memory.new) × ((length memory.new - base) % 32 ≡ 0)
+    }
+{
+    if memory.len() < base {
+        return None;
+    }
+    step::memory::memory_region(memory, base, gas, offset, len)
+}
+
+#[inline(always)]
+#[never_panics]
+pub fn grow_word(memory: &mut Vec<u8>, base: usize, gas: u64, offset: U256) -> Option<(usize, u64)>
+    ensures in_bounds { (s : _) (g : _) → result ≡ Some (s, g) → s + 32 ≤ length memory.new }
+    ensures aligned {
+        base ≤ length memory.old → (length memory.old - base) % 32 ≡ 0
+            → (base ≤ length memory.new) × ((length memory.new - base) % 32 ≡ 0)
+    }
+{
+    if memory.len() < base {
+        return None;
+    }
+    step::memory::memory_word(memory, base, gas, offset)
 }

@@ -27,10 +27,6 @@ enum Turn {
     Halt(HaltReason),
 }
 
-fn plain(op: u8) -> bool {
-    matches!(op, 0x01..=0x1e | 0x50..=0x53 | 0x58 | 0x59 | 0x5e..=0x9f)
-}
-
 fn span(offset: U256, len: U256) -> Option<u64> {
     if !len.fits_u64() {
         return None;
@@ -122,9 +118,9 @@ fn blame(spec: &Spec, accused: &Accused) -> Fault {
                 let transfer = if peek(stack, sp, 3).is_zero() { 0 } else { CALL_VALUE };
                 ahead = ahead.saturating_add(growth).saturating_add(transfer as u128);
             }
-            if spec.eip7702_delegation || ((gas - WARM_ACCESS) as u128) < ahead { Fault::Metering(Metering::OutOfGas) } else { Fault::OutOfGas }
+            if spec.eip7702_delegation || (gas as u128) < ahead.saturating_add(WARM_ACCESS as u128) { Fault::Metering(Metering::OutOfGas) } else { Fault::OutOfGas }
         }
-        0xff if gas - SELFDESTRUCT < if spec.amsterdam { COLD_ACCOUNT } else { COLD_ACCOUNT_ACCESS } => Fault::Metering(Metering::OutOfGas),
+        0xff if gas < SELFDESTRUCT + if spec.amsterdam { COLD_ACCOUNT } else { COLD_ACCOUNT_ACCESS } => Fault::Metering(Metering::OutOfGas),
         0xa0..=0xa4 if short(info.gas as u128 + (LOG_BYTE as u128) * peek(stack, sp, 2).low_u64() as u128) => Fault::OutOfGas,
         0x3e if short(info.gas as u128 + 3 * word_count(peek(stack, sp, 3).low_u64()) as u128) => Fault::OutOfGas,
         _ => plainly(reason),
@@ -150,6 +146,9 @@ fn misplaced(op: u8, operand: u8, reason: HaltReason, sp: usize) -> Fault {
     if reason != HaltReason::StackUnderflow {
         return Fault::Undefined { op, operand: Some(operand) };
     }
+    if sp >= STACK_LIMIT {
+        return Fault::StackUnderflow { held: sp, needed: STACK_LIMIT };
+    }
     let mut needed = sp + 1;
     while needed < STACK_LIMIT && moves_of(op, operand, needed).is_err() {
         needed += 1;
@@ -157,34 +156,51 @@ fn misplaced(op: u8, operand: u8, reason: HaltReason, sp: usize) -> Fault {
     Fault::StackUnderflow { held: sp, needed }
 }
 
-fn founds<D: Database>(journal: &mut Journal<D>, frame: &Frame, request: &CreateRequest, memory: &[u8]) -> bool {
-    if frame.depth + 1 > CALL_DEPTH_LIMIT || !journal.covers(frame.account, request.value) {
-        return false;
+fn founds<D: Database>(journal: &mut Journal<D>, frame: &Frame, request: &CreateRequest, memory: &[u8]) -> Option<bool> {
+    if frame.depth >= CALL_DEPTH_LIMIT || frame.account >= journal.account_count() || !journal.covers(frame.account, request.value) {
+        return Some(false);
     }
     let nonce = journal.nonce(frame.account);
     if nonce == u64::MAX {
-        return false;
+        return Some(false);
     }
-    let address = create_target(&frame.address, nonce, request, memory);
-    let account = journal.load_account(&address);
-    journal.is_empty(account)
+    let address = create_target(&frame.address, nonce, request, memory)?;
+    let account = match journal.held_account(&address) {
+        Some(account) => account,
+        None => {
+            if journal.account_count() >= u32::MAX as usize {
+                return None;
+            }
+            journal.fetch_account(&address)
+        }
+    };
+    Some(journal.is_empty(account))
 }
 
-pub fn create_target(creator: &Address, nonce: u64, request: &CreateRequest, memory: &[u8]) -> Address {
+pub fn create_target(creator: &Address, nonce: u64, request: &CreateRequest, memory: &[u8]) -> Option<Address> {
     match request.salt {
         Some(salt) => {
-            let initcode = &memory[request.initcode_offset..request.initcode_offset + request.initcode_len];
-            create2_address(creator, salt, &keccak::keccak256(initcode))
+            let end = request.initcode_offset.checked_add(request.initcode_len)?;
+            let initcode = memory.get(request.initcode_offset..end)?;
+            Some(create2_address(creator, salt, &keccak::keccak256(initcode)))
         }
-        None => create_address(creator, nonce),
+        None => Some(create_address(creator, nonce)),
     }
 }
 
-fn spent(before: &Meter, after: &Meter, handed: u64) -> (u64, i64) {
-    let spilled = after.reserve.spilled as i64 - before.reserve.spilled as i64;
-    let state = before.reserve.left as i64 - after.reserve.left as i64 + spilled;
-    let execution = before.gas as i64 - after.gas as i64 - spilled - handed as i64;
-    (execution.max(0) as u64, state)
+pub(crate) fn spent(before: &Meter, after: &Meter, handed: u64) -> (u64, i64) {
+    let spilled = after.reserve.spilled as i128 - before.reserve.spilled as i128;
+    let state = (before.reserve.left as i128 - after.reserve.left as i128 + spilled)
+        .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+    let execution = before.gas as i128 - after.gas as i128 - spilled - handed as i128;
+    let execution = if execution <= 0 {
+        0
+    } else if execution > u64::MAX as i128 {
+        u64::MAX
+    } else {
+        execution as u64
+    };
+    (execution, state)
 }
 
 pub fn run_traced<D: Database, P: PrecompileSet, N: NativeSet, W: Watch>(
@@ -202,16 +218,29 @@ pub fn run_traced<D: Database, P: PrecompileSet, N: NativeSet, W: Watch>(
     watch: &mut W,
 ) -> (Step, Option<Fault>) {
     let code_handle = Rc::clone(&frame.code);
-    let (code, blocks) = code_handle.script(table, spec.fork);
+    let Some((code, blocks)) = code_handle.script(table, spec.fork) else {
+        return (Step::Astray, None);
+    };
     let source = code_handle.padded();
     let Some(stack) = room[1..].first_chunk_mut::<STACK_LIMIT>() else {
         return (Step::Stop, None);
     };
     let base = frame.memory_base;
-    let (address, account, is_static, depth) = (frame.address, frame.account, frame.is_static, frame.depth + 1);
+    if memory.len() < base
+        || (memory.len() - base) % 32 != 0
+        || frame.input_offset > base
+        || frame.input_len > base - frame.input_offset
+        || frame.account >= journal.account_count()
+    {
+        return (Step::Astray, None);
+    }
+    let Some(depth) = frame.depth.checked_add(1) else {
+        return (Step::Astray, None);
+    };
+    let (address, account, is_static) = (frame.address, frame.account, frame.is_static);
     let mut earlier: i64 = 0;
     for parent in backdrop.parents {
-        earlier += parent.refund;
+        earlier = earlier.saturating_add(parent.refund);
     }
     let (mut pc, mut sp, mut gas) = (frame.pc, frame.sp, frame.gas);
     if code_handle.len() == 0 {
@@ -223,11 +252,36 @@ pub fn run_traced<D: Database, P: PrecompileSet, N: NativeSet, W: Watch>(
     };
     loop {
         let inside = pc < code_handle.len();
-        let op = if inside { source[pc] } else { 0 };
+        let op = if inside {
+            let Some(&byte) = source.get(pc) else {
+                return (Step::Astray, None);
+            };
+            byte
+        } else {
+            0
+        };
         let info = table[op as usize];
-        let operand = if inside { source[pc + 1] } else { 0 };
+        let operand = if inside {
+            let Some(next) = pc.checked_add(1) else {
+                return (Step::Astray, None);
+            };
+            let Some(&byte) = source.get(next) else {
+                return (Step::Astray, None);
+            };
+            byte
+        } else {
+            0
+        };
         let before = Meter { gas, reserve: around.frame.reserve };
-        let held = memory.len() - base;
+        let Some(held) = memory.len().checked_sub(base) else {
+            return (Step::Astray, None);
+        };
+        let Some(stack_slice) = stack.get(..sp) else {
+            return (Step::Astray, None);
+        };
+        let Some(memory_slice) = memory.get(base..) else {
+            return (Step::Astray, None);
+        };
         let sight = Sight {
             pops: info.pops as usize,
             pc,
@@ -235,22 +289,34 @@ pub fn run_traced<D: Database, P: PrecompileSet, N: NativeSet, W: Watch>(
             gas,
             state_gas: before.reserve.left,
             depth,
-            refund: earlier + around.frame.refund,
+            refund: earlier.saturating_add(around.frame.refund),
             address: &address,
             account,
-            stack: &stack[..sp],
-            memory: &memory[base..],
+            stack: stack_slice,
+            memory: memory_slice,
             return_data,
             code: code_handle.bytes(),
         };
-        if !watch.step(around.journal, &sight) {
+        if !watch.step(around.journal, &sight) || around.frame.account >= around.journal.account_count() {
             return (Step::Astray, None);
         }
         let mut fault = None;
-        let outer = spec.amsterdam && inside && is_outer(code[pc]);
+        let code_byte = if inside {
+            let Some(&byte) = code.get(pc) else {
+                return (Step::Astray, None);
+            };
+            byte
+        } else {
+            0
+        };
+        let outer = spec.amsterdam && inside && is_outer(code_byte);
         let fixed = if outer { 0 } else { info.gas as u64 };
         let height = sp;
-        let doomed = if op == 0xff && sp > 0 { Some((peek(stack, sp, 1), around.journal.balance(account))) } else { None };
+        let doomed = if op == 0xff && sp > 0 && account < around.journal.account_count() {
+            Some((peek(stack, sp, 1), around.journal.balance(account)))
+        } else {
+            None
+        };
         let turn = if let Some((reason, refusal)) = refused(op, info, sp) {
             fault = Some(refusal);
             Turn::Halt(reason)
@@ -258,12 +324,17 @@ pub fn run_traced<D: Database, P: PrecompileSet, N: NativeSet, W: Watch>(
             Turn::Halt(HaltReason::OutOfGas)
         } else {
             let left = gas - fixed;
+            let Some(next_pc) = pc.checked_add(1) else {
+                return (Step::Astray, None);
+            };
             match op {
                 0x00 => Turn::Leave(sp, left),
                 0x56 | 0x57 => {
-                    let below = sp - info.pops as usize;
+                    let Some(below) = sp.checked_sub(info.pops as usize) else {
+                        return (Step::Astray, None);
+                    };
                     if op == 0x57 && peek(stack, sp, 2).is_zero() {
-                        Turn::On(below, pc + 1, left)
+                        Turn::On(below, next_pc, left)
                     } else {
                         match land(blocks, peek(stack, sp, 1)) {
                             Some((target, _)) => Turn::On(below, target, left),
@@ -272,26 +343,47 @@ pub fn run_traced<D: Database, P: PrecompileSet, N: NativeSet, W: Watch>(
                     }
                 }
                 0x5a => {
+                    let Some(next_sp) = sp.checked_add(1) else {
+                        return (Step::Astray, None);
+                    };
                     poke_low(stack, sp, 0, left);
-                    Turn::On(sp + 1, pc + 1, left)
+                    Turn::On(next_sp, next_pc, left)
                 }
-                0x5b => Turn::On(sp, pc + 1, left),
-                0xe6..=0xe8 => match shuffle(op, operand, stack, sp) {
-                    Ok(height) => Turn::On(height, pc + 2, left),
-                    Err(reason) => {
-                        fault = Some(misplaced(op, operand, reason, sp));
-                        Turn::Halt(reason)
+                0x5b => Turn::On(sp, next_pc, left),
+                0xe6..=0xe8 => {
+                    let Some(after_operand) = next_pc.checked_add(1) else {
+                        return (Step::Astray, None);
+                    };
+                    match shuffle(op, operand, stack, sp) {
+                        Ok(height) => Turn::On(height, after_operand, left),
+                        Err(reason) => {
+                            fault = Some(misplaced(op, operand, reason, sp));
+                            Turn::Halt(reason)
+                        }
                     }
-                },
-                _ if plain(op) => match step(op, code, stack, sp, pc + 1, memory, base, left) {
-                    Some((height, next, left)) => Turn::On(height, next, left),
-                    None => Turn::Halt(HaltReason::OutOfGas),
-                },
-                _ => match around.reach(code[pc], stack, sp, pc + 1, memory, left) {
-                    (Reached::On | Reached::Pause, height, left) => Turn::On(height, pc + 1, left),
-                    (Reached::Leave, height, left) => Turn::Leave(height, left),
-                    (Reached::Halt(reason), _, _) => Turn::Halt(reason),
-                },
+                }
+                0x01..=0x0b | 0x10..=0x1e | 0x50..=0x53 | 0x58 | 0x59 | 0x5e..=0x9f => {
+                    if memory.len() < base || (memory.len() - base) % 32 != 0 || next_pc.checked_add(32).is_none_or(|end| end > code.len()) {
+                        Turn::Halt(HaltReason::OutOfGas)
+                    } else {
+                        match step(op, code, stack, sp, next_pc, memory, base, left) {
+                            Some((height, next, left)) => Turn::On(height, next, left),
+                            None => Turn::Halt(HaltReason::OutOfGas),
+                        }
+                    }
+                }
+                _ => {
+                    let reached = if matches!(code_byte, 0x0c | 0x4b | 0xc0..=0xcc | 0xe6..=0xe8) {
+                        around.reach_later(code_byte, stack, sp, next_pc, memory, left)
+                    } else {
+                        around.reach(code_byte, stack, sp, next_pc, memory, left)
+                    };
+                    match reached {
+                        (Reached::On | Reached::Pause, height, left) => Turn::On(height, next_pc, left),
+                        (Reached::Leave, height, left) => Turn::Leave(height, left),
+                        (Reached::Halt(reason), _, _) => Turn::Halt(reason),
+                    }
+                }
             }
         };
         match turn {
@@ -299,12 +391,18 @@ pub fn run_traced<D: Database, P: PrecompileSet, N: NativeSet, W: Watch>(
                 let after = Meter { gas: left, reserve: around.frame.reserve };
                 let (cost, state_cost) = spent(&before, &after, 0);
                 watch.stepped(around.journal, &Stepped { cost, state_cost, fault: None });
+                if around.frame.account >= around.journal.account_count() {
+                    return (Step::Astray, None);
+                }
                 (sp, pc, gas) = (height, next, left);
             }
             Turn::Leave(height, left) => {
                 let way = if op == 0 { Step::Stop } else { std::mem::replace(&mut around.way, Step::Stop) };
+                let Some(next_pc) = pc.checked_add(1) else {
+                    return (Step::Astray, None);
+                };
                 let frame = &mut *around.frame;
-                (frame.pc, frame.sp, frame.gas) = (pc + 1, height, left);
+                (frame.pc, frame.sp, frame.gas) = (next_pc, height, left);
                 if let Step::Astray = way {
                     return (way, None);
                 }
@@ -318,16 +416,22 @@ pub fn run_traced<D: Database, P: PrecompileSet, N: NativeSet, W: Watch>(
                 let mut pending = 0;
                 if let Step::Create(request) = &way {
                     handed = request.gas_limit;
-                    if spec.amsterdam && founds(around.journal, frame, request, memory) {
-                        if frame.meter().charge_state(NEW_ACCOUNT_STATE).is_none() {
-                            watch.stepped(around.journal, &Stepped { cost: 0, state_cost: 0, fault: Some(Fault::OutOfGas) });
-                            return (way, Some(Fault::OutOfGas));
+                    if spec.amsterdam {
+                        match founds(around.journal, frame, request, memory) {
+                            Some(true) => {
+                                if frame.meter().charge_state(NEW_ACCOUNT_STATE).is_none() {
+                                    watch.stepped(around.journal, &Stepped { cost: 0, state_cost: 0, fault: Some(Fault::OutOfGas) });
+                                    return (way, Some(Fault::OutOfGas));
+                                }
+                                pending = NEW_ACCOUNT_STATE as i64;
+                            }
+                            Some(false) => {}
+                            None => return (Step::Astray, None),
                         }
-                        pending = NEW_ACCOUNT_STATE as i64;
                     }
                 }
                 let (cost, state_cost) = spent(&before, &frame.meter(), handed);
-                watch.stepped(around.journal, &Stepped { cost, state_cost: state_cost + pending, fault: None });
+                watch.stepped(around.journal, &Stepped { cost, state_cost: state_cost.saturating_add(pending), fault: None });
                 if let Some((heir, value)) = doomed {
                     let entered = Entered {
                         kind: FrameKind::SelfDestruct,

@@ -1,6 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+from Rattle.std.contracts use collections-hash_map-map-HashMap-read-Hidden as Maps
 pub mod Analysis
 pub mod Control
 pub mod Walking
@@ -15,9 +16,10 @@ from Rattle.evm.specs.Lemmas.Effects use
     face_at, held_there, loaded_place, loaded_same, same_stays, same_trans, turned_after, turned_both, turned_warm
 from Rattle.evm.specs.Lemmas.Warming use fetched_place, fetched_same, warmed_both, warmed_none, warmed_slot
 from Rattle.evm.crate.needs use
+    amsterdam-rendered-loop-pc-preserved-goal,
     auth-apply_authorization-returns-clause-applied-goal, auth-apply_authorization-returns-then-is_none-clause-invalid-goal,
     auth-apply_authorization-returns-then-nonce-nonce-clause-invalid-goal, auth-authorization_digest-returns-goal,
-    types-text-impl-Bytecode-new-returns-goal,
+    types-text-impl-Bytecode-new-invariant_of-result-goal, types-text-impl-Bytecode-new-returns-goal,
     auth-apply_authorization-returns-clause-led-goal, auth-apply_authorization-returns-then-is_none-clause-led-goal,
     auth-apply_authorization-returns-then-nonce-nonce-clause-led-goal, auth-delegate-returns-clause-led-goal,
     auth-delegate-returns-clause-turned-goal
@@ -25,7 +27,7 @@ from Rattle.evm.specs.Lemmas.Leading use led_code, led_fetched, led_loaded, led_
 from Rattle.evm.specs use HasAccount, Led, set_code, touch, warm_account, warm_slot
 from Rattle.evm.crate.needs use journal-impl-Journal-D-warm_address-returns-clause-led-goal, journal-impl-Journal-D-warm_slot-returns-clause-led-goal
 from Rattle.evm.specs.Lemmas.Pointing use asked_code, asked_nonce, code_read, each_byte, message_built, points_to, turned_then
-from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends, equal_copies
 from Rattle.keyed.specs use same_bytes
 from Rattle.rlp.specs use header
 from Rattle.keccak.specs use keccak
@@ -147,7 +149,7 @@ from Rattle.evm.specs.Lemmas.Grown use adjust_at, adjust_length, changed_none
 from Rattle.evm.specs.Lemmas.Reverting use popped, revert_done
 from Rattle.evm.specs.Lemmas.Steps use same_words
 from RattleGenerated.Prelude use
-    Bool, None, Option, Some, ℕ, ◌&&◌, ◌≢◌, [], cond, drop, false, inl, inr, length, refl, take, true, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌,
+    Bool, List, None, Option, Some, ℕ, ◌&&◌, ◌≢◌, [], cond, drop, false, inl, inr, length, refl, take, true, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌,
     ◌≡◌, ◌≤◌, ◌⊎◌
 from Rattle.evm.specs.Lemmas.Undoable use
     filed_more, marked_inside, popped_within, same_counts, undoable_account_warmed, undoable_balance, undoable_code,
@@ -156,7 +158,8 @@ from Rattle.evm.specs.Lemmas.Undoable use
 from Rattle.u256.types use U256
 from Rattle.evm.types use journal-Fleeting as Fleeting, journal-Slot as Slot
 from std.Option use some-injective
-from native.List use get_elem?, length-append, length-map, length-set, set, take_left, take_of_length-le
+from Prim.Native.Nat use suc, zero
+from native.List use get_elem?, get_or, length-append, length-map, length-replicate, length-set, replicate, set, take_left, take_of_length-le
 from std.List use append-nil, map
 from std.Path use ap, subst, sym, ◌∙◌
 
@@ -969,7 +972,7 @@ journal-world-impl-World-bring-returns-clause-step known =
                     (sym way.if-not-same_word.is ∙ known.same_word.ensures.value)
           ])
 
-pub journal-impl-Journal-D-sload-returns {𝓁} : journal-impl-Journal-D-sload-returns-goal {𝓁}
+pub journal-impl-Journal-D-sload-returns {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-sload-returns-goal {𝓁}
 journal-impl-Journal-D-sload-returns generics known it from =
     let got = known.slot_position-slot.ensures.fetched it from in
     let s = shown it.now known.args.account known.args.key _ _ _ got.0 in
@@ -977,7 +980,7 @@ journal-impl-Journal-D-sload-returns generics known it from =
     ((ap (λ r. r.0) seen ∙ s.present, grind only (ap (λ r. r.1) seen, s.accessed, s.tx)),
       grind only (known.sload_at.ensures.db, got.1))
 
-pub journal-impl-Journal-D-sstore-returns {𝓁} : journal-impl-Journal-D-sstore-returns-goal {𝓁}
+pub journal-impl-Journal-D-sstore-returns {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-sstore-returns-goal {𝓁}
 journal-impl-Journal-D-sstore-returns generics known it from =
     let got = known.slot_position-slot.ensures.fetched it from in
     let s = shown it.now known.args.account known.args.key _ _ _ got.0 in
@@ -985,7 +988,7 @@ journal-impl-Journal-D-sstore-returns generics known it from =
     ((seen.0 ∙ s.present, grind only (seen.1, s.accessed, s.tx), grind only (seen.2, s.accessed, s.tx, s.present, s.original)),
       grind only (known.sstore_at.ensures.db, got.1))
 
-pub journal-impl-Journal-D-commit_delta-returns-in-Some {𝓁} : journal-impl-Journal-D-commit_delta-returns-in-Some-goal {𝓁}
+pub journal-impl-Journal-D-commit_delta-returns-in-Some {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-commit_delta-returns-in-Some-goal {𝓁}
 journal-impl-Journal-D-commit_delta-returns-in-Some generics known it from =
     let key : known.whole-key.result ≡ known.args.key = known.whole-key.ensures.value in
     (added_held it.now known.args.account known.in-Some.field-0 known.args.key known.args.delta known.whole-next.result
@@ -997,7 +1000,7 @@ journal-impl-Journal-D-commit_delta-returns-in-Some generics known it from =
         (ap (λ j. j.world) known.end-self ∙ known.amend.ensures.step),
       ap (λ j. generics.D-Database.state j.db) known.end-self ∙ from)
 
-pub journal-impl-Journal-D-commit_delta-returns {𝓁} : journal-impl-Journal-D-commit_delta-returns-goal {𝓁}
+pub journal-impl-Journal-D-commit_delta-returns {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-commit_delta-returns-goal {𝓁}
 journal-impl-Journal-D-commit_delta-returns generics known it from =
     let key : known.whole-key.result ≡ known.args.key = known.whole-key.ensures.value in
     let read : (known.if-storage_cleared.db_value ≡ held_word it.now known.account-2.result.now known.args.key.field-0) × (generics.D-Database.state known.if-storage_cleared.self-db ≡ Some it) =
@@ -1017,7 +1020,7 @@ journal-impl-Journal-D-commit_delta-returns generics known it from =
         (grind only (known.end-self, known.bring.ensures.step, key)),
       ap (λ j. generics.D-Database.state j.db) known.end-self ∙ read.1)
 
-pub journal-impl-Journal-D-selfdestruct-returns-clause-gone {𝓁} : journal-impl-Journal-D-selfdestruct-returns-clause-gone-goal {𝓁}
+pub journal-impl-Journal-D-selfdestruct-returns-clause-gone {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-selfdestruct-returns-clause-gone-goal {𝓁}
 journal-impl-Journal-D-selfdestruct-returns-clause-gone generics known =
     let same_world = known.balance-balance.ensures.world in
     let heir : get_elem? known.args.self.old.world.accounts known.args.beneficiary ≡ Some known.account.result.now =
@@ -1158,7 +1161,7 @@ journal-merge-impl-StateDiff-absorb-returns-clause-both known _ first second =
       (ap (λ d. d.destroyed) known.end-self)
       (grind only (known.end-self, known.append.ensures.elements))
 
-pub journal-impl-Journal-D-warm_address-returns-clause-warmed {𝓁} :
+pub journal-impl-Journal-D-warm_address-returns-clause-warmed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → 
     journal-impl-Journal-D-warm_address-returns-clause-warmed-goal {𝓁}
 journal-impl-Journal-D-warm_address-returns-clause-warmed generics known it from =
     let address = known.args.address.now in
@@ -1172,13 +1175,13 @@ journal-impl-Journal-D-warm_address-returns-clause-warmed generics known it from
       hot.stays address place at,
       ap generics.D-Database.state known.warm_account.ensures.db ∙ got.1)
 
-pub journal-impl-Journal-D-warm_address-returns-clause-led {𝓁} : journal-impl-Journal-D-warm_address-returns-clause-led-goal {𝓁}
+pub journal-impl-Journal-D-warm_address-returns-clause-led {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-warm_address-returns-clause-led-goal {𝓁}
 journal-impl-Journal-D-warm_address-returns-clause-led generics known it from =
     let got = known.load_account-account.ensures.loaded it from in
     led_trans it.now _ _ _ (led_loaded it.now _ _ _ _ got.0)
       (led_step it.now (warm_account known.load_account-account.result) _ _ known.warm_account.ensures.there known.warm_account.ensures.step)
 
-pub journal-impl-Journal-D-warm_slot-returns-clause-led {𝓁} : journal-impl-Journal-D-warm_slot-returns-clause-led-goal {𝓁}
+pub journal-impl-Journal-D-warm_slot-returns-clause-led {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-warm_slot-returns-clause-led-goal {𝓁}
 journal-impl-Journal-D-warm_slot-returns-clause-led generics known it from =
     let got = known.load_account-account.ensures.loaded it from in
     let found = known.slot_position-slot.ensures.fetched it got.1 in
@@ -1187,7 +1190,7 @@ journal-impl-Journal-D-warm_slot-returns-clause-led generics known it from =
       (led_step it.now (warm_slot known.load_account-account.result known.slot_position-slot.result) _ _
         known.warm_slot_at.ensures.there known.warm_slot_at.ensures.step)
 
-pub journal-impl-Journal-D-warm_slot-returns-clause-warmed {𝓁} :
+pub journal-impl-Journal-D-warm_slot-returns-clause-warmed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → 
     journal-impl-Journal-D-warm_slot-returns-clause-warmed-goal {𝓁}
 journal-impl-Journal-D-warm_slot-returns-clause-warmed generics known it from =
     let address = known.args.address.now in
@@ -1209,6 +1212,84 @@ journal-impl-Journal-D-warm_slot-returns-clause-warmed generics known it from =
           (warmed_slot it.now w address key.field-0 place slot at (fetched_place it.now place key v w slot found.0))),
       ap generics.D-Database.state known.warm_slot_at.ensures.db ∙ found.1)
 
+get_or-set-ne : (xs : List ℕ) (k i v : ℕ) → k ≢ i → get_or (set xs k v) i 0 ≡ get_or xs i 0
+get_or-set-ne [] _ _ _ _ = refl
+get_or-set-ne (_ ∷ _) zero zero _ ne = absurd (ne refl)
+get_or-set-ne (_ ∷ _) zero (suc _) _ _ = refl
+get_or-set-ne (_ ∷ _) (suc _) zero _ _ = refl
+get_or-set-ne (_ ∷ rest) (suc k) (suc i) v ne = get_or-set-ne rest k i v (λ e. ne (ap suc e))
+
+get_or-append-right : (a b : List ℕ) (i : ℕ) → length a ≤ i → get_or (a ++ b) i 0 ≡ get_or b (i - length a) 0
+get_or-append-right [] b i _ = ap (λ k. get_or b k 0) (omega)
+get_or-append-right (_ ∷ rest) b zero le = absurd (omega le)
+get_or-append-right (_ ∷ rest) b (suc i) le = get_or-append-right rest b i (omega le) ∙ ap (λ k. get_or b k 0) (omega)
+
+get_or-replicate-zero : (n k : ℕ) → get_or (replicate {A = ℕ} n 0) k 0 ≡ 0
+unfolding replicate
+get_or-replicate-zero zero zero = refl
+get_or-replicate-zero zero (suc _) = refl
+get_or-replicate-zero (suc _) zero = refl
+get_or-replicate-zero (suc n) (suc k) = get_or-replicate-zero n k
+
+pub amsterdam-rendered-loop-pc-preserved {𝓁} : amsterdam-rendered-loop-pc-preserved-goal {𝓁}
+amsterdam-rendered-loop-pc-preserved known =
+    let inv = known.loop-pc.invariant in
+    let step : (xs : List ℕ) (k v : ℕ) → k < known.if-len-len.end
+          → length xs ≡ length known.args.padded.now
+          → ((i : ℕ) → known.if-len-len.end ≤ i → get_or xs i 0 ≡ get_or known.args.padded.now i 0)
+          → (length (set xs k v) ≡ length known.args.padded.now)
+            × ((i : ℕ) → known.if-len-len.end ≤ i → get_or (set xs k v) i 0 ≡ get_or known.args.padded.now i 0)
+          = λ xs k v lt len same. (length-set xs k v ∙ len, λ i ge. get_or-set-ne xs k i v (omega (lt, ge)) ∙ same i ge) in
+    elim known.if-not-valid.branch [
+      inl w ↦ subst (λ s. (length s ≡ length known.args.padded.now) × ((i : ℕ) → known.if-len-len.end ≤ i → get_or s i 0 ≡ get_or known.args.padded.now i 0))
+        (sym w.slice-is) (step known.loop-pc.slice known.loop-pc.pc 254 known.loop-pc-test.is inv.0 inv.1)
+    | inr w ↦ subst (λ s. (length s ≡ length known.args.padded.now) × ((i : ℕ) → known.if-len-len.end ≤ i → get_or s i 0 ≡ get_or known.args.padded.now i 0))
+        (sym w.slice-is) (elim w.after-match-outer_of.branch [
+          inl w2 ↦ subst (λ s. (length s ≡ length known.args.padded.now) × ((i : ℕ) → known.if-len-len.end ≤ i → get_or s i 0 ≡ get_or known.args.padded.now i 0))
+            (sym w2.slice-is) (step known.loop-pc.slice known.loop-pc.pc w2.in-Some.field-0 known.loop-pc-test.is inv.0 inv.1)
+        | inr w2 ↦ subst (λ s. (length s ≡ length known.args.padded.now) × ((i : ℕ) → known.if-len-len.end ≤ i → get_or s i 0 ≡ get_or known.args.padded.now i 0))
+            (sym w2.slice-is) (elim w2.if-takes_operand.branch [
+              inl w3 ↦ subst (λ s. (length s ≡ length known.args.padded.now) × ((i : ℕ) → known.if-len-len.end ≤ i → get_or s i 0 ≡ get_or known.args.padded.now i 0))
+                (sym w3.slice-is) (elim w3.if-not-lawful.branch [
+                  inl w4 ↦ subst (λ s. (length s ≡ length known.args.padded.now) × ((i : ℕ) → known.if-len-len.end ≤ i → get_or s i 0 ≡ get_or known.args.padded.now i 0))
+                    (sym w4.slice-is) (step known.loop-pc.slice known.loop-pc.pc 254 known.loop-pc-test.is inv.0 inv.1)
+                | inr w4 ↦ subst (λ s. (length s ≡ length known.args.padded.now) × ((i : ℕ) → known.if-len-len.end ≤ i → get_or s i 0 ≡ get_or known.args.padded.now i 0))
+                    (sym w4.slice-is) (elim w4.if-add-end.branch [
+                      inl w5 ↦ subst (λ s. (length s ≡ length known.args.padded.now) × ((i : ℕ) → known.if-len-len.end ≤ i → get_or s i 0 ≡ get_or known.args.padded.now i 0))
+                        (sym w5.slice-is) (step known.loop-pc.slice w5.pc.result 12 (omega (w5.if-add-end.is, w5.pc.is)) inv.0 inv.1)
+                    | inr w5 ↦ subst (λ s. (length s ≡ length known.args.padded.now) × ((i : ℕ) → known.if-len-len.end ≤ i → get_or s i 0 ≡ get_or known.args.padded.now i 0))
+                        (sym w5.slice-is) inv
+                    ])
+                ])
+            | inr w3 ↦ subst (λ s. (length s ≡ length known.args.padded.now) × ((i : ℕ) → known.if-len-len.end ≤ i → get_or s i 0 ≡ get_or known.args.padded.now i 0))
+                (sym w3.slice-is) inv
+            ])
+        ])
+    ]
+
+pub types-text-impl-Bytecode-new-invariant_of-result {𝓁} : types-text-impl-Bytecode-new-invariant_of-result-goal {𝓁}
+types-text-impl-Bytecode-new-invariant_of-result known =
+    let code = known.args.code.now in
+    let count = known.len-len.result in
+    let counted : count ≡ length code = known.len-len.ensures.value in
+    let copied : known.borrow-extend_from_slice.new ≡ code =
+      equal_appends known.extend_from_slice.ensures.value
+        ∙ ap (λ start. start ++ code) known.with_capacity-padded.ensures.value in
+    let (clones, all, whole) = known.resize.ensures.value in
+    let front : take (count + 33) known.borrow-extend_from_slice.new ≡ code =
+      ap (take (count + 33)) copied ∙ take_of_length-le code (omega counted) in
+    let z : ℕ = 0 in
+    let zeros-count : (count + 33) - length known.borrow-extend_from_slice.new ≡ 33 =
+      omega (counted, ap length copied) in
+    let padded : known.borrow-resize.new ≡ code ++ replicate 33 z =
+      whole
+        ∙ ap (λ l. take (count + 33) known.borrow-extend_from_slice.new ++ l) (equal_copies _ clones all ∙ ap (λ n. replicate n z) zeros-count)
+        ∙ ap (λ start. start ++ replicate 33 z) front in
+    record {
+      fit = omega (counted, ap length padded, length-append code (replicate 33 z), length-replicate 33 z);
+      zeros = λ i ge. ap (λ l. get_or l i 0) padded ∙ get_or-append-right code (replicate 33 z) i (omega (counted, ge)) ∙ get_or-replicate-zero 33 (i - length code);
+    }
+
 pub types-text-impl-Bytecode-new-returns {𝓁} : types-text-impl-Bytecode-new-returns-goal {𝓁}
 types-text-impl-Bytecode-new-returns known =
     let code = known.args.code.now in
@@ -1228,7 +1309,7 @@ types-text-impl-Bytecode-new-returns known =
       ap (λ n. take n known.new-12.result.padded) long ∙ ap (take (length code)) padded ∙ take_left code grown.0 in
     λ i. (held i, long i)
 
-pub auth-authorization_digest-returns {𝓁} : auth-authorization_digest-returns-goal {𝓁}
+pub auth-authorization_digest-returns {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → auth-authorization_digest-returns-goal {𝓁}
 auth-authorization_digest-returns known =
     known.keccak256.ensures.value
       ∙ ap keccak
@@ -1247,7 +1328,7 @@ auth-authorization_digest-returns known =
                 (equal_appends known.extend_from_slice.ensures.value
                   ∙ ap (λ l. known.borrow-encode_list_header.new ++ l) known.as_slice.ensures.value))
 
-pub auth-delegate-returns-clause-turned {𝓁} : auth-delegate-returns-clause-turned-goal {𝓁}
+pub auth-delegate-returns-clause-turned {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → auth-delegate-returns-clause-turned-goal {𝓁}
 auth-delegate-returns-clause-turned generics known base authority at =
     let to = known.args.to.now in
     let place = known.args.account in
@@ -1289,7 +1370,7 @@ auth-delegate-returns-clause-turned generics known base authority at =
         }
     ]
 
-pub auth-delegate-returns-clause-led {𝓁} : auth-delegate-returns-clause-led-goal {𝓁}
+pub auth-delegate-returns-clause-led {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → auth-delegate-returns-clause-led-goal {𝓁}
 auth-delegate-returns-clause-led generics known base =
     let place = known.args.account in
     let w = known.args.journal.new.world in
@@ -1314,7 +1395,7 @@ auth-delegate-returns-clause-led generics known base =
             (subst (λ j. HasAccount place j.world) way.journal-is known.set_nonce.ensures.there))
     ]
 
-pub auth-apply_authorization-returns-then-is_none-clause-led {𝓁} : auth-apply_authorization-returns-then-is_none-clause-led-goal {𝓁}
+pub auth-apply_authorization-returns-then-is_none-clause-led {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → auth-apply_authorization-returns-then-is_none-clause-led-goal {𝓁}
 auth-apply_authorization-returns-then-is_none-clause-led generics known it from plain =
     let hot = known.warm_address-account.ensures.warmed it from in
     let asked : Led it.now known.args.journal.old.world known.borrow-code.new.world =
@@ -1325,7 +1406,7 @@ auth-apply_authorization-returns-then-is_none-clause-led generics known it from 
           known.code-code.ensures.seen (λ a there. known.code-code.ensures.read it a hot.2 there) known.code-code.ensures.step) in
     subst (Led it.now known.args.journal.old.world) (ap (λ j. j.world) (sym known.end-journal)) asked
 
-pub auth-apply_authorization-returns-then-nonce-nonce-clause-led {𝓁} : auth-apply_authorization-returns-then-nonce-nonce-clause-led-goal {𝓁}
+pub auth-apply_authorization-returns-then-nonce-nonce-clause-led {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → auth-apply_authorization-returns-then-nonce-nonce-clause-led-goal {𝓁}
 auth-apply_authorization-returns-then-nonce-nonce-clause-led generics known it from plain =
     let hot = known.warm_address-account.ensures.warmed it from in
     let asked : Led it.now known.args.journal.old.world known.borrow-code.new.world =
@@ -1336,7 +1417,7 @@ auth-apply_authorization-returns-then-nonce-nonce-clause-led generics known it f
           known.code-code.ensures.seen (λ a there. known.code-code.ensures.read it a hot.2 there) known.code-code.ensures.step) in
     subst (Led it.now known.args.journal.old.world) (sym known.nonce.ensures.world ∙ ap (λ j. j.world) (sym known.end-journal)) asked
 
-pub auth-apply_authorization-returns-clause-led {𝓁} : auth-apply_authorization-returns-clause-led-goal {𝓁}
+pub auth-apply_authorization-returns-clause-led {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → auth-apply_authorization-returns-clause-led-goal {𝓁}
 auth-apply_authorization-returns-clause-led generics known it from plain =
     let hot = known.warm_address-account.ensures.warmed it from in
     let asked : Led it.now known.args.journal.old.world known.borrow-code.new.world =
@@ -1349,7 +1430,7 @@ auth-apply_authorization-returns-clause-led generics known it from plain =
       (subst (λ x. Led it.now x known.args.journal.new.world)
         (known.exists_in_state.ensures.world ∙ known.nonce.ensures.world) (known.delegate.ensures.led it.now))
 
-pub auth-apply_authorization-returns-then-is_none-clause-invalid {𝓁} :
+pub auth-apply_authorization-returns-then-is_none-clause-invalid {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → 
     auth-apply_authorization-returns-then-is_none-clause-invalid-goal {𝓁}
 auth-apply_authorization-returns-then-is_none-clause-invalid generics known it from plain _ =
     let u = known.args.journal.old.world in
@@ -1379,7 +1460,7 @@ auth-apply_authorization-returns-then-is_none-clause-invalid generics known it f
               given.y_parity given.r given.s r) known.in-Some.is known.recover.ensures.value),
       inr (ap open_code (sym code_is) ∙ taken))
 
-pub auth-apply_authorization-returns-then-nonce-nonce-clause-invalid {𝓁} :
+pub auth-apply_authorization-returns-then-nonce-nonce-clause-invalid {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → 
     auth-apply_authorization-returns-then-nonce-nonce-clause-invalid-goal {𝓁}
 auth-apply_authorization-returns-then-nonce-nonce-clause-invalid generics known it from plain _ =
     let u = known.args.journal.old.world in
@@ -1405,7 +1486,7 @@ auth-apply_authorization-returns-then-nonce-nonce-clause-invalid generics known 
               given.y_parity given.r given.s r) known.in-Some.is known.recover.ensures.value),
       inl (λ same_nonce. absurd (grind only (known.if-nonce-nonce.is, nonce_is, same_nonce))))
 
-pub auth-apply_authorization-returns-clause-applied {𝓁} : auth-apply_authorization-returns-clause-applied-goal {𝓁}
+pub auth-apply_authorization-returns-clause-applied {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → auth-apply_authorization-returns-clause-applied-goal {𝓁}
 auth-apply_authorization-returns-clause-applied generics known it authority refund from plain is =
     let who = known.in-Some.field-0 in
     let given = known.args.authorization.now in
@@ -1486,13 +1567,13 @@ auth-apply_authorization-returns-clause-applied generics known it authority refu
     given_back there alive refund same (inl way) = way.1 ∙ ap (λ b. cond b 12500 0) (sym way.0 ∙ same)
     given_back there alive refund same (inr way) = way.1 ∙ ap (λ b. cond b 12500 0) (sym way.0 ∙ same)
 
-pub journal-impl-Journal-D-commit_touch-returns-clause-kept {𝓁} : journal-impl-Journal-D-commit_touch-returns-clause-kept-goal {𝓁}
+pub journal-impl-Journal-D-commit_touch-returns-clause-kept {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-commit_touch-returns-clause-kept-goal {𝓁}
 journal-impl-Journal-D-commit_touch-returns-clause-kept generics known under =
     under_same _ _ _ _ (ap (λ j. j.commit_touched) known.end-self ∙ known.commit_mark.ensures.listed)
       (ap (λ j. j.world) known.end-self ∙ known.commit_mark.ensures.step)
       (under_mark known.args.self.old.commit_touched known.args.account known.args.self.old.world under)
 
-pub journal-impl-Journal-D-commit_created-returns-clause-kept {𝓁} : journal-impl-Journal-D-commit_created-returns-clause-kept-goal {𝓁}
+pub journal-impl-Journal-D-commit_created-returns-clause-kept {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-commit_created-returns-clause-kept-goal {𝓁}
 journal-impl-Journal-D-commit_created-returns-clause-kept generics known under =
     let touched = known.borrow-commit_touch.new in
     under_same touched.commit_touched _ _ _ (ap (λ j. j.commit_touched) known.end-self)
@@ -1500,7 +1581,7 @@ journal-impl-Journal-D-commit_created-returns-clause-kept generics known under =
       (under_change touched.commit_touched known.args.account (renewed touched.world.tx) touched.world
         (λ _. omega) (λ _ fine. (fine.0, omega, fine.2)) (λ _. refl) (λ _. refl) (known.commit_touch.ensures.kept under))
 
-pub journal-impl-Journal-D-commit_balance-returns-clause-kept {𝓁} : journal-impl-Journal-D-commit_balance-returns-clause-kept-goal {𝓁}
+pub journal-impl-Journal-D-commit_balance-returns-clause-kept {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-commit_balance-returns-clause-kept-goal {𝓁}
 journal-impl-Journal-D-commit_balance-returns-clause-kept generics known under =
     let touched = known.borrow-commit_touch.new in
     under_same touched.commit_touched _ _ _ (ap (λ j. j.commit_touched) known.end-self)
@@ -1508,7 +1589,7 @@ journal-impl-Journal-D-commit_balance-returns-clause-kept generics known under =
       (under_change touched.commit_touched known.args.account (with_balance known.whole.result) touched.world
         (λ _. omega) (λ _ fine. fine) (λ _. refl) (λ _. refl) (known.commit_touch.ensures.kept under))
 
-pub journal-impl-Journal-D-commit_credit-returns-clause-kept {𝓁} : journal-impl-Journal-D-commit_credit-returns-clause-kept-goal {𝓁}
+pub journal-impl-Journal-D-commit_credit-returns-clause-kept {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-commit_credit-returns-clause-kept-goal {𝓁}
 journal-impl-Journal-D-commit_credit-returns-clause-kept generics known under =
     let touched = known.borrow-commit_touch.new in
     under_same touched.commit_touched _ _ _ (ap (λ j. j.commit_touched) known.end-self)
@@ -1516,7 +1597,7 @@ journal-impl-Journal-D-commit_credit-returns-clause-kept generics known under =
       (under_change touched.commit_touched known.args.account (with_balance known.put_credit.ensures.value.balance) touched.world
         (λ _. omega) (λ _ fine. fine) (λ _. refl) (λ _. refl) (known.commit_touch.ensures.kept under))
 
-pub journal-impl-Journal-D-commit_nonce-returns-clause-kept {𝓁} : journal-impl-Journal-D-commit_nonce-returns-clause-kept-goal {𝓁}
+pub journal-impl-Journal-D-commit_nonce-returns-clause-kept {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-commit_nonce-returns-clause-kept-goal {𝓁}
 journal-impl-Journal-D-commit_nonce-returns-clause-kept generics known under =
     let touched = known.borrow-commit_touch.new in
     under_same touched.commit_touched _ _ _ (ap (λ j. j.commit_touched) known.end-self)
@@ -1524,7 +1605,7 @@ journal-impl-Journal-D-commit_nonce-returns-clause-kept generics known under =
       (under_change touched.commit_touched known.args.account (with_nonce known.args.nonce) touched.world
         (λ _. omega) (λ _ fine. fine) (λ _. refl) (λ _. refl) (known.commit_touch.ensures.kept under))
 
-pub journal-impl-Journal-D-commit_code-returns-clause-kept {𝓁} : journal-impl-Journal-D-commit_code-returns-clause-kept-goal {𝓁}
+pub journal-impl-Journal-D-commit_code-returns-clause-kept {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-commit_code-returns-clause-kept-goal {𝓁}
 journal-impl-Journal-D-commit_code-returns-clause-kept generics known under =
     let touched = known.borrow-commit_touch.new in
     under_same touched.commit_touched _ _ _ (ap (λ j. j.commit_touched) known.end-self)
@@ -1532,14 +1613,14 @@ journal-impl-Journal-D-commit_code-returns-clause-kept generics known under =
       (under_change touched.commit_touched known.args.account (with_code known.args.code_hash (Some known.args.code)) touched.world
         (λ _. omega) (λ _ fine. fine) (λ _. refl) (λ _. refl) (known.commit_touch.ensures.kept under))
 
-pub journal-impl-Journal-D-commit_slot-returns-in-Some-clause-kept {𝓁} : journal-impl-Journal-D-commit_slot-returns-in-Some-clause-kept-goal {𝓁}
+pub journal-impl-Journal-D-commit_slot-returns-in-Some-clause-kept {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-commit_slot-returns-in-Some-clause-kept-goal {𝓁}
 journal-impl-Journal-D-commit_slot-returns-in-Some-clause-kept generics known under =
     under_same _ _ _ _ (ap (λ j. j.commit_touched) known.end-self ∙ known.amend.ensures.listed)
       (ap (λ j. j.world) known.end-self ∙ known.amend.ensures.step)
       (under_amended known.args.self.old.commit_touched known.args.account known.in-Some.field-0 known.whole-value.result
         (unchanged known.args.account known.in-Some.field-0 known.whole-value.result known.args.self.old.world) known.args.self.old.world under)
 
-pub journal-impl-Journal-D-commit_slot-returns-clause-kept {𝓁} : journal-impl-Journal-D-commit_slot-returns-clause-kept-goal {𝓁}
+pub journal-impl-Journal-D-commit_slot-returns-clause-kept {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-commit_slot-returns-clause-kept-goal {𝓁}
 journal-impl-Journal-D-commit_slot-returns-clause-kept generics known under =
     under_same _ _ _ _ (ap (λ j. j.commit_touched) known.end-self ∙ known.bring.ensures.listed)
       (ap (λ j. j.world) known.end-self ∙ known.bring.ensures.step)
@@ -1547,14 +1628,14 @@ journal-impl-Journal-D-commit_slot-returns-clause-kept generics known under =
         (same known.if-storage_cleared.db_value.field-0 known.whole-value.result.field-0) known.args.self.old.world
         (subst (λ w. (a : Account) → get_elem? w.accounts known.args.account ≡ Some a → length a.slots < 2 ^ 32) known.bring.ensures.step known.bring.ensures.room) under)
 
-pub journal-impl-Journal-D-commit_delta-returns-in-Some-clause-kept {𝓁} : journal-impl-Journal-D-commit_delta-returns-in-Some-clause-kept-goal {𝓁}
+pub journal-impl-Journal-D-commit_delta-returns-in-Some-clause-kept {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-commit_delta-returns-in-Some-clause-kept-goal {𝓁}
 journal-impl-Journal-D-commit_delta-returns-in-Some-clause-kept generics known under =
     under_same _ _ _ _ (ap (λ j. j.commit_touched) known.end-self ∙ known.amend.ensures.listed)
       (ap (λ j. j.world) known.end-self ∙ known.amend.ensures.step)
       (under_amended known.args.self.old.commit_touched known.args.account known.in-Some.field-0 known.whole-next.result
         (unchanged known.args.account known.in-Some.field-0 known.whole-next.result known.args.self.old.world) known.args.self.old.world under)
 
-pub journal-impl-Journal-D-commit_delta-returns-clause-kept {𝓁} : journal-impl-Journal-D-commit_delta-returns-clause-kept-goal {𝓁}
+pub journal-impl-Journal-D-commit_delta-returns-clause-kept {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-commit_delta-returns-clause-kept-goal {𝓁}
 journal-impl-Journal-D-commit_delta-returns-clause-kept generics known under =
     under_same _ _ _ _ (ap (λ j. j.commit_touched) known.end-self ∙ known.bring.ensures.listed)
       (ap (λ j. j.world) known.end-self ∙ known.bring.ensures.step)
@@ -1567,7 +1648,7 @@ journal-world-impl-World-bring-returns-clause-room known =
     room_written known.args.account known.load_slot-position.result known.args.value known.borrow-load_slot.new known.args.self.new
       (at_bound _ _ known.put_slot.ensures.allowed.1) known.put_slot.ensures.step known.load_slot-position.ensures.room
 
-pub journal-impl-Journal-D-load_account_commit-returns-clause-kept {𝓁} : journal-impl-Journal-D-load_account_commit-returns-clause-kept-goal {𝓁}
+pub journal-impl-Journal-D-load_account_commit-returns-clause-kept {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-load_account_commit-returns-clause-kept-goal {𝓁}
 journal-impl-Journal-D-load_account_commit-returns-clause-kept generics known under =
     let base : Base = record {
       info = λ _. known.match-known_base.db_info; word = λ _ _. zero_word; code = λ _. known.args.self.old.empty_code

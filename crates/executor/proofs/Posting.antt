@@ -2,6 +2,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod Posting ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use suc
+from Rattle.std.contracts use collections-hash_map-map-HashMap-read-Hidden as Maps
 from Rattle.evm.contracts use types-Bytecode-read-Hidden as Hidden
 from Rattle.evm.types use types-AccountInfo as AccountInfo, journal-Journal as Journal
 from Rattle.u256.specs use value
@@ -49,13 +50,13 @@ either {b} {n} _ is = go b ∙ is
     go true = refl
     go false = refl
 
-pub posting-slots_commit-loop-at-init {𝓁} : ⦃code : Hidden {𝓁}⦄ → posting-slots_commit-loop-at-init-goal {𝓁}
+pub posting-slots_commit-loop-at-init {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → posting-slots_commit-loop-at-init-goal {𝓁}
 posting-slots_commit-loop-at-init generics known =
     let w = known.args.journal.old.world in
     (omega, refl, (λ under. under), λ it store address state _ _.
       (posted_by it.now store (λ _ s. s) (λ _ s. s) (λ _ _ n. n) (one_slots address []) w w (λ _ _. refl) (slots_none address) (posted_none it.now store w), state))
 
-pub posting-slots_commit-loop-at-preserved {𝓁} : ⦃code : Hidden {𝓁}⦄ → posting-slots_commit-loop-at-preserved-goal {𝓁}
+pub posting-slots_commit-loop-at-preserved {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → posting-slots_commit-loop-at-preserved-goal {𝓁}
 posting-slots_commit-loop-at-preserved generics known =
     let n = known.loop-at.at in
     let s = known.element-slots.value in
@@ -79,8 +80,8 @@ posting-slots_commit-loop-at-preserved generics known =
               (slot_put it.now store address i n all s u w known.element-slots.is here past.0)),
           step.1))
 
-pub posting-slots_commit-returns-clause-posted {𝓁} : ⦃code : Hidden {𝓁}⦄ → posting-slots_commit-returns-clause-posted-goal {𝓁}
-posting-slots_commit-returns-clause-posted generics known it store address state at right =
+pub posting-slots_commit-returns-clause-posted {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → posting-slots_commit-returns-clause-posted-goal {𝓁}
+posting-slots_commit-returns-clause-posted generics known _ it store address state at right =
     let n = known.loop-at.at in
     let past = known.loop-at.invariant.3 it store address state at right in
     let u = known.args.journal.old.world in
@@ -89,8 +90,8 @@ posting-slots_commit-returns-clause-posted generics known it store address state
         (subst (λ j. Posted it.now store (λ _ s. s) (one_slots address (take n known.args.slots.now)) u j.world) (sym known.end-journal) past.0),
       ap (λ j. generics.D-Database.state j.db) known.end-journal ∙ past.1)
 
-pub posting-write_commit-returns-clause-posted {𝓁} : ⦃code : Hidden {𝓁}⦄ → posting-write_commit-returns-clause-posted-goal {𝓁}
-posting-write_commit-returns-clause-posted generics known it store state right codes_right empty_right supplied bare =
+pub posting-write_commit-returns-clause-posted {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → posting-write_commit-returns-clause-posted-goal {𝓁}
+posting-write_commit-returns-clause-posted generics known ok it store state right codes_right empty_right supplied bare =
     (posted_by it.now store _ (one_sheet write) _ (one_words write) known.args.journal.old.world known.args.journal.new.world (λ _ _. refl) (λ _ _ _. refl)
         (posted_both it.now store (λ _ s. s) (one_sheet write) (λ _ _ n. n) (one_words write) known.args.journal.old.world here known.args.journal.new.world
           (blind_one write)
@@ -220,15 +221,15 @@ posting-write_commit-returns-clause-posted generics known it store state right c
         × (generics.D-Database.state known.args.journal.new.db ≡ Some it)
     slots =
         let is = known.as_slice-2.ensures.value in
-        let done = known.slots_commit.ensures.posted it store address coding_is.1 (coding_is.0.stays address i at)
+        let done = known.slots_commit.ensures.posted ok it store address coding_is.1 (coding_is.0.stays address i at)
               (λ on. subst (SlotsTrue (it.beneath.word address)) (sym is) (right on).1) in
         (subst (λ l. Posted it.now store (λ _ s. s) (one_slots address l) known.after-match-code.journal.world known.args.journal.new.world) is done.0, done.1)
 
-pub posting-apply_writes_commit-loop-index-init {𝓁} : ⦃code : Hidden {𝓁}⦄ → posting-apply_writes_commit-loop-index-init-goal {𝓁}
+pub posting-apply_writes_commit-loop-index-init {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → posting-apply_writes_commit-loop-index-init-goal {𝓁}
 posting-apply_writes_commit-loop-index-init generics known =
     (omega, refl, (λ under. under), λ it store state _ _ _ _ _ _. (posted_none it.now store known.args.journal.old.world, state))
 
-pub posting-apply_writes_commit-loop-index-preserved {𝓁} : ⦃code : Hidden {𝓁}⦄ → posting-apply_writes_commit-loop-index-preserved-goal {𝓁}
+pub posting-apply_writes_commit-loop-index-preserved {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → posting-apply_writes_commit-loop-index-preserved-goal {𝓁}
 posting-apply_writes_commit-loop-index-preserved generics known =
     let n = known.loop-index.index in
     let w = known.element-writes.value in
@@ -242,15 +243,15 @@ posting-apply_writes_commit-loop-index-preserved generics known =
       (λ under. known.write_commit.ensures.kept (inv.2 under)),
       λ it store state right codes_right empty_right supplied once opens.
         let past = inv.3 it store state right codes_right empty_right supplied once opens in
-        let step = known.write_commit.ensures.posted it store past.1 (λ on. ((right on).0, (right on).1 n w known.element-writes.is)) codes_right
+        let step = known.write_commit.ensures.posted (grind only known.if-not-write_commit.is) it store past.1 (λ on. ((right on).0, (right on).1 n w known.element-writes.is)) codes_right
             (empty_right ∙ sym inv.1) (supplied n w known.element-writes.is)
             (λ born_ key. past.0.words w.address key ∙ still_bare n all w known.element-writes.is once key _ ∙ opens n w known.element-writes.is born_ key) in
         (subst (λ m. Posted it.now store (write_sheets (take m all)) (write_words (take m all)) u known.borrow-write_commit.new.world) next
             (writes_post it.now store n all w u mid known.borrow-write_commit.new.world known.element-writes.is past.0 step.0),
           step.1))
 
-pub posting-apply_writes_commit-returns-clause-posted {𝓁} : ⦃code : Hidden {𝓁}⦄ → posting-apply_writes_commit-returns-clause-posted-goal {𝓁}
-posting-apply_writes_commit-returns-clause-posted generics known it store state right codes_right empty_right supplied once opens =
+pub posting-apply_writes_commit-returns-clause-posted {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → posting-apply_writes_commit-returns-clause-posted-goal {𝓁}
+posting-apply_writes_commit-returns-clause-posted generics known _ it store state right codes_right empty_right supplied once opens =
     let n = known.loop-index.index in
     let writes = known.args.writes.now in
     let past = known.loop-index.invariant.3 it store state right codes_right empty_right supplied once opens in
@@ -260,11 +261,11 @@ posting-apply_writes_commit-returns-clause-posted generics known it store state 
         (subst (λ j. Posted it.now store (write_sheets (take n writes)) (write_words (take n writes)) u j.world) (sym known.end-journal) past.0),
       ap (λ j. generics.D-Database.state j.db) known.end-journal ∙ past.1)
 
-pub posting-apply_deltas_commit-loop-index-init {𝓁} : ⦃code : Hidden {𝓁}⦄ → posting-apply_deltas_commit-loop-index-init-goal {𝓁}
+pub posting-apply_deltas_commit-loop-index-init {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → posting-apply_deltas_commit-loop-index-init-goal {𝓁}
 posting-apply_deltas_commit-loop-index-init generics known =
     (omega, refl, (λ under. under), λ it store state. (posted_none it.now store known.args.journal.old.world, state, λ c bad. absurd (grind only bad)))
 
-pub posting-apply_deltas_commit-loop-index-preserved {𝓁} : ⦃code : Hidden {𝓁}⦄ → posting-apply_deltas_commit-loop-index-preserved-goal {𝓁}
+pub posting-apply_deltas_commit-loop-index-preserved {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → posting-apply_deltas_commit-loop-index-preserved-goal {𝓁}
 posting-apply_deltas_commit-loop-index-preserved generics known =
     (omega only (known.index.is, known.check_bound.ensures.value),
       known.commit_delta.ensures.empty ∙ held.0,
@@ -339,8 +340,8 @@ posting-apply_deltas_commit-loop-index-preserved generics known =
                 ap (λ j. account_place c.0 j.world) way.journal-is ∙ ap (λ a. account_place a v) (sym (ap (λ x. x.0) new_one)) ∙ there ∙ ap (λ x. Some x.1) new_one)
         ]
 
-pub posting-apply_deltas_commit-returns-clause-posted {𝓁} : ⦃code : Hidden {𝓁}⦄ → posting-apply_deltas_commit-returns-clause-posted-goal {𝓁}
-posting-apply_deltas_commit-returns-clause-posted generics known it store state =
+pub posting-apply_deltas_commit-returns-clause-posted {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → posting-apply_deltas_commit-returns-clause-posted-goal {𝓁}
+posting-apply_deltas_commit-returns-clause-posted generics known _ it store state =
     let n = known.loop-index.index in
     let deltas = known.args.deltas.now in
     let past = known.loop-index.invariant.3 it store state in
@@ -350,15 +351,15 @@ posting-apply_deltas_commit-returns-clause-posted generics known it store state 
         (subst (λ j. Posted it.now store (λ _ s. s) (add_deltas (take n deltas)) u j.world) (sym known.end-journal) past.0),
       ap (λ j. generics.D-Database.state j.db) known.end-journal ∙ past.1)
 
-pub posting-commit_run-returns-clause-left {𝓁} : ⦃code : Hidden {𝓁}⦄ → posting-commit_run-returns-clause-left-goal {𝓁}
-posting-commit_run-returns-clause-left generics known it store state under start fits =
+pub posting-commit_run-returns-clause-left {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → posting-commit_run-returns-clause-left-goal {𝓁}
+posting-commit_run-returns-clause-left generics known _ it store state under start fits =
     let w = known.args.journal.old.world in
     let left = known.args.left in
     let coinbase = known.args.coinbase.now in
     let fees = given_fees left.fees in
-    let one = known.apply_writes_commit.ensures.posted it store state fits.known fits.right start.held fits.supplied fits.once fits.opens in
-    let two = known.apply_deltas_commit.ensures.posted it store one.1 in
-    let three = known.apply_credits_commit.ensures.shared it two.1 (λ on. (fits.known on).0) in
+    let one = known.apply_writes_commit.ensures.posted (grind only known.if-not-apply_writes_commit.is) it store state fits.known fits.right start.held fits.supplied fits.once fits.opens in
+    let two = known.apply_deltas_commit.ensures.posted (grind only known.if-not-apply_deltas_commit.is) it store one.1 in
+    let three = known.apply_credits_commit.ensures.shared (grind only known.if-not-apply_credits_commit.is) it two.1 (λ on. (fits.known on).0) in
     let four = known.close_commit.ensures.closed it three.1
           (known.apply_credits_commit.ensures.kept (known.apply_deltas_commit.ensures.kept (known.apply_writes_commit.ensures.kept under))) in
     let credits_mid = known.borrow-apply_credits_commit.new.world in

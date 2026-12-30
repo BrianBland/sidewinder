@@ -18,7 +18,10 @@ use crate::refusal::Refusal;
 use crate::shelf::Shelf;
 use crate::sidecar::verify;
 use crate::sidecar::Cells;
+use crate::sidecar::KzgOps;
 use crate::sidecar::Sidecar;
+use crate::vetted::NativeSigners;
+use crate::vetted::SignerOps;
 use crate::vetted::unpack;
 use crate::vetted::vet;
 use crate::vetted::Draft;
@@ -282,7 +285,7 @@ pub fn hash_of(raw: &[u8]) -> Option<B256> {
     Some(types::tx_hash(plain.as_slice()))
 }
 
-fn unpack_all(arrivals: Vec<Arrival>, law: &Law, kzg: &kzg::Cells) -> Vec<Result<Draft, Refusal>> {
+fn unpack_all<K: KzgOps>(arrivals: Vec<Arrival>, law: &Law, kzg: &K) -> Vec<Result<Draft, Refusal>> {
     let mut drafts: Vec<Result<Draft, Refusal>> = Vec::with_capacity(arrivals.len());
     for arrival in arrivals {
         drafts.push(unpack(arrival.raw, arrival.cells.as_ref(), law, kzg));
@@ -307,8 +310,14 @@ fn unpack_all(arrivals: Vec<Arrival>, law: &Law, kzg: &kzg::Cells) -> Vec<Result
     drafts
 }
 
-pub fn vet_all(arrivals: Vec<Arrival>, law: &Law, kzg: &kzg::Cells) -> Vec<Checked> {
-    let vetted = vet(unpack_all(arrivals, law, kzg), law);
+pub fn vet_all(arrivals: Vec<Arrival>, law: &Law, kzg: &kzg::Cells) -> Vec<Checked>
+    panics_only_if { specs.Unmarked }
+{
+    vet_all_by(arrivals, law, kzg, &NativeSigners)
+}
+
+fn vet_all_by<K: KzgOps, S: SignerOps>(arrivals: Vec<Arrival>, law: &Law, kzg: &K, signers: &S) -> Vec<Checked> {
+    let vetted = vet(unpack_all(arrivals, law, kzg), law, signers);
     let mut out: Vec<Checked> = Vec::with_capacity(vetted.len());
     for tx in vetted {
         out.push(match tx {
@@ -455,9 +464,15 @@ pub fn sort_returned(shelf: &Shelf, step: &Step, again: &HashSet<B256>) -> Retur
     Returned { plain, order }
 }
 
-pub fn join_returned(returned: Returned, law: &Law) -> Vec<Arc<Vetted>> {
+pub fn join_returned(returned: Returned, law: &Law) -> Vec<Arc<Vetted>>
+    panics_only_if { specs.Unmarked }
+{
+    join_returned_by(returned, law, &NativeSigners)
+}
+
+fn join_returned_by<S: SignerOps>(returned: Returned, law: &Law, signers: &S) -> Vec<Arc<Vetted>> {
     let mut back: Vec<Arc<Vetted>> = Vec::new();
-    let mut vetted = vet(returned.plain, law).into_iter();
+    let mut vetted = vet(returned.plain, law, signers).into_iter();
     for tx in returned.order {
         match tx {
             Some(tx) => back.push(tx),

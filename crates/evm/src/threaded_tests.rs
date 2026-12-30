@@ -1,9 +1,9 @@
-use super::{handler_for, op_invalid};
+use super::{handler_for, load_address, op_invalid, to_u256};
 use crate::opcode::build_table;
 use crate::program::{RawInst, OP_HALT_INVALID_JUMP};
-use crate::chosen::contest::{run_case, single};
+use crate::chosen::contest::{contract, run_case, single};
 use crate::interpreter::Choice;
-use crate::types::{Bytecode, HaltReason, Spec};
+use crate::types::{address_to_word, Bytecode, HaltReason, Spec};
 use crate::ExitStatus;
 use u256::U256;
 
@@ -11,6 +11,41 @@ const CALLER: u8 = 0x33;
 const POP: u8 = 0x50;
 const LEAVES: [u8; 18] =
     [0x00, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xcb, 0xcc, 0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xfa, 0xfd, 0xff, OP_HALT_INVALID_JUMP];
+
+#[test]
+fn calldataload_matches_plain_at_every_word_boundary() {
+    for size in [0, 1, 31, 32, 33, 64] {
+        for offset in (0..=size + 1).map(U256::from_u64).chain([U256([0, 1, 0, 0]), U256::MAX]) {
+            let mut code = vec![0x7f];
+            code.extend_from_slice(&offset.to_be_bytes());
+            code.extend_from_slice(&[0x35, 0x5f, 0x52, 0x60, 32, 0x5f, 0xf3]);
+            let mut case = single(Spec::osaka(), code, 100_000);
+            case.input = (1..=size as u8).collect();
+            assert_eq!(run_case(&case, Choice::Engine, 0), run_case(&case, Choice::Plain, 0), "{size} {offset:?}");
+        }
+    }
+}
+
+#[test]
+fn address_load_matches_the_portable_word_conversion() {
+    let mut address = [0; 20];
+    for (i, byte) in address.iter_mut().enumerate() {
+        *byte = (3 * i + 7) as u8;
+    }
+    assert_eq!(unsafe { to_u256(load_address(&address)) }, address_to_word(&address));
+}
+
+#[test]
+fn nested_call_address_words_match_plain() {
+    let mut parent = vec![0x60, 96, 0x5f, 0x5f, 0x5f, 0x5f, 0x73];
+    parent.extend_from_slice(&contract(1));
+    parent.extend_from_slice(&[0x61, 0xff, 0xff, 0xf1, 0x50, 0x60, 96, 0x5f, 0xf3]);
+    let mut case = single(Spec::osaka(), parent, 200_000);
+    case.codes.push(vec![0x30, 0x5f, 0x52, 0x32, 0x60, 32, 0x52, 0x33, 0x60, 64, 0x52, 0x60, 96, 0x5f, 0xf3]);
+    let plain = run_case(&case, Choice::Plain, 0);
+    assert_eq!(plain.output.len(), 96);
+    assert_eq!(run_case(&case, Choice::Engine, 0), plain);
+}
 
 struct Loop {
     code: Vec<u8>,
@@ -137,7 +172,7 @@ fn every_handler_hands_over_without_growing_the_stack() {
         }
         let table = build_table(&spec);
         for code in loops {
-            for inst in &Bytecode::new(&code).program(&table, spec.fork).2.plain {
+            for inst in &Bytecode::new(&code).program(&table, spec.fork).unwrap().2.plain {
                 met[inst.op as usize] = true;
             }
             runs.push((spec, code));

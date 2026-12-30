@@ -52,7 +52,7 @@ fn write_logs(writer: &mut Writer, placed: &[Placed], frame: usize, logs: &[Log]
         writer.key(b"data");
         writer.hex_bytes(log.data.as_slice());
         writer.key(b"index");
-        writer.quantity_u64(first_log + entry.log as u64);
+        writer.quantity_u64(first_log.saturating_add(entry.log as u64));
         writer.key(b"position");
         writer.quantity_u64(entry.position as u64);
         writer.end_object();
@@ -99,7 +99,9 @@ fn open_frame(writer: &mut Writer, frames: &Frames, frame: &Frame, gas: u64, use
 }
 
 fn close_frame(writer: &mut Writer, frames: &Frames, place: usize, placed: &[Placed], logs: &[Log], settled: &Settled, nests: bool) {
-    let frame = &frames.all[place];
+    let Some(frame) = frames.all.get(place) else {
+        return;
+    };
     if frame.calls != 0 && nests {
         writer.end_array();
     }
@@ -172,7 +174,7 @@ pub fn write_selectors(writer: &mut Writer, frames: &Frames) {
     writer.begin_object();
     let mut at = 0;
     while at < found.len() {
-        let mut next = at;
+        let mut next = at + 1;
         while next < found.len() && found[next] == found[at] {
             next += 1;
         }
@@ -181,7 +183,7 @@ pub fn write_selectors(writer: &mut Writer, frames: &Frames) {
         name.push(b'-');
         crate::words::put_decimal(&mut name, found[at].1 as u64);
         writer.key(name.as_slice());
-        writer.number_u64((next - at) as u64);
+        writer.number_u64(next.saturating_sub(at) as u64);
         at = next;
     }
     writer.end_object();

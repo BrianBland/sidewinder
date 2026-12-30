@@ -24,6 +24,7 @@ pub trait Outside {
     ghost does: { specs.Does Self } = { λ _ _ _ _. ⊥ };
     ghost obeys: { Self → Type 0 } = { λ _. ⊥ };
     ghost floor: { Self → ℕ } = { λ _. 0 };
+    ghost input_fits: { Self → Type 0 } = { λ _. ⊤ };
     ghost way: { Self → types.host-Step } = { λ _. types.host-Step.Stop };
     ghost led: { Self → Self → Type 0 } = { λ _ _. ⊤ };
 
@@ -38,10 +39,28 @@ pub trait Outside {
         memory: &mut Vec<u8>,
         gas: u64,
     ) -> (Reached, usize, u64)
-        ensures {
+        requires { input_fits self.old × (floor self.old ≤ length memory.old) × ((length memory.old - floor self.old) % 32 ≡ 0) }
+        ensures value {
             usize_bits ≡ 64 → (extra : ℕ) → obeys self.old
               → specs.Reaching does way op (floor self.old) extra sp pc gas memory.old memory.new stack.old stack.new self.old self.new result
                 × obeys self.new × (floor self.new ≡ floor self.old) × led self.old self.new
+        }
+        ensures aligned {
+            input_fits self.new × (floor self.old ≤ length memory.new) × ((length memory.new - floor self.old) % 32 ≡ 0) × (floor self.new ≡ floor self.old)
+        };
+
+    fn reach_later(
+        &mut self,
+        op: u8,
+        stack: &mut [U256; 1024],
+        sp: usize,
+        pc: usize,
+        memory: &mut Vec<u8>,
+        gas: u64,
+    ) -> (Reached, usize, u64)
+        requires { input_fits self.old × (floor self.old ≤ length memory.old) × ((length memory.old - floor self.old) % 32 ≡ 0) }
+        ensures aligned {
+            input_fits self.new × (floor self.old ≤ length memory.new) × ((length memory.new - floor self.old) % 32 ≡ 0) × (floor self.new ≡ floor self.old)
         };
 }
 
@@ -67,11 +86,14 @@ enum Turn {
 
 #[inline(always)]
 fn open(blocks: &Analysis, compiled: bool, sp: usize, pc: usize, gas: u64) -> Turn
-    ensures {
+    ensures value {
         usize_bits ≡ 64 → (code : List ℕ) → (size : ℕ) → (rules : _) → (table : _) → specs.Ground code size rules table blocks.now.starts blocks.now.blocks
           → (specs.lit blocks.now.starts pc ≡ false → compiled ≡ false → sp ≤ 1024 → result ≡ types.walk-Turn.On sp pc gas)
             × (specs.Held (take size code) table blocks.now.starts pc sp []
                 → specs.Opened (take size code) table blocks.now.starts compiled pc sp gas result)
+    }
+    ensures next_bound {
+        (specs.turn_pc result ≡ 0) ⊎ (specs.turn_pc result ≡ pc) ⊎ ((specs.turn_pc result ≡ pc + 1) × (pc < blocks.now.span))
     }
 {
     if compiled {
@@ -104,10 +126,13 @@ fn leap(
     pc: usize,
     gas: u64,
 ) -> Turn
-    ensures {
+    ensures value {
         usize_bits ≡ 64 → (code : List ℕ) → (size : ℕ) → (rules : _) → (table : _)
           → specs.Ground code size rules table blocks.now.starts blocks.now.blocks → sp ≤ 1024
           → specs.Leapt (take size code) table blocks.now.starts compiled (specs.value target) sp gas result
+    }
+    ensures next_bound {
+        specs.turn_pc result ≤ blocks.now.span
     }
 {
     let warm = fast && !compiled && returns(jumps, target, pc);
@@ -133,6 +158,9 @@ fn told(reached: Reached, sp: usize, next: usize, gas: u64) -> Turn
     ensures {
         result ≡ specs.answered sp next gas reached
     }
+    ensures next_bound {
+        specs.turn_pc result ≤ next
+    }
 {
     match reached {
         Reached::On => Turn::On(sp, next, gas),
@@ -146,6 +174,10 @@ fn told(reached: Reached, sp: usize, next: usize, gas: u64) -> Turn
 fn settle(end: &mut Ended, turn: Turn) -> Option<(usize, usize, u64)>
     ensures {
         specs.Settled end.old end.new turn result
+    }
+    ensures next_bound {
+        (specs.settled_pc result end.new ≡ specs.turn_pc turn)
+          × (elim result [ Some _ ↦ end.new ≡ end.old | None ↦ specs.ended_pc end.new ≡ specs.turn_pc turn ])
     }
 {
     match turn {
@@ -174,22 +206,32 @@ fn later<O: Outside>(
     next: usize,
     gas: u64,
 ) -> Option<(usize, usize, u64)>
+    requires { O-Outside.input_fits outside.old × (O-Outside.floor outside.old ≤ length memory.old) × ((length memory.old - O-Outside.floor outside.old) % 32 ≡ 0) }
     ensures halts { amsterdam ≡ false → specs.Settled end.old end.new (types.walk-Turn.Halt types.types-HaltReason.InvalidOpcode) result }
     ensures stays { amsterdam ≡ false → (outside.new ≡ outside.old) × (stack.new ≡ stack.old) × (memory.new ≡ memory.old) }
+    ensures aligned {
+        O-Outside.input_fits outside.new × (O-Outside.floor outside.old ≤ length memory.new) × ((length memory.new - O-Outside.floor outside.old) % 32 ≡ 0) × (O-Outside.floor outside.new ≡ O-Outside.floor outside.old)
+    }
+    ensures next_bound {
+        ((specs.settled_pc result end.new ≤ next) ⊎ ((specs.settled_pc result end.new ≡ next + 1) × (next < blocks.now.span)))
+          × (elim result [ Some _ ↦ end.new ≡ end.old | None ↦ specs.ended_pc end.new ≡ specs.settled_pc None end.new ])
+    }
 {
     if !amsterdam {
         return settle(end, Turn::Halt(HaltReason::InvalidOpcode));
     }
-    match op {
-        0x0c | 0x4b | 0xe6..=0xe8 => {
-            let (reached, height, left) = outside.reach(op, stack, sp, next, memory, gas);
+    if matches!(op, 0x0c | 0x4b | 0xe6..=0xe8 | 0xc0..=0xcc) {
+        let (reached, height, left) = outside.reach_later(op, stack, sp, next, memory, gas);
+        if op >= 0xc0 && op <= 0xcc {
+            match reached {
+                Reached::On => settle(end, open(blocks, compiled, height, next, left)),
+                reached => settle(end, told(reached, height, next, left)),
+            }
+        } else {
             settle(end, told(reached, height, next, left))
         }
-        0xc0..=0xcc => match outside.reach(op, stack, sp, next, memory, gas) {
-            (Reached::On, height, left) => settle(end, open(blocks, compiled, height, next, left)),
-            (reached, height, left) => settle(end, told(reached, height, next, left)),
-        },
-        _ => settle(end, Turn::Halt(HaltReason::InvalidOpcode)),
+    } else {
+        settle(end, Turn::Halt(HaltReason::InvalidOpcode))
     }
 }
 
@@ -211,7 +253,13 @@ fn act<O: Outside, const LEARN: bool, const FAST: bool>(
     next: usize,
     gas: u64,
 ) -> Option<(usize, usize, u64)>
-    ensures {
+    spec {
+        λ run. partial (λ call op _ outside code _ _ _ _ _ _ memory base _ next _. panics_only_if (
+            bounds-panic call ⊎ (O-Outside.floor outside.old ≢ base) ⊎ (length memory.old < base) ⊎ ((length memory.old - base) % 32 ≢ 0) ⊎ ((op ≢ 0) × (length code.now < next + 32))
+        )) requires run ensures
+    }
+    requires { O-Outside.input_fits outside.old × (O-Outside.floor outside.old ≡ base) × (base ≤ length memory.old) × ((length memory.old - base) % 32 ≡ 0) }
+    ensures value {
         usize_bits ≡ 64 → (size : ℕ) → (rules : _) → (table : _) → (rest : List ℕ)
           → specs.Setting O-Outside.does O-Outside.led code.now size rules table blocks.now.starts blocks.now.blocks clz → amsterdam ≡ false
           → specs.Stands O-Outside.obeys O-Outside.floor base outside.old memory.old
@@ -224,6 +272,15 @@ fn act<O: Outside, const LEARN: bool, const FAST: bool>(
                 compiled memory.new stack.new outside.new end.old end.new result
             × specs.Stands O-Outside.obeys O-Outside.floor base outside.new memory.new
             × O-Outside.led outside.old outside.new × (take base memory.new ≡ take base memory.old)
+    }
+    ensures aligned {
+        O-Outside.input_fits outside.new × (O-Outside.floor outside.new ≡ base) × (base ≤ length memory.new) × ((length memory.new - base) % 32 ≡ 0)
+    }
+    ensures next_bound {
+        0 < next → (op ≢ 0 → next + 32 < length code.now) → blocks.now.span + 33 ≤ length code.now
+            → end.old ≡ types.walk-Ended.Halt types.types-HaltReason.OutOfGas
+            → (specs.settled_pc result end.new < length code.now)
+              × (elim result [ Some _ ↦ end.new ≡ end.old | None ↦ specs.ended_pc end.new ≡ specs.settled_pc None end.new ])
     }
 {
     match op {
@@ -316,7 +373,16 @@ pub fn walk<O: Outside, const LEARN: bool, const FAST: bool>(
     start: usize,
     given: u64,
 ) -> Ended
-    ensures {
+    requires {
+        O-Outside.input_fits outside.old
+        × (O-Outside.floor outside.old ≡ base)
+        × (base ≤ length memory.old)
+        × ((length memory.old - base) % 32 ≡ 0)
+        × specs.Padded code.now
+        × (start < length code.now)
+        × (blocks.now.span + 33 ≤ length code.now)
+    }
+    ensures value {
         usize_bits ≡ 64 → (size : ℕ) → (rules : _) → (table : _) → (rest : List ℕ)
           → specs.Setting O-Outside.does O-Outside.led code.now size rules table blocks.now.starts blocks.now.blocks clz → amsterdam ≡ false
           → specs.Stands O-Outside.obeys O-Outside.floor base outside.old memory.old
@@ -329,6 +395,12 @@ pub fn walk<O: Outside, const LEARN: bool, const FAST: bool>(
                 memory.new stack.new outside.new result
             × specs.Stands O-Outside.obeys O-Outside.floor base outside.new memory.new
             × O-Outside.led outside.old outside.new × (take base memory.new ≡ take base memory.old)
+    }
+    ensures aligned {
+        O-Outside.input_fits outside.new × (O-Outside.floor outside.new ≡ base) × (base ≤ length memory.new) × ((length memory.new - base) % 32 ≡ 0)
+    }
+    ensures next_bound {
+        specs.ended_pc result < length code.now
     }
 {
     let mut sp = height;

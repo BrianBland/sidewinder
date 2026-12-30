@@ -33,8 +33,30 @@ from Rattle.node.crate.needs use
     state-impl-Database-for-Layered-B-M-storage-returns-goal,
     state-impl-Database-for-Layered-B-M-basic_since-returns-goal,
     state-impl-Database-for-Layered-B-M-storage_since-returns-in-Some-goal,
-    state-impl-Database-for-Layered-B-M-storage_since-returns-goal
-from Rattle.node.specs use Header, InOrder, IsHeader, Valid, above, header_of, header_wire
+    state-impl-Database-for-Layered-B-M-storage_since-returns-goal,
+    recover-work-lock-allowed-goal,
+    recover-work-recv-job-allowed-goal,
+    recover-work-drop-guard-allowed-goal,
+    recover-work-drop-value-allowed-goal,
+    recover-work-drop-outbox-allowed-goal,
+    recover-work-drop-inbox-allowed-goal,
+    recover-work-send-allowed-goal,
+    recover-work-drop-outbox-allowed-2-goal,
+    recover-work-drop-inbox-allowed-2-goal,
+    recover-work-drop-outbox-allowed-3-goal,
+    recover-work-drop-inbox-allowed-3-goal,
+    recover-impl-Recovery-new-clone-outbox-allowed-goal,
+    recover-impl-Recovery-new-spawn-allowed-goal,
+    recover-impl-Recovery-new-drop-outbox-allowed-goal,
+    recover-impl-Recovery-new-drop-inbox-allowed-goal,
+    recover-impl-Recovery-new-drop-jobs-allowed-goal,
+    recover-impl-Recovery-submit-send-allowed-goal,
+    recover-impl-Recovery-drain-try_recv-allowed-goal,
+    recover-impl-Recovery-take-recv-allowed-goal,
+    recover-impl-Drop-for-Recovery-drop-drop-self-jobs-allowed-goal,
+    recover-impl-Drop-for-Recovery-drop-join-allowed-goal,
+    recover-impl-Drop-for-Recovery-drop-drop-value-results-allowed-goal
+from Rattle.node.specs use Header, InOrder, IsHeader, Valid, above, header_of, header_wire, relocked, threaded
 from Rattle.node.specs.Lemmas.Holding use
     Alike, Known, code_answer, empty_answer, info_answer, still_known, word_answer, agree_out, agree_put, agree_same, agreed, among_next, both, decided, found_none, found_there, cleared, cleared_words, filled_in, five, none_some, inner, inner_is, lent_none, lent_there, kept_opened, known_of,
     placed, turned, zero_among, zero_cond, zero_under
@@ -690,3 +712,69 @@ state-impl-Database-for-Layered-B-M-storage_since-returns g known = λ it e righ
         | inr way ↦ way.value-is ∙ right ∙ ap (λ (b : Behind). b.beneath.word address slot) k.is
           ∙ word_answer k address slot None (λ i. or_zero ((wet ∙ way.if-has.is) i) (none i))
       ], subst (λ o. state_of lawful (g.B-Backing.state o.backing) (holds o) ≡ Some it) (sym known.end-self) e)
+
+pub recover-work-lock-allowed {𝓁} : recover-work-lock-allowed-goal {𝓁}
+recover-work-lock-allowed _ = λ _. inr (inl relocked)
+
+pub recover-work-recv-job-allowed {𝓁} : recover-work-recv-job-allowed-goal {𝓁}
+recover-work-recv-job-allowed _ = λ _. inr (inr threaded)
+
+pub recover-work-drop-guard-allowed {𝓁} : recover-work-drop-guard-allowed-goal {𝓁}
+recover-work-drop-guard-allowed _ = λ _. inr (inl relocked)
+
+pub recover-work-drop-value-allowed {𝓁} : recover-work-drop-value-allowed-goal {𝓁}
+recover-work-drop-value-allowed _ = λ _. inr (inl relocked)
+
+pub recover-work-drop-outbox-allowed {𝓁} : recover-work-drop-outbox-allowed-goal {𝓁}
+recover-work-drop-outbox-allowed _ = λ _. inr (inr threaded)
+
+pub recover-work-drop-inbox-allowed {𝓁} : recover-work-drop-inbox-allowed-goal {𝓁}
+recover-work-drop-inbox-allowed _ = λ _. inr (inr threaded)
+
+pub recover-work-send-allowed {𝓁} : recover-work-send-allowed-goal {𝓁}
+recover-work-send-allowed _ = λ _. inr (inr threaded)
+
+pub recover-work-drop-outbox-allowed-2 {𝓁} : recover-work-drop-outbox-allowed-2-goal {𝓁}
+recover-work-drop-outbox-allowed-2 _ = λ _. inr (inr threaded)
+
+pub recover-work-drop-inbox-allowed-2 {𝓁} : recover-work-drop-inbox-allowed-2-goal {𝓁}
+recover-work-drop-inbox-allowed-2 _ = λ _. inr (inr threaded)
+
+pub recover-work-drop-outbox-allowed-3 {𝓁} : recover-work-drop-outbox-allowed-3-goal {𝓁}
+recover-work-drop-outbox-allowed-3 _ = λ _. inr (inr threaded)
+
+pub recover-work-drop-inbox-allowed-3 {𝓁} : recover-work-drop-inbox-allowed-3-goal {𝓁}
+recover-work-drop-inbox-allowed-3 _ = λ _. inr (inr threaded)
+
+pub recover-impl-Recovery-new-clone-outbox-allowed {𝓁} : recover-impl-Recovery-new-clone-outbox-allowed-goal {𝓁}
+recover-impl-Recovery-new-clone-outbox-allowed _ = λ _. threaded
+
+pub recover-impl-Recovery-new-spawn-allowed {𝓁} : recover-impl-Recovery-new-spawn-allowed-goal {𝓁}
+recover-impl-Recovery-new-spawn-allowed _ = λ _. threaded
+
+pub recover-impl-Recovery-new-drop-outbox-allowed {𝓁} : recover-impl-Recovery-new-drop-outbox-allowed-goal {𝓁}
+recover-impl-Recovery-new-drop-outbox-allowed _ = λ _. threaded
+
+pub recover-impl-Recovery-new-drop-inbox-allowed {𝓁} : recover-impl-Recovery-new-drop-inbox-allowed-goal {𝓁}
+recover-impl-Recovery-new-drop-inbox-allowed _ = λ _. threaded
+
+pub recover-impl-Recovery-new-drop-jobs-allowed {𝓁} : recover-impl-Recovery-new-drop-jobs-allowed-goal {𝓁}
+recover-impl-Recovery-new-drop-jobs-allowed _ = λ _. threaded
+
+pub recover-impl-Recovery-submit-send-allowed {𝓁} : recover-impl-Recovery-submit-send-allowed-goal {𝓁}
+recover-impl-Recovery-submit-send-allowed _ = λ _. threaded
+
+pub recover-impl-Recovery-drain-try_recv-allowed {𝓁} : recover-impl-Recovery-drain-try_recv-allowed-goal {𝓁}
+recover-impl-Recovery-drain-try_recv-allowed _ = λ _. threaded
+
+pub recover-impl-Recovery-take-recv-allowed {𝓁} : recover-impl-Recovery-take-recv-allowed-goal {𝓁}
+recover-impl-Recovery-take-recv-allowed _ = λ _. threaded
+
+pub recover-impl-Drop-for-Recovery-drop-drop-self-jobs-allowed {𝓁} : recover-impl-Drop-for-Recovery-drop-drop-self-jobs-allowed-goal {𝓁}
+recover-impl-Drop-for-Recovery-drop-drop-self-jobs-allowed _ = λ _. threaded
+
+pub recover-impl-Drop-for-Recovery-drop-join-allowed {𝓁} : recover-impl-Drop-for-Recovery-drop-join-allowed-goal {𝓁}
+recover-impl-Drop-for-Recovery-drop-join-allowed _ = λ _. threaded
+
+pub recover-impl-Drop-for-Recovery-drop-drop-value-results-allowed {𝓁} : recover-impl-Drop-for-Recovery-drop-drop-value-results-allowed-goal {𝓁}
+recover-impl-Drop-for-Recovery-drop-drop-value-results-allowed _ = λ _. threaded

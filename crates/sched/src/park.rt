@@ -75,7 +75,13 @@ pub(crate) struct Loan {
     lens: Arc<dyn Lens>,
 }
 
-fn read_lens(lens: &dyn Lens, shard: usize, key: &Key) -> Option<Value> {
+impl Drop for Loan {
+    fn drop(&mut self)
+    {}
+}
+
+fn read_lens(lens: &dyn Lens, shard: usize, key: &Key) -> Option<Value>
+{
     match key {
         Key::Account(address) => match lens.account(shard, address) {
             Sight::Held(value) => Some(Value::Account(Some(value))),
@@ -159,6 +165,11 @@ struct Cells {
     lens: Option<Arc<dyn Lens>>,
 }
 
+impl Drop for Cells {
+    fn drop(&mut self)
+    {}
+}
+
 enum Look {
     Found(Value),
     Waiting,
@@ -197,14 +208,16 @@ impl Cells {
         }
     }
 
-    fn resolve(&mut self, shard: usize, key: &Key) -> Look {
+    fn resolve(&mut self, shard: usize, key: &Key) -> Look
+    {
         match self.look(key) {
             Look::Absent => self.consult(shard, key),
             seen => seen,
         }
     }
 
-    fn consult(&mut self, shard: usize, key: &Key) -> Look {
+    fn consult(&mut self, shard: usize, key: &Key) -> Look
+    {
         let lens = match &self.lens {
             Some(lens) => lens,
             None => return Look::Absent,
@@ -505,7 +518,8 @@ fn fetch<S: Source>(source: &mut S, key: &Key) -> Fetch<Value> {
     }
 }
 
-fn named_keys(transactions: &[&[u8]], senders: Senders, mut each: impl FnMut(Key)) {
+fn named_keys(transactions: &[&[u8]], senders: Senders, mut each: impl FnMut(Key))
+{
     for (index, raw) in transactions.iter().enumerate() {
         if let Some(sender) = senders.get(index) {
             each(Key::Account(sender));
@@ -659,7 +673,8 @@ impl Parked {
         }
     }
 
-    fn stall(&self, key: Key) -> Option<u64> {
+    fn stall(&self, key: Key) -> Option<u64>
+    {
         if self.probing.load(Ordering::Acquire) || self.left_until_cutoff() == Some(0) {
             return None;
         }
@@ -713,7 +728,8 @@ impl Parked {
         Some(seen)
     }
 
-    fn arrived(&self, key: &Key, ticket: &mut u64) -> bool {
+    fn arrived(&self, key: &Key, ticket: &mut u64) -> bool
+    {
         let shard = shard_of_key(key);
         let now = self.fills[shard].load(Ordering::Acquire);
         if now == *ticket {
@@ -726,7 +742,8 @@ impl Parked {
         }
     }
 
-    fn glimpse(&self, key: Key) -> Option<Value> {
+    fn glimpse(&self, key: Key) -> Option<Value>
+    {
         let shard = shard_of_key(&key);
         let mut cells = locked(&self.shards[shard]);
         let seen = match cells.look(&key) {
@@ -759,11 +776,13 @@ impl Parked {
         }
     }
 
-    fn unclaimed(&self, key: &Key) -> bool {
+    fn unclaimed(&self, key: &Key) -> bool
+    {
         locked(&self.shards[shard_of_key(key)]).hinted.contains_key(key)
     }
 
-    fn suggest(&self, cells: &mut Cells, key: Key) -> bool {
+    fn suggest(&self, cells: &mut Cells, key: Key) -> bool
+    {
         if self.hint_credit.fetch_sub(1, Ordering::Relaxed) <= 0 {
             self.hint_credit.fetch_add(1, Ordering::Relaxed);
             return false;
@@ -776,12 +795,14 @@ impl Parked {
         true
     }
 
-    fn fill_hint(&self, key: &Key, value: Value) {
+    fn fill_hint(&self, key: &Key, value: Value)
+    {
         self.fill(key, value.clone());
         self.foretell(&value);
     }
 
-    fn follow_up(&self, value: &Value) -> Option<Key> {
+    fn follow_up(&self, value: &Value) -> Option<Key>
+    {
         match value {
             Value::Account(Some(Some(info))) if info.code_hash != KECCAK_EMPTY => {
                 match locked(self.images_of(&info.code_hash)).peek(&info.code_hash) {
@@ -794,13 +815,15 @@ impl Parked {
         }
     }
 
-    fn foretell(&self, value: &Value) {
+    fn foretell(&self, value: &Value)
+    {
         if let Some(key) = self.follow_up(value) {
             self.pursue(key);
         }
     }
 
-    fn pursue(&self, key: Key) {
+    fn pursue(&self, key: Key)
+    {
         let mut next = Some(key);
         let mut hops: u32 = 0;
         while let Some(key) = next {
@@ -832,7 +855,8 @@ impl Parked {
         }
     }
 
-    pub(crate) fn foresee(&self, blocks: &[BlockInput]) {
+    pub(crate) fn foresee(&self, blocks: &[BlockInput])
+    {
         if !self.ahead() {
             return;
         }
@@ -843,16 +867,17 @@ impl Parked {
         let extra = transactions.saturating_mul(KEYS_EACH).min(i64::MAX as usize) as i64;
         self.hint_credit.store(HINT_CREDIT.saturating_add(extra), Ordering::Relaxed);
         for block in blocks {
-            named_keys(block.transactions, block.senders, |key| self.pursue(key));
+            named_keys(block.transactions, block.senders, |key| { self.pursue(key) });
         }
     }
 
-    pub fn expect<S: Source>(&self, source: &RefCell<S>, transactions: &[&[u8]], senders: Senders) {
+    pub fn expect<S: Source>(&self, source: &RefCell<S>, transactions: &[&[u8]], senders: Senders)
+    {
         if !self.ahead() {
             return;
         }
         let mut source = source.borrow_mut();
-        named_keys(transactions, senders, |key| self.request(&mut *source, key));
+        named_keys(transactions, senders, |key| { self.request(&mut *source, key) });
         let _ = source.progress(false);
     }
 
@@ -861,7 +886,8 @@ impl Parked {
         source: &RefCell<S>,
         accounts: impl Iterator<Item = &'n Address>,
         slots: impl Iterator<Item = (&'n Address, &'n U256)>,
-    ) {
+    )
+    {
         let mut source = source.borrow_mut();
         for address in accounts {
             self.request(&mut *source, Key::Account(*address));
@@ -872,7 +898,8 @@ impl Parked {
         let _ = source.progress(false);
     }
 
-    fn request<S: Source>(&self, source: &mut S, key: Key) {
+    fn request<S: Source>(&self, source: &mut S, key: Key)
+    {
         let mut next = Some(key);
         let mut hops: u32 = 0;
         while let Some(key) = next {
@@ -900,7 +927,8 @@ impl Parked {
         }
     }
 
-    fn abandon(&self, key: &Key) {
+    fn abandon(&self, key: &Key)
+    {
         let mut cells = locked(&self.shards[shard_of_key(key)]);
         if cells.hinted.remove(key).is_some() {
             match cells.look(key) {
@@ -910,7 +938,8 @@ impl Parked {
         }
     }
 
-    pub fn clear(&self) {
+    pub fn clear(&self)
+    {
         let mut index: usize = 0;
         while index < PARK_SHARDS {
             locked(&self.shards[index]).clear();
@@ -920,17 +949,20 @@ impl Parked {
         self.cutoff.store(0, Ordering::Release);
     }
 
-    pub(crate) fn put_hash(&self, number: u64, hash: B256) {
+    pub(crate) fn put_hash(&self, number: u64, hash: B256)
+    {
         let key = Key::Hash(number);
         self.fill(&key, Value::Hash(Some(hash)));
     }
 
-    pub fn put_account(&self, address: &Address, value: Option<AccountInfo>) {
+    pub fn put_account(&self, address: &Address, value: Option<AccountInfo>)
+    {
         let key = Key::Account(*address);
         locked(&self.shards[shard_of_key(&key)]).fill(Value::Account(Some(value)), &key);
     }
 
-    pub fn put_slot(&self, address: &Address, slot: &U256, value: U256) {
+    pub fn put_slot(&self, address: &Address, slot: &U256, value: U256)
+    {
         let key = Key::Slot(*address, slot.0);
         locked(&self.shards[shard_of_key(&key)]).fill(Value::Slot(Some(value)), &key);
     }
@@ -994,7 +1026,8 @@ impl Parked {
         self.missed.load(Ordering::Acquire)
     }
 
-    pub fn images(&self) -> usize {
+    pub fn images(&self) -> usize
+    {
         let mut total: usize = 0;
         for images in self.images.iter() {
             let images = locked(images);
@@ -1008,7 +1041,8 @@ impl Parked {
         &self.images[code_hash[0] as usize % IMAGE_SHARDS]
     }
 
-    fn image_of(&self, code_hash: &B256) -> Option<Arc<FrozenCode>> {
+    fn image_of(&self, code_hash: &B256) -> Option<Arc<FrozenCode>>
+    {
         let found = locked(self.images_of(code_hash)).get(code_hash);
         if found.is_some() {
             self.thaws.fetch_add(1, Ordering::Relaxed);
@@ -1016,11 +1050,13 @@ impl Parked {
         found
     }
 
-    fn publish_image(&self, code_hash: &B256, image: FrozenCode) {
+    fn publish_image(&self, code_hash: &B256, image: FrozenCode)
+    {
         locked(self.images_of(code_hash)).put(code_hash, Arc::new(image));
     }
 
-    pub fn wake(&self) {
+    pub fn wake(&self)
+    {
         let mut index: usize = 0;
         while index < PARK_SHARDS {
             let _guard = locked(&self.shards[index]);
@@ -1029,15 +1065,18 @@ impl Parked {
         }
     }
 
-    fn get(&self, key: Key) -> Option<Value> {
+    fn get(&self, key: Key) -> Option<Value>
+    {
         self.get_until(key, None)
     }
 
-    fn get_until(&self, key: Key, stale: Option<(&AtomicU64, u64)>) -> Option<Value> {
+    fn get_until(&self, key: Key, stale: Option<(&AtomicU64, u64)>) -> Option<Value>
+    {
         self.get_within(key, stale, &mut Wait::patient())
     }
 
-    fn ask(&self, cells: &mut Cells, shard: usize, key: Key) -> Option<Value> {
+    fn ask(&self, cells: &mut Cells, shard: usize, key: Key) -> Option<Value>
+    {
         self.reads.fetch_add(1, Ordering::Relaxed);
         let claimed = self.claim(cells, &key);
         match cells.resolve(shard, &key) {
@@ -1060,7 +1099,8 @@ impl Parked {
         None
     }
 
-    pub(crate) fn resident(&self, key: &Key, wait: &mut Wait) -> Option<Value> {
+    pub(crate) fn resident(&self, key: &Key, wait: &mut Wait) -> Option<Value>
+    {
         if !self.lending.load(Ordering::Acquire) {
             return None;
         }
@@ -1080,7 +1120,8 @@ impl Parked {
         read_lens(&*loan.lens, shard, key)
     }
 
-    pub(crate) fn get_within(&self, key: Key, stale: Option<(&AtomicU64, u64)>, wait: &mut Wait) -> Option<Value> {
+    pub(crate) fn get_within(&self, key: Key, stale: Option<(&AtomicU64, u64)>, wait: &mut Wait) -> Option<Value>
+    {
         if stale.is_none() && matches!(key, Key::Account(_) | Key::Slot(_, _)) {
             if let Some(value) = self.resident(&key, wait) {
                 return Some(value);
@@ -1203,7 +1244,8 @@ impl Parked {
         }
     }
 
-    fn defer(&self, key: &Key) {
+    fn defer(&self, key: &Key)
+    {
         let shard = shard_of_key(key);
         let sleepers = {
             let mut cells = locked(&self.shards[shard]);
@@ -1216,7 +1258,8 @@ impl Parked {
         }
     }
 
-    fn post(&self, key: Key) {
+    fn post(&self, key: Key)
+    {
         let mut queue = locked(&self.queue);
         queue.keys.push(key);
         self.posted.fetch_add(1, Ordering::Release);
@@ -1225,7 +1268,8 @@ impl Parked {
         }
     }
 
-    pub fn nudge(&self) {
+    pub fn nudge(&self)
+    {
         let mut queue = locked(&self.queue);
         queue.nudged = true;
         self.posted.fetch_add(1, Ordering::Release);
@@ -1234,7 +1278,8 @@ impl Parked {
         }
     }
 
-    fn hint(&self, key: Key) {
+    fn hint(&self, key: Key)
+    {
         let mut queue = locked(&self.queue);
         queue.hints.push(key);
         self.posted.fetch_add(1, Ordering::Release);
@@ -1243,21 +1288,24 @@ impl Parked {
         }
     }
 
-    fn overhear(&self, key: &Key) -> Option<Value> {
+    fn overhear(&self, key: &Key) -> Option<Value>
+    {
         match self.shards[shard_of_key(key)].try_lock().ok()?.look(key) {
             Look::Found(value) => Some(value),
             _ => None,
         }
     }
 
-    fn peek(&self, key: &Key) -> Option<Value> {
+    fn peek(&self, key: &Key) -> Option<Value>
+    {
         match locked(&self.shards[shard_of_key(key)]).look(key) {
             Look::Found(value) => Some(value),
             _ => None,
         }
     }
 
-    fn fill(&self, key: &Key, value: Value) {
+    fn fill(&self, key: &Key, value: Value)
+    {
         let shard = shard_of_key(key);
         let sleepers = {
             let mut cells = locked(&self.shards[shard]);
@@ -1273,7 +1321,8 @@ impl Parked {
         }
     }
 
-    pub fn serve<S: Source>(&self, source: &RefCell<S>, workers: u32, idle: &mut dyn FnMut(bool) -> bool) {
+    pub fn serve<S: Source>(&self, source: &RefCell<S>, workers: u32, idle: &mut dyn FnMut(bool) -> bool)
+    {
         let drain = self.probing.load(Ordering::Acquire);
         let mut waiting: Vec<(Key, u64)> = Vec::new();
         let mut hopeful: Vec<(Key, u64)> = Vec::new();
@@ -1409,7 +1458,8 @@ impl Parked {
         queue.left = 0;
     }
 
-    fn lend<S: Source>(&self, source: &mut S) {
+    fn lend<S: Source>(&self, source: &mut S)
+    {
         if let Some(lens) = source.lend() {
             for shard in self.shards.iter() {
                 locked(shard).lens = Some(Arc::clone(&lens));
@@ -1422,7 +1472,8 @@ impl Parked {
         }
     }
 
-    pub(crate) fn recall<S: Source>(&self, source: &mut S) {
+    pub(crate) fn recall<S: Source>(&self, source: &mut S)
+    {
         if self.lending.swap(false, Ordering::AcqRel) {
             let mut loans = locked(&self.loans);
             while let Some(mut loan) = loans.pop() {
@@ -1441,7 +1492,8 @@ impl Parked {
         source.recall();
     }
 
-    fn revisit<S: Source>(&self, source: &mut S, held: &mut Vec<(Key, u64)>, due: Due<'_>, hint: bool) {
+    fn revisit<S: Source>(&self, source: &mut S, held: &mut Vec<(Key, u64)>, due: Due<'_>, hint: bool)
+    {
         let mut index: usize = 0;
         while index < held.len() {
             let (key, token) = held[index];
@@ -1481,34 +1533,43 @@ impl Parked {
     }
 }
 
+impl Drop for Parked {
+    fn drop(&mut self)
+    {}
+}
+
 impl StateReader for Parked {
     #[never_panics]
     fn expired(&self) -> bool {
         self.left_until_cutoff() == Some(0)
     }
 
-    fn account(&self, address: &Address) -> Option<Option<AccountInfo>> {
+    fn account(&self, address: &Address) -> Option<Option<AccountInfo>>
+    {
         match self.get(Key::Account(*address)) {
             Some(Value::Account(value)) => value,
             _ => None,
         }
     }
 
-    fn storage(&self, address: &Address, slot: &U256) -> Option<U256> {
+    fn storage(&self, address: &Address, slot: &U256) -> Option<U256>
+    {
         match self.get(Key::Slot(*address, slot.0)) {
             Some(Value::Slot(value)) => value,
             _ => None,
         }
     }
 
-    fn code(&self, code_hash: &B256) -> Option<Vec<u8>> {
+    fn code(&self, code_hash: &B256) -> Option<Vec<u8>>
+    {
         match self.get(Key::Code(*code_hash)) {
             Some(Value::Code(value)) => value,
             _ => None,
         }
     }
 
-    fn block_hash(&self, number: u64) -> Option<B256> {
+    fn block_hash(&self, number: u64) -> Option<B256>
+    {
         match self.get(Key::Hash(number)) {
             Some(Value::Hash(value)) => value,
             _ => None,
@@ -1530,7 +1591,8 @@ impl StateReader for Parked {
         self.probing.load(Ordering::Acquire)
     }
 
-    fn code_within(&self, code_hash: &B256, wait: &mut Wait) -> Option<Vec<u8>> {
+    fn code_within(&self, code_hash: &B256, wait: &mut Wait) -> Option<Vec<u8>>
+    {
         let mut whole = Wait::patient();
         whole.mission = wait.mission.clone();
         let found = self.get_within(Key::Code(*code_hash), None, &mut whole);
@@ -1541,14 +1603,16 @@ impl StateReader for Parked {
         }
     }
 
-    fn account_within(&self, address: &Address, wait: &mut Wait) -> Option<Option<AccountInfo>> {
+    fn account_within(&self, address: &Address, wait: &mut Wait) -> Option<Option<AccountInfo>>
+    {
         match self.get_within(Key::Account(*address), None, wait) {
             Some(Value::Account(value)) => value,
             _ => None,
         }
     }
 
-    fn storage_within(&self, address: &Address, slot: &U256, wait: &mut Wait) -> Option<U256> {
+    fn storage_within(&self, address: &Address, slot: &U256, wait: &mut Wait) -> Option<U256>
+    {
         match self.get_within(Key::Slot(*address, slot.0), None, wait) {
             Some(Value::Slot(value)) => value,
             _ => None,
@@ -1560,21 +1624,24 @@ impl StateReader for Parked {
         self.ahead.load(Ordering::Acquire) && !self.probing.load(Ordering::Acquire)
     }
 
-    fn resident_account(&self, address: &Address, wait: &mut Wait) -> Option<Option<AccountInfo>> {
+    fn resident_account(&self, address: &Address, wait: &mut Wait) -> Option<Option<AccountInfo>>
+    {
         match self.resident(&Key::Account(*address), wait) {
             Some(Value::Account(value)) => value,
             _ => None,
         }
     }
 
-    fn resident_storage(&self, address: &Address, key: &U256, wait: &mut Wait) -> Option<U256> {
+    fn resident_storage(&self, address: &Address, key: &U256, wait: &mut Wait) -> Option<U256>
+    {
         match self.resident(&Key::Slot(*address, key.0), wait) {
             Some(Value::Slot(value)) => value,
             _ => None,
         }
     }
 
-    fn stalls(&self, address: &Address, slot: Option<&U256>) -> Option<u64> {
+    fn stalls(&self, address: &Address, slot: Option<&U256>) -> Option<u64>
+    {
         self.stall(state_key(address, slot))
     }
 
@@ -1583,29 +1650,34 @@ impl StateReader for Parked {
         self.scouts.load(Ordering::Acquire) && self.ahead()
     }
 
-    fn call_back(&self) {
+    fn call_back(&self)
+    {
         self.wake();
     }
 
-    fn landed(&self, address: &Address, slot: Option<&U256>, ticket: &mut u64) -> bool {
+    fn landed(&self, address: &Address, slot: Option<&U256>, ticket: &mut u64) -> bool
+    {
         self.arrived(&state_key(address, slot), ticket)
     }
 
-    fn glimpse_account(&self, address: &Address) -> Option<Option<AccountInfo>> {
+    fn glimpse_account(&self, address: &Address) -> Option<Option<AccountInfo>>
+    {
         match self.glimpse(Key::Account(*address)) {
             Some(Value::Account(value)) => value,
             _ => None,
         }
     }
 
-    fn glimpse_storage(&self, address: &Address, slot: &U256) -> Option<U256> {
+    fn glimpse_storage(&self, address: &Address, slot: &U256) -> Option<U256>
+    {
         match self.glimpse(Key::Slot(*address, slot.0)) {
             Some(Value::Slot(value)) => value,
             _ => None,
         }
     }
 
-    fn glimpse_code(&self, code_hash: &B256) -> Option<Vec<u8>> {
+    fn glimpse_code(&self, code_hash: &B256) -> Option<Vec<u8>>
+    {
         match self.glimpse(Key::Code(*code_hash)) {
             Some(Value::Code(value)) => value,
             _ => None,
@@ -1622,7 +1694,8 @@ impl StateReader for Parked {
         }
     }
 
-    fn wrote(&self, speculation: &Speculation) {
+    fn wrote(&self, speculation: &Speculation)
+    {
         if self.heeding.load(Ordering::Acquire) {
             let mut touches: Vec<Touch> = Vec::new();
             root_touches(speculation, &mut touches);
@@ -1635,14 +1708,16 @@ impl StateReader for Parked {
         self.habits.learn_unridden(raw, nanos);
     }
 
-    fn executed(&self) {
+    fn executed(&self)
+    {
         fence(Ordering::SeqCst);
         if self.resting.load(Ordering::Relaxed) {
             self.nudge();
         }
     }
 
-    fn leave(&self) {
+    fn leave(&self)
+    {
         let mut queue = locked(&self.queue);
         queue.left = queue.left.saturating_add(1);
         self.posted.fetch_add(1, Ordering::Release);
@@ -1651,11 +1726,13 @@ impl StateReader for Parked {
         }
     }
 
-    fn image(&self, code_hash: &B256) -> Option<Arc<FrozenCode>> {
+    fn image(&self, code_hash: &B256) -> Option<Arc<FrozenCode>>
+    {
         self.image_of(code_hash)
     }
 
-    fn publish(&self, code_hash: &B256, image: FrozenCode) {
+    fn publish(&self, code_hash: &B256, image: FrozenCode)
+    {
         self.publish_image(code_hash, image);
     }
 }
@@ -1704,7 +1781,8 @@ impl<'a> Warm<'a> {
         }
     }
 
-    fn get(&self, key: Key) -> Option<Value> {
+    fn get(&self, key: Key) -> Option<Value>
+    {
         if self.head.load(Ordering::Acquire) >= self.number {
             return None;
         }
@@ -1713,14 +1791,16 @@ impl<'a> Warm<'a> {
 }
 
 impl<'a> StateReader for Warm<'a> {
-    fn account(&self, address: &Address) -> Option<Option<AccountInfo>> {
+    fn account(&self, address: &Address) -> Option<Option<AccountInfo>>
+    {
         match self.get(Key::Account(*address)) {
             Some(Value::Account(Some(held))) => Some(self.able(address, held)),
             _ => None,
         }
     }
 
-    fn storage(&self, address: &Address, slot: &U256) -> Option<U256> {
+    fn storage(&self, address: &Address, slot: &U256) -> Option<U256>
+    {
         if self.hasty {
             if self.head.load(Ordering::Acquire) >= self.number {
                 return None;
@@ -1738,25 +1818,29 @@ impl<'a> StateReader for Warm<'a> {
         }
     }
 
-    fn code(&self, code_hash: &B256) -> Option<Vec<u8>> {
+    fn code(&self, code_hash: &B256) -> Option<Vec<u8>>
+    {
         match self.get(Key::Code(*code_hash)) {
             Some(Value::Code(value)) => value,
             _ => None,
         }
     }
 
-    fn block_hash(&self, number: u64) -> Option<B256> {
+    fn block_hash(&self, number: u64) -> Option<B256>
+    {
         match self.get(Key::Hash(number)) {
             Some(Value::Hash(value)) => value,
             _ => None,
         }
     }
 
-    fn image(&self, code_hash: &B256) -> Option<Arc<FrozenCode>> {
+    fn image(&self, code_hash: &B256) -> Option<Arc<FrozenCode>>
+    {
         self.parked.image_of(code_hash)
     }
 
-    fn publish(&self, code_hash: &B256, image: FrozenCode) {
+    fn publish(&self, code_hash: &B256, image: FrozenCode)
+    {
         self.parked.publish_image(code_hash, image);
     }
 }
@@ -1767,7 +1851,8 @@ pub struct Server<'a, S> {
 }
 
 impl<'a, S: Source> Server<'a, S> {
-    pub(crate) fn report(&mut self, writes: &[AccountWrite]) {
+    pub(crate) fn report(&mut self, writes: &[AccountWrite])
+    {
         let mut source = self.source.borrow_mut();
         if source.heeds_writes() {
             let mut touches: Vec<Touch> = Vec::new();
@@ -1779,7 +1864,8 @@ impl<'a, S: Source> Server<'a, S> {
 }
 
 impl<'a, S: Source> Serve for Server<'a, S> {
-    fn serve(&mut self, workers: u32, idle: &mut dyn FnMut(bool) -> bool) {
+    fn serve(&mut self, workers: u32, idle: &mut dyn FnMut(bool) -> bool)
+    {
         self.parked.serve(self.source, workers, idle);
     }
 
@@ -1793,19 +1879,23 @@ impl<'a, S: Source> Serve for Server<'a, S> {
         self.parked.missed()
     }
 
-    fn habit(&self) -> Habit {
+    fn habit(&self) -> Habit
+    {
         *locked(&self.parked.habit)
     }
 
-    fn keep_habit(&mut self, habit: Habit) {
+    fn keep_habit(&mut self, habit: Habit)
+    {
         *locked(&self.parked.habit) = habit;
     }
 
-    fn climbers(&mut self) -> Climbers {
+    fn climbers(&mut self) -> Climbers
+    {
         std::mem::replace(&mut *locked(&self.parked.climbers), Climbers::new())
     }
 
-    fn keep_climbers(&mut self, climbers: Climbers) {
+    fn keep_climbers(&mut self, climbers: Climbers)
+    {
         *locked(&self.parked.climbers) = climbers;
     }
 }
@@ -1816,7 +1906,8 @@ pub struct Glance<'a, S> {
 }
 
 impl<'a, S: Source> Glance<'a, S> {
-    pub(crate) fn report(&self, changes: &Changes) {
+    pub(crate) fn report(&self, changes: &Changes)
+    {
         if self.parked.heeding.load(Ordering::Relaxed) {
             let mut unhashed = locked(&self.parked.unhashed);
             unhashed.extend(changes.credits.iter().map(|(address, _)| (*address, None)));
@@ -1827,7 +1918,8 @@ impl<'a, S: Source> Glance<'a, S> {
         }
     }
 
-    pub(crate) fn get(&self, key: Key) -> Option<Value> {
+    pub(crate) fn get(&self, key: Key) -> Option<Value>
+    {
         let shard = shard_of_key(&key);
         if let Look::Found(value) = locked(&self.parked.shards[shard]).resolve(shard, &key) {
             return Some(value);
@@ -1844,43 +1936,50 @@ impl<'a, S: Source> Glance<'a, S> {
 }
 
 impl<'a, S: Source> StateReader for Glance<'a, S> {
-    fn wrote(&self, speculation: &Speculation) {
+    fn wrote(&self, speculation: &Speculation)
+    {
         self.parked.wrote(speculation);
     }
 
-    fn account(&self, address: &Address) -> Option<Option<AccountInfo>> {
+    fn account(&self, address: &Address) -> Option<Option<AccountInfo>>
+    {
         match self.get(Key::Account(*address)) {
             Some(Value::Account(value)) => value,
             _ => None,
         }
     }
 
-    fn storage(&self, address: &Address, slot: &U256) -> Option<U256> {
+    fn storage(&self, address: &Address, slot: &U256) -> Option<U256>
+    {
         match self.get(Key::Slot(*address, slot.0)) {
             Some(Value::Slot(value)) => value,
             _ => None,
         }
     }
 
-    fn code(&self, code_hash: &B256) -> Option<Vec<u8>> {
+    fn code(&self, code_hash: &B256) -> Option<Vec<u8>>
+    {
         match self.get(Key::Code(*code_hash)) {
             Some(Value::Code(value)) => value,
             _ => None,
         }
     }
 
-    fn block_hash(&self, number: u64) -> Option<B256> {
+    fn block_hash(&self, number: u64) -> Option<B256>
+    {
         match self.get(Key::Hash(number)) {
             Some(Value::Hash(value)) => value,
             _ => None,
         }
     }
 
-    fn image(&self, code_hash: &B256) -> Option<Arc<FrozenCode>> {
+    fn image(&self, code_hash: &B256) -> Option<Arc<FrozenCode>>
+    {
         self.parked.image_of(code_hash)
     }
 
-    fn publish(&self, code_hash: &B256, image: FrozenCode) {
+    fn publish(&self, code_hash: &B256, image: FrozenCode)
+    {
         self.parked.publish_image(code_hash, image);
     }
 }
@@ -1891,7 +1990,8 @@ pub struct Settled<'a, S> {
 }
 
 impl<'a, S: Source> Settled<'a, S> {
-    fn get(&self, key: Key) -> Value {
+    fn get(&self, key: Key) -> Value
+    {
         if let Some(value) = self.parked.overhear(&key) {
             return value;
         }
@@ -1923,35 +2023,40 @@ impl<'a, S: Source> Settled<'a, S> {
 }
 
 impl<'a, S: Source> StateReader for Settled<'a, S> {
-    fn account(&self, address: &Address) -> Option<Option<AccountInfo>> {
+    fn account(&self, address: &Address) -> Option<Option<AccountInfo>>
+    {
         match self.get(Key::Account(*address)) {
             Value::Account(value) => value,
             _ => None,
         }
     }
 
-    fn storage(&self, address: &Address, slot: &U256) -> Option<U256> {
+    fn storage(&self, address: &Address, slot: &U256) -> Option<U256>
+    {
         match self.get(Key::Slot(*address, slot.0)) {
             Value::Slot(value) => value,
             _ => None,
         }
     }
 
-    fn code(&self, code_hash: &B256) -> Option<Vec<u8>> {
+    fn code(&self, code_hash: &B256) -> Option<Vec<u8>>
+    {
         match self.get(Key::Code(*code_hash)) {
             Value::Code(value) => value,
             _ => None,
         }
     }
 
-    fn block_hash(&self, number: u64) -> Option<B256> {
+    fn block_hash(&self, number: u64) -> Option<B256>
+    {
         match self.get(Key::Hash(number)) {
             Value::Hash(value) => value,
             _ => None,
         }
     }
 
-    fn hint(&self, address: &Address) -> bool {
+    fn hint(&self, address: &Address) -> bool
+    {
         let key = Key::Account(*address);
         if self.parked.peek(&key).is_some() {
             return false;
@@ -1965,11 +2070,13 @@ impl<'a, S: Source> StateReader for Settled<'a, S> {
         }
     }
 
-    fn image(&self, code_hash: &B256) -> Option<Arc<FrozenCode>> {
+    fn image(&self, code_hash: &B256) -> Option<Arc<FrozenCode>>
+    {
         self.parked.image_of(code_hash)
     }
 
-    fn publish(&self, code_hash: &B256, image: FrozenCode) {
+    fn publish(&self, code_hash: &B256, image: FrozenCode)
+    {
         self.parked.publish_image(code_hash, image);
     }
 }

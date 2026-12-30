@@ -146,7 +146,7 @@ impl<'r> Tally<'r> {
     }
 
     pub(crate) fn finish(self, called: Vec<Vec<u8>>, list: Option<Vec<u8>>) -> EthOutput {
-        let mut requests: Vec<Vec<u8>> = Vec::with_capacity(called.len() + 1);
+        let mut requests: Vec<Vec<u8>> = Vec::with_capacity(called.len().saturating_add(1));
         requests.extend(typed(DEPOSITS, self.deposits.as_slice()));
         requests.extend(called);
         EthOutput {

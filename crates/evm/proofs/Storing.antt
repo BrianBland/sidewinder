@@ -1,6 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Storing ⦃this_target : ThisTarget⦄ where
 
+from Rattle.std.contracts use collections-hash_map-map-HashMap-read-Hidden as Maps
 from Rattle.evm.crate.needs use
     storing-keep-returns-clause-told-goal, storing-keep-returns-then-is_static-clause-told-goal, storing-load-returns-clause-told-goal, storing-load-returns-then-gas-cost-clause-told-goal, storing-recall-returns-goal,
     storing-store-returns-clause-told-goal, storing-store-returns-then-gas-cost-clause-told-goal, storing-store-returns-then-gas-le2300-clause-told-goal, storing-store-returns-then-is_static-clause-told-goal
@@ -17,7 +18,7 @@ from RattleGenerated.Prelude use List, cond, inl, inr, refl, ℕ, ℤ, ◌+◌, 
 from native.List use drop
 from std.Path use ap, subst, sym, ◌∙◌
 
-pub storing-load-returns-clause-told {𝓁} : storing-load-returns-clause-told-goal {𝓁}
+pub storing-load-returns-clause-told {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → storing-load-returns-clause-told-goal {𝓁}
 storing-load-returns-clause-told generics known obeys it held quiet self at base extra pc refund out deep low room under whole started ending cheap =
     let a = known.args in let key = known.peek-key.result in let slot = known.place-slot.result.0 in let mid = known.borrow-place.new in
     let (fetched, holds) = known.place-slot.ensures.fetched obeys it held in
@@ -36,7 +37,7 @@ storing-load-returns-clause-told generics known obeys it held quiet self at base
           known.if-gas-cost.is (omega deep) low known.ranges.stack-length (known.poke.ensures.value (omega deep) (omega low))),
       refl, whole)
 
-pub storing-load-returns-then-gas-cost-clause-told {𝓁} : storing-load-returns-then-gas-cost-clause-told-goal {𝓁}
+pub storing-load-returns-then-gas-cost-clause-told {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → storing-load-returns-then-gas-cost-clause-told-goal {𝓁}
 storing-load-returns-then-gas-cost-clause-told generics known obeys it held quiet self at base extra pc refund out deep low room under whole started ending cheap =
     let a = known.args in let key = known.peek-key.result in let slot = known.place-slot.result.0 in let mid = known.borrow-place.new in
     let (fetched, holds) = known.place-slot.ensures.fetched obeys it held in
@@ -52,21 +53,21 @@ storing-load-returns-then-gas-cost-clause-told generics known obeys it held quie
           known.if-gas-cost.is,
       refl, whole)
 
-pub storing-store-returns-then-is_static-clause-told {𝓁} : storing-store-returns-then-is_static-clause-told-goal {𝓁}
+pub storing-store-returns-then-is_static-clause-told {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → storing-store-returns-then-is_static-clause-told-goal {𝓁}
 storing-store-returns-then-is_static-clause-told generics known obeys it held quiet self at base extra pc out deep low room under whole started ending cheap =
     let a = known.args in let r = known.ranges in
     let (key, proper, top_) = word_at a.stack.now 1 a.sp r.stack-items-field-0-length r.stack-items-field-0-items omega (omega deep) low r.stack-length in
     let (word, proper', next_) = word_at a.stack.now 2 a.sp r.stack-items-field-0-length r.stack-items-field-0-items omega (omega deep) low r.stack-length in
     (inl (key, word, proper, proper', top_, next_, inl known.if-is_static.is), refl, whole)
 
-pub storing-store-returns-then-gas-le2300-clause-told {𝓁} : storing-store-returns-then-gas-le2300-clause-told-goal {𝓁}
+pub storing-store-returns-then-gas-le2300-clause-told {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → storing-store-returns-then-gas-le2300-clause-told-goal {𝓁}
 storing-store-returns-then-gas-le2300-clause-told generics known obeys it held quiet self at base extra pc out deep low room under whole started ending cheap =
     let a = known.args in let r = known.ranges in
     let (key, proper, top_) = word_at a.stack.now 1 a.sp r.stack-items-field-0-length r.stack-items-field-0-items omega (omega deep) low r.stack-length in
     let (word, proper', next_) = word_at a.stack.now 2 a.sp r.stack-items-field-0-length r.stack-items-field-0-items omega (omega deep) low r.stack-length in
     (inl (key, word, proper, proper', top_, next_, inr (inl (omega (ending refl, known.if-gas-le2300.is)))), refl, whole)
 
-pub storing-store-returns-clause-told {𝓁} : storing-store-returns-clause-told-goal {𝓁}
+pub storing-store-returns-clause-told {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → storing-store-returns-clause-told-goal {𝓁}
 storing-store-returns-clause-told generics known obeys it held quiet self at base extra pc out deep low room under whole started ending cheap =
     let a = known.args in let key = known.peek-key.result in let word = known.peek-value.result in let slot = known.place-slot.result.0 in let mid = known.borrow-place.new in
     let (fetched, holds) = known.place-slot.ensures.fetched obeys it held in let state = known.sstore_at-state.result in
@@ -86,7 +87,7 @@ storing-store-returns-clause-told generics known obeys it held quiet self at bas
           known.if-gas-cost.is (known.wrapping_sub.ensures.exact (omega deep))),
       refl, whole)
 
-pub storing-store-returns-then-gas-cost-clause-told {𝓁} : storing-store-returns-then-gas-cost-clause-told-goal {𝓁}
+pub storing-store-returns-then-gas-cost-clause-told {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → storing-store-returns-then-gas-cost-clause-told-goal {𝓁}
 storing-store-returns-then-gas-cost-clause-told generics known obeys it held quiet self at base extra pc out deep low room under whole started ending cheap =
     let a = known.args in let key = known.peek-key.result in let word = known.peek-value.result in let slot = known.place-slot.result.0 in let mid = known.borrow-place.new in
     let (fetched, holds) = known.place-slot.ensures.fetched obeys it held in let state = known.sstore_at-state.result in
@@ -102,7 +103,7 @@ storing-store-returns-then-gas-cost-clause-told generics known obeys it held qui
           known.sstore_cost-cost.ensures.value known.if-gas-cost.is (ending refl)),
       refl, whole)
 
-pub storing-recall-returns {𝓁} : storing-recall-returns-goal {𝓁}
+pub storing-recall-returns {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → storing-recall-returns-goal {𝓁}
 storing-recall-returns generics known base extra pc refund memory out deep low room under whole started ending cheap =
     let a = known.args in let key = known.peek-key.result in
     let top_ = seen a.stack.old 1 a.sp key omega (omega deep) low known.ranges.stack-length (known.peek-key.ensures.value (omega deep) (omega low)) in
@@ -112,14 +113,14 @@ storing-recall-returns generics known base extra pc refund memory out deep low r
            ∙ instead a.stack.old a.stack.new a.sp known.tload.result (omega deep) low known.ranges.stack-length (known.poke.ensures.value (omega deep) (omega low))))),
       λ last. absurd (grind only last)), refl, whole)
 
-pub storing-keep-returns-then-is_static-clause-told {𝓁} : storing-keep-returns-then-is_static-clause-told-goal {𝓁}
+pub storing-keep-returns-then-is_static-clause-told {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → storing-keep-returns-then-is_static-clause-told-goal {𝓁}
 storing-keep-returns-then-is_static-clause-told generics known state base extra pc refund memory out deep low room under whole started ending cheap =
     let a = known.args in let r = known.ranges in
     let (key, proper, top_) = word_at a.stack.now 1 a.sp r.stack-items-field-0-length r.stack-items-field-0-items omega (omega deep) low r.stack-length in
     let (word, proper', next_) = word_at a.stack.now 2 a.sp r.stack-items-field-0-length r.stack-items-field-0-items omega (omega deep) low r.stack-length in
     (inl (key, word, proper, proper', top_, next_, known.if-is_static.is), refl, whole)
 
-pub storing-keep-returns-clause-told {𝓁} : storing-keep-returns-clause-told-goal {𝓁}
+pub storing-keep-returns-clause-told {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → storing-keep-returns-clause-told-goal {𝓁}
 storing-keep-returns-clause-told generics known state base extra pc refund memory out deep low room under whole started ending cheap =
     let a = known.args in let key = known.peek-key.result in let word = known.peek-value.result in
     let top_ = seen a.stack.now 1 a.sp key omega (omega deep) low known.ranges.stack-length (known.peek-key.ensures.value (omega deep) (omega low)) in

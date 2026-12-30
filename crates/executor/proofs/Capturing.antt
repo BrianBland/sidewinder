@@ -1,6 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Capturing ⦃this_target : ThisTarget⦄ where
 
+from Rattle.std.contracts use collections-hash_map-map-HashMap-read-Hidden as Maps
 from Rattle.evm.contracts use types-Bytecode-read-Hidden as Hidden
 from Rattle.executor.specs.Lemmas.Fitting use faithful_all
 from Rattle.evm.specs use from_option, gather
@@ -53,7 +54,7 @@ pub capturing-info_now-returns-clause-small {𝓁} : capturing-info_now-returns-
 capturing-info_now-returns-clause-small known =
     word_small known.if-exists.value.balance known.ranges-if-exists.value-balance-field-0-length known.ranges-if-exists.value-balance-field-0-items
 
-pub capturing-balance_out-returns-then-not-balance_observed {𝓁} : ⦃code : Hidden {𝓁}⦄ → capturing-balance_out-returns-then-not-balance_observed-goal {𝓁}
+pub capturing-balance_out-returns-then-not-balance_observed {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → capturing-balance_out-returns-then-not-balance_observed-goal {𝓁}
 capturing-balance_out-returns-then-not-balance_observed generics known there =
     let aside = known.args.aside in
     let a = known.args.account.now in
@@ -70,7 +71,7 @@ capturing-balance_out-returns-then-not-balance_observed generics known there =
         ((value known.args.after + 2 ^ 256 - value known.args.before) % 2 ^ 256)
         (known.push.ensures.value ∙ ap (λ it. known.args.credits.old ++ [ (it.address, known.sub.result) ]) (sym known.fields_of-account.is)) known.sub.ensures.value)
 
-pub capturing-capture-loop-index-preserved {𝓁} : ⦃code : Hidden {𝓁}⦄ → capturing-capture-loop-index-preserved-goal {𝓁}
+pub capturing-capture-loop-index-preserved {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → capturing-capture-loop-index-preserved-goal {𝓁}
 capturing-capture-loop-index-preserved generics known =
     let all = known.args.journal.now.world.accounts in
     let n = known.loop-index.index in
@@ -83,12 +84,12 @@ capturing-capture-loop-index-preserved generics known =
     captured_next known.args.aside known.args.journal.now.reads all n known.index.result here.0 here.1 known.index.is known.loop-index.invariant
       (known.capture_account.ensures.value here.0 here.1) grown
 
-pub capturing-capture-returns {𝓁} : ⦃code : Hidden {𝓁}⦄ → capturing-capture-returns-goal {𝓁}
+pub capturing-capture-returns {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → capturing-capture-returns-goal {𝓁}
 capturing-capture-returns generics known =
     captured_done known.args.aside known.args.journal.now.reads known.args.journal.now.world.accounts known.loop-index.index
       (grind only (known.loop-index-test.is, known.account_count.ensures.count)) (sym known.end-codes) (sym known.end-credits) known.loop-index.invariant
 
-pub capturing-capture_writes-returns-clause-plain {𝓁} : ⦃code : Hidden {𝓁}⦄ → capturing-capture_writes-returns-clause-plain-goal {𝓁}
+pub capturing-capture_writes-returns-clause-plain {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → capturing-capture_writes-returns-clause-plain-goal {𝓁}
 capturing-capture_writes-returns-clause-plain generics known none =
     elim known.match-credits.branch [
         inl way ↦ absurd (grind only (none, way.in-Some.is))
@@ -96,7 +97,7 @@ capturing-capture_writes-returns-clause-plain generics known none =
           (captured_plain known.args.journal.now.reads known.args.journal.now.world.accounts way.capture-in-None.ensures.value)
     ]
 
-pub capturing-capture_writes-returns-clause-faithful {𝓁} : ⦃code : Hidden {𝓁}⦄ → capturing-capture_writes-returns-clause-faithful-goal {𝓁}
+pub capturing-capture_writes-returns-clause-faithful {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → capturing-capture_writes-returns-clause-faithful-goal {𝓁}
 capturing-capture_writes-returns-clause-faithful generics known base no_codes over =
     elim known.match-credits.branch [
         inl way ↦ (λ none. absurd (grind only (none, way.in-Some.is)), λ paid some no_credits.

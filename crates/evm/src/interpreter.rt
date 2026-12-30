@@ -1,0 +1,901 @@
+#![dialect(Rust)]
+
+use std::rc::Rc;
+use std::sync::atomic::AtomicU64;
+use u256::{slot, U256};
+
+use crate::amsterdam::{act, is_outer, shuffle, Scene, OPERAND};
+use crate::answering::{give, note};
+use crate::branch::observe;
+use crate::chosen::WARM_CALLS;
+use crate::desk::Desk;
+use crate::flight::{Flight, Script, Touch};
+use crate::gas::{
+    CALL_VALUE, COLD_ACCOUNT_ACCESS, NEW_ACCOUNT, WARM_ACCESS, call_cap,
+    call_gas, copy_cost, create_cost,
+};
+use crate::host::{
+    access_account, access_held, copy_padded, CallKind, CallRequest, CreateRequest, Frame, Step, STACK_LIMIT, STACK_ROOM,
+};
+use crate::journal::{Journal, ENV_NUMBER, ENV_TIMESTAMP};
+use crate::kcache::keccak_cached;
+use crate::looking::{look, Digest};
+use crate::opcode::OpInfo;
+use crate::precompile::{NativeSet, PrecompileSet};
+use crate::engine::run_program;
+use crate::runahead::{run_ahead, Backdrop, Rules, Stall};
+use step::memory::memory_region;
+use step::stack::{peek, poke, poke_low};
+
+use crate::storing::{keep, load, recall, store, Ahead};
+use crate::types::{word_to_address, Address, Database, Env, HaltReason, Spec, Bytecode};
+use crate::walk::{walk, Ended, Outside, Reached};
+
+macro_rules! charge {
+    ($gas:ident, $amount:expr) => {{
+        let amount: u64 = $amount;
+        if $gas < amount {
+            return (Reached::Halt(HaltReason::OutOfGas), 0, 0);
+        }
+        $gas -= amount;
+    }};
+}
+
+macro_rules! region {
+    ($gas:ident, $memory:ident, $base:expr, $offset:expr, $len:expr) => {{
+        match memory_region($memory, $base, $gas, $offset, $len) {
+            Some((start, len, left)) => {
+                $gas = left;
+                (start, len)
+            }
+            None => {
+                return (Reached::Halt(HaltReason::OutOfGas), 0, 0);
+            }
+        }
+    }};
+}
+
+macro_rules! ahead {
+    ($frame:ident, $pc:ident, $sp:expr, $gas:expr, $stack:ident, $memory:ident, $return_data:ident, $journal:ident, $env:ident, $spec:ident, $table:ident, $precompiles:ident, $natives:ident, $backdrop:ident) => {
+        run_ahead(
+            Stall {
+                frame: $frame,
+                pc: $pc.wrapping_sub(1),
+                sp: $sp,
+                gas: $gas,
+                stack: $stack,
+                memory: $memory.as_slice(),
+                return_data: $return_data,
+            },
+            $journal,
+            Rules { env: $env, spec: $spec, table: $table, precompiles: $precompiles, natives: $natives },
+            $backdrop,
+        )
+    };
+}
+
+#[cold]
+#[inline(never)]
+#[never_panics]
+fn fetch_checked<D: Database>(journal: &mut Journal<D>, address: &Address) -> Option<usize>
+    ensures there { (a : _) → result ≡ Some a → a < length journal.new.world.accounts }
+    ensures grew { length journal.old.world.accounts ≤ length journal.new.world.accounts }
+{
+    if journal.account_count() >= u32::MAX as usize {
+        return None;
+    }
+    Some(journal.fetch_account(address))
+}
+
+macro_rules! reach {
+    ($way:expr, $frame:ident, $pc:ident, $sp:expr, $gas:ident, $stack:ident, $memory:ident, $return_data:ident, $journal:ident, $env:ident, $spec:ident, $table:ident, $precompiles:ident, $natives:ident, $backdrop:ident, $address:expr, $owed:expr) => {{
+        let address: &Address = $address;
+        let mut stalled = false;
+        let account = match $journal.held_account(address) {
+            Some(account) => account,
+            None => {
+                if $journal.db.stalls(address, None) {
+                    let owed: u64 = $owed;
+                    if $gas >= owed {
+                        ahead!($frame, $pc, $sp, $gas - owed, $stack, $memory, $return_data, $journal, $env, $spec, $table, $precompiles, $natives, $backdrop);
+                    }
+                    stalled = !LEARN;
+                }
+                match fetch_checked($journal, address) {
+                    Some(account) => account,
+                    None => {
+                        *$way = Step::Astray;
+                        return (Reached::Leave, $sp, $gas);
+                    }
+                }
+            }
+        };
+        (account, access_held($journal, $precompiles, $natives, account, address), stalled)
+    }};
+}
+
+pub(crate) use crate::chosen::Choice;
+
+fn warm(code: &Bytecode) -> bool {
+    if matches!(crate::chosen::choice::get(), Choice::Engine) {
+        return true;
+    }
+    code.touch() >= WARM_CALLS
+}
+
+pub fn run<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool>(
+    frame: &mut Frame,
+    room: &mut [U256; STACK_ROOM],
+    memory: &mut Vec<u8>,
+    return_data: &[u8],
+    journal: &mut Journal<D>,
+    env: &Env,
+    spec: &Spec,
+    table: &[OpInfo; 256],
+    precompiles: &P,
+    natives: &N,
+    backdrop: &mut Backdrop,
+) -> Step {
+    if matches!(crate::chosen::choice::get(), Choice::Plain) {
+        return run_inner::<D, P, N, LEARN, false>(frame, room, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop);
+    }
+    run_inner::<D, P, N, LEARN, true>(frame, room, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop)
+}
+
+struct Memo;
+
+impl Digest for Memo {
+    #[inline(always)]
+    fn digest(input: &[u8]) -> U256 {
+        keccak_cached(input)
+    }
+}
+
+struct Behind<'a, 'b, P, N> {
+    frame: &'a Frame,
+    pc: usize,
+    return_data: &'a [u8],
+    env: &'a Env,
+    spec: &'a Spec,
+    table: &'a [OpInfo; 256],
+    precompiles: &'a P,
+    natives: &'a N,
+    backdrop: &'a mut Backdrop<'b>,
+}
+
+impl<'a, 'b, D: Database, P: PrecompileSet, N: NativeSet> Ahead<D> for Behind<'a, 'b, P, N> {
+    #[inline(always)]
+    fn ahead(&mut self, journal: &mut Journal<D>, stack: &[U256; STACK_LIMIT], sp: usize, memory: &[u8], gas: u64) {
+        let Behind { frame, pc, return_data, env, spec, table, precompiles, natives, .. } = *self;
+        run_ahead(
+            Stall { frame, pc: pc.wrapping_sub(1), sp, gas, stack, memory, return_data },
+            journal,
+            Rules { env, spec, table, precompiles, natives },
+            self.backdrop,
+        );
+    }
+}
+
+pub(crate) struct Around<'a, 'b, D, P, N, const LEARN: bool> {
+    pub(crate) frame: &'a mut Frame,
+    pub(crate) code: &'a Bytecode,
+    pub(crate) return_data: &'a [u8],
+    pub(crate) journal: &'a mut Journal<D>,
+    pub(crate) env: &'a Env,
+    pub(crate) spec: &'a Spec,
+    pub(crate) table: &'a [OpInfo; 256],
+    pub(crate) precompiles: &'a P,
+    pub(crate) natives: &'a N,
+    pub(crate) backdrop: &'a mut Backdrop<'b>,
+    pub(crate) way: Step,
+}
+
+#[cold]
+#[inline(never)]
+#[never_panics]
+fn act_later<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool>(
+    op: u8,
+    frame: &mut Frame,
+    code: &Bytecode,
+    return_data: &[u8],
+    journal: &mut Journal<D>,
+    env: &Env,
+    spec: &Spec,
+    table: &[OpInfo; 256],
+    precompiles: &P,
+    natives: &N,
+    backdrop: &mut Backdrop,
+    stack: &mut [U256; STACK_LIMIT],
+    mut sp: usize,
+    pc: usize,
+    memory: &mut Vec<u8>,
+    mut gas: u64,
+) -> (Reached, Option<Step>, usize, u64)
+    requires {
+        (frame.old.input_offset + frame.old.input_len ≤ frame.old.memory_base)
+            × (frame.old.memory_base ≤ length memory.old)
+            × ((length memory.old - frame.old.memory_base) % 32 ≡ 0)
+            × (frame.old.account < length journal.old.world.accounts)
+    }
+    ensures aligned {
+        (frame.new.memory_base ≡ frame.old.memory_base)
+            × (frame.new.input_offset + frame.new.input_len ≤ frame.old.memory_base)
+            × (frame.old.memory_base ≤ length memory.new)
+            × ((length memory.new - frame.old.memory_base) % 32 ≡ 0)
+            × (frame.new.account < length journal.new.world.accounts)
+    }
+{
+    match op {
+        0x4b if spec.amsterdam => {
+            journal.note_env(ENV_TIMESTAMP);
+            poke_low(stack, sp, 0, env.block.slot_number);
+            sp = sp.wrapping_add(1);
+        }
+        OPERAND if spec.amsterdam => {}
+        0xe6..=0xe8 if spec.amsterdam => {
+            let Some(&operand) = code.padded().get(pc) else {
+                return (Reached::Leave, Some(Step::Astray), sp, gas);
+            };
+            match shuffle(op, operand, stack, sp) {
+                Ok(height) => sp = height,
+                Err(reason) => return (Reached::Halt(reason), None, sp, gas),
+            }
+        }
+        _ if spec.amsterdam && is_outer(op) => {
+            (frame.pc, frame.sp, frame.gas) = (pc, sp, gas);
+            let mut scene = Scene {
+                frame: &mut *frame,
+                stack: &mut *stack,
+                memory: &mut *memory,
+                return_data,
+                journal: &mut *journal,
+                env,
+                spec,
+                table,
+                precompiles,
+                natives,
+                backdrop: &mut *backdrop,
+            };
+            let step = act::<D, P, N, LEARN>(op, &mut scene);
+            (sp, gas) = (frame.sp, frame.gas);
+            if let Some(step) = step {
+                return (Reached::Leave, Some(step), sp, gas);
+            }
+        }
+        _ => return (Reached::Halt(HaltReason::InvalidOpcode), None, sp, gas),
+    }
+    (Reached::On, None, sp, gas)
+}
+
+impl<'a, 'b, D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool> Outside for Around<'a, 'b, D, P, N, LEARN> {
+    ghost floor = { λ s. s.frame.old.memory_base };
+    ghost input_fits = {
+        λ s. (s.frame.old.input_offset + s.frame.old.input_len ≤ s.frame.old.memory_base)
+            × (s.frame.old.account < length s.journal.old.world.accounts)
+    };
+
+    #[inline(always)]
+    fn learn(&self, pc: usize, taken: bool) {
+        observe(self.code.identity(), pc, taken);
+    }
+
+    #[inline(always)]
+    fn reach(
+        &mut self,
+        op: u8,
+        stack: &mut [U256; STACK_LIMIT],
+        mut sp: usize,
+        pc: usize,
+        memory: &mut Vec<u8>,
+        mut gas: u64,
+    ) -> (Reached, usize, u64) {
+        let Around { return_data, code, env, spec, table, precompiles, natives, .. } = *self;
+        let frame = &mut *self.frame;
+        let journal = &mut *self.journal;
+        let backdrop = &mut *self.backdrop;
+        let base = frame.memory_base;
+        macro_rules! look {
+            ($op:expr) => {
+                return look::<Memo, D>($op, stack, sp, memory, base, gas, frame, code, return_data, journal, env)
+            };
+        }
+        macro_rules! behind {
+            () => {
+                Behind { frame, pc, return_data, env, spec, table, precompiles, natives, backdrop }
+            };
+        }
+        match op {
+            0x20 => look!(0x20),
+            0x30 => look!(0x30),
+            0x32 => look!(0x32),
+            0x33 => look!(0x33),
+            0x34 => look!(0x34),
+            0x35 => look!(0x35),
+            0x36 => look!(0x36),
+            0x37 => look!(0x37),
+            0x38 => look!(0x38),
+            0x39 => look!(0x39),
+            0x3a => look!(0x3a),
+            0x3d => look!(0x3d),
+            0x3e => look!(0x3e),
+            0x41 => look!(0x41),
+            0x42 => look!(0x42),
+            0x43 => look!(0x43),
+            0x44 => look!(0x44),
+            0x45 => look!(0x45),
+            0x46 => look!(0x46),
+            0x48 => look!(0x48),
+            0x49 => look!(0x49),
+            0x4a => look!(0x4a),
+            0x31 => {
+                let address = word_to_address(peek(stack, sp, 1));
+                let (account, cost, stalled) = reach!(&mut self.way, frame, pc, sp, gas, stack, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop, &address, 0);
+                charge!(gas, cost);
+                poke(stack, sp, 1, journal.balance(account));
+                if stalled {
+                    return (Reached::Pause, sp, gas);
+                }
+            }
+            0x3b => {
+                let address = word_to_address(peek(stack, sp, 1));
+                let (account, cost, stalled) = reach!(&mut self.way, frame, pc, sp, gas, stack, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop, &address, 0);
+                charge!(gas, cost);
+                let target_code = journal.code(account);
+                poke(stack, sp, 1, U256::from_u64(target_code.len() as u64));
+                if stalled {
+                    return (Reached::Pause, sp, gas);
+                }
+            }
+            0x3c => {
+                let address = word_to_address(peek(stack, sp, 1));
+                let source_offset = peek(stack, sp, 3);
+                let (account, cost, stalled) = reach!(&mut self.way, frame, pc, sp, gas, stack, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop, &address, 0);
+                charge!(gas, cost);
+                let (start, len) = region!(gas, memory, base, peek(stack, sp, 2), peek(stack, sp, 4));
+                charge!(gas, copy_cost(len as u64));
+                let target_code = journal.code(account);
+                copy_padded(memory, start, len, target_code.bytes(), source_offset);
+                sp = sp.wrapping_sub(4);
+                if stalled {
+                    return (Reached::Pause, sp, gas);
+                }
+            }
+            0x3f => {
+                let address = word_to_address(peek(stack, sp, 1));
+                let (account, cost, stalled) = reach!(&mut self.way, frame, pc, sp, gas, stack, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop, &address, 0);
+                charge!(gas, cost);
+                if journal.is_empty(account) {
+                    poke(stack, sp, 1, U256::ZERO);
+                } else {
+                    let code_hash = journal.code_hash(account);
+                    poke(stack, sp, 1, U256::from_be_bytes(&code_hash));
+                }
+                if stalled {
+                    return (Reached::Pause, sp, gas);
+                }
+            }
+            0x40 => {
+                journal.note_env(ENV_NUMBER);
+                let requested = peek(stack, sp, 1);
+                let current = env.block.number;
+                let mut result = U256::ZERO;
+                if requested.fits_u64() {
+                    let number = requested.low_u64();
+                    if number < current && current - number <= 256 {
+                        let block_hash = journal.db.block_hash(number);
+                        result = U256::from_be_bytes(&block_hash);
+                    }
+                }
+                poke(stack, sp, 1, result);
+            }
+            0x47 => {
+                poke(stack, sp, 0, journal.balance(frame.account));
+                sp = sp.wrapping_add(1);
+            }
+            0x54 => {
+                let account = frame.account;
+                if journal.slot_count(account) >= u32::MAX as usize {
+                    self.way = Step::Astray;
+                    return (Reached::Leave, sp, gas);
+                }
+                return load::<D, _, LEARN>(stack, sp, memory, gas, journal, account, &mut behind!());
+            }
+            0x55 => {
+                let (account, is_static) = (frame.account, frame.is_static);
+                if journal.slot_count(account) >= u32::MAX as usize {
+                    self.way = Step::Astray;
+                    return (Reached::Leave, sp, gas);
+                }
+                let mut refund = 0;
+                let after = store::<D, _, LEARN>(stack, sp, memory, gas, journal, account, is_static, &mut refund, &mut behind!());
+                frame.refund = frame.refund.saturating_add(refund);
+                return after;
+            }
+            0x5c => return recall(stack, sp, gas, journal, &frame.address),
+            0x5d => {
+                if journal.fleeting_count() >= u32::MAX as usize {
+                    self.way = Step::Astray;
+                    return (Reached::Leave, sp, gas);
+                }
+                return keep(stack, sp, gas, journal, &frame.address, frame.is_static);
+            }
+            0xa0..=0xa4 => return note(op, stack, sp, memory, base, gas, journal, &frame.address, frame.is_static),
+            0xf0 | 0xf5 => {
+                if frame.is_static {
+                    return (Reached::Halt(HaltReason::WriteProtection), sp, gas);
+                }
+                let value = peek(stack, sp, 1);
+                let offset = peek(stack, sp, 2);
+                let size = peek(stack, sp, 3);
+                let salt = if op == 0xf5 { Some(peek(stack, sp, 4)) } else { None };
+                sp = sp.wrapping_sub(if op == 0xf5 { 4 } else { 3 });
+                if !size.fits_u64() || size.low_u64() > (spec.max_initcode_size as u64) {
+                    return (Reached::Halt(HaltReason::InitcodeSizeLimit), sp, gas);
+                }
+                let (start, len) = region!(gas, memory, base, offset, size);
+                charge!(gas, create_cost(len as u64, spec.eip3860_initcode, op == 0xf5));
+                let gas_limit = call_cap(gas);
+                gas -= gas_limit;
+                self.way = Step::Create(CreateRequest { gas_limit, value, initcode_offset: start, initcode_len: len, salt });
+                return (Reached::Leave, sp, gas);
+            }
+            0xf1 | 0xf2 | 0xf4 | 0xfa => {
+                let requested = peek(stack, sp, 1);
+                let target = word_to_address(peek(stack, sp, 2));
+                let has_value = op == 0xf1 || op == 0xf2;
+                let value = if has_value { peek(stack, sp, 3) } else { U256::ZERO };
+                let top = if has_value { sp.wrapping_sub(3) } else { sp.wrapping_sub(2) };
+                let input_offset = peek(stack, top, 1);
+                let input_size = peek(stack, top, 2);
+                let output_offset = peek(stack, top, 3);
+                let output_size = peek(stack, top, 4);
+                sp = top.wrapping_sub(4);
+                if op == 0xf1 && frame.is_static && !value.is_zero() {
+                    return (Reached::Halt(HaltReason::WriteProtection), sp, gas);
+                }
+                let (input_start, input_len) = region!(gas, memory, base, input_offset, input_size);
+                let (output_start, output_len) = region!(gas, memory, base, output_offset, output_size);
+                let entry = top.wrapping_add(if has_value { 3 } else { 2 });
+                let (account, mut cost, _) = reach!(&mut self.way, frame, pc, entry, gas, stack, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop, &target, 0);
+                let mut code_address = target;
+                if spec.eip7702_delegation {
+                    let target_code = journal.code(account);
+                    match target_code.delegation_target() {
+                        Some(delegate) => {
+                            let (_, delegate_cost, _) = reach!(&mut self.way, frame, pc, entry, gas, stack, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop, &delegate, cost - WARM_ACCESS);
+                            cost = cost.saturating_add(delegate_cost);
+                            code_address = delegate;
+                        }
+                        None => {}
+                    }
+                }
+                if !value.is_zero() {
+                    cost = cost.saturating_add(CALL_VALUE);
+                    if op == 0xf1 && account < journal.account_count() && journal.is_empty(account) {
+                        cost = cost.saturating_add(NEW_ACCOUNT);
+                    }
+                }
+                charge!(gas, cost);
+                let (debit, gas_limit) = call_gas(gas, requested.as_u64_saturating(), !value.is_zero());
+                gas -= debit;
+                let kind = if op == 0xf1 {
+                    CallKind::Call
+                } else if op == 0xf2 {
+                    CallKind::CallCode
+                } else if op == 0xf4 {
+                    CallKind::DelegateCall
+                } else {
+                    CallKind::StaticCall
+                };
+                self.way = Step::Call(CallRequest {
+                    kind,
+                    gas_limit,
+                    target,
+                    code_address,
+                    value: slot::whole(value),
+                    input_offset: input_start,
+                    input_len,
+                    return_offset: output_start,
+                    return_len: output_len,
+                    founds: false,
+                });
+                return (Reached::Leave, sp, gas);
+            }
+            0xf3 | 0xfd => return give(op, stack, sp, memory, base, gas, &mut self.way),
+            0xff => {
+                if frame.is_static {
+                    return (Reached::Halt(HaltReason::WriteProtection), sp, gas);
+                }
+                let beneficiary = word_to_address(peek(stack, sp, 1));
+                sp = sp.wrapping_sub(1);
+                let Some((target, access_cost)) = access_account(journal, precompiles, natives, &beneficiary) else {
+                    self.way = Step::Astray;
+                    return (Reached::Leave, sp, gas);
+                };
+                let mut cost: u64 = 0;
+                if access_cost == COLD_ACCOUNT_ACCESS {
+                    cost = cost.saturating_add(COLD_ACCOUNT_ACCESS);
+                }
+                if !journal.balance(frame.account).is_zero() && journal.is_empty(target) {
+                    cost = cost.saturating_add(NEW_ACCOUNT);
+                }
+                charge!(gas, cost);
+                journal.selfdestruct(frame.account, target, !spec.eip6780_selfdestruct);
+                self.way = Step::Stop;
+                return (Reached::Leave, sp, gas);
+            }
+            _ => return (Reached::Halt(HaltReason::InvalidOpcode), sp, gas),
+        }
+        (Reached::On, sp, gas)
+    }
+
+    #[inline(always)]
+    fn reach_later(
+        &mut self,
+        op: u8,
+        stack: &mut [U256; STACK_LIMIT],
+        sp: usize,
+        pc: usize,
+        memory: &mut Vec<u8>,
+        gas: u64,
+    ) -> (Reached, usize, u64) {
+        let (reached, step, height, left) = act_later::<D, P, N, LEARN>(
+            op,
+            &mut *self.frame,
+            self.code,
+            self.return_data,
+            &mut *self.journal,
+            self.env,
+            self.spec,
+            self.table,
+            self.precompiles,
+            self.natives,
+            &mut *self.backdrop,
+            stack,
+            sp,
+            pc,
+            memory,
+            gas,
+        );
+        if let Some(step) = step {
+            self.way = step;
+        }
+        (reached, height, left)
+    }
+}
+
+#[inline(never)]
+#[never_panics]
+fn try_fly<'a, D: Database, N: NativeSet>(
+    natives: &N,
+    journal: &'a mut Journal<D>,
+    frame: &'a mut Frame,
+    memory: &'a mut Vec<u8>,
+    return_data: &'a [u8],
+    env: &'a Env,
+    stack: &mut [U256; STACK_LIMIT],
+    code_len: usize,
+    memory_base: usize,
+    handle: u32,
+    cell: u32,
+    sp: usize,
+    gas: u64,
+) -> Result<Option<(Touch, usize, usize, u64, u32)>, Step>
+    ensures aligned {
+        (v : _) → result ≡ Ok v
+            → (memory_base ≤ length memory.new)
+              × ((length memory.new - memory_base) % 32 ≡ 0)
+              × (frame.new.memory_base ≡ memory_base)
+              × (frame.new.input_offset + frame.new.input_len ≤ memory_base)
+              × (frame.new.account < length journal.new.world.accounts)
+    }
+    ensures bounded {
+        (t p h g r : _) → result ≡ Ok (Some (t, p, h, g, r)) → p < code_len
+    }
+{
+    let flight = Flight { handle, cell, sp, stack: &mut *stack };
+    let mut desk = Desk {
+        journal: &mut *journal,
+        frame: &mut *frame,
+        memory: &mut *memory,
+        return_data,
+        env,
+        gas,
+        out: U256::ZERO,
+    };
+    let landed = natives.fly(flight, &mut desk);
+    if memory.len() < memory_base
+        || (memory.len() - memory_base) % 32 != 0
+        || frame.memory_base != memory_base
+        || frame.input_offset > memory_base
+        || frame.input_len > memory_base - frame.input_offset
+        || frame.account >= journal.account_count()
+    {
+        return Err(Step::Astray);
+    }
+    let Some(landing) = landed else {
+        return Ok(None);
+    };
+    match landing.touch {
+        Touch::BadJump => Err(Step::Halt(HaltReason::InvalidJump)),
+        Touch::Broke => Err(Step::Halt(HaltReason::OutOfGas)),
+        touch => {
+            if landing.pc >= code_len {
+                return Err(Step::Astray);
+            }
+            Ok(Some((touch, landing.pc, landing.sp, landing.gas, landing.next)))
+        }
+    }
+}
+
+static SPARE: AtomicU64 = AtomicU64::new(0);
+
+#[cold]
+#[inline(never)]
+#[never_panics]
+fn enter_warm<D: Database, P: PrecompileSet, N: NativeSet>(
+    frame: &mut Frame,
+    room: &mut [U256; STACK_ROOM],
+    memory: &mut Vec<u8>,
+    return_data: &[u8],
+    journal: &mut Journal<D>,
+    env: &Env,
+    spec: &Spec,
+    table: &[OpInfo; 256],
+    precompiles: &P,
+    natives: &N,
+    backdrop: &mut Backdrop,
+    code_handle: &Bytecode,
+    blocks: &crate::analysis::Analysis,
+    next: usize,
+) -> Option<Step>
+    ensures untouched {
+        result ≡ None → (frame.new ≡ frame.old) × (memory.new ≡ memory.old) × (journal.new ≡ journal.old)
+    }
+{
+    let rank = blocks.rank(next)?;
+    let (_, prog_blocks, prog) = code_handle.program(table, spec.fork)?;
+    let &target_ip = prog.block_ips.get(rank as usize)?;
+    if target_ip == 0 {
+        return None;
+    }
+    Some(run_program(
+        frame,
+        room,
+        memory,
+        return_data,
+        journal,
+        env,
+        spec,
+        table,
+        precompiles,
+        natives,
+        backdrop,
+        prog,
+        prog_blocks,
+        code_handle.bytes(),
+        (target_ip as usize) - 1,
+    ))
+}
+
+#[inline(never)]
+fn walk_loop<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool, const FAST: bool>(
+    frame: &mut Frame,
+    room: &mut [U256; STACK_ROOM],
+    memory: &mut Vec<u8>,
+    return_data: &[u8],
+    journal: &mut Journal<D>,
+    env: &Env,
+    spec: &Spec,
+    table: &[OpInfo; 256],
+    precompiles: &P,
+    natives: &N,
+    backdrop: &mut Backdrop,
+    code_handle: &Bytecode,
+    code: &[u8],
+    blocks: &crate::analysis::Analysis,
+    native: Option<&AtomicU64>,
+) -> Step
+    requires {
+        (frame.old.memory_base ≤ length memory.old)
+            × ((length memory.old - frame.old.memory_base) % 32 ≡ 0)
+            × (frame.old.input_offset + frame.old.input_len ≤ frame.old.memory_base)
+            × (frame.old.account < length journal.old.world.accounts)
+            × specs.Padded code.now
+            × (frame.old.pc < length code.now)
+            × (blocks.now.span + 33 ≤ length code.now)
+    }
+{
+    let compiled = N::COMPILES && !LEARN && native.is_some();
+    let memory_base = frame.memory_base;
+    let mut pc = frame.pc;
+    let mut sp = frame.sp;
+    let mut gas = frame.gas;
+    let mut jumps: u32 = 0;
+    let script = Script {
+        handle: native.unwrap_or(&SPARE),
+        code,
+        source: code_handle.padded(),
+        len: code_handle.len(),
+        blocks,
+        clz: spec.eip7939_clz,
+        amsterdam: spec.amsterdam,
+    };
+    let mut handle: u32 = 0;
+    let mut flying: u32 = 0;
+    let mut resuming: u32 = 0;
+    let mut opening = true;
+    let mut around = Around::<D, P, N, LEARN> {
+        frame, code: code_handle, return_data, journal, env, spec, table, precompiles, natives, backdrop, way: Step::Stop,
+    };
+    loop {
+        if N::COMPILES && resuming != 0 {
+            handle = natives.ready(&script, resuming);
+            flying = resuming;
+            resuming = 0;
+        }
+        if opening && compiled {
+            if let Some(rank) = blocks.rank(pc) {
+                if let Some(cell) = rank.checked_add(1) {
+                    handle = natives.ready(&script, cell);
+                    flying = cell;
+                }
+            }
+        }
+        let ended = {
+            let Some(stack) = room[1..].first_chunk_mut::<STACK_LIMIT>() else {
+                return Step::Astray;
+            };
+            if N::COMPILES && handle != 0 {
+                let flown = handle;
+                handle = 0;
+                match try_fly(
+                    natives,
+                    &mut *around.journal,
+                    &mut *around.frame,
+                    &mut *memory,
+                    return_data,
+                    env,
+                    &mut *stack,
+                    code.len(),
+                    memory_base,
+                    flown,
+                    flying,
+                    sp,
+                    gas,
+                ) {
+                    Err(step) => return step,
+                    Ok(None) => {}
+                    Ok(Some((touch, next_pc, next_sp, next_gas, next_resuming))) => {
+                        pc = next_pc;
+                        sp = next_sp;
+                        gas = next_gas;
+                        resuming = next_resuming;
+                        match touch {
+                            Touch::Op => opening = false,
+                            Touch::Block => opening = true,
+                            Touch::Miss => {
+                                opening = true;
+                                continue;
+                            }
+                            Touch::BadJump => return Step::Halt(HaltReason::InvalidJump),
+                            Touch::Broke => return Step::Halt(HaltReason::OutOfGas),
+                        }
+                    }
+                }
+            }
+            let once = N::COMPILES && resuming != 0;
+            walk::<_, LEARN, FAST>(
+                &mut around, code, blocks, spec.eip7939_clz, spec.amsterdam, compiled, opening, once, &mut jumps, stack, memory, memory_base, sp, pc, gas,
+            )
+        };
+        let (leaving, height, next, left) = match ended {
+            Ended::Once(height, next, left) => {
+                (opening, sp, pc, gas) = (false, height, next, left);
+                continue;
+            }
+            Ended::Open(height, next, left) => {
+                (opening, sp, pc, gas) = (true, height, next, left);
+                continue;
+            }
+            Ended::Halt(reason) => return Step::Halt(reason),
+            Ended::Stop(height, next, left) => (true, height, next, left),
+            Ended::Leave(height, next, left) => (true, height, next, left),
+            Ended::Pause(height, next, left) => {
+                around.way = Step::Resume;
+                (true, height, next, left)
+            }
+            Ended::Warm(height, next, left) => (false, height, next, left),
+        };
+        let frame = &mut *around.frame;
+        frame.pc = next;
+        frame.sp = height;
+        frame.gas = left;
+        if leaving {
+            return around.way;
+        }
+        if let Some(step) = enter_warm(
+            frame, room, memory, return_data, around.journal, env, spec, table, precompiles, natives, around.backdrop, code_handle, blocks, next,
+        ) {
+            return step;
+        }
+        opening = true;
+        pc = next;
+        sp = height;
+        gas = left;
+    }
+}
+
+fn run_inner<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool, const FAST: bool>(
+    frame: &mut Frame,
+    room: &mut [U256; STACK_ROOM],
+    memory: &mut Vec<u8>,
+    return_data: &[u8],
+    journal: &mut Journal<D>,
+    env: &Env,
+    spec: &Spec,
+    table: &[OpInfo; 256],
+    precompiles: &P,
+    natives: &N,
+    backdrop: &mut Backdrop,
+) -> Step {
+    let code_handle = Rc::clone(&frame.code);
+    let native = if N::COMPILES && !LEARN { code_handle.native(spec.fork) } else { None };
+    if FAST && native.is_none() && !LEARN {
+        if frame.pc >= code_handle.len() {
+            return Step::Stop;
+        }
+        let ready = match code_handle.program_if_ready(spec.fork) {
+            Some(found) => Some(found),
+            None if warm(&code_handle) => match code_handle.program(table, spec.fork) {
+                Some((_, prog_blocks, prog)) => Some((prog_blocks, prog)),
+                None => None,
+            },
+            None => None,
+        };
+        if let Some((prog_blocks, prog)) = ready {
+            if let Some(rank) = prog_blocks.rank(frame.pc) {
+                if let Some(&target_ip) = prog.block_ips.get(rank as usize) {
+                    if target_ip > 0 {
+                        return run_program(
+                            frame,
+                            room,
+                            memory,
+                            return_data,
+                            journal,
+                            env,
+                            spec,
+                            table,
+                            precompiles,
+                            natives,
+                            backdrop,
+                            prog,
+                            prog_blocks,
+                            code_handle.bytes(),
+                            (target_ip as usize) - 1,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let Some((code, blocks)) = code_handle.script(table, spec.fork) else {
+        return Step::Astray;
+    };
+    let memory_base = frame.memory_base;
+    if memory.len() < memory_base
+        || (memory.len() - memory_base) % 32 != 0
+        || blocks.span() > code.len() - 33
+        || frame.input_offset > memory_base
+        || frame.input_len > memory_base - frame.input_offset
+        || frame.account >= journal.account_count()
+    {
+        return Step::Astray;
+    }
+    if frame.pc >= code.len() {
+        return Step::Stop;
+    }
+    walk_loop::<D, P, N, LEARN, FAST>(
+        frame, room, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop, &code_handle, code, blocks, native,
+    )
+}

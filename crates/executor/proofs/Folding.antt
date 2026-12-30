@@ -7,6 +7,7 @@ from Rattle.executor.crate.needs use
     folding-fold_symbols-loop-index-preserved-goal, folding-fold_symbols-returns-clause-folded-goal,
     folding-drop_idle-returns-goal, folding-forget-returns-goal, folding-guard_all-loop-index-preserved-goal, folding-guard_all-returns-goal,
     folding-unwrite-loop-index-preserved-goal, folding-unwrite-returns-goal
+from Rattle.std.contracts use collections-hash_map-map-HashMap-read-Hidden as Maps
 from Rattle.evm.contracts use types-Bytecode-read-Hidden as Hidden
 from Rattle.evm.specs use Account, minus, slot_in, u32
 from Rattle.evm.types use journal-Predicate as Predicate, journal-Symbol as Symbol
@@ -116,7 +117,7 @@ folding-unwrite-returns known =
     known.end-writes ∙ known.loop-index.invariant.1
       ∙ map_done f n all (omega only (known.loop-index-test.is, known.len.ensures.value, ap length known.loop-index.invariant.1, map_length f n all))
 
-pub folding-fold_symbols-loop-index-preserved {𝓁} : ⦃code : Hidden {𝓁}⦄ → folding-fold_symbols-loop-index-preserved-goal {𝓁}
+pub folding-fold_symbols-loop-index-preserved {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → folding-fold_symbols-loop-index-preserved-goal {𝓁}
 folding-fold_symbols-loop-index-preserved generics known =
     let next : suc n ≡ known.index.result = omega only known.index.is in
     (omega only (known.index.is, known.check_bound.ensures.value, ap length listed_is),
@@ -143,67 +144,68 @@ folding-fold_symbols-loop-index-preserved generics known =
     before = record { reads = known.loop-index.reads-storage; writes = known.loop-index.writes; guards = known.loop-index.guards; deltas = known.loop-index.deltas }
     after : Folded
     after = record {
-        reads = known.after-if-not-pinned.reads-storage; writes = known.after-if-not-pinned.writes; guards = known.after-if-not-pinned.guards;
-        deltas = known.after-if-not-pinned.deltas
+        reads = known.if-not-pinned.reads-storage; writes = known.if-not-pinned.writes; guards = known.if-not-pinned.guards;
+        deltas = known.if-not-pinned.deltas
       }
-    a : Account
-    a = known.account-account.result.now
-    a_there : get_elem? accounts s.account ≡ Some a
-    a_there = known.account-account.ensures.value
     id_is : known.id.result ≡ u32 (suc n)
     id_is = known.id.is ∙ ap u32 (known.index.is ∙ omega)
     one : Fold_one accounts predicates n s before after
-    one = elim known.after-if-not-pinned.branch [
-        inl way ↦
-          let open_ : is_open accounts s ≡ true =
-            ap (λ p. not p && not (cleared_in (get_elem? accounts s.account))) way.if-not-pinned.is ∙ ap (λ o. not (cleared_in o)) a_there
-              ∙ ap (λ a. not a.storage_cleared) known.fields_of-account.is ∙ ap not way.if-not-storage_cleared.is in
-          let x = way.slot_value-tag.result in
-          let slot_is : slot_there accounts s ≡ get_elem? way.as_slice.result.now s.slot =
-            ap (slot_in s.slot) (a_there ∙ ap Some known.fields_of-account.is) ∙ ap (λ l. get_elem? l s.slot) (sym way.as_slice.ensures.value) in
-          let tagged : (b : Bool) → eqb x.0 known.id.result ≡ b → is_summed accounts n s ≡ b =
-            λ b is. ap (λ o. eqb (tag_in o) (u32 (suc n))) slot_is ∙ ap (λ tag. eqb tag (u32 (suc n))) (sym way.slot_value-tag.ensures.tag) ∙ ap (eqb x.0) (sym id_is) ∙ is in
-          subst (λ b. cond b (Folds accounts predicates n s before after) (after ≡ before)) (sym open_)
-            (record {
-              reads = way.reads-storage-is ∙ way.forget.ensures.value;
-              guards = way.guards-is ∙ way.guard_all.ensures.value
-                ∙ ap (λ l. before.guards ++ guards_of l known.id.result s.address s.key) way.predicates.ensures.value
-                ∙ ap (λ i. before.guards ++ guards_of predicates i s.address s.key) id_is;
-              apart = λ no. elim way.if-tag-id.branch [
-                  inl deep ↦ absurd (grind only (sym (tagged true (yes_eqb x.0 known.id.result deep.if-tag-id.is)) ∙ no))
-                  | inr deep ↦ (way.writes-is ∙ deep.writes-is, way.deltas-is ∙ deep.deltas-is)
-                ];
-              summed = λ yes. elim way.if-tag-id.branch [
-                  inl deep ↦
-                    let d = deep.sub-delta.result in
-                    (way.writes-is ∙ deep.writes-is ∙ deep.unwrite.ensures.value,
-                      (d,
-                      deep.sub-delta.ensures.value ∙ ap (λ t. minus (value t) (value s.value)) (way.slot_value-tag.ensures.present ∙ ap present_in (sym slot_is)),
-                      way.deltas-is ∙ deep.deltas-is ∙ elim deep.if-not-is_zero.branch [
-                        inl more ↦
-                          more.deltas-is ∙ more.push.ensures.value
-                            ∙ ap (λ b. cond b before.deltas (before.deltas ++ [ record { address = s.address; key = s.key; delta = d } ]))
-                                (sym (sym deep.is_zero.ensures.value ∙ more.if-not-is_zero.is))
-                        | inr none ↦
-                          none.deltas-is
-                            ∙ ap (λ b. cond b before.deltas (before.deltas ++ [ record { address = s.address; key = s.key; delta = d } ]))
-                                (sym (sym deep.is_zero.ensures.value ∙ none.if-not-is_zero.is))
-                      ]))
-                  | inr deep ↦ absurd (grind only (sym (tagged false (no_eqb x.0 known.id.result deep.if-tag-id.is)) ∙ yes))
-                ]
-            })
+    one = elim known.if-not-pinned.branch [
+        inl way ↦ elim way.after-match-open_account.branch [
+            inl some ↦
+              let got = subst (λ o. elim o [ Some a ↦ (get_elem? accounts s.account ≡ Some a.now) × (a.now.storage_cleared ≡ false) | None ↦ cleared_in (get_elem? accounts s.account) ≡ true ]) some.in-Some.is way.open_account.ensures.value in
+              let a_there = got.0 in
+              let open_ : is_open accounts s ≡ true =
+                ap (λ p. not p && not (cleared_in (get_elem? accounts s.account))) way.if-not-pinned.is ∙ ap (λ o. not (cleared_in o)) a_there
+                  ∙ ap not got.1 in
+              let x = some.slot_value-tag.result in
+              let slot_is : slot_there accounts s ≡ get_elem? some.as_slice.result.now s.slot =
+                ap (slot_in s.slot) (a_there ∙ ap Some some.fields_of-account.is) ∙ ap (λ l. get_elem? l s.slot) (sym some.as_slice.ensures.value) in
+              let tagged : (b : Bool) → eqb x.0 known.id.result ≡ b → is_summed accounts n s ≡ b =
+                λ b is. ap (λ o. eqb (tag_in o) (u32 (suc n))) slot_is ∙ ap (λ tag. eqb tag (u32 (suc n))) (sym some.slot_value-tag.ensures.tag) ∙ ap (eqb x.0) (sym id_is) ∙ is in
+              subst (λ b. cond b (Folds accounts predicates n s before after) (after ≡ before)) (sym open_)
+                (record {
+                  reads = way.reads-storage-is ∙ some.reads-storage-is ∙ some.forget.ensures.value;
+                  guards = way.guards-is ∙ some.guards-is ∙ some.guard_all.ensures.value
+                    ∙ ap (λ l. before.guards ++ guards_of l known.id.result s.address s.key) some.predicates.ensures.value
+                    ∙ ap (λ i. before.guards ++ guards_of predicates i s.address s.key) id_is;
+                  apart = λ no. elim some.if-tag-id.branch [
+                      inl deep ↦ absurd (grind only (sym (tagged true (yes_eqb x.0 known.id.result deep.if-tag-id.is)) ∙ no))
+                      | inr deep ↦ (way.writes-is ∙ some.writes-is ∙ deep.writes-is, way.deltas-is ∙ some.deltas-is ∙ deep.deltas-is)
+                    ];
+                  summed = λ yes. elim some.if-tag-id.branch [
+                      inl deep ↦
+                        let d = deep.sub-delta.result in
+                        (way.writes-is ∙ some.writes-is ∙ deep.writes-is ∙ deep.unwrite.ensures.value,
+                          (d,
+                          deep.sub-delta.ensures.value ∙ ap (λ t. minus (value t) (value s.value)) (some.slot_value-tag.ensures.present ∙ ap present_in (sym slot_is)),
+                          way.deltas-is ∙ some.deltas-is ∙ deep.deltas-is ∙ elim deep.if-not-is_zero.branch [
+                            inl more ↦
+                              more.deltas-is ∙ more.push.ensures.value
+                                ∙ ap (λ b. cond b before.deltas (before.deltas ++ [ record { address = s.address; key = s.key; delta = d } ]))
+                                    (sym (sym deep.is_zero.ensures.value ∙ more.if-not-is_zero.is))
+                            | inr none ↦
+                              none.deltas-is
+                                ∙ ap (λ b. cond b before.deltas (before.deltas ++ [ record { address = s.address; key = s.key; delta = d } ]))
+                                    (sym (sym deep.is_zero.ensures.value ∙ none.if-not-is_zero.is))
+                          ]))
+                      | inr deep ↦ absurd (grind only (sym (tagged false (no_eqb x.0 known.id.result deep.if-tag-id.is)) ∙ yes))
+                    ]
+                })
+            | inr none ↦
+              let shut : is_open accounts s ≡ false =
+                let cleared = subst (λ o. elim o [ Some a ↦ (get_elem? accounts s.account ≡ Some a.now) × (a.now.storage_cleared ≡ false) | None ↦ cleared_in (get_elem? accounts s.account) ≡ true ]) none.in-None.is way.open_account.ensures.value in
+                ap (λ c. not s.pinned && not c) cleared ∙ and_no (not s.pinned) in
+              subst (λ b. cond b (Folds accounts predicates n s before after) (after ≡ before)) (sym shut)
+                (λ i. record { reads = (way.reads-storage-is ∙ none.reads-storage-is) i; writes = (way.writes-is ∙ none.writes-is) i; guards = (way.guards-is ∙ none.guards-is) i; deltas = (way.deltas-is ∙ none.deltas-is) i })
+          ]
         | inr way ↦
-          let shut : is_open accounts s ≡ false = elim way.not-then-not-pinned.branch [
-              inl deep ↦ ap (λ p. not p && not (cleared_in (get_elem? accounts s.account))) deep.if-not-pinned.is
-              | inr deep ↦
-                ap (λ o. not s.pinned && not (cleared_in o)) (a_there ∙ ap Some known.fields_of-account.is)
-                  ∙ ap (λ c. not s.pinned && not c) deep.if-not-storage_cleared.is ∙ and_no (not s.pinned)
-            ] in
+          let shut : is_open accounts s ≡ false = ap (λ p. not p && not (cleared_in (get_elem? accounts s.account))) way.if-not-pinned.is in
           subst (λ b. cond b (Folds accounts predicates n s before after) (after ≡ before)) (sym shut)
             (λ i. record { reads = way.reads-storage-is i; writes = way.writes-is i; guards = way.guards-is i; deltas = way.deltas-is i })
       ]
 
-pub folding-fold_symbols-returns-clause-folded {𝓁} : ⦃code : Hidden {𝓁}⦄ → folding-fold_symbols-returns-clause-folded-goal {𝓁}
+pub folding-fold_symbols-returns-clause-folded {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → folding-fold_symbols-returns-clause-folded-goal {𝓁}
 folding-fold_symbols-returns-clause-folded generics known =
     let symbols = known.args.journal.now.symbols in
     let deltas = known.loop-index.deltas in

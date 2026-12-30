@@ -16,6 +16,28 @@ from native.List use drop, get_elem?, get_or
 -- What the interpreter runs: the first `size` bytes are the code of the contract, zeros stand behind them, and the table
 -- has the prices of the rule set. An instruction that the rule set does not know is one that no rule set knows: under old
 -- rules the code that is run has INVALID there.
+pub record Padded (code : List ℕ) : Type 0 where
+  pub room : 33 ≤ length code
+  pub zeros : (i : ℕ) → length code - 33 ≤ i → get_or code i 0 ≡ 0
+
+abbrev pub turn_pc : Turn → ℕ
+turn_pc (Turn.On _ n _) = n
+turn_pc (Turn.Open _ n _) = n
+turn_pc (Turn.Warm _ n _) = n
+turn_pc _ = 0
+
+abbrev pub settled_pc : Option (ℕ × ℕ × ℕ) → Ended → ℕ
+settled_pc (Some (_, n, _)) _ = n
+settled_pc None (Ended.Open _ n _) = n
+settled_pc None (Ended.Warm _ n _) = n
+settled_pc None _ = 0
+
+abbrev pub ended_pc : Ended → ℕ
+ended_pc (Ended.Once _ n _) = n
+ended_pc (Ended.Open _ n _) = n
+ended_pc (Ended.Warm _ n _) = n
+ended_pc _ = 0
+
 pub record Ground (padded : List ℕ) (size : ℕ) (rules : Spec) (table : List OpInfo) (starts blocks : List ℕ) : Type 0 where
   pub room : size + 33 ≤ length padded
   pub small : size < 2 ^ 25

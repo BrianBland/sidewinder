@@ -5,7 +5,7 @@ use evm::AccountInfo;
 use evm::Address;
 use evm::FrozenCode;
 use evm::B256;
-use keyed::HashMap;
+use keyed::lawful::HashMap;
 use sched::StateReader;
 use u256::U256;
 
@@ -20,7 +20,7 @@ pub struct Seen {
 
 impl Seen {
     pub fn size(&self) -> usize {
-        self.accounts.len() * PER_ACCOUNT + self.slots.len() * PER_SLOT
+        self.accounts.len().saturating_mul(PER_ACCOUNT).saturating_add(self.slots.len().saturating_mul(PER_SLOT))
     }
 }
 
@@ -52,11 +52,15 @@ impl<R: StateReader> StateReader for Seeing<'_, R> {
         let Some(fresh) = &self.fresh else {
             return self.base.account(address);
         };
-        if let Some(found) = fresh.borrow().accounts.get(address) {
-            return Some(*found);
+        if let Ok(held) = fresh.try_borrow() {
+            if let Some(found) = held.accounts.get(address) {
+                return Some(*found);
+            }
         }
         let found = self.base.account(address)?;
-        fresh.borrow_mut().accounts.insert(*address, found);
+        if let Ok(mut held) = fresh.try_borrow_mut() {
+            held.accounts.insert(*address, found);
+        }
         Some(found)
     }
 
@@ -68,11 +72,15 @@ impl<R: StateReader> StateReader for Seeing<'_, R> {
         let Some(fresh) = &self.fresh else {
             return self.base.storage(address, slot);
         };
-        if let Some(found) = fresh.borrow().slots.get(&place) {
-            return Some(*found);
+        if let Ok(held) = fresh.try_borrow() {
+            if let Some(found) = held.slots.get(&place) {
+                return Some(*found);
+            }
         }
         let found = self.base.storage(address, slot)?;
-        fresh.borrow_mut().slots.insert(place, found);
+        if let Ok(mut held) = fresh.try_borrow_mut() {
+            held.slots.insert(place, found);
+        }
         Some(found)
     }
 

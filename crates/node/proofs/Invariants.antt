@@ -3,6 +3,7 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.evm.contracts use types-Bytecode-read-Hidden as Hidden
 from Rattle.std.contracts use collections-hash_map-map-HashMap-read-Hidden as Maps
+from Rattle.std.contracts use collections-hash_map-map-HashMap-kept_invariants-Hidden as MapInvariants
 from Rattle.evm.specs use zero_word
 from Rattle.node.crate.given use
     probe-probe_block-given, recover-impl-Recovery-submit-given, rules-same-given, state-fill-given,
@@ -75,7 +76,7 @@ state-impl-Layered-B-M-apply generics = record {
               (λ hash. codes_run hash (code_at start hash) diff.code));
 }
 
-abbrev pub probe-probe_block {𝓁} : ⦃maps : Maps {𝓁}⦄ → ⦃code : Hidden {𝓁}⦄ → (generics : _) → probe-probe_block-given {𝓁, _} generics
+abbrev pub probe-probe_block {𝓁} : ⦃maps : Maps {𝓁}⦄ → ⦃map_invariants : MapInvariants {𝓁}⦄ → ⦃code : Hidden {𝓁}⦄ → (generics : _) → probe-probe_block-given {𝓁, _} generics
 probe-probe_block generics = record {
   loop-index = λ now. (now.report.executed ≤ now.index) × (now.report.failed ≤ now.index);
 }

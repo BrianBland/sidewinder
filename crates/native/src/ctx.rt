@@ -117,7 +117,9 @@ impl<'a, D: Database> Ctx<'a, D> {
     }
 
     #[never_panics]
-    pub fn deduct_gas(&mut self, gas: u64) -> Res<()> {
+    pub fn deduct_gas(&mut self, gas: u64) -> Res<()>
+        ensures journal_kept { self.new.journal.old ≡ self.old.journal.old }
+    {
         if self.gas_limit - self.gas_used < gas {
             return Err(Fail::OutOfGas);
         }
@@ -130,8 +132,25 @@ impl<'a, D: Database> Ctx<'a, D> {
         self.gas_limit - self.gas_used
     }
 
+    fn account_of(&mut self, address: &Address) -> Res<usize>
+        ensures there { (a : _) → result ≡ Ok a → a < length self.new.journal.old.world.accounts }
+    {
+        match self.journal.held_account(address) {
+            Some(account) => Ok(account),
+            None => {
+                if self.journal.account_count() >= u32::MAX as usize {
+                    return Err(Fail::Fatal);
+                }
+                Ok(self.journal.fetch_account(address))
+            }
+        }
+    }
+
     pub fn sload(&mut self, address: &Address, key: U256) -> Res<U256> {
-        let account = self.journal.load_account(address);
+        let account = self.account_of(address)?;
+        if self.journal.slot_count(account) >= u32::MAX as usize {
+            return Err(Fail::Fatal);
+        }
         let (value, cold) = self.journal.sload(account, key);
         self.deduct_gas(WARM_READ_GAS)?;
         if cold {
@@ -141,7 +160,10 @@ impl<'a, D: Database> Ctx<'a, D> {
     }
 
     pub fn sload_traced(&mut self, address: &Address, key: U256) -> Res<(U256, u32)> {
-        let account = self.journal.load_account(address);
+        let account = self.account_of(address)?;
+        if self.journal.slot_count(account) >= u32::MAX as usize {
+            return Err(Fail::Fatal);
+        }
         let (value, cold, tag) = self.journal.sload_traced(account, key);
         self.deduct_gas(WARM_READ_GAS)?;
         if cold {
@@ -165,7 +187,10 @@ impl<'a, D: Database> Ctx<'a, D> {
         if self.gas_remaining() <= SSTORE_SENTRY_GAS {
             return Err(Fail::OutOfGas);
         }
-        let account = self.journal.load_account(address);
+        let account = self.account_of(address)?;
+        if self.journal.slot_count(account) >= u32::MAX as usize {
+            return Err(Fail::Fatal);
+        }
         let state = match tag {
             Some(tag) => self.journal.trace_store(account, key, value, tag),
             None => self.journal.sstore(account, key, value),
@@ -217,7 +242,8 @@ impl<'a, D: Database> Ctx<'a, D> {
     }
 
     pub fn account_code_hash(&mut self, address: &Address) -> Res<B256> {
-        let (account, cold) = self.journal.warm_address(address);
+        let account = self.account_of(address)?;
+        let cold = self.journal.warm_account(account);
         let code_hash = self.journal.code_hash(account);
         self.deduct_gas(WARM_READ_GAS)?;
         if cold {
@@ -236,7 +262,8 @@ impl<'a, D: Database> Ctx<'a, D> {
             return Err(Fail::StaticCallViolation);
         }
         self.deduct_gas(CODE_DEPOSIT_BYTE_GAS)?;
-        let (account, _) = self.journal.warm_address(address);
+        let account = self.account_of(address)?;
+        let _ = self.journal.warm_account(account);
         let is_new_code = self.journal.code_hash(account) == evm::KECCAK_EMPTY;
         if is_new_code {
             self.deduct_gas(CREATE_GAS)?;

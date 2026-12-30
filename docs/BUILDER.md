@@ -244,7 +244,7 @@ Before grows 1.8× with the block, after 1.2× (exact) and 1.3× (covered). On w
 Attribute timestamps: once Denim sub-second blocks are active, consecutive blocks can share a second. forkchoiceUpdated therefore accepts attributes whose timestamp equals the head's, as long as it is the Denim schedule's timestamp for the next block; before Denim it must be greater than the head's.
 
 ## Ethereum
-Experimental and unaudited. Code: `crates/txpool` (the pool), `crates/poolservice` (its queues and workers), `crates/ethbuilder` (order and state root), `crates/ethmaker` (workers and block assembly), `crates/ethereum/src/assembly.rs` (a block that is put together by the rules that also check one), `tools/node/pool.rs` and `ground.rs` (the node's side). What a validator has to know is in [ETHEREUM.md](ETHEREUM.md#validating).
+Experimental and unaudited. Code: `crates/txpool` (the pool), `crates/poolservice` (its queues and workers), `crates/ethbuilder` (order and state root), `crates/ethmaker` (workers and block assembly), `crates/ethereum/src/assembly.rt` (a block that is put together by the rules that also check one), `tools/node/pool.rs` and `ground.rs` (the node's side). What a validator has to know is in [ETHEREUM.md](ETHEREUM.md#validating).
 
 **Before the request.** After each head, threads of low priority run the pool's transactions on its state, sender by sender, for up to three blocks of gas, as if the next block came one slot later with the last fee recipient. Each result keeps what it read and what it writes. The nodes of the state trie above everything written are fetched too, and drafts of the block are put together every 400 ms, so that the trie is there and mostly hashed. The threads stop while the node executes a block from the network.
 

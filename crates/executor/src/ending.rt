@@ -83,6 +83,9 @@ pub(crate) fn conclude<D: Database>(
     ensures fit {
         (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it → specs.Fit journal.old.world → specs.Fit journal.new.world
     }
+    spec {
+        λ run. partial (λ call journal _ _ _ _ _ _ _ _ _. panics_only_if (bounds-panic call ⊎ (2 ^ 32 ≤ length journal.old.world.accounts + 5))) requires run ensures
+    }
 {
     let gas_used = settle_gas(tx.gas_limit, ran.gas_left, ran.refund, paid.intrinsic.floor);
     let settled = settle_fees(info, fork, tx.raw, paid.l1_cost, base_fee, paid.gas_price, tx.gas_limit, gas_used);
@@ -113,6 +116,9 @@ pub(crate) fn pay_later<D: Database>(journal: &mut Journal<D>, coinbase: &Addres
           → ((address : _) → specs.value (specs.face it.now w address).balance + specs.vault_delta address coinbase.now all < 2 ^ 256)
           → journal.old.world ≡ specs.quiet_end w → specs.Level it.now (specs.quiet_end paid) journal.new.world
     }
+    spec {
+        λ run. partial (λ call journal _ _. panics_only_if (bounds-panic call ⊎ (2 ^ 32 ≤ length journal.old.world.accounts + 4))) requires run ensures
+    }
 {
     credit_fees(journal, coinbase, fees);
     journal.end_tx();
@@ -135,6 +141,9 @@ pub(crate) fn close_commit<D: Database>(journal: &mut Journal<D>, coinbase: &Add
           → ((address : _) → specs.value (specs.face it.now w address).balance + specs.vault_delta address coinbase.now all < 2 ^ 256)
           → journal.old.world ≡ specs.quiet_end w → specs.Level it.now (specs.quiet_end paid) journal.new.world
     }
+    spec {
+        λ run. partial (λ call journal _ _. panics_only_if (bounds-panic call ⊎ (2 ^ 32 ≤ length journal.old.world.accounts + 4))) requires run ensures
+    }
 {
     if let Some(fees) = fees {
         credit_fees_commit(journal, coinbase, fees);
@@ -144,6 +153,7 @@ pub(crate) fn close_commit<D: Database>(journal: &mut Journal<D>, coinbase: &Add
 
 #[inline]
 pub(crate) fn open_deposit<D: Database>(journal: &mut Journal<D>, account: usize, mint: U256, next_nonce: Option<u64>)
+    panics_only_if { length journal.old.world.accounts ≤ account }
     ensures db { journal.new.db ≡ journal.old.db }
     ensures empty { journal.new.empty_code ≡ journal.old.empty_code }
     ensures minted {
@@ -174,6 +184,9 @@ pub(crate) fn fail_deposit<D: Database>(journal: &mut Journal<D>, start: Checkpo
         (it : specs.Behind) (acts : specs.Acts) (before : specs.World) → D-Database.state journal.old.db ≡ Some it → specs.Fit before
           → specs.Possible it.now acts before → journal.old.world ≡ specs.run acts before
           → start.undo_len ≡ length before.undo → start.logs_len ≡ length before.logs → specs.Fit journal.new.world
+    }
+    spec {
+        λ run. partial (λ call journal _ _ _ _. panics_only_if (bounds-panic call ⊎ (2 ^ 32 ≤ length journal.old.world.accounts + 1))) requires run ensures
     }
 {
     journal.revert(start);

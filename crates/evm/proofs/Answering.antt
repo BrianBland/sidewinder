@@ -1,6 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Answering ⦃this_target : ThisTarget⦄ where
 
+from Rattle.std.contracts use collections-hash_map-map-HashMap-read-Hidden as Maps
 from Rattle.core.specs.Traits.Clone use Appends, Equal
 from Rattle.evm.crate.needs use
     answering-give-returns-goal, answering-give-returns-else-memory_region-goal, answering-note-returns-clause-told-goal, answering-note-returns-else-memory_region-clause-told-goal,
@@ -70,7 +71,7 @@ answering-topics-returns known deep low few =
 deep-enough : (op sp : ℕ) → 0xa0 ≤ op → op ≤ 0xa4 → takes op ≤ sp → 2 + (op - 0xa0) ≤ sp
 deep-enough op sp from to deep = grind only (from, to, deep)
 
-pub answering-note-returns-else-memory_region-clause-told {𝓁} : answering-note-returns-else-memory_region-clause-told-goal {𝓁}
+pub answering-note-returns-else-memory_region-clause-told {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → answering-note-returns-else-memory_region-clause-told-goal {𝓁}
 answering-note-returns-else-memory_region-clause-told generics known wide extra pc from to out deep low room under whole started ending cheap =
     let a = known.args in let some_ = deep-enough a.op a.sp from to deep in
     let top_ = seen a.stack.now 1 a.sp known.peek.result omega (omega some_) low known.ranges.stack-length (known.peek.ensures.value (omega some_) (omega low)) in
@@ -80,7 +81,7 @@ answering-note-returns-else-memory_region-clause-told generics known wide extra 
     (notes-poor a.address.now a.is_static a.op a.base extra a.gas pc a.sp a.memory.old a.memory.new a.stack.now a.journal.old.world a.journal.new.world OutOfGas 0 0
       known.if-is_static.is from to (omega less), below, full)
 
-pub answering-note-returns-then-left-cost-clause-told {𝓁} : answering-note-returns-then-left-cost-clause-told-goal {𝓁}
+pub answering-note-returns-then-left-cost-clause-told {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → answering-note-returns-then-left-cost-clause-told-goal {𝓁}
 answering-note-returns-then-left-cost-clause-told generics known wide extra pc from to out deep low room under whole started ending cheap =
     let a = known.args in let some_ = deep-enough a.op a.sp from to deep in let some = known.in-Some in
     let top_ = seen a.stack.now 1 a.sp known.peek.result omega (omega some_) low known.ranges.stack-length (known.peek.ensures.value (omega some_) (omega low)) in
@@ -92,7 +93,7 @@ answering-note-returns-then-left-cost-clause-told generics known wide extra pc f
     (notes-poor a.address.now a.is_static a.op a.base extra a.gas pc a.sp a.memory.old a.memory.new a.stack.now a.journal.old.world a.journal.new.world OutOfGas 0 0
       known.if-is_static.is from to (omega (price, spent, known.if-left-cost.is)), below, full)
 
-pub answering-note-returns-clause-told {𝓁} : answering-note-returns-clause-told-goal {𝓁}
+pub answering-note-returns-clause-told {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → answering-note-returns-clause-told-goal {𝓁}
 answering-note-returns-clause-told generics known wide extra pc from to out deep low room under whole started ending cheap =
     let a = known.args in let some_ = deep-enough a.op a.sp from to deep in let some = known.in-Some in
     let top_ = seen a.stack.now 1 a.sp known.peek.result omega (omega some_) low known.ranges.stack-length (known.peek.ensures.value (omega some_) (omega low)) in

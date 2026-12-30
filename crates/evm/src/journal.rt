@@ -451,6 +451,7 @@ pub const ENV_BLOB_BASEFEE: u8 = 32;
 impl<D: Database> Journal<D> {
     pub fn new(db: D) -> Journal<D>
         panics_only_if { ⊥ }
+        ensures empty_world { length result.world.accounts ≡ 0 }
     {
         Journal {
             db,
@@ -493,6 +494,7 @@ impl<D: Database> Journal<D> {
 
     pub(crate) fn past(&mut self) -> (&mut D, Past<'_>)
         panics_only_if { ⊥ }
+        ensures world { self.new.world ≡ self.old.world }
     {
         (&mut self.db, Past { world: &self.world })
     }
@@ -502,6 +504,7 @@ impl<D: Database> Journal<D> {
         panics_only_if { ⊥ }
         ensures place { result ≡ specs.account_place address.now self.now.world }
         ensures held { (place : _) → result ≡ Some place → specs.Names (λ a. a.address) address.now self.now.world.accounts place }
+        ensures there { (place : _) → result ≡ Some place → place < length self.now.world.accounts }
         ensures room { length self.now.world.accounts < 2 ^ 32 }
         ensures only { (place : _) (a : _) → get_elem? self.now.world.accounts place ≡ Some a → a.address ≡ address.now → result ≡ Some place }
     {
@@ -516,6 +519,7 @@ impl<D: Database> Journal<D> {
         }
         ensures there { specs.HasAccount result self.new.world }
         ensures grew { length self.old.world.accounts ≤ length self.new.world.accounts }
+        ensures at_most { length self.new.world.accounts ≤ length self.old.world.accounts + 1 }
         ensures fresh_or_kept {
             (a : _) → get_elem? self.new.world.accounts result ≡ Some a
               → ((specs.account_place address.now self.old.world ≡ Some result) × (get_elem? self.old.world.accounts result ≡ Some a))
@@ -540,6 +544,7 @@ impl<D: Database> Journal<D> {
         }
         ensures there { specs.HasAccount result self.new.world }
         ensures grew { length self.old.world.accounts ≤ length self.new.world.accounts }
+        ensures at_most { length self.new.world.accounts ≤ length self.old.world.accounts + 1 }
         ensures fresh_or_kept {
             (a : _) → get_elem? self.new.world.accounts result ≡ Some a
               → ((specs.account_place address.now self.old.world ≡ Some result) × (get_elem? self.old.world.accounts result ≡ Some a))
@@ -642,6 +647,7 @@ impl<D: Database> Journal<D> {
         }
         ensures there { specs.HasAccount result self.new.world }
         ensures grew { length self.old.world.accounts ≤ length self.new.world.accounts }
+        ensures at_most { length self.new.world.accounts ≤ length self.old.world.accounts + 1 }
         ensures kept { Underway self.old.commit_touched self.old.world → Underway self.new.commit_touched self.new.world }
         ensures empty { self.new.empty_code ≡ self.old.empty_code }
         spec {
@@ -847,6 +853,26 @@ impl<D: Database> Journal<D> {
         self.world.accounts().len()
     }
 
+    pub fn slot_count(&self, account: usize) -> usize
+        panics_only_if { length self.now.world.accounts ≤ account }
+        ensures count { (a : _) → get_elem? self.now.world.accounts account ≡ Some a → result ≡ length a.slots }
+    {
+        self.world.account(account).slots.len()
+    }
+
+    pub fn fleeting_count(&self) -> usize
+        panics_only_if { ⊥ }
+        ensures count { result ≡ length self.now.world.fleeting }
+    {
+        self.world.fleetings().len()
+    }
+
+    #[cfg(test)]
+    #[never_panics]
+    pub(crate) fn renumber(&mut self, tx: u64) {
+        self.world.renumber(tx);
+    }
+
     pub fn balance_observed(&self, account: usize) -> bool
         panics_only_if { length self.now.world.accounts ≤ account }
         ensures { (a : _) → get_elem? self.now.world.accounts account ≡ Some a → result ≡ specs.balance_told (specs.record_of self.now.reads a) }
@@ -941,6 +967,7 @@ impl<D: Database> Journal<D> {
         }
         ensures there { specs.HasAccount result.0 self.new.world }
         ensures grew { length self.old.world.accounts ≤ length self.new.world.accounts }
+        ensures at_most { length self.new.world.accounts ≤ length self.old.world.accounts + 1 }
         ensures led { (it : specs.Behind) → D-Database.state self.old.db ≡ Some it → specs.Led it.now self.old.world self.new.world }
         ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
         spec {
@@ -1309,7 +1336,7 @@ impl<D: Database> Journal<D> {
         self.observe(account, FIELD_NONCE);
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn held_slot(&self, account: usize, key: U256) -> Option<usize>
         panics_only_if { length self.now.world.accounts ≤ account }
         ensures place { result ≡ specs.slot_place account key.field-0 self.now.world }
@@ -1428,7 +1455,7 @@ impl<D: Database> Journal<D> {
         self.sload_at(account, slot)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn sload_at(&mut self, account: usize, slot: usize) -> (U256, bool)
         panics_only_if { specs.HasSlot account slot self.old.world → ⊥ }
         ensures db { self.new.db ≡ self.old.db }
@@ -1521,7 +1548,7 @@ impl<D: Database> Journal<D> {
         self.sstore_at(account, slot, value)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn sstore_at(&mut self, account: usize, slot: usize, value: U256) -> SstoreState
         panics_only_if { specs.HasSlot account slot self.old.world → ⊥ }
         ensures db { self.new.db ≡ self.old.db }
@@ -1952,41 +1979,5 @@ impl<D: Database> Journal<D> {
         let on = self.touches.on;
         self.touches = Touches::new(on);
         self.world.leave()
-    }
-}
-
-#[cfg(test)]
-mod rollback_tests {
-    use super::Journal;
-    use crate::InMemoryDb;
-    use u256::U256;
-
-    #[test]
-    fn creation_revert_discards_synthetic_slots() {
-        let address = [1u8; 20];
-        let mut db = InMemoryDb::new();
-        db.set_account(&address, U256::ONE, 0);
-        db.set_storage(&address, U256::ZERO, U256::ONE);
-        let mut journal = Journal::new(db);
-        let account = journal.load_account(&address);
-        assert!(!journal.has_collision(account, false));
-        let mark = journal.checkpoint();
-        journal.mark_created(account);
-        assert_eq!(journal.sload(account, U256::ZERO), (U256::ZERO, true));
-        journal.revert(mark);
-        assert_eq!(journal.sload(account, U256::ZERO), (U256::ONE, true));
-    }
-
-    #[test]
-    fn first_access_after_stamp_rollover_is_cold() {
-        let mut journal = Journal::new(InMemoryDb::new());
-        let account = journal.load_account(&[2u8; 20]);
-        journal.warm_account(account);
-        journal.sload(account, U256::ONE);
-        journal.world.renumber(u32::MAX as u64);
-        journal.end_tx();
-        assert!(journal.warm_account(account));
-        assert!(journal.sload(account, U256::ZERO).1);
-        assert!(journal.sload(account, U256::ONE).1);
     }
 }

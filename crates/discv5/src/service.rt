@@ -247,7 +247,7 @@ fn best_record(active: &ActiveLookup, node_id: &[u8; 32]) -> Option<Enr> {
 
 impl Discv5 {
     pub fn new(secret: &[u8; 32], local_record: Enr, config: Config, seed: &[u8; 32]) -> Option<Discv5>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         Discv5::new_by::<Native>(secret, local_record, config, seed)
     }
@@ -526,7 +526,7 @@ impl Discv5 {
     }
 
     pub fn handle_datagram(&mut self, from: Endpoint, datagram: &[u8], now: u64)
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         self.handle_datagram_by::<Native>(from, datagram, now)
     }

@@ -1,5 +1,7 @@
 #![dialect(Rust)]
 
+ghost { from native.List use get_or };
+
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use u256::U256;
@@ -97,17 +99,37 @@ struct Image {
     native: AtomicU64,
     native_clz: AtomicU64,
     ghost fit: { len + 33 ≡ length padded },
+    ghost zeros: { (i : ℕ) → len ≤ i → get_or padded i 0 ≡ 0 },
 }
 
 impl Image {
+    #[never_panics]
     fn elder_bytes(&self) -> usize {
-        [&self.merge, &self.shanghai, &self.amsterdam].into_iter().filter_map(|elder| elder.get()).map(|elder| elder.padded.len() * 2).sum()
+        let mut total: usize = 0;
+        for cell in [&self.merge, &self.shanghai, &self.amsterdam] {
+            if let Some(elder) = cell.get() {
+                total = total.saturating_add(elder.padded.len().saturating_mul(2));
+            }
+        }
+        total
     }
 
+    #[never_panics]
     fn program_bytes(&self) -> usize {
-        let elders = [&self.merge, &self.shanghai, &self.amsterdam].into_iter().filter_map(|elder| elder.get()).map(|elder| &elder.program);
-        let programs = [&self.program, &self.program_clz].into_iter().chain(elders);
-        programs.filter_map(|program| program.get()).map(|program| program.heap_bytes()).sum()
+        let mut total: usize = 0;
+        for cell in [&self.program, &self.program_clz] {
+            if let Some(program) = cell.get() {
+                total = total.saturating_add(program.heap_bytes());
+            }
+        }
+        for cell in [&self.merge, &self.shanghai, &self.amsterdam] {
+            if let Some(elder) = cell.get() {
+                if let Some(program) = elder.program.get() {
+                    total = total.saturating_add(program.heap_bytes());
+                }
+            }
+        }
+        total
     }
 }
 
@@ -116,6 +138,8 @@ struct Elder {
     analysis: Analysis,
     program: OnceLock<Program>,
     native: AtomicU64,
+    ghost fit: { 33 ≤ length padded },
+    ghost zeros: { (i : ℕ) → length padded - 33 ≤ i → get_or padded i 0 ≡ 0 },
 }
 
 pub struct Bytecode {
@@ -127,8 +151,9 @@ pub struct FrozenCode {
 }
 
 impl FrozenCode {
+    #[never_panics]
     pub fn bytes(&self) -> usize {
-        self.image.padded.len() * 2 + self.image.elder_bytes() + self.image.program_bytes()
+        self.image.padded.len().saturating_mul(2).saturating_add(self.image.elder_bytes()).saturating_add(self.image.program_bytes())
     }
 
     #[never_panics]
@@ -160,30 +185,46 @@ impl Bytecode {
         self.image.program.get().is_some() || self.image.program_clz.get().is_some()
     }
 
+    #[inline]
     #[never_panics]
     pub fn padded(&self) -> &[u8] {
         self.image.padded.as_slice()
     }
 
-    pub(crate) fn script(&self, table: &[OpInfo; 256], fork: Fork) -> (&[u8], &Analysis) {
+    #[inline]
+    #[never_panics]
+    pub(crate) fn script(&self, table: &[OpInfo; 256], fork: Fork) -> Option<(&[u8], &Analysis)>
+        ensures padded {
+            (c : _) (b : _) → result ≡ Some (c, b) → specs.Padded c.now
+        }
+    {
+        if self.image.len >= u32::MAX as usize - 64 {
+            return None;
+        }
         let cell = match fork {
             Fork::Osaka => &self.image.analysis_clz,
             Fork::Prague | Fork::Cancun => &self.image.analysis,
             Fork::Amsterdam => {
-                let elder = self.renewed(table);
-                return (elder.padded.as_slice(), &elder.analysis);
+                let elder = self.renewed(table)?;
+                return Some((elder.padded.as_slice(), &elder.analysis));
             }
             Fork::Shanghai => return self.elder(&self.image.shanghai, table),
             Fork::Merge => return self.elder(&self.image.merge, table),
         };
-        (self.image.padded.as_slice(), cell.get_or_init(|| analyze(self.image.padded.as_slice(), self.image.len, table)))
+        let analysis = cell.get_or_init(|| {
+            let len = self.image.len.min(u32::MAX as usize - 65);
+            analyze(self.image.padded.as_slice(), len, table)
+        });
+        Some((self.image.padded.as_slice(), analysis))
     }
 
+    #[inline]
     #[never_panics]
     pub(crate) fn touch(&self) -> u32 {
         self.image.heat.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
     }
 
+    #[inline]
     #[never_panics]
     pub(crate) fn program_if_ready(&self, fork: Fork) -> Option<(&Analysis, &Program)> {
         match fork {
@@ -204,28 +245,49 @@ impl Bytecode {
         }
     }
 
-    pub(crate) fn program(&self, table: &[OpInfo; 256], fork: Fork) -> (&[u8], &Analysis, &Program) {
+    #[never_panics]
+    pub(crate) fn program(&self, table: &[OpInfo; 256], fork: Fork) -> Option<(&[u8], &Analysis, &Program)> {
+        if self.image.len >= u32::MAX as usize - 64 {
+            return None;
+        }
         match fork {
             Fork::Osaka => {
-                let analysis = self.image.analysis_clz.get_or_init(|| analyze(self.image.padded.as_slice(), self.image.len, table));
-                let prog = self.image.program_clz.get_or_init(|| compile(self.image.padded.as_slice(), self.image.padded.as_slice(), self.image.len, table, analysis));
-                (self.image.padded.as_slice(), analysis, prog)
+                let analysis = self.image.analysis_clz.get_or_init(|| {
+                    let len = self.image.len.min(u32::MAX as usize - 65);
+                    analyze(self.image.padded.as_slice(), len, table)
+                });
+                let prog = self.image.program_clz.get_or_init(|| {
+                    let len = self.image.len.min(u32::MAX as usize - 65);
+                    compile(self.image.padded.as_slice(), self.image.padded.as_slice(), len, table, analysis)
+                });
+                Some((self.image.padded.as_slice(), analysis, prog))
             }
             Fork::Prague | Fork::Cancun => {
-                let analysis = self.image.analysis.get_or_init(|| analyze(self.image.padded.as_slice(), self.image.len, table));
-                let prog = self.image.program.get_or_init(|| compile(self.image.padded.as_slice(), self.image.padded.as_slice(), self.image.len, table, analysis));
-                (self.image.padded.as_slice(), analysis, prog)
+                let analysis = self.image.analysis.get_or_init(|| {
+                    let len = self.image.len.min(u32::MAX as usize - 65);
+                    analyze(self.image.padded.as_slice(), len, table)
+                });
+                let prog = self.image.program.get_or_init(|| {
+                    let len = self.image.len.min(u32::MAX as usize - 65);
+                    compile(self.image.padded.as_slice(), self.image.padded.as_slice(), len, table, analysis)
+                });
+                Some((self.image.padded.as_slice(), analysis, prog))
             }
             Fork::Amsterdam => {
-                let elder = self.renewed(table);
-                let (text, raw, analysis) = (elder.padded.as_slice(), self.image.padded.as_slice(), &elder.analysis);
-                (text, analysis, elder.program.get_or_init(|| compile(text, raw, self.image.len, &reading_table(table), analysis)))
+                let elder = self.renewed(table)?;
+                let prog = elder.program.get_or_init(|| {
+                    let len = self.image.len.min(u32::MAX as usize - 65);
+                    let bound = len.min(elder.padded.len().saturating_sub(33));
+                    compile(elder.padded.as_slice(), self.image.padded.as_slice(), bound, &reading_table(table), &elder.analysis)
+                });
+                Some((elder.padded.as_slice(), &elder.analysis, prog))
             }
             Fork::Shanghai => self.elder_program(&self.image.shanghai, table),
             Fork::Merge => self.elder_program(&self.image.merge, table),
         }
     }
 
+    #[inline]
     #[never_panics]
     pub(crate) fn native(&self, fork: Fork) -> Option<&AtomicU64> {
         match fork {
@@ -238,34 +300,58 @@ impl Bytecode {
     }
 
     #[cold]
-    fn elder<'a>(&'a self, cell: &'a OnceLock<Box<Elder>>, table: &[OpInfo; 256]) -> (&'a [u8], &'a Analysis) {
+    #[never_panics]
+    fn elder<'a>(&'a self, cell: &'a OnceLock<Box<Elder>>, table: &[OpInfo; 256]) -> Option<(&'a [u8], &'a Analysis)>
+        ensures padded {
+            (c : _) (b : _) → result ≡ Some (c, b) → specs.Padded c.now
+        }
+    {
+        if self.image.len >= u32::MAX as usize - 64 {
+            return None;
+        }
         let elder = cell.get_or_init(|| {
-            let padded = without_unknown(self.image.padded.as_slice(), self.image.len, table);
-            let analysis = analyze(padded.as_slice(), self.image.len, table);
+            let len = self.image.len.min(u32::MAX as usize - 65);
+            let padded = without_unknown(self.image.padded.as_slice(), len, table);
+            let analysis = analyze(padded.as_slice(), len, table);
             Box::new(Elder { padded, analysis, program: OnceLock::new(), native: AtomicU64::new(0) })
         });
-        (elder.padded.as_slice(), &elder.analysis)
+        Some((elder.padded.as_slice(), &elder.analysis))
     }
 
-    fn renewed(&self, table: &[OpInfo; 256]) -> &Elder {
-        self.image.amsterdam.get_or_init(|| {
-            let padded = rendered(self.image.padded.as_slice(), self.image.len, table);
-            let analysis = analyze(padded.as_slice(), self.image.len, &reading_table(table));
+    #[never_panics]
+    fn renewed(&self, table: &[OpInfo; 256]) -> Option<&Elder> {
+        if self.image.len >= u32::MAX as usize - 64 {
+            return None;
+        }
+        Some(self.image.amsterdam.get_or_init(|| {
+            let len = self.image.len.min(u32::MAX as usize - 65);
+            let padded = rendered(self.image.padded.as_slice(), len, table);
+            let analysis = analyze(padded.as_slice(), len, &reading_table(table));
             Box::new(Elder { padded, analysis, program: OnceLock::new(), native: AtomicU64::new(0) })
-        })
+        }))
     }
 
     #[cold]
-    fn elder_program<'a>(&'a self, cell: &'a OnceLock<Box<Elder>>, table: &[OpInfo; 256]) -> (&'a [u8], &'a Analysis, &'a Program) {
+    #[never_panics]
+    fn elder_program<'a>(&'a self, cell: &'a OnceLock<Box<Elder>>, table: &[OpInfo; 256]) -> Option<(&'a [u8], &'a Analysis, &'a Program)> {
+        if self.image.len >= u32::MAX as usize - 64 {
+            return None;
+        }
         let elder = cell.get_or_init(|| {
-            let padded = without_unknown(self.image.padded.as_slice(), self.image.len, table);
-            let analysis = analyze(padded.as_slice(), self.image.len, table);
+            let len = self.image.len.min(u32::MAX as usize - 65);
+            let padded = without_unknown(self.image.padded.as_slice(), len, table);
+            let analysis = analyze(padded.as_slice(), len, table);
             Box::new(Elder { padded, analysis, program: OnceLock::new(), native: AtomicU64::new(0) })
         });
-        let prog = elder.program.get_or_init(|| compile(elder.padded.as_slice(), self.image.padded.as_slice(), self.image.len, table, &elder.analysis));
-        (elder.padded.as_slice(), &elder.analysis, prog)
+        let prog = elder.program.get_or_init(|| {
+            let len = self.image.len.min(u32::MAX as usize - 65);
+            let bound = len.min(elder.padded.len().saturating_sub(33));
+            compile(elder.padded.as_slice(), self.image.padded.as_slice(), bound, table, &elder.analysis)
+        });
+        Some((elder.padded.as_slice(), &elder.analysis, prog))
     }
 
+    #[never_panics]
     pub(crate) fn identity(&self) -> u64 {
         *self.image.identity.get_or_init(|| {
             let mut mixed = (self.image.len as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -276,7 +362,7 @@ impl Bytecode {
                 let word = u64::from_le_bytes([window[0], window[1], window[2], window[3], window[4], window[5], window[6], window[7]]);
                 mixed = (mixed ^ word).wrapping_mul(0xd6e8_feb8_6659_fd93);
                 mixed ^= mixed >> 32;
-                at += stride;
+                at = at.saturating_add(stride);
             }
             mixed
         })

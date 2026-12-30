@@ -487,7 +487,7 @@ pub fn enr_fork_id(record: &Enr) -> Option<ForkId> {
 }
 
 pub fn parse_enode(text: &[u8]) -> Option<([u8; 64], [u8; 4], u16)>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
 {
     parse_enode_by::<Native>(text)
 }

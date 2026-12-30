@@ -11,6 +11,7 @@ use evm::Message;
 use evm::NativeSet;
 use evm::Opening;
 use evm::PrecompileSet;
+use evm::RecoverAuthority;
 use evm::Watch;
 use evm::B256;
 use gas::GasUse;
@@ -22,8 +23,8 @@ use crate::block::BlockInput;
 use crate::capturing::capture_writes;
 use crate::ethereum::execute_ethereum;
 use crate::ethereum::Room;
-use crate::listing::apply_authorizations;
-use crate::listing::warm_access_list;
+use crate::listing::apply_authorizations_checked;
+use crate::listing::warm_access_list_checked;
 use crate::paying::Limits;
 use crate::running::run_transaction;
 use crate::speculative::AccountWrite;
@@ -32,8 +33,8 @@ use crate::transaction::SignatureRecoverer;
 use crate::transaction::TxError;
 use crate::transaction::TxOutcome;
 
-pub trait Driver {
-    fn transact<D: Database, P: PrecompileSet, N: NativeSet>(
+pub trait Driver<D, P, N> {
+    fn transact(
         &mut self,
         journal: &mut Journal<D>,
         env: &Env,
@@ -42,7 +43,7 @@ pub trait Driver {
         message: &Message,
     ) -> FrameResult;
 
-    fn open<D: Database, P: PrecompileSet, N: NativeSet>(
+    fn open(
         &mut self,
         journal: &mut Journal<D>,
         env: &Env,
@@ -57,9 +58,9 @@ pub trait Driver {
     fn granted(&mut self, _refund: i64) {}
 }
 
-impl Driver for Machine {
+impl<D: Database, P: PrecompileSet, N: NativeSet> Driver<D, P, N> for Machine {
     #[inline(always)]
-    fn transact<D: Database, P: PrecompileSet, N: NativeSet>(
+    fn transact(
         &mut self,
         journal: &mut Journal<D>,
         env: &Env,
@@ -71,7 +72,7 @@ impl Driver for Machine {
     }
 
     #[inline(always)]
-    fn open<D: Database, P: PrecompileSet, N: NativeSet>(
+    fn open(
         &mut self,
         journal: &mut Journal<D>,
         env: &Env,
@@ -79,7 +80,9 @@ impl Driver for Machine {
         natives: &N,
         message: &Message,
         opening: &Opening,
-    ) -> FrameResult {
+    ) -> FrameResult
+        panics_only_if { bounds-panic ⊎ specs.Unmarked }
+    {
         Machine::open(self, journal, env, precompiles, natives, message, opening, &SignatureRecoverer)
     }
 }
@@ -89,8 +92,8 @@ pub struct Watched<'a, W> {
     pub watch: &'a mut W,
 }
 
-impl<W: Watch> Driver for Watched<'_, W> {
-    fn transact<D: Database, P: PrecompileSet, N: NativeSet>(
+impl<D: Database, P: PrecompileSet, N: NativeSet, W: Watch> Driver<D, P, N> for Watched<'_, W> {
+    fn transact(
         &mut self,
         journal: &mut Journal<D>,
         env: &Env,
@@ -101,7 +104,7 @@ impl<W: Watch> Driver for Watched<'_, W> {
         self.machine.transact_watched(journal, env, precompiles, natives, message, self.watch)
     }
 
-    fn open<D: Database, P: PrecompileSet, N: NativeSet>(
+    fn open(
         &mut self,
         journal: &mut Journal<D>,
         env: &Env,
@@ -109,7 +112,9 @@ impl<W: Watch> Driver for Watched<'_, W> {
         natives: &N,
         message: &Message,
         opening: &Opening,
-    ) -> FrameResult {
+    ) -> FrameResult
+        panics_only_if { bounds-panic ⊎ specs.Unmarked }
+    {
         let result = self.machine.open_watched(journal, env, precompiles, natives, message, opening, &SignatureRecoverer, self.watch);
         self.watch.settled(result.gas_left.saturating_add(result.state_gas_left), result.gas_refund);
         result
@@ -121,15 +126,33 @@ impl<W: Watch> Driver for Watched<'_, W> {
     }
 }
 
-fn refund_ahead<D: Database>(journal: &mut Journal<D>, context: &BlockContext, tx: &Transaction, sender: &Address) -> i64 {
+fn refund_ahead_by<D: Database, R: RecoverAuthority>(journal: &mut Journal<D>, context: &BlockContext, tx: &Transaction, sender: &Address, recoverer: &R) -> Result<i64, TxError> {
     let start = journal.checkpoint();
-    let account = journal.load_account(sender);
+    let account = match journal.held_account(sender) {
+        Some(account) => account,
+        None => {
+            if journal.account_count() >= u32::MAX as usize {
+                journal.revert(start);
+                return Err(TxError::ImpossibleState);
+            }
+            journal.fetch_account(sender)
+        }
+    };
     let nonce = journal.nonce(account);
     journal.set_nonce(account, nonce.saturating_add(1));
-    warm_access_list(journal, tx);
-    let refund = apply_authorizations(journal, context.chain_id, tx);
+    if !warm_access_list_checked(journal, tx) {
+        journal.revert(start);
+        return Err(TxError::ImpossibleState);
+    }
+    let refund = match apply_authorizations_checked(journal, context.chain_id, tx, recoverer) {
+        Some(refund) => refund,
+        None => {
+            journal.revert(start);
+            return Err(TxError::ImpossibleState);
+        }
+    };
     journal.revert(start);
-    refund as i64
+    Ok(refund as i64)
 }
 
 pub fn run_unit<D: Database, N: NativeSet, W: Watch>(
@@ -140,14 +163,16 @@ pub fn run_unit<D: Database, N: NativeSet, W: Watch>(
     tx: &Transaction,
     sender: &Address,
     watch: &mut W,
-) -> Result<(TxOutcome, GasUse), TxError> {
+) -> Result<(TxOutcome, GasUse), TxError>
+    panics_only_if { bounds-panic ⊎ specs.Unmarked }
+{
     if context.ethereum {
         let mut driver = Watched { machine, watch };
         let ran = execute_ethereum(&mut driver, journal, context, natives, tx, sender, &Room::whole(context), true);
         return ran.map(|(outcome, gas, _)| (outcome, gas));
     }
     if W::STEPS && tx.tx_type == TxType::Eip7702 {
-        let refund = refund_ahead(journal, context, tx, sender);
+        let refund = refund_ahead_by(journal, context, tx, sender, &SignatureRecoverer)?;
         watch.granted(refund);
     }
     let mut driver = Watched { machine, watch };
@@ -170,6 +195,8 @@ pub fn open_base_block<D: Database, N: NativeSet>(
     natives: &N,
     config: &ChainConfig,
     block: &BlockInput,
-) {
+)
+    panics_only_if { bounds-panic ⊎ (2 ^ 32 ≤ length journal.old.world.accounts + 1) ⊎ specs.Unmarked }
+{
     begin_block(machine, journal, context, natives, config, block);
 }

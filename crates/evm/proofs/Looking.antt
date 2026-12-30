@@ -1,6 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Looking ⦃this_target : ThisTarget⦄ where
 
+from Rattle.std.contracts use collections-hash_map-map-HashMap-read-Hidden as Maps
 from Rattle.evm.crate.needs use
     looking-blob_hash-returns-goal, looking-copy_returned-returns-goal, looking-copy_returned-returns-then-not-fits_u64-goal, looking-copy_returned-returns-then-low_u64-sub-goal,
     looking-copy-returns-goal, looking-copy_input-returns-goal, looking-hash-returns-goal, looking-hash-returns-else-memory_region-goal, looking-hash-returns-then-left-cost-goal,
@@ -199,7 +200,7 @@ moved {around} {op} {op'} {base} {extra} {sp} {pc} {gas} {old} {new} {new'} {slo
         (subst (λ s. Reaching (Sees around) stays op' base extra sp pc gas old new' slots s tt tt result) (sym three)
           (subst (λ (r : Reached × ℕ × ℕ). Reaching (Sees around) stays op' base extra sp pc gas old new' slots after' tt tt r) (sym four) it)))
 
-pub looking-look-returns-clause-told {𝓁} : looking-look-returns-clause-told-goal {𝓁}
+pub looking-look-returns-clause-told {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → looking-look-returns-clause-told-goal {𝓁}
 looking-look-returns-clause-told generics known exact wide around extra pc sight heading looks_ =
     let a = known.args in elim known.match-op.branch [
       inl b ↦ moved b.in_32.is refl refl b.value-is (b.hash.ensures.value exact wide around extra pc)

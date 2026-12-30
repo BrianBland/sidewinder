@@ -3,7 +3,8 @@ pub from Rattle.u256.specs use value
 
 pub mod Validity
 pub from Rattle.executor.specs.Validity use *
-pub from Rattle.types.specs use Formed, Shows, Transaction, deposit, of_big_endian
+pub from Rattle.types.specs use Formed, Shows, Transaction, Unmarked, deposit, of_big_endian, unmarked
+pub from Rattle.sys.specs use Relocked, Threaded, relocked, threaded
 pub from Rattle.chainspec.types use DaFootprint
 pub from Rattle.l1fee.specs use flz_u32_spec
 pub mod Applying

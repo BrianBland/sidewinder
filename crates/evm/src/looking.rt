@@ -57,6 +57,7 @@ fn load_input(
           → input_offset + input_len ≤ length memory.now → around.input ≡ take input_len (drop input_offset memory.now)
           → specs.Reaching (specs.Sees around) specs.stays 0x35 base extra sp pc gas memory.now memory.now stack.old stack.new tt tt result
     }
+    panics_only_if { length memory.now < input_offset + input_len }
 {
     let index = peek(stack, sp, 1);
     poke(stack, sp, 1, calldata_word(memory, input_offset, input_len, index));
@@ -82,9 +83,16 @@ fn blob_hash(stack: &mut [U256; 1024], sp: usize, gas: u64, hashes: &[[u8; 32]])
 
 #[inline(always)]
 fn hash<H: Digest>(stack: &mut [U256; 1024], sp: usize, memory: &mut Vec<u8>, base: usize, gas: u64) -> (Reached, usize, u64)
+    spec {
+        λ run. partial (λ call _ _ memory base _. panics_only_if (bounds-panic call ⊎ (length memory.old < base))) requires run ensures
+    }
     ensures {
         H-Digest.exact → usize_bits ≡ 64 → (around : specs.Around) → (extra : ℕ) → (pc : ℕ)
           → specs.Reaching (specs.Sees around) specs.stays 0x20 base extra sp pc gas memory.old memory.new stack.old stack.new tt tt result
+    }
+    ensures aligned {
+        base ≤ length memory.old → (length memory.old - base) % 32 ≡ 0
+            → (base ≤ length memory.new) × ((length memory.new - base) % 32 ≡ 0)
     }
 {
     let Some((start, len, left)) = memory_region(memory, base, gas, peek(stack, sp, 1), peek(stack, sp, 2)) else {
@@ -104,6 +112,13 @@ fn room_to_copy(stack: &[U256; 1024], sp: usize, memory: &mut Vec<u8>, base: usi
         usize_bits ≡ 64 → base ≤ length memory.old → specs.Whole (drop base memory.old) → 3 ≤ sp → sp ≤ 1024
           → specs.Paid base (specs.top 0 (specs.items stack.now sp)) (specs.top 2 (specs.items stack.now sp)) gas memory.old memory.new result
     }
+    ensures fits { base ≤ length memory.old → (s : _) (l : _) (g : _) → result ≡ Some (s, l, g) → s + l ≤ length memory.new }
+    ensures grew { length memory.old ≤ length memory.new }
+    ensures aligned {
+        base ≤ length memory.old → (length memory.old - base) % 32 ≡ 0
+            → (base ≤ length memory.new) × ((length memory.new - base) % 32 ≡ 0)
+    }
+    panics_only_if { length memory.old < base }
 {
     let (start, len, left) = memory_region(memory, base, gas, peek(stack, sp, 1), peek(stack, sp, 3))?;
     let cost = copy_cost(len as u64);
@@ -121,6 +136,11 @@ fn copy(stack: &[U256; 1024], sp: usize, memory: &mut Vec<u8>, base: usize, gas:
           → (op ≡ 0x3e → specs.top 1 (specs.items stack.now sp) + specs.top 2 (specs.items stack.now sp) ≤ length around.returned)
           → specs.Reaching (specs.Sees around) specs.stays op base extra sp pc gas memory.old memory.new stack.now stack.now tt tt result
     }
+    ensures aligned {
+        base ≤ length memory.old → (length memory.old - base) % 32 ≡ 0
+            → (base ≤ length memory.new) × ((length memory.new - base) % 32 ≡ 0)
+    }
+    panics_only_if { length memory.old < base }
 {
     let source_offset = peek(stack, sp, 2);
     let Some((start, len, left)) = room_to_copy(stack, sp, memory, base, gas) else {
@@ -145,6 +165,11 @@ fn copy_input(
           → input_offset + input_len ≤ base → around.input ≡ take input_len (drop input_offset memory.old)
           → specs.Reaching (specs.Sees around) specs.stays 0x37 base extra sp pc gas memory.old memory.new stack.now stack.now tt tt result
     }
+    ensures aligned {
+        base ≤ length memory.old → (length memory.old - base) % 32 ≡ 0
+            → (base ≤ length memory.new) × ((length memory.new - base) % 32 ≡ 0)
+    }
+    panics_only_if { (length memory.old < base) ⊎ (length memory.old < input_offset + input_len) }
 {
     let source_offset = peek(stack, sp, 2);
     let Some((start, len, left)) = room_to_copy(stack, sp, memory, base, gas) else {
@@ -160,6 +185,11 @@ fn copy_returned(stack: &[U256; 1024], sp: usize, memory: &mut Vec<u8>, base: us
         usize_bits ≡ 64 → (around : specs.Around) → (extra : ℕ) → (pc : ℕ) → around.returned ≡ returned.now
           → specs.Reaching (specs.Sees around) specs.stays 0x3e base extra sp pc gas memory.old memory.new stack.now stack.now tt tt result
     }
+    ensures aligned {
+        base ≤ length memory.old → (length memory.old - base) % 32 ≡ 0
+            → (base ≤ length memory.new) × ((length memory.new - base) % 32 ≡ 0)
+    }
+    panics_only_if { length memory.old < base }
 {
     let source_offset = peek(stack, sp, 2);
     let requested = peek(stack, sp, 3);
@@ -183,6 +213,7 @@ fn tell_block<D: Database>(op: u8, stack: &mut [U256; 1024], sp: usize, journal:
     ensures db { journal.new.db ≡ journal.old.db }
     ensures world { journal.new.world ≡ journal.old.world }
     ensures reads { journal.new.reads ≡ journal.old.reads }
+    panics_only_if { ⊥ }
 {
     let block = &env.block;
     let (word, seen) = match op {
@@ -215,6 +246,13 @@ pub fn look<H: Digest, D: Database>(
     journal: &mut Journal<D>,
     env: &Env,
 ) -> (Reached, usize, u64)
+    spec {
+        λ run. partial (λ call op _ _ memory base _ frame _ _ _ _. panics_only_if (
+            bounds-panic call
+              ⊎ (((op ≡ 0x20) ⊎ (op ≡ 0x37) ⊎ (op ≡ 0x39) ⊎ (op ≡ 0x3e)) × (length memory.old < base))
+              ⊎ (((op ≡ 0x35) ⊎ (op ≡ 0x37)) × (length memory.old < frame.now.input_offset + frame.now.input_len))
+        )) requires run ensures
+    }
     ensures told {
         H-Digest.exact → usize_bits ≡ 64 → (around : specs.Around) → (extra : ℕ) → (pc : ℕ)
           → specs.Sight around frame.now code.now returned.now memory.old base → specs.Heading around env.now → specs.looks op ≡ true
@@ -224,6 +262,10 @@ pub fn look<H: Digest, D: Database>(
     ensures db { journal.new.db ≡ journal.old.db }
     ensures world { journal.new.world ≡ journal.old.world }
     ensures reads { journal.new.reads ≡ journal.old.reads }
+    ensures aligned {
+        base ≤ length memory.old → (length memory.old - base) % 32 ≡ 0
+            → (base ≤ length memory.new) × ((length memory.new - base) % 32 ≡ 0)
+    }
 {
     match op {
         0x20 => hash::<H>(stack, sp, memory, base, gas),

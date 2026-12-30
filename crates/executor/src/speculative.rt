@@ -153,6 +153,9 @@ pub struct Changes {
 pub fn trail_changes<D: Database>(journal: &Journal<D>) -> Changes {
     let mut changes = Changes { writes: Vec::new(), codes: Vec::new(), credits: Vec::new() };
     for trailed in journal.trail().iter() {
+        if trailed.account >= journal.account_count() {
+            continue;
+        }
         let account = journal.account(trailed.account);
         let now = if account.exists { &account.info } else { &AccountInfo::EMPTY };
         let mut balance = trailed.balance.filter(|before| *before != now.balance).map(|_| now.balance);
@@ -171,7 +174,9 @@ pub fn trail_changes<D: Database>(journal: &Journal<D>) -> Changes {
         }
         let mut storage: Vec<SlotWrite> = Vec::with_capacity(trailed.slots.len());
         for (slot, before) in trailed.slots.iter() {
-            let slot = &account.slots[*slot as usize];
+            let Some(slot) = account.slots.get(*slot as usize) else {
+                continue;
+            };
             if slot.present != *before {
                 storage.push(SlotWrite { key: slot.key, value: slot.present, start: Some(*before), from_base: false });
             }
@@ -191,12 +196,28 @@ pub fn scout<'e, D: Database, N: NativeSet>(
     db: D,
     aside: &Aside,
     errands: impl Iterator<Item = &'e Errand>,
+) -> (D, ExitStatus)
+    panics_only_if { bounds-panic ⊎ specs.Unmarked }
+{
+    scout_by(machine, &context.precompiles, natives, db, aside, errands)
+}
+
+fn scout_by<'e, D: Database, P: evm::PrecompileSet, N: NativeSet>(
+    machine: &mut Machine,
+    precompiles: &P,
+    natives: &N,
+    db: D,
+    aside: &Aside,
+    errands: impl Iterator<Item = &'e Errand>,
 ) -> (D, ExitStatus) {
     let mut journal = Journal::new(db);
     for (address, key, value) in aside.transient.iter() {
+        if journal.fleeting_count() >= u32::MAX as usize {
+            break;
+        }
         journal.tstore(address, U256(*key), *value);
     }
-    let status = machine.scout(&mut journal, &aside.env, &context.precompiles, natives, errands);
+    let status = machine.scout(&mut journal, &aside.env, precompiles, natives, errands);
     (journal.into_db(), status)
 }
 
@@ -243,7 +264,9 @@ pub fn speculate_absolute<D: Database, N: NativeSet>(
     db: D,
     raw: &[u8],
     known_sender: Option<&Address>,
-) -> (Speculation, D) {
+) -> (Speculation, D)
+    panics_only_if { bounds-panic ⊎ specs.Unmarked }
+{
     let (tx, sender) = match opened(context, raw, known_sender, &SignatureRecoverer) {
         Ok(opened) => opened,
         Err(refused) => return (refused, db),
@@ -280,7 +303,9 @@ pub fn speculate<D: Database, N: NativeSet>(
     db: D,
     raw: &[u8],
     known_sender: Option<&Address>,
-) -> (Speculation, D) {
+) -> (Speculation, D)
+    panics_only_if { bounds-panic ⊎ specs.Unmarked }
+{
     let (tx, sender) = match opened(context, raw, known_sender, &SignatureRecoverer) {
         Ok(opened) => opened,
         Err(refused) => return (refused, db),

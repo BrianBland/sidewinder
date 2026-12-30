@@ -47,19 +47,23 @@ pub struct Ops {
     seen: Option<Seen>,
 }
 
-fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> bool {
+    if bytes.len().checked_mul(2).and_then(|n| n.checked_add(3)).and_then(|n| out.len().checked_add(n)).is_none() {
+        return false;
+    }
     out.push(b'"');
     hex::encode_prefixed(bytes, out);
     out.push(b'"');
+    true
 }
 
 fn inputs(sight: &Sight) -> usize {
     if !matches!(sight.op, 0xe6..=0xe8) {
         return sight.pops;
     }
-    let operand = if sight.pc + 1 < sight.code.len() { sight.code[sight.pc + 1] } else { 0 };
+    let operand = sight.pc.checked_add(1).and_then(|next| sight.code.get(next)).copied().unwrap_or(0);
     match moves_of(sight.op, operand, sight.stack.len()) {
-        Ok((_, lower)) => lower + (sight.op != 0xe6) as usize,
+        Ok((_, lower)) => lower.saturating_add((sight.op != 0xe6) as usize),
         Err(_) => 0,
     }
 }
@@ -87,7 +91,7 @@ impl Ops {
     }
 
     fn room(&mut self, size: usize) -> bool {
-        if self.text.len() + size > self.most_bytes {
+        if self.text.len().saturating_add(size) > self.most_bytes {
             self.full = true;
         }
         !self.full
@@ -101,7 +105,7 @@ impl Ops {
         if scope.count > 0 {
             text.push(b',');
         }
-        scope.count += 1;
+        scope.count = scope.count.saturating_add(1);
         waiting.told = true;
         text.extend_from_slice(b"{\"pc\":");
         put_decimal(text, waiting.pc as u64);
@@ -146,16 +150,25 @@ impl Ops {
         text.extend_from_slice(b"],\"mem\":");
         let held = sight.memory.len() as u64;
         if waiting.size > 0 && waiting.offset <= held && waiting.size <= held - waiting.offset {
-            if !self.room(waiting.size as usize * 2) {
+            let need = usize::try_from(waiting.size).map_or(usize::MAX, |size| size.saturating_mul(2));
+            if !self.room(need) {
                 return;
             }
-            let text = &mut self.text;
-            text.extend_from_slice(b"{\"off\":");
-            put_decimal(text, waiting.offset);
-            text.extend_from_slice(b",\"data\":");
             let start = waiting.offset as usize;
-            put_bytes(text, &sight.memory[start..start + waiting.size as usize]);
-            text.push(b'}');
+            let end = start.saturating_add(waiting.size as usize);
+            if let Some(slice) = sight.memory.get(start..end) {
+                let text = &mut self.text;
+                text.extend_from_slice(b"{\"off\":");
+                put_decimal(text, waiting.offset);
+                text.extend_from_slice(b",\"data\":");
+                if !put_bytes(text, slice) {
+                    self.full = true;
+                    return;
+                }
+                text.push(b'}');
+            } else {
+                self.text.extend_from_slice(b"null");
+            }
         } else {
             text.extend_from_slice(b"null");
         }
@@ -173,10 +186,13 @@ impl Ops {
     }
 
     fn open(&mut self, code: &[u8]) {
-        if !self.room(code.len() * 2 + 32) {
+        if !self.room(code.len().saturating_mul(2).saturating_add(32)) {
             return;
         }
         let depth = self.scopes.len();
+        if depth == 0 {
+            return;
+        }
         if depth >= 2 {
             let Some(waiting) = &mut self.scopes[depth - 2].waiting else {
                 return;
@@ -186,7 +202,10 @@ impl Ops {
         }
         self.scopes[depth - 1].opened = true;
         self.text.extend_from_slice(b"{\"code\":");
-        put_bytes(&mut self.text, code);
+        if !put_bytes(&mut self.text, code) {
+            self.full = true;
+            return;
+        }
         self.text.extend_from_slice(b",\"ops\":[");
     }
 
@@ -200,7 +219,7 @@ impl Ops {
             if let Some(scope) = self.scopes.last_mut() {
                 if let Some(mut waiting) = scope.waiting.take() {
                     if creates {
-                        waiting.cost += entered.gas;
+                        waiting.cost = waiting.cost.saturating_add(entered.gas);
                     }
                     self.tell(&mut waiting);
                     if let Some(scope) = self.scopes.last_mut() {
@@ -278,7 +297,7 @@ impl Ops {
                 let owed = stepped.state_cost.max(0) as u64;
                 let banked = owed.min(seen.reservoir);
                 self.text.extend_from_slice(b",\"sub\":null");
-                self.put_used(seen.gas - stepped.cost - (owed - banked), seen.reservoir - banked);
+                self.put_used(seen.gas.saturating_sub(stepped.cost).saturating_sub(owed - banked), seen.reservoir - banked);
                 self.text.extend_from_slice(b",\"push\":[],\"mem\":null,\"store\":null}}");
             }
             None => {

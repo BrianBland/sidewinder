@@ -8,19 +8,19 @@ pub fn node_id(pubkey: &[u8; 64]) -> [u8; 32] {
 }
 
 pub fn compress(pubkey: &[u8; 64]) -> Option<[u8; 33]>
-panics_only_if { ⊤ }
+panics_only_if { specs.Unmarked }
 {
     Native::compress(pubkey)
 }
 
 pub fn decompress(compressed: &[u8; 33]) -> Option<[u8; 64]>
-panics_only_if { ⊤ }
+panics_only_if { specs.Unmarked }
 {
     Native::decompress(compressed)
 }
 
 pub fn ecdh_compressed(secret: &[u8; 32], pubkey: &[u8; 64]) -> Option<[u8; 33]>
-panics_only_if { ⊤ }
+panics_only_if { specs.Unmarked }
 {
     Native::ecdh(secret, pubkey)
 }

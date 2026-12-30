@@ -105,7 +105,7 @@ pub struct BlockError {
     pub error: TxError,
 }
 
-pub fn system_call<M: Driver, D: Database, N: NativeSet>(
+pub fn system_call<M: Driver<D, BasePrecompiles, N>, D: Database, N: NativeSet>(
     machine: &mut M,
     journal: &mut Journal<D>,
     context: &BlockContext,
@@ -113,7 +113,15 @@ pub fn system_call<M: Driver, D: Database, N: NativeSet>(
     target: &Address,
     data: &[u8],
 ) -> Result<Vec<u8>, TxError> {
-    let target_account = journal.load_account(target);
+    let target_account = match journal.held_account(target) {
+        Some(account) => account,
+        None => {
+            if journal.account_count() >= u32::MAX as usize {
+                return Err(TxError::ImpossibleState);
+            }
+            journal.fetch_account(target)
+        }
+    };
     journal.note_account(target_account);
     if journal.code(target_account).is_empty() {
         return Err(TxError::SystemCallWithoutCode);
@@ -152,7 +160,11 @@ pub fn system_call<M: Driver, D: Database, N: NativeSet>(
     }
 }
 
-fn deploy_create2_deployer<D: Database>(journal: &mut Journal<D>) {
+fn deploy_create2_deployer<D: Database>(journal: &mut Journal<D>)
+    spec {
+        λ run. partial (λ call journal. panics_only_if (bounds-panic call ⊎ (2 ^ 32 ≤ length journal.old.world.accounts + 1))) requires run ensures
+    }
+{
     let account = journal.load_account(&CREATE2_DEPLOYER_ADDRESS);
     journal.touch(account);
     journal.set_code(account, CREATE2_DEPLOYER_CODE_HASH, Rc::new(Bytecode::new(CREATE2_DEPLOYER_CODE.as_slice())));
@@ -166,7 +178,9 @@ pub(crate) fn begin_block<D: Database, N: NativeSet>(
     natives: &N,
     config: &ChainConfig,
     block: &BlockInput,
-) {
+)
+    panics_only_if { bounds-panic ⊎ (2 ^ 32 ≤ length journal.old.world.accounts + 1) ⊎ specs.Unmarked }
+{
     if block.number == 0 {
         return;
     }
@@ -197,6 +211,7 @@ pub struct BlockExecutor<'a, D, N> {
     logs_bloom: [u8; 256],
     lane: Lane,
     ghost deferred_gas: { elim deferred [ Some items ↦ specs.gas_of items ≡ used.gas | None ↦ ⊤ ] },
+    ghost lane_room: { lane.trips ≢ 0 → length journal.world.accounts + 4 < 2 ^ 32 },
 }
 
 #[never_panics]
@@ -301,7 +316,9 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         natives: &'a N,
         block: &BlockInput,
         l1_info: Option<L1BlockInfo>,
-    ) -> Result<BlockExecutor<'a, D, N>, TxError> {
+    ) -> Result<BlockExecutor<'a, D, N>, TxError>
+        panics_only_if { bounds-panic ⊎ specs.Unmarked }
+    {
         let context = block_context(config, block, l1_info)?;
         let spec = context.spec;
         let mut executor = BlockExecutor {
@@ -343,7 +360,9 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         }
     }
 
-    pub fn system_call(&mut self, target: &Address, data: &[u8]) -> Result<Vec<u8>, TxError> {
+    pub fn system_call(&mut self, target: &Address, data: &[u8]) -> Result<Vec<u8>, TxError>
+        panics_only_if { bounds-panic ⊎ specs.Unmarked }
+    {
         self.settle();
         system_call(&mut self.machine, &mut self.journal, &self.context, self.natives, target, data)
     }
@@ -398,18 +417,24 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         self.context.l1_info = l1_info;
     }
 
-    pub fn execute(&mut self, raw: &[u8], known_sender: Option<&Address>) -> Result<(), TxError> {
+    pub fn execute(&mut self, raw: &[u8], known_sender: Option<&Address>) -> Result<(), TxError>
+        panics_only_if { bounds-panic ⊎ specs.Unmarked }
+    {
         self.execute_prepared(raw, known_sender, None)
     }
 
-    pub fn execute_prepared(&mut self, raw: &[u8], known_sender: Option<&Address>, prepared: Option<&Prepared>) -> Result<(), TxError> {
+    pub fn execute_prepared(&mut self, raw: &[u8], known_sender: Option<&Address>, prepared: Option<&Prepared>) -> Result<(), TxError>
+        panics_only_if { bounds-panic ⊎ specs.Unmarked }
+    {
         if known_sender.is_some_and(|sender| self.ferry(raw, sender, prepared, None)) {
             return Ok(());
         }
         self.perform(raw, known_sender, prepared.map(|prepared| prepared.size), None)
     }
 
-    pub fn execute_trailed(&mut self, raw: &[u8], known_sender: Option<&Address>) -> Result<Changes, TxError> {
+    pub fn execute_trailed(&mut self, raw: &[u8], known_sender: Option<&Address>) -> Result<Changes, TxError>
+        panics_only_if { bounds-panic ⊎ specs.Unmarked }
+    {
         let mut changes = Changes { writes: Vec::new(), codes: Vec::new(), credits: Vec::new() };
         if known_sender.is_some_and(|sender| self.ferry(raw, sender, None, Some(&mut changes))) {
             return Ok(changes);
@@ -417,7 +442,9 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         self.perform_trailed(raw, known_sender)
     }
 
-    pub(crate) fn perform_trailed(&mut self, raw: &[u8], known_sender: Option<&Address>) -> Result<Changes, TxError> {
+    pub(crate) fn perform_trailed(&mut self, raw: &[u8], known_sender: Option<&Address>) -> Result<Changes, TxError>
+        panics_only_if { bounds-panic ⊎ specs.Unmarked }
+    {
         let mut changes = Changes { writes: Vec::new(), codes: Vec::new(), credits: Vec::new() };
         self.settle();
         self.journal.set_trailing(true);
@@ -426,7 +453,10 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         done.map(|_| changes)
     }
 
-    pub(crate) fn perform(&mut self, raw: &[u8], known_sender: Option<&Address>, known_size: Option<u32>, changes: Option<&mut Changes>) -> Result<(), TxError> {
+    pub(crate) fn perform(&mut self, raw: &[u8], known_sender: Option<&Address>, known_size: Option<u32>, changes: Option<&mut Changes>) -> Result<(), TxError>
+        ensures settled { self.new.lane.trips ≡ 0 }
+        panics_only_if { bounds-panic ⊎ specs.Unmarked }
+    {
         self.settle();
         if self.context.ethereum {
             return self.perform_ethereum(raw, known_sender, changes);
@@ -446,6 +476,9 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         if let Some(changes) = changes {
             *changes = trail_changes(&self.journal);
             if let Some(fees) = fees {
+                if self.journal.account_count() > (u32::MAX as usize) - 4 {
+                    return Err(TxError::ImpossibleState);
+                }
                 pay_later(&mut self.journal, &self.context.block.coinbase, &fees);
             }
         }
@@ -454,7 +487,11 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         Ok(())
     }
 
-    fn perform_ethereum(&mut self, raw: &[u8], known_sender: Option<&Address>, changes: Option<&mut Changes>) -> Result<(), TxError> {
+    fn perform_ethereum(&mut self, raw: &[u8], known_sender: Option<&Address>, changes: Option<&mut Changes>) -> Result<(), TxError>
+        requires { self.old.lane.trips ≡ 0 }
+        ensures settled { self.new.lane.trips ≡ 0 }
+        panics_only_if { bounds-panic ⊎ specs.Unmarked }
+    {
         let tx = types::decode(raw).map_err(|_| TxError::Malformed)?;
         let sender = match known_sender {
             Some(sender) => *sender,
@@ -476,7 +513,9 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         Ok(())
     }
 
-    fn settle(&mut self) {
+    fn settle(&mut self)
+        ensures settled { self.new.lane.trips ≡ 0 }
+    {
         self.lane.settle(&mut self.journal, &self.context);
     }
 
@@ -519,6 +558,7 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
               × (self.old.used.footprint + cond (specs.fork_has self.old.context.fork specs.DaFootprint) unsealed.outcome.da_footprint 0 < 2 ^ 64)
               × (self.old.blob_gas + blob_gas < 2 ^ 64)
         }
+        ensures lane_kept { self.new.lane.trips ≡ self.old.lane.trips }
     {
         self.spent = self.spent.with(gas);
         self.blob_gas += blob_gas;
@@ -613,7 +653,9 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
             return false;
         }
         let left = Left { writes: speculation.writes.as_slice(), deltas: speculation.deltas.as_slice(), credits: speculation.credits.as_slice(), fees: speculation.fees.as_ref() };
-        commit_run(&mut self.journal, left, &self.context.block.coinbase, speculation.reads.accounts.as_slice(), speculation.codes.as_slice(), false);
+        if !commit_run(&mut self.journal, left, &self.context.block.coinbase, speculation.reads.accounts.as_slice(), speculation.codes.as_slice(), false) {
+            return false;
+        }
         let unsealed = Unsealed { type_byte: speculation.type_byte, outcome, bloom: speculation.bloom.clone(), encoded_logs: speculation.encoded_logs.clone() };
         self.record(unsealed, speculation.gas, speculation.blob_gas);
         true
@@ -643,7 +685,9 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
             return false;
         }
         let left = Left { writes: writes.as_slice(), deltas: deltas.as_slice(), credits: credits.as_slice(), fees: fees.as_ref() };
-        commit_run(&mut self.journal, left, &self.context.block.coinbase, reads.accounts.as_slice(), codes.as_slice(), same_base);
+        if !commit_run(&mut self.journal, left, &self.context.block.coinbase, reads.accounts.as_slice(), codes.as_slice(), same_base) {
+            return false;
+        }
         self.record(Unsealed { type_byte, outcome, bloom, encoded_logs }, gas, blob_gas);
         true
     }
@@ -723,7 +767,9 @@ pub fn execute_block<D: Database, N: NativeSet>(
     db: D,
     natives: &N,
     block: &BlockInput,
-) -> Result<(BlockOutput, D), BlockError> {
+) -> Result<(BlockOutput, D), BlockError>
+    panics_only_if { bounds-panic ⊎ specs.Unmarked }
+{
     let l1_info = l1_info_from_first_transaction(block.transactions);
     let mut executor = match BlockExecutor::new(config, db, natives, block, l1_info) {
         Ok(executor) => executor,

@@ -120,79 +120,79 @@ pub struct Native;
 
 impl Foreign for Native {
     fn ecrecover(input: &[u8]) -> Option<[u8; 32]>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         secp256k1::ecrecover_precompile(input)
     }
 
     fn bn254_add_gas() -> u64
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         bn254::ecadd_gas()
     }
 
     fn bn254_mul_gas() -> u64
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         bn254::ecmul_gas()
     }
 
     fn bn254_pairing_gas(input_len: usize) -> u64
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         bn254::ecpairing_gas(input_len)
     }
 
     fn bn254_pairing_len_allowed(rules: bn254::Rules, input_len: usize) -> bool
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         bn254::ecpairing_input_len_allowed(rules, input_len)
     }
 
     fn bn254_add(input: &[u8]) -> Option<[u8; 64]>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         bn254::ecadd(input).ok()
     }
 
     fn bn254_mul(input: &[u8]) -> Option<[u8; 64]>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         bn254::ecmul(input).ok()
     }
 
     fn bn254_pairing(input: &[u8], rules: bn254::Rules) -> Option<[u8; 32]>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         bn254::ecpairing_with_rules(input, rules).ok()
     }
 
     fn kzg(input: &[u8], gas_limit: u64) -> Option<(u64, [u8; 64])>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         kzg::execute(input, gas_limit)
     }
 
     fn p256_gas(pricing: p256::Pricing) -> u64
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         p256::gas(pricing)
     }
 
     fn p256(input: &[u8]) -> Option<[u8; 32]>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         p256::precompile(input)
     }
 
     fn bls(address: u8, input: &[u8], gas_limit: u64, limits: &bls12_381::InputLimits, output: &mut [u8; 256]) -> Option<(u64, usize)>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         bls12_381::execute(address, input, gas_limit, limits, output)
     }
 
     fn bls_declared_gas(address: u8, input_len: usize) -> u64
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         bls12_381::declared_gas(address, input_len)
     }
@@ -279,7 +279,7 @@ impl BasePrecompiles {
     }
 
     pub fn run_index(&self, index: u16, input: &[u8], gas_limit: u64) -> PrecompileResult
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         self.run_index_by::<Native>(index, input, gas_limit)
     }
@@ -439,7 +439,7 @@ impl PrecompileSet for BasePrecompiles {
     }
 
     fn run(&self, address: &Address, input: &[u8], gas_limit: u64, _spec: &Spec) -> PrecompileResult
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         self.run_by::<Native>(address, input, gas_limit)
     }

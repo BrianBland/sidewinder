@@ -163,7 +163,7 @@ impl<'a> Envelope<'a> {
     }
 
     pub fn recover_signer(&self, chain_id: u64) -> Option<[u8; 20]>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         self.recover_signer_by::<Native>(chain_id)
     }
@@ -174,7 +174,7 @@ impl<'a> Envelope<'a> {
     }
 
     pub fn check_signer(&self, chain_id: u64, expected: &[u8; 20]) -> Result<(), Error>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         self.check_signer_by::<Native>(chain_id, expected)
     }
@@ -196,7 +196,7 @@ impl<'a> Envelope<'a> {
     }
 
     pub fn validate(&self, chain_id: u64, expected_signer: &[u8; 20], da_footprint_active: bool) -> Result<(), Error>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         self.validate_by::<Native>(chain_id, expected_signer, da_footprint_active)
     }

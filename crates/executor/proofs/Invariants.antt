@@ -1,6 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
+from Rattle.std.contracts use collections-hash_map-map-HashMap-read-Hidden as Maps
 from Rattle.evm.contracts use types-Bytecode-read-Hidden as Hidden
 from Rattle.executor.crate.given use
     capturing-capture-given, capturing-changed_slots-given, applying-code_at-given, applying-known_account-given, holding-guards_hold-given, holding-reads_hold_checked-given, holding-same_bytes-given, listing-apply_authorizations-given,
@@ -28,7 +29,7 @@ holding-same_bytes g = record {
   loop-i-measure = λ now. length now.left - now.i;
 }
 
-abbrev pub holding-reads_hold_checked {𝓁} : ⦃code : Hidden {𝓁}⦄ → (g : _) → holding-reads_hold_checked-given {𝓁, _} g
+abbrev pub holding-reads_hold_checked {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → (g : _) → holding-reads_hold_checked-given {𝓁, _} g
 holding-reads_hold_checked g = record {
   loop-index = λ now.
     (now.journal.old.world ≡ now.args.journal.old.world)
@@ -39,6 +40,7 @@ holding-reads_hold_checked g = record {
   loop-at = λ now.
     (now.journal.old.world ≡ now.args.journal.old.world)
     × Places now.args.journal.old.world now.cached
+    × ((a : _) (p : _) → now.cached ≡ Some (a, Some p) → p < length now.args.journal.old.world.accounts)
     × ((it : Behind) → g.D-Database.state now.args.journal.old.db ≡ Some it
         → (now.args.same_base ≡ true → Beneath it.beneath now.args.reads.now)
         → Every_one (Same_account it.now now.args.journal.old.world) now.args.reads.now.accounts
@@ -46,11 +48,12 @@ holding-reads_hold_checked g = record {
           × (g.D-Database.state now.journal.old.db ≡ Some it));
 }
 
-abbrev pub holding-guards_hold {𝓁} : ⦃code : Hidden {𝓁}⦄ → (g : _) → holding-guards_hold-given {𝓁, _} g
+abbrev pub holding-guards_hold {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → (g : _) → holding-guards_hold-given {𝓁, _} g
 holding-guards_hold g = record {
   loop-index = λ now.
     (now.journal.old.world ≡ now.args.journal.old.world)
     × Places now.args.journal.old.world now.cached
+    × ((a : _) (p : _) → now.cached ≡ Some (a, Some p) → p < length now.args.journal.old.world.accounts)
     × ((it : Behind) → g.D-Database.state now.args.journal.old.db ≡ Some it
         → Up_to (Guarded it.now now.args.journal.old.world) now.index now.args.guards.now
           × (g.D-Database.state now.journal.old.db ≡ Some it));
@@ -70,7 +73,7 @@ applying-code_at = record {
   loop-at-measure = λ now. length now.codes - now.at;
 }
 
-abbrev pub listing-warm_entry {𝓁} : ⦃code : Hidden {𝓁}⦄ → (generics : _) → listing-warm_entry-given {𝓁, _} generics
+abbrev pub listing-warm_entry {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → (generics : _) → listing-warm_entry-given {𝓁, _} generics
 listing-warm_entry generics = record {
   loop-index = λ now.
     (now.index ≤ now.count)
@@ -87,7 +90,7 @@ listing-warm_entry generics = record {
         → Led it.now now.args.journal.old.world now.journal.old.world × (generics.D-Database.state now.journal.old.db ≡ Some it));
 }
 
-abbrev pub listing-warm_access_list {𝓁} : ⦃code : Hidden {𝓁}⦄ → (generics : _) → listing-warm_access_list-given {𝓁, _} generics
+abbrev pub listing-warm_access_list {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → (generics : _) → listing-warm_access_list-given {𝓁, _} generics
 listing-warm_access_list generics = record {
   loop-cursor = λ now.
     (now.journal.old.empty_code ≡ now.args.journal.old.empty_code)
@@ -105,7 +108,7 @@ listing-warm_access_list generics = record {
         → Led it.now now.args.journal.old.world now.journal.old.world × (generics.D-Database.state now.journal.old.db ≡ Some it));
 }
 
-abbrev pub listing-apply_authorizations {𝓁} : ⦃code : Hidden {𝓁}⦄ → (generics : _) → listing-apply_authorizations-given {𝓁, _} generics
+abbrev pub listing-apply_authorizations {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → (generics : _) → listing-apply_authorizations-given {𝓁, _} generics
 listing-apply_authorizations generics = record {
   loop-cursor = λ now.
     ((it : Behind) (t : Transaction)
@@ -138,7 +141,7 @@ roll-receipt_leaves = record {
   loop-at = λ _. ⊤;
 }
 
-abbrev pub posting-apply_credits_commit {𝓁} : ⦃code : Hidden {𝓁}⦄ → (generics : _) → posting-apply_credits_commit-given {𝓁, _} generics
+abbrev pub posting-apply_credits_commit {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → (generics : _) → posting-apply_credits_commit-given {𝓁, _} generics
 posting-apply_credits_commit generics = record {
   loop-index = λ now.
     (now.index ≤ length now.credits.now)
@@ -152,7 +155,7 @@ posting-apply_credits_commit generics = record {
           × (generics.D-Database.state now.journal.old.db ≡ Some it));
 }
 
-abbrev pub posting-slots_commit {𝓁} : ⦃code : Hidden {𝓁}⦄ → (generics : _) → posting-slots_commit-given {𝓁, _} generics
+abbrev pub posting-slots_commit {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → (generics : _) → posting-slots_commit-given {𝓁, _} generics
 posting-slots_commit generics = record {
   loop-at = λ now.
     (now.at ≤ length now.args.slots.now)
@@ -166,7 +169,7 @@ posting-slots_commit generics = record {
           × (generics.D-Database.state now.journal.old.db ≡ Some it));
 }
 
-abbrev pub posting-apply_writes_commit {𝓁} : ⦃code : Hidden {𝓁}⦄ → (generics : _) → posting-apply_writes_commit-given {𝓁, _} generics
+abbrev pub posting-apply_writes_commit {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → (generics : _) → posting-apply_writes_commit-given {𝓁, _} generics
 posting-apply_writes_commit generics = record {
   loop-index = λ now.
     (now.index ≤ length now.args.writes.now)
@@ -183,7 +186,7 @@ posting-apply_writes_commit generics = record {
           × (generics.D-Database.state now.journal.old.db ≡ Some it));
 }
 
-abbrev pub posting-apply_deltas_commit {𝓁} : ⦃code : Hidden {𝓁}⦄ → (generics : _) → posting-apply_deltas_commit-given {𝓁, _} generics
+abbrev pub posting-apply_deltas_commit {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → (generics : _) → posting-apply_deltas_commit-given {𝓁, _} generics
 posting-apply_deltas_commit generics = record {
   loop-index = λ now.
     (now.index ≤ length now.args.deltas.now)
@@ -210,7 +213,7 @@ folding-unwrite = record {
     × (now.writes.old ≡ map (unwritten now.args.address.now now.args.key.now.field-0) (take now.index now.args.writes.old) ++ drop now.index now.args.writes.old);
 }
 
-abbrev pub folding-fold_symbols {𝓁} : ⦃code : Hidden {𝓁}⦄ → (generics : _) → folding-fold_symbols-given {𝓁, _} generics
+abbrev pub folding-fold_symbols {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → (generics : _) → folding-fold_symbols-given {𝓁, _} generics
 folding-fold_symbols generics = record {
   loop-index = λ now.
     (now.index ≤ length now.args.journal.now.symbols)
@@ -226,7 +229,7 @@ capturing-changed_slots = record {
   loop-at-measure = λ now. length now.fields_of-account.slots - now.at;
 }
 
-abbrev pub capturing-capture {𝓁} : ⦃code : Hidden {𝓁}⦄ → (generics : _) → capturing-capture-given {𝓁, _} generics
+abbrev pub capturing-capture {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → (generics : _) → capturing-capture-given {𝓁, _} generics
 capturing-capture generics = record {
   loop-index = λ now.
     Captured now.args.aside now.args.journal.now.reads (take now.index now.args.journal.now.world.accounts)

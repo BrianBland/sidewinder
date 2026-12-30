@@ -43,6 +43,13 @@ from Rattle.beacon.crate.needs use
     signature-half-fp_from_be_bytes-allowed-goal,
     signature-hash_to_curve-g2_add_affine-allowed-goal,
     signature-hash_to_curve-g2_from_affine-allowed-goal,
+    synthetic-committee-g1_affine_to_compressed-allowed-goal,
+    synthetic-committee-g1_from_affine-allowed-goal,
+    synthetic-committee-g1_mul_u64-point-allowed-goal,
+    synthetic-committee-g1_to_affine-allowed-goal,
+    synthetic-sign_as-g2_from_affine-allowed-goal,
+    synthetic-sign_as-g2_mul_u64-allowed-goal,
+    synthetic-sign_as-g2_to_affine-point-allowed-goal,
     signature-hash_to_curve-g2_to_affine-allowed-goal,
     signature-hash_to_curve-map_fp2_to_g2-2-allowed-goal,
     signature-hash_to_curve-map_fp2_to_g2-allowed-goal,
@@ -254,3 +261,24 @@ signature-reduced-fp_from_be_bytes-allowed known = λ _. unmarked
 
 pub signature-reduced-fp_mul-allowed {𝓁} : signature-reduced-fp_mul-allowed-goal {𝓁}
 signature-reduced-fp_mul-allowed known = λ _. unmarked
+
+pub synthetic-committee-g1_from_affine-allowed {𝓁} : synthetic-committee-g1_from_affine-allowed-goal {𝓁}
+synthetic-committee-g1_from_affine-allowed _ = λ _. unmarked
+
+pub synthetic-committee-g1_mul_u64-point-allowed {𝓁} : synthetic-committee-g1_mul_u64-point-allowed-goal {𝓁}
+synthetic-committee-g1_mul_u64-point-allowed _ = λ _. unmarked
+
+pub synthetic-committee-g1_to_affine-allowed {𝓁} : synthetic-committee-g1_to_affine-allowed-goal {𝓁}
+synthetic-committee-g1_to_affine-allowed _ = λ _. unmarked
+
+pub synthetic-committee-g1_affine_to_compressed-allowed {𝓁} : synthetic-committee-g1_affine_to_compressed-allowed-goal {𝓁}
+synthetic-committee-g1_affine_to_compressed-allowed _ = λ _. unmarked
+
+pub synthetic-sign_as-g2_from_affine-allowed {𝓁} : synthetic-sign_as-g2_from_affine-allowed-goal {𝓁}
+synthetic-sign_as-g2_from_affine-allowed _ = λ _. unmarked
+
+pub synthetic-sign_as-g2_mul_u64-allowed {𝓁} : synthetic-sign_as-g2_mul_u64-allowed-goal {𝓁}
+synthetic-sign_as-g2_mul_u64-allowed _ = λ _. unmarked
+
+pub synthetic-sign_as-g2_to_affine-point-allowed {𝓁} : synthetic-sign_as-g2_to_affine-point-allowed-goal {𝓁}
+synthetic-sign_as-g2_to_affine-point-allowed _ = λ _. unmarked

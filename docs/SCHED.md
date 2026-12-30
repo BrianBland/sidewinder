@@ -69,7 +69,7 @@ Block-STM: `execution_index`, `validation_index`, `active`, `kept`, per-tx `Stat
 - `claim(tx, race)`: the caller takes over a transaction. With `race` it takes one that a worker is running: the incarnation goes up, and the worker finds at its next step (`owns`) that it lost the transaction and drops its result. Every write to multi-version memory by a worker is made under the lock of the transaction's slot and after that check, so an overtaken worker cannot overwrite the settled entries. `land` settles the transaction, `give_back` returns it unexecuted.
 - Invariants: a Ready tx is at or above `execution_index` or has been handed out; a Suspended tx has an unexecuted blocker below it; estimates exist only for txs that are not Executed.
 
-## The caller takes part (`engine.rs` `settle_next`, `block.rs` `Front`)
+## The caller takes part (`engine.rs` `settle_next`, `block.rt` `Front`)
 The thread that calls `execute_block_crewed` owns the serial journal and the store. Between IO it settles transactions in order, so the commit runs beside the workers and not after them. For the next transaction in line:
 
 Everything that is particular to a kind of block sits in a `Frame`: `open` makes the serial executor and runs what comes before the first transaction, `close` runs what comes after the last. `execute_block*` use the frame of a Base block; `execute_framed*` take any other (crate `ethereum` has one).

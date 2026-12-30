@@ -3,6 +3,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 rattle_library(
     name = "tracer",
     const_eval = True,
+    unproved_tests = ["tests", "vectors"],
     deps = [
         "@rattle//library/std",
         "//crates/bal",
@@ -26,4 +27,5 @@ rattle_test(
     name = "tracer_test",
     size = "small",
     crate = ":tracer",
+    proved = False,
 )

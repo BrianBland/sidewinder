@@ -58,7 +58,7 @@ impl Joints {
     }
 }
 
-pub struct Plan<'a> {
+pub struct Plan<'a, F> {
     pub code: &'a [u8],
     pub source: &'a [u8],
     pub len: usize,
@@ -73,7 +73,7 @@ pub struct Plan<'a> {
     pub doors: u64,
     pub origin: u64,
     pub facts: Facts,
-    pub made: &'a dyn Fn(u32) -> bool,
+    pub made: &'a F,
 }
 
 struct Opened {
@@ -125,8 +125,8 @@ impl Default for Scratch {
     }
 }
 
-struct Builder<'a> {
-    plan: &'a Plan<'a>,
+struct Builder<'a, F> {
+    plan: &'a Plan<'a, F>,
     joints: &'a mut Joints,
     pool: &'a mut Pool,
     cold: &'a mut Code,
@@ -266,7 +266,7 @@ fn aside(code: &mut Code, helper: usize, size: u64, broke: Option<u64>) -> usize
     entry
 }
 
-pub fn compile(plan: &Plan, joints: &mut Joints, start: usize, scratch: &mut Scratch) -> Option<usize> {
+pub fn compile<F: Fn(u32) -> bool>(plan: &Plan<'_, F>, joints: &mut Joints, start: usize, scratch: &mut Scratch) -> Option<usize> {
     scratch.bytes.clear();
     let mut first = Builder::new(plan, joints, start, None, scratch, 0);
     let ops = first.build()?;
@@ -317,7 +317,7 @@ impl Scratch {
 const ALIVE: u8 = 1;
 const DEAD: u8 = 2;
 
-impl Plan<'_> {
+impl<F> Plan<'_, F> {
     #[inline(always)]
     #[never_panics]
     fn lands(&self, value: u64) -> bool {
@@ -359,9 +359,9 @@ fn base(disp: i32) -> At {
     At::Base { base: RBX, disp }
 }
 
-impl<'a> Builder<'a> {
+impl<'a, F: Fn(u32) -> bool> Builder<'a, F> {
     #[never_panics]
-    fn new(plan: &'a Plan<'a>, joints: &'a mut Joints, start: usize, header: Option<Header>, scratch: &'a mut Scratch, draft: usize) -> Builder<'a>
+    fn new(plan: &'a Plan<'a, F>, joints: &'a mut Joints, start: usize, header: Option<Header>, scratch: &'a mut Scratch, draft: usize) -> Builder<'a, F>
         requires { draft < 2 }
     {
         let Draft { cold, opened, follow, passed } = &mut scratch.drafts[draft];
@@ -603,7 +603,7 @@ impl<'a> Builder<'a> {
     fn flush_cold_top(&mut self, keep: i32) {
         let height = self.pool.height;
         self.pool.write_back(Some(self.cold), keep);
-        Builder::lift(self.cold, height);
+        Self::lift(self.cold, height);
     }
 
     #[never_panics]
@@ -615,7 +615,7 @@ impl<'a> Builder<'a> {
     fn flush_top(&mut self, keep: i32) {
         self.pool.settle();
         self.pool.write_back(None, keep);
-        Builder::lift(&mut self.pool.code, self.pool.height);
+        Self::lift(&mut self.pool.code, self.pool.height);
     }
 
     #[never_panics]

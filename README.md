@@ -41,7 +41,7 @@ Each row is a check that can fail, with the command that runs it. Sizes are as o
 | Hostile peers, wrong blocks, invented chains, kills and power cuts at random moments, failing system calls, full disks, too little memory, against a whole node | 38 cases | `python3 -I tools/siege/run.py` |
 | Unit tests: official vectors and vectors made by generators kept beside each crate | 117 crates | `python3 -I tools/rustc_check.py` |
 | Memory-safety proofs | 110 of 118 crates | `RATTLE_DIR=DIR toolchain/setup.sh`, then `tools/gate.sh` |
-| Proofs that nothing makes the code panic | 81 of 118 crates, those that read bytes from strangers first ([docs/PROOFS.md](docs/PROOFS.md)) | the same gate |
+| Proofs that nothing makes the code panic | 90 of 118 crates, including the EVM, executors, transaction pool, tracers and parsers ([docs/PROOFS.md](docs/PROOFS.md)) | the same gate |
 
 - `EEST_FIXTURES` is the `state_tests` directory of `fixtures_develop.tar.gz` from the [v5.4.0 release](https://github.com/ethereum/execution-spec-tests/releases/tag/v5.4.0), or `state_tests/for_amsterdam` of the test release v21.0.3.
 - Not reproducible from this repository: blocks built by the sequencer side were accepted by a base-reth-node validator in a simulated mainnet workload. The harness adapter is not here.

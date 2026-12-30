@@ -122,6 +122,11 @@ fn place_of<D: Database>(journal: &Journal<D>, cached: &mut Option<(Address, Opt
         specs.Places journal.now.world cached.old
           → (result ≡ specs.account_place address.now journal.now.world) × specs.Places journal.now.world cached.new
     }
+    ensures within {
+        ((a : _) (p : _) → cached.old ≡ Some (a, Some p) → p < length journal.now.world.accounts)
+          → ((i : _) → result ≡ Some i → i < length journal.now.world.accounts)
+            × ((a : _) (p : _) → cached.new ≡ Some (a, Some p) → p < length journal.now.world.accounts)
+    }
 {
     if let Some((known, place)) = *cached {
         if same_bytes(&known, address) {
@@ -135,6 +140,11 @@ fn place_of<D: Database>(journal: &Journal<D>, cached: &mut Option<(Address, Opt
 
 #[inline(always)]
 fn word_now<D: Database>(journal: &mut Journal<D>, account: Option<usize>, address: &Address, slot: U256, since: Option<U256>) -> U256
+    spec {
+        λ run. partial (λ call journal account _ _ _. panics_only_if (
+            bounds-panic call ⊎ ((i : ℕ) × (account ≡ Some i) × (length journal.old.world.accounts ≤ i))
+        )) requires run ensures
+    }
     ensures world { journal.new.world ≡ journal.old.world }
     ensures found {
         (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it

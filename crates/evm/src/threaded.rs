@@ -2,6 +2,7 @@ use core::arch::x86_64::{
     __m256i, _mm256_add_epi64, _mm256_and_si256, _mm256_castsi128_si256, _mm256_castsi256_si128,
     _mm256_cmpeq_epu64_mask, _mm256_cmpgt_epu64_mask, _mm256_cmplt_epu64_mask, _mm256_extracti128_si256,
     _mm256_inserti128_si256, _mm256_load_si256, _mm256_loadu_si256, _mm256_mask_add_epi64, _mm256_mask_sub_epi64,
+    _mm256_maskz_loadu_epi8,
     _mm256_or_si256, _mm256_permute4x64_epi64, _mm256_permutex2var_epi64, _mm256_permutexvar_epi8, _mm256_set1_epi64x,
     _mm256_setr_epi64x, _mm256_setr_epi8, _mm256_setzero_si256, _mm256_shldv_epi64, _mm256_shrdv_epi64,
     _mm256_srai_epi64, _mm256_store_si256, _mm256_storeu_si256, _mm256_sub_epi64, _mm256_test_epi64_mask,
@@ -393,9 +394,16 @@ unsafe extern "C" fn helper_keccak_slow(ctx: *mut Ctx, gas: u64, off_v: __m256i,
     }
 }
 
-#[inline(never)]
-unsafe extern "C" fn helper_address_word(ptr: *const Address) -> __m256i {
-    unsafe { from_u256(address_to_word(&*ptr)) }
+#[inline(always)]
+unsafe fn load_address(address: *const Address) -> __m256i {
+    unsafe {
+        let bytes = _mm256_maskz_loadu_epi8(0x000f_ffff, address.cast());
+        let order = _mm256_setr_epi8(
+            19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4,
+            3, 2, 1, 0, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+        );
+        _mm256_permutexvar_epi8(order, bytes)
+    }
 }
 
 #[cold]
@@ -2063,6 +2071,23 @@ unsafe extern "C" fn op_keccak256(
     }
 }
 
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn op_calldataload_tail(
+    ctx: *mut Ctx,
+    ip: *const ThreadInst,
+    sp: *mut U256,
+    gas: u64,
+    base: *mut U256,
+    tos: __m256i,
+) {
+    unsafe {
+        let offset = low_u64(tos) as usize;
+        let word = helper_calldataload_tail((*ctx).input_ptr.add(offset), (*ctx).input_len - offset);
+        next!(ctx, ip, sp, gas, base, word);
+    }
+}
+
 unsafe extern "C" fn op_calldataload(
     ctx: *mut Ctx,
     ip: *const ThreadInst,
@@ -2072,20 +2097,15 @@ unsafe extern "C" fn op_calldataload(
     tos: __m256i,
 ) {
     unsafe {
-        let idx = low_u64(tos);
-        let avail = (*ctx).input_len as u64;
-        let res = if fits_u64(tos) && idx < avail {
-            let off = idx as usize;
-            let rem = (*ctx).input_len - off;
-            if rem >= 32 {
-                reverse_bytes(_mm256_loadu_si256((*ctx).input_ptr.add(off).cast()))
-            } else {
-                helper_calldataload_tail((*ctx).input_ptr.add(off), rem)
-            }
-        } else {
-            _mm256_setzero_si256()
-        };
-        next!(ctx, ip, sp, gas, base, res);
+        let offset = low_u64(tos) as usize;
+        if !fits_u64(tos) || offset >= (*ctx).input_len {
+            next!(ctx, ip, sp, gas, base, _mm256_setzero_si256());
+        }
+        if (*ctx).input_len - offset < 32 {
+            return op_calldataload_tail(ctx, ip, sp, gas, base, tos);
+        }
+        let word = _mm256_loadu_si256((*ctx).input_ptr.add(offset).cast());
+        next!(ctx, ip, sp, gas, base, reverse_bytes(word));
     }
 }
 
@@ -2175,7 +2195,7 @@ unsafe extern "C" fn op_returndatacopy(
 unsafe extern "C" fn op_address(ctx: *mut Ctx, ip: *const ThreadInst, sp: *mut U256, gas: u64, base: *mut U256, tos: __m256i) {
     unsafe {
         store(sp.sub(1), tos);
-        let val = helper_address_word(&(*(*ctx).frame).address);
+        let val = load_address(&(*(*ctx).frame).address);
         next!(ctx, ip, sp.add(1), gas, base, val);
     }
 }
@@ -2183,7 +2203,7 @@ unsafe extern "C" fn op_address(ctx: *mut Ctx, ip: *const ThreadInst, sp: *mut U
 unsafe extern "C" fn op_origin(ctx: *mut Ctx, ip: *const ThreadInst, sp: *mut U256, gas: u64, base: *mut U256, tos: __m256i) {
     unsafe {
         store(sp.sub(1), tos);
-        let val = helper_address_word(&(*(*ctx).env).tx.origin);
+        let val = load_address(&(*(*ctx).env).tx.origin);
         next!(ctx, ip, sp.add(1), gas, base, val);
     }
 }
@@ -2191,7 +2211,7 @@ unsafe extern "C" fn op_origin(ctx: *mut Ctx, ip: *const ThreadInst, sp: *mut U2
 unsafe extern "C" fn op_caller(ctx: *mut Ctx, ip: *const ThreadInst, sp: *mut U256, gas: u64, base: *mut U256, tos: __m256i) {
     unsafe {
         store(sp.sub(1), tos);
-        let val = helper_address_word(&(*(*ctx).frame).caller);
+        let val = load_address(&(*(*ctx).frame).caller);
         next!(ctx, ip, sp.add(1), gas, base, val);
     }
 }
@@ -2466,8 +2486,13 @@ unsafe fn host_dispatch<D: Database, P: PrecompileSet, N: NativeSet>(
                     None => {
                         if journal.db.stalls(address, None) {
                             let owed: u64 = $owed;
-                            ahead_h!($sp_cur, gas.saturating_sub(owed));
+                            if gas >= owed {
+                                ahead_h!($sp_cur, gas - owed);
+                            }
                             stalled = true;
+                        }
+                        if journal.account_count() >= u32::MAX as usize {
+                            bail!(Step::Astray);
                         }
                         journal.fetch_account(address)
                     }
@@ -2479,7 +2504,7 @@ unsafe fn host_dispatch<D: Database, P: PrecompileSet, N: NativeSet>(
         match op {
             0xc0..=0xcc => {
                 (frame.pc, frame.sp, frame.gas) = (pc_after as usize, sp, gas);
-                let scene = Scene {
+                let mut scene = Scene {
                     frame: &mut *frame,
                     stack,
                     memory: &mut *memory,
@@ -2492,7 +2517,7 @@ unsafe fn host_dispatch<D: Database, P: PrecompileSet, N: NativeSet>(
                     natives,
                     backdrop,
                 };
-                if let Some(step) = act::<D, P, N, false>(op, scene) {
+                if let Some(step) = act::<D, P, N, false>(op, &mut scene) {
                     bail!(step);
                 }
                 (sp, gas) = (frame.sp, frame.gas);
@@ -2608,6 +2633,9 @@ unsafe fn host_dispatch<D: Database, P: PrecompileSet, N: NativeSet>(
                             ahead_h!(sp, gas);
                             stalled = true;
                         }
+                        if journal.slot_count(frame.account) >= u32::MAX as usize {
+                            bail!(Step::Astray);
+                        }
                         journal.fetch_slot(frame.account, key)
                     }
                 };
@@ -2635,12 +2663,15 @@ unsafe fn host_dispatch<D: Database, P: PrecompileSet, N: NativeSet>(
                             ahead_h!(sp, gas);
                             stalled = true;
                         }
+                        if journal.slot_count(frame.account) >= u32::MAX as usize {
+                            bail!(Step::Astray);
+                        }
                         journal.fetch_slot(frame.account, key)
                     }
                 };
                 let state = journal.sstore_at(frame.account, slot_idx, value);
                 charge_h!(sstore_cost(&state, value));
-                frame.refund += sstore_refund(&state, value);
+                frame.refund = frame.refund.saturating_add(sstore_refund(&state, value));
                 sp -= 2;
                 if stalled {
                     leave_host!(Step::Resume);
@@ -2656,6 +2687,9 @@ unsafe fn host_dispatch<D: Database, P: PrecompileSet, N: NativeSet>(
                 }
                 let key = stack[sp - 1];
                 let value = stack[sp - 2];
+                if journal.fleeting_count() >= u32::MAX as usize {
+                    bail!(Step::Astray);
+                }
                 journal.tstore(&frame.address, key, value);
                 sp -= 2;
             }
@@ -2768,7 +2802,9 @@ unsafe fn host_dispatch<D: Database, P: PrecompileSet, N: NativeSet>(
                 }
                 let beneficiary = word_to_address(stack[sp - 1]);
                 sp -= 1;
-                let (target, access_cost) = access_account(journal, precompiles, natives, &beneficiary);
+                let Some((target, access_cost)) = access_account(journal, precompiles, natives, &beneficiary) else {
+                    bail!(Step::Astray);
+                };
                 let mut cost: u64 = 0;
                 if access_cost == COLD_ACCOUNT_ACCESS {
                     cost += COLD_ACCOUNT_ACCESS;
@@ -2974,7 +3010,7 @@ fn handler_for(inst: RawInst) -> Handler {
 
 pub type Entry = ThreadInst;
 
-pub fn assemble(insts: Vec<RawInst>) -> Vec<Entry> {
+pub fn assemble(insts: Vec<RawInst>) -> (Vec<Entry>, crate::chosen::Plain) {
     let mut out: Vec<ThreadInst> = Vec::with_capacity(insts.len());
     let mut i: usize = 0;
     while i < insts.len() {
@@ -2982,7 +3018,11 @@ pub fn assemble(insts: Vec<RawInst>) -> Vec<Entry> {
         out.push(ThreadInst { handler: handler_for(inst), imm: inst.imm });
         i += 1;
     }
-    out
+    #[cfg(test)]
+    let plain = insts;
+    #[cfg(not(test))]
+    let plain = ();
+    (out, plain)
 }
 
 pub fn run_program<D: Database, P: PrecompileSet, N: NativeSet>(

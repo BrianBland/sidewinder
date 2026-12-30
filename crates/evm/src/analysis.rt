@@ -17,11 +17,21 @@ pub struct Analysis {
     starts: Vec<u64>,
     ranks: Vec<u32>,
     blocks: Vec<u64>,
+    span: usize,
     ghost ranked: { specs.Ranked starts ranks },
     ghost counted: { length blocks ≡ specs.below starts (64 * length starts) },
+    ghost bound: { (at : ℕ) → specs.lit starts at ≡ true → at < span },
 }
 
 impl Analysis {
+    #[inline(always)]
+    #[total]
+    pub fn span(&self) -> usize
+        ensures { result ≡ self.now.span }
+    {
+        self.span
+    }
+
     #[total]
     pub fn count(&self) -> usize
         ensures { result ≡ length self.now.blocks }
@@ -96,7 +106,7 @@ impl Analysis {
         self.blocks[rank as usize]
     }
 
-    #[inline]
+    #[inline(always)]
     #[total]
     pub fn rank_and_block(&self, pc: usize) -> Option<(u32, u64)>
         ensures {
@@ -151,7 +161,12 @@ fn width(op: u8) -> usize
 }
 
 pub fn without_unknown(padded: &[u8], len: usize, table: &[OpInfo; 256]) -> Vec<u8>
+    panics_only_if { length padded.now < len }
     ensures { len ≤ length padded.now → specs.Weeded padded.now result table.now len }
+    ensures tail_zeros {
+        len ≤ length padded.now → ((i : ℕ) → len ≤ i → get_or padded.now i 0 ≡ 0)
+            → (length result ≡ length padded.now) × ((i : ℕ) → len ≤ i → get_or result i 0 ≡ 0)
+    }
 {
     let mut out: Vec<u8> = Vec::with_capacity(padded.len());
     out.extend_from_slice(padded);
@@ -172,6 +187,7 @@ pub fn without_unknown(padded: &[u8], len: usize, table: &[OpInfo; 256]) -> Vec<
 #[inline(always)]
 fn scan(padded: &[u8], len: usize, table: &[OpInfo; 256], start: usize) -> (u64, usize)
     requires { (start < len) × (len ≤ length padded.now) }
+    panics_only_if { 2 ^ 32 ≤ len }
     ensures { specs.Block (take len padded.now) table.now start result.1 result.0 }
 {
     let mut pc = start;
@@ -228,6 +244,7 @@ fn mark(starts: &mut Vec<u64>, at: usize)
 }
 
 fn ranks_of(starts: &[u64]) -> Vec<u32>
+    panics_only_if { 2 ^ 32 ≤ 64 * length starts.now }
     ensures { specs.Ranked starts.now result }
 {
     let mut ranks: Vec<u32> = Vec::with_capacity(starts.len());
@@ -241,7 +258,9 @@ fn ranks_of(starts: &[u64]) -> Vec<u32>
 }
 
 pub fn analyze(padded: &[u8], len: usize, table: &[OpInfo; 256]) -> Analysis
+    panics_only_if { 2 ^ 32 - 64 ≤ min len (length padded.now) }
     ensures { specs.Analysed (take len padded.now) table.now result.starts result.blocks }
+    ensures span { result.span ≤ min len (length padded.now) }
 {
     let size = padded.len();
     let end = if len < size { len } else { size };
@@ -255,5 +274,5 @@ pub fn analyze(padded: &[u8], len: usize, table: &[OpInfo; 256]) -> Analysis
         pc = next;
     }
     let ranks = ranks_of(starts.as_slice());
-    Analysis { starts, ranks, blocks }
+    Analysis { starts, ranks, blocks, span: end }
 }

@@ -26,31 +26,31 @@ pub struct Native;
 
 impl KeyOps for Native {
     fn public_key(secret: &[u8; 32]) -> Option<[u8; 64]>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         secp256k1::public_key(secret)
     }
 
     fn compress(public_key: &[u8; 64]) -> Option<[u8; 33]>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         secp256k1::compress_pubkey(public_key)
     }
 
     fn decompress(compressed: &[u8; 33]) -> Option<[u8; 64]>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         secp256k1::decompress_pubkey(compressed)
     }
 
     fn ecdh(secret: &[u8; 32], public_key: &[u8; 64]) -> Option<[u8; 33]>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         secp256k1::ecdh_compressed(secret, public_key)
     }
 
     fn sign(secret: &[u8; 32], digest: &[u8; 32]) -> Option<[u8; 64]>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         match secp256k1::sign_recoverable(secret, digest) {
             Some((signature, _)) => Some(signature),
@@ -59,55 +59,55 @@ impl KeyOps for Native {
     }
 
     fn is_low_s(s_half: &[u8; 32]) -> bool
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         secp256k1::is_low_s(s_half)
     }
 
     fn verify(digest: &[u8; 32], signature: &[u8; 64], public_key: &[u8; 64]) -> bool
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         secp256k1::verify(digest, signature, public_key)
     }
 
     fn ecdh_x(secret: &[u8; 32], public_key: &[u8; 64]) -> Option<[u8; 32]>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         secp256k1::ecdh(secret, public_key)
     }
 
     fn sign_recoverable(secret: &[u8; 32], digest: &[u8; 32]) -> Option<([u8; 64], u8)>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         secp256k1::sign_recoverable(secret, digest)
     }
 
     fn recover_public_key(digest: &[u8; 32], r: &[u8; 32], s: &[u8; 32], recovery_id: u8) -> Option<[u8; 64]>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         secp256k1::recover_pubkey(digest, r, s, recovery_id)
     }
 
     fn recover_address(digest: &[u8; 32], r: &[u8; 32], s: &[u8; 32], recovery_id: u8) -> Option<[u8; 20]>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         secp256k1::recover_address(digest, r, s, recovery_id)
     }
 
     fn recover_many(items: &[RecoverInput]) -> Vec<Option<[u8; 20]>>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         secp256k1::recover_many(items)
     }
 
     fn x25519_public(secret: &[u8; 32]) -> [u8; 32]
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         x25519::public_key(secret)
     }
 
     fn x25519_shared(secret: &[u8; 32], public_key: &[u8; 32]) -> Option<[u8; 32]>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         x25519::shared_secret(secret, public_key)
     }

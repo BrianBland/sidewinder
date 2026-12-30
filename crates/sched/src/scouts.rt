@@ -60,6 +60,11 @@ impl Mission {
     }
 }
 
+impl Drop for Mission {
+    #[never_panics]
+    fn drop(&mut self) {}
+}
+
 pub(crate) struct Chore {
     pub(crate) mission: Arc<Mission>,
     place: usize,
@@ -156,7 +161,8 @@ impl Errands {
         self.open && idle.saturating_add(self.under_way.load(Ordering::Relaxed)) > self.waiting.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn post(&self, mission: &Arc<Mission>) {
+    pub(crate) fn post(&self, mission: &Arc<Mission>)
+    {
         let mut queue = locked(&self.queue);
         let count = mission.errands.len().min(QUEUE_LIMIT.saturating_sub(queue.len()));
         queue.extend((0..count).map(|place| Chore { mission: Arc::clone(mission), place, first: place, tries: 0, rounds: 0 }));
@@ -164,7 +170,8 @@ impl Errands {
         self.posted.fetch_add(count as u32, Ordering::Relaxed);
     }
 
-    pub(crate) fn next(&self) -> Option<Chore> {
+    pub(crate) fn next(&self) -> Option<Chore>
+    {
         if self.waiting.load(Ordering::Acquire) == 0 {
             return None;
         }
@@ -189,7 +196,8 @@ impl Errands {
         chore.rounds < FLYING_ROUNDS && self.waiting.load(Ordering::Relaxed) > 0
     }
 
-    pub(crate) fn done(&self, mut chore: Chore, absent: bool, status: ExitStatus, nanos: u64) {
+    pub(crate) fn done(&self, mut chore: Chore, absent: bool, status: ExitStatus, nanos: u64)
+    {
         chore.mission.come_back();
         self.under_way.fetch_sub(1, Ordering::Relaxed);
         self.nanos.fetch_add(nanos, Ordering::Relaxed);

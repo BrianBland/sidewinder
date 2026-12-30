@@ -21,9 +21,14 @@ from Rattle.keyed.crate.needs use
     places-impl-Places-widen-invariant_of-self-goal, places-impl-Places-widen-loop-at-init-goal,
     places-impl-Places-widen-loop-at-preserved-goal, places-impl-Places-widen-put-requires-goal,
     places-put-loop-cells-init-goal, places-put-loop-cells-preserved-goal, places-put-loop-cells-smaller-goal,
-    places-put-returns-goal, places-same_address-returns-goal, places-same_hash-returns-goal
+    places-put-returns-goal, places-same_address-returns-goal, places-same_hash-returns-goal,
+    shelf-impl-Shelf-K-V-for-HashMap-K-V-find-get-allowed-goal,
+    shelf-impl-Shelf-K-V-for-HashMap-K-V-find_mut-get_mut-allowed-goal,
+    shelf-impl-Shelf-K-V-for-HashMap-K-V-has-contains_key-allowed-goal,
+    shelf-impl-Shelf-K-V-for-HashMap-K-V-put-insert-allowed-goal,
+    shelf-impl-Shelf-K-V-for-HashMap-K-V-take_out-remove-allowed-goal
 from Rattle.keyed.specs use
-    Has, Power, Sound, entry, free, home, left, number_of, path, placed, ring, tag_of, tags, tags_in, zeros
+    Has, Power, Sound, entry, free, home, left, number_of, path, placed, ring, tag_of, tags, tags_in, unmarked, zeros
 from Rattle.keyed.specs.Lemmas.Filing use length_set
 from Rattle.keyed.specs.Lemmas.Finding use complete, rightful, sound_push, sound_widened, tags_length
 from Rattle.keyed.specs.Lemmas.Ring use at_bound
@@ -370,3 +375,18 @@ listed-impl-Shelf-u64-V-for-Listed-V-take_out-loop-next-preserved g known =     
 pub listed-impl-Shelf-u64-V-for-Listed-V-take_out-remove-first-allowed {𝓁} : listed-impl-Shelf-u64-V-for-Listed-V-take_out-remove-first-allowed-goal {𝓁}
 listed-impl-Shelf-u64-V-for-Listed-V-take_out-remove-first-allowed g known over =
     absurd (omega (over, known.if-at-len.is, known.len.ensures.value, known.spot-at.ensures.value, spot_most known.args.key.now known.args.self.old.items))
+
+pub shelf-impl-Shelf-K-V-for-HashMap-K-V-has-contains_key-allowed {𝓁} : shelf-impl-Shelf-K-V-for-HashMap-K-V-has-contains_key-allowed-goal {𝓁}
+shelf-impl-Shelf-K-V-for-HashMap-K-V-has-contains_key-allowed _ _ = λ _. inr unmarked
+
+pub shelf-impl-Shelf-K-V-for-HashMap-K-V-find-get-allowed {𝓁} : shelf-impl-Shelf-K-V-for-HashMap-K-V-find-get-allowed-goal {𝓁}
+shelf-impl-Shelf-K-V-for-HashMap-K-V-find-get-allowed _ _ = λ _. inr unmarked
+
+pub shelf-impl-Shelf-K-V-for-HashMap-K-V-find_mut-get_mut-allowed {𝓁} : shelf-impl-Shelf-K-V-for-HashMap-K-V-find_mut-get_mut-allowed-goal {𝓁}
+shelf-impl-Shelf-K-V-for-HashMap-K-V-find_mut-get_mut-allowed _ _ = λ _. inr unmarked
+
+pub shelf-impl-Shelf-K-V-for-HashMap-K-V-put-insert-allowed {𝓁} : shelf-impl-Shelf-K-V-for-HashMap-K-V-put-insert-allowed-goal {𝓁}
+shelf-impl-Shelf-K-V-for-HashMap-K-V-put-insert-allowed _ _ = λ _. inr unmarked
+
+pub shelf-impl-Shelf-K-V-for-HashMap-K-V-take_out-remove-allowed {𝓁} : shelf-impl-Shelf-K-V-for-HashMap-K-V-take_out-remove-allowed-goal {𝓁}
+shelf-impl-Shelf-K-V-for-HashMap-K-V-take_out-remove-allowed _ _ = λ _. inr unmarked

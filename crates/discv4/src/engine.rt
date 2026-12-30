@@ -89,7 +89,7 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(secret: [u8; 32], endpoint: Endpoint, config: Config) -> Option<Engine>
-        panics_only_if { ⊤ }
+        panics_only_if { specs.Unmarked }
     {
         Engine::new_by::<Native>(secret, endpoint, config)
     }
@@ -237,7 +237,7 @@ impl Engine {
     }
 
     pub fn ping(&mut self, node: &Node, now: u64, out: &mut Vec<Datagram>)
-        panics_only_if { ⊤ }
+        panics_only_if { specs.Unmarked }
     {
         self.ping_by::<Native>(node, now, out)
     }
@@ -253,7 +253,7 @@ impl Engine {
     }
 
     pub fn request_record(&mut self, id: &[u8; 32], now: u64, out: &mut Vec<Datagram>) -> bool
-        panics_only_if { ⊤ }
+        panics_only_if { specs.Unmarked }
     {
         self.request_record_by::<Native>(id, now, out)
     }
@@ -281,7 +281,7 @@ impl Engine {
     }
 
     pub fn start_lookup(&mut self, target_key: [u8; 64], now: u64, out: &mut Vec<Datagram>, events: &mut Vec<Event>)
-        panics_only_if { ⊤ }
+        panics_only_if { specs.Unmarked }
     {
         self.start_lookup_by::<Native>(target_key, now, out, events)
     }
@@ -382,7 +382,7 @@ impl Engine {
         out: &mut Vec<Datagram>,
         events: &mut Vec<Event>,
     ) -> Result<(), Error>
-        panics_only_if { ⊤ }
+        panics_only_if { specs.Unmarked }
     {
         self.handle_by::<Native>(from_ip, from_port, datagram, now, out, events)
     }
@@ -577,7 +577,7 @@ impl Engine {
     }
 
     pub fn poll(&mut self, now: u64, out: &mut Vec<Datagram>, events: &mut Vec<Event>)
-        panics_only_if { ⊤ }
+        panics_only_if { specs.Unmarked }
     {
         self.poll_by::<Native>(now, out, events)
     }

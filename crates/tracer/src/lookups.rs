@@ -6,8 +6,8 @@ use evm::Journal;
 use evm::NativeSet;
 use evm::Sight;
 use evm::Stepped;
-use keyed::HashMap;
-use keyed::HashSet;
+use keyed::lawful::HashMap;
+use keyed::lawful::HashSet;
 use u256::U256;
 
 struct Asked {
@@ -67,12 +67,12 @@ impl Lookups {
             return;
         }
         self.account(address);
-        if self.slots.len() + self.accounts.len() > self.most {
+        if self.slots.len().saturating_add(self.accounts.len()) > self.most {
             self.full = true;
             return;
         }
-        if let Some(place) = self.places.get(address) {
-            self.accounts[*place].1.push(key);
+        if let Some(entry) = self.places.get(address).and_then(|place| self.accounts.get_mut(*place)) {
+            entry.1.push(key);
             self.slots.insert((*address, key.0));
         }
     }
@@ -128,9 +128,18 @@ impl Lookups {
         if let Some(address) = &asked.account {
             self.account(address);
             if asked.delegates {
-                let place = journal.load_account(address);
-                if let Some(target) = journal.code(place).delegation_target() {
-                    self.account(&target);
+                let place = match journal.held_account(address) {
+                    Some(place) => Some(place),
+                    None if journal.account_count() < u32::MAX as usize => Some(journal.fetch_account(address)),
+                    None => {
+                        self.full = true;
+                        None
+                    }
+                };
+                if let Some(place) = place {
+                    if let Some(target) = journal.code(place).delegation_target() {
+                        self.account(&target);
+                    }
                 }
             }
         }

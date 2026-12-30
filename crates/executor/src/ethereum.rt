@@ -12,6 +12,8 @@ use evm::Journal;
 use evm::Message;
 use evm::NativeSet;
 use evm::Opening;
+use evm::PrecompileSet;
+use evm::RecoverAuthority;
 use evm::Spec;
 use evm::TxEnv;
 use evm::B256;
@@ -22,6 +24,7 @@ use gas::GasUse;
 use gas::Shape;
 use gas::TX_MAX_GAS;
 use gas::TX_MAX_TOTAL_GAS;
+use precompiles::BasePrecompiles;
 use types::Transaction;
 use types::TxType;
 use u256::U256;
@@ -29,10 +32,11 @@ use u256::U256;
 use crate::fees::compute_required;
 use crate::fees::compute_upfront_debit;
 use crate::fees::times_gas;
-use crate::listing::apply_authorizations;
-use crate::listing::warm_access_list;
+use crate::listing::apply_authorizations_checked;
+use crate::listing::warm_access_list_checked;
 use crate::paying::settle_gas;
 use crate::transaction::BlockContext;
+use crate::transaction::SignatureRecoverer;
 use crate::watching::Driver;
 use crate::transaction::TxOutcome;
 use crate::transaction::TX_GAS_LIMIT_CAP;
@@ -187,11 +191,29 @@ pub fn most_cost(tx: &Transaction) -> Option<U256> {
     Some(compute_required(blobs, U256::ZERO, tx.max_fee_per_gas, tx.gas_limit, tx.value)?.required)
 }
 
-pub fn execute_ethereum<M: Driver, D: Database, N: NativeSet>(
+pub fn execute_ethereum<M: Driver<D, BasePrecompiles, N>, D: Database, N: NativeSet>(
     machine: &mut M,
     journal: &mut Journal<D>,
     context: &BlockContext,
     natives: &N,
+    tx: &Transaction,
+    sender: &Address,
+    room: &Room,
+    pays_coinbase: bool,
+) -> Result<(TxOutcome, GasUse, U256), TxError>
+    panics_only_if { bounds-panic ⊎ specs.Unmarked }
+    ensures charged { (it : _) → result ≡ Ok it → (it.0.gas_used ≤ tx.now.gas_limit) × (it.0.da_footprint ≡ 0) }
+{
+    execute_ethereum_by(machine, journal, context, &context.precompiles, natives, &SignatureRecoverer, tx, sender, room, pays_coinbase)
+}
+
+pub(crate) fn execute_ethereum_by<M: Driver<D, P, N>, D: Database, P: PrecompileSet, N: NativeSet, R: RecoverAuthority>(
+    machine: &mut M,
+    journal: &mut Journal<D>,
+    context: &BlockContext,
+    precompiles: &P,
+    natives: &N,
+    recoverer: &R,
     tx: &Transaction,
     sender: &Address,
     room: &Room,
@@ -214,7 +236,15 @@ pub fn execute_ethereum<M: Driver, D: Database, N: NativeSet>(
     let needed = compute_required(most_for_blobs, U256::ZERO, tx.max_fee_per_gas, tx.gas_limit, tx.value).ok_or(TxError::InsufficientFunds)?;
     let upfront = compute_upfront_debit(paid_for_blobs, gas_price, tx.gas_limit).ok_or(TxError::InsufficientFunds)?;
     let start = journal.checkpoint();
-    let account = journal.load_account(sender);
+    let account = match journal.held_account(sender) {
+        Some(account) => account,
+        None => {
+            if journal.account_count() >= u32::MAX as usize {
+                return Err(TxError::ImpossibleState);
+            }
+            journal.fetch_account(sender)
+        }
+    };
     let nonce = journal.nonce(account);
     if let Some(fault) = sender_fault(tx.nonce, nonce, journal.code(account).bytes()) {
         return Err(fault);
@@ -230,19 +260,44 @@ pub fn execute_ethereum<M: Driver, D: Database, N: NativeSet>(
     let mut message = Message { caller: *sender, to: tx.to, value: tx.value, input, gas_limit: tx.gas_limit - intrinsic.standard };
     let (result, gas) = if spec.amsterdam {
         journal.note_account(account);
-        list_accesses(journal, tx);
+        if !list_accesses(journal, tx) {
+            journal.revert(start);
+            let _ = journal.take_logs();
+            let _ = journal.take_touches();
+            journal.end_tx();
+            return Err(TxError::ImpossibleState);
+        }
         let grant = grant(tx.gas_limit, intrinsic.standard);
         message.gas_limit = grant.execution;
         let authorizations = authorizations_of(tx);
         let opening = Opening { state_gas: grant.state, authorizations: authorizations.as_slice() };
-        let result = machine.open(journal, &env, &context.precompiles, natives, &message, &opening);
+        let result = machine.open(journal, &env, precompiles, natives, &message, &opening);
         let gas = settle(tx.gas_limit, intrinsic.floor, result.gas_left, result.state_gas_left, result.state_gas_used, result.gas_refund);
         (result, gas)
     } else {
-        warm_access_list(journal, tx);
-        let given_back = if tx.tx_type == TxType::Eip7702 { apply_authorizations(journal, context.chain_id, tx) } else { 0 };
+        if !warm_access_list_checked(journal, tx) {
+            journal.revert(start);
+            let _ = journal.take_logs();
+            let _ = journal.take_touches();
+            journal.end_tx();
+            return Err(TxError::ImpossibleState);
+        }
+        let given_back = if tx.tx_type == TxType::Eip7702 {
+            match apply_authorizations_checked(journal, context.chain_id, tx, recoverer) {
+                Some(refund) => refund,
+                None => {
+                    journal.revert(start);
+                    let _ = journal.take_logs();
+                    let _ = journal.take_touches();
+                    journal.end_tx();
+                    return Err(TxError::ImpossibleState);
+                }
+            }
+        } else {
+            0
+        };
         machine.granted(given_back as i64);
-        let result = machine.transact(journal, &env, &context.precompiles, natives, &message);
+        let result = machine.transact(journal, &env, precompiles, natives, &message);
         let refund = (given_back.min(i64::MAX as u64) as i64).saturating_add(if result.status == ExitStatus::Success { result.gas_refund } else { 0 });
         let gas = GasUse::plain(settle_gas(tx.gas_limit, result.gas_left, refund, intrinsic.floor));
         (result, gas)
@@ -259,7 +314,18 @@ pub fn execute_ethereum<M: Driver, D: Database, N: NativeSet>(
         return Err(TxError::ImpossibleState);
     }
     if spec.amsterdam {
-        journal.note_address(coinbase);
+        if let Some(index) = journal.held_account(coinbase) {
+            journal.note_account(index);
+        } else {
+            if journal.account_count() >= u32::MAX as usize {
+                journal.revert(start);
+                let _ = journal.take_logs();
+                let _ = journal.take_touches();
+                journal.end_tx();
+                return Err(TxError::ImpossibleState);
+            }
+            journal.note_address(coinbase);
+        }
         journal.bury();
     }
     let burned = !spec.amsterdam && match journal.held_account(coinbase) {
@@ -282,7 +348,15 @@ pub fn execute_ethereum<M: Driver, D: Database, N: NativeSet>(
 }
 
 fn pay<D: Database>(journal: &mut Journal<D>, address: &Address, amount: U256) -> bool {
-    let account = journal.load_account(address);
+    let account = match journal.held_account(address) {
+        Some(account) => account,
+        None => {
+            if journal.account_count() >= u32::MAX as usize {
+                return false;
+            }
+            journal.fetch_account(address)
+        }
+    };
     let (_, overflowed) = journal.account(account).info.balance.overflowing_add(amount);
     if !overflowed {
         journal.credit(account, amount);
@@ -313,14 +387,30 @@ fn intrinsic_of(spec: &Spec, tx: &Transaction, sender: &Address) -> IntrinsicGas
     amsterdam_intrinsic(tx.input(), &shape)
 }
 
-fn list_accesses<D: Database>(journal: &mut Journal<D>, tx: &Transaction) {
+fn list_accesses<D: Database>(journal: &mut Journal<D>, tx: &Transaction) -> bool {
     let mut entries = tx.access_list();
     while let Some(entry) = entries.next() {
-        let _ = journal.warm_address(&entry.address);
+        let account = match journal.held_account(&entry.address) {
+            Some(account) => account,
+            None => {
+                if journal.account_count() >= u32::MAX as usize {
+                    return false;
+                }
+                journal.fetch_account(&entry.address)
+            }
+        };
+        let _ = journal.warm_account(account);
         for index in 0..entry.storage_key_count() {
+            let Some(acc) = journal.held_account(&entry.address) else {
+                return false;
+            };
+            if journal.account_count() >= u32::MAX as usize || journal.slot_count(acc) >= u32::MAX as usize {
+                return false;
+            }
             journal.list_slot(&entry.address, U256::from_be_bytes(&entry.storage_key(index)));
         }
     }
+    true
 }
 
 #[never_panics]

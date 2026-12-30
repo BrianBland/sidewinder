@@ -201,3 +201,12 @@ zero_word = record { field-0 = [ 0, 0, 0, 0 ] }
 
 abbrev pub no_span : reader-Span
 no_span = record { offset = 0; len = 0 }
+
+-- A call into a crate that has no mark yet (secp256k1, x25519, bls12_381, kzg, forge) may panic.
+-- Shut outside this file, so that no tactic uses it for a goal of our own code.
+pub Unmarked : Type 0
+Unmarked = ⊤
+
+pub unmarked : Unmarked
+unfolding Unmarked
+unmarked = tt

@@ -23,7 +23,9 @@ struct Assembly {
     failed: bool,
 }
 
-fn chunk_senders(body: &[u8], start: usize, end: usize) -> Option<Vec<Address>> {
+fn chunk_senders(body: &[u8], start: usize, end: usize) -> Option<Vec<Address>>
+panics_only_if { specs.Unmarked }
+{
     let transactions = match transactions_of(body) {
         Some(transactions) => transactions,
         None => return None,
@@ -44,14 +46,18 @@ fn chunk_senders(body: &[u8], start: usize, end: usize) -> Option<Vec<Address>> 
     Some(senders)
 }
 
-pub fn senders_of(body: &[u8]) -> Option<Vec<Address>> {
+pub fn senders_of(body: &[u8]) -> Option<Vec<Address>>
+panics_only_if { specs.Unmarked }
+{
     match transactions_of(body) {
         Some(transactions) => chunk_senders(body, 0, transactions.len()),
         None => None,
     }
 }
 
-fn work(inbox: Arc<Mutex<Receiver<Job>>>, outbox: Sender<Done>) {
+fn work(inbox: Arc<Mutex<Receiver<Job>>>, outbox: Sender<Done>)
+panics_only_if { specs.Unmarked ⊎ specs.Relocked ⊎ specs.Threaded }
+{
     loop {
         let job = match inbox.lock() {
             Ok(guard) => guard.recv(),
@@ -81,7 +87,9 @@ pub struct Recovery {
 }
 
 impl Recovery {
-    pub fn new(threads: usize) -> Recovery {
+    pub fn new(threads: usize) -> Recovery
+    panics_only_if { specs.Threaded }
+    {
         let (jobs, inbox) = channel::<Job>();
         let (outbox, results) = channel::<Done>();
         let inbox = Arc::new(Mutex::new(inbox));
@@ -90,7 +98,7 @@ impl Recovery {
         while spawned < threads {
             let inbox = Arc::clone(&inbox);
             let outbox = outbox.clone();
-            workers.push(std::thread::spawn(move || work(inbox, outbox)));
+            workers.push(std::thread::spawn(move || panics_only_if { specs.Unmarked ⊎ specs.Relocked ⊎ specs.Threaded } { work(inbox, outbox) }));
             spawned += 1;
         }
         Recovery {
@@ -117,7 +125,9 @@ impl Recovery {
         self.ready.remove(&number);
     }
 
-    pub fn submit(&mut self, number: u64, body: &[u8]) {
+    pub fn submit(&mut self, number: u64, body: &[u8])
+    panics_only_if { specs.Threaded }
+    {
         if self.pending.contains_key(&number) || self.ready.contains_key(&number) {
             return;
         }
@@ -139,17 +149,17 @@ impl Recovery {
             return;
         }
         let threads = if self.workers.len() == 0 { 1 } else { self.workers.len() };
-        let even = (count + threads - 1) / threads;
+        let even = 1 + (count - 1) / threads;
         let least = if even > CHUNK { even } else { CHUNK };
-        let lanes = secp256k1::RECOVER_LANES;
-        let size = (least + lanes - 1) / lanes * lanes;
+        let lanes = secp256k1::RECOVER_LANES.max(1);
+        let size = (1 + (least - 1) / lanes).saturating_mul(lanes).max(1);
         let shared = Arc::new(body.to_vec());
         let mut senders: Vec<Address> = Vec::with_capacity(count);
         senders.resize(count, [0u8; 20]);
         let mut left = 0usize;
         let mut start = 0usize;
         while start < count {
-            let end = if start + size < count { start + size } else { count };
+            let end = start.saturating_add(size).min(count);
             if jobs.send((number, ticket, start, end, Arc::clone(&shared))).is_err() {
                 return;
             }
@@ -192,13 +202,17 @@ impl Recovery {
         }
     }
 
-    fn drain(&mut self) {
+    fn drain(&mut self)
+    panics_only_if { specs.Threaded }
+    {
         while let Ok(done) = self.results.try_recv() {
             self.merge(done);
         }
     }
 
-    pub fn peek(&mut self, number: u64) -> Option<Vec<Address>> {
+    pub fn peek(&mut self, number: u64) -> Option<Vec<Address>>
+    panics_only_if { specs.Threaded }
+    {
         self.drain();
         match self.ready.get(&number) {
             Some(Some(senders)) => Some(senders.clone()),
@@ -206,7 +220,9 @@ impl Recovery {
         }
     }
 
-    pub fn take_ready(&mut self, number: u64) -> Option<Vec<Address>> {
+    pub fn take_ready(&mut self, number: u64) -> Option<Vec<Address>>
+    panics_only_if { specs.Threaded }
+    {
         self.drain();
         match self.pending.remove(&number) {
             Some(_) => {
@@ -217,7 +233,9 @@ impl Recovery {
         }
     }
 
-    pub fn take(&mut self, number: u64) -> Option<Vec<Address>> {
+    pub fn take(&mut self, number: u64) -> Option<Vec<Address>>
+    panics_only_if { specs.Threaded }
+    {
         while self.pending.contains_key(&number) {
             let done = match self.results.recv() {
                 Ok(done) => done,
@@ -238,7 +256,9 @@ impl Recovery {
 }
 
 impl Drop for Recovery {
-    fn drop(&mut self) {
+    fn drop(&mut self)
+    panics_only_if { specs.Threaded }
+    {
         self.jobs = None;
         while let Some(worker) = self.workers.pop() {
             let _ = worker.join();

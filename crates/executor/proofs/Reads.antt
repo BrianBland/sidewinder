@@ -1,6 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Reads ⦃this_target : ThisTarget⦄ where
 
+from Rattle.std.contracts use collections-hash_map-map-HashMap-read-Hidden as Maps
 from Rattle.evm.contracts use types-Bytecode-read-Hidden as Hidden
 from Rattle.executor.crate.needs use
     holding-reads_hold_checked-loop-at-init-goal, holding-reads_hold_checked-loop-index-preserved-goal, holding-word_now-returns-clause-found-goal,
@@ -12,14 +13,14 @@ from RattleGenerated.Prelude use inl, inr, ◌≡◌, ◌<◌
 from native.List use get_elem?
 from std.Path use ap, subst, sym, ◌∙◌
 
-pub holding-word_now-returns-in-Some-clause-found {𝓁} : ⦃code : Hidden {𝓁}⦄ → holding-word_now-returns-in-Some-clause-found-goal {𝓁}
+pub holding-word_now-returns-in-Some-clause-found {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → holding-word_now-returns-in-Some-clause-found-goal {𝓁}
 holding-word_now-returns-in-Some-clause-found generics known it held at _ =
     (ap (or_else (it.now.word known.args.address.now known.args.slot.field-0)) (sym known.in-Some-peek_slot.is)
         ∙ word_held it.now known.args.journal.old.world known.args.address.now known.args.slot.field-0 known.in-Some.field-0 known.peek_slot.result
             (sym at ∙ known.in-Some.is) (known.peek_slot.ensures.seen it.now),
       ap (λ j. generics.D-Database.state j.db) known.end-journal ∙ held)
 
-pub holding-word_now-returns-clause-found {𝓁} : ⦃code : Hidden {𝓁}⦄ → holding-word_now-returns-clause-found-goal {𝓁}
+pub holding-word_now-returns-clause-found {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → holding-word_now-returns-clause-found-goal {𝓁}
 holding-word_now-returns-clause-found generics known it held at since =
     elim known.match-since.branch [
         inl way ↦
@@ -38,7 +39,7 @@ holding-word_now-returns-clause-found generics known it held at since =
       | inr way ↦ word_below it.now known.args.journal.old.world known.args.address.now known.args.slot.field-0 (sym at ∙ way.in-None.is)
     ]
 
-pub holding-reads_hold_checked-loop-index-preserved {𝓁} : ⦃code : Hidden {𝓁}⦄ → holding-reads_hold_checked-loop-index-preserved-goal {𝓁}
+pub holding-reads_hold_checked-loop-index-preserved {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → holding-reads_hold_checked-loop-index-preserved-goal {𝓁}
 holding-reads_hold_checked-loop-index-preserved generics known =
     (known.account_now-now.ensures.world ∙ known.loop-index.invariant.0, λ it held below.
       let before = known.loop-index.invariant.1 it held below in
@@ -51,9 +52,9 @@ holding-reads_hold_checked-loop-index-preserved generics known =
             (subst (λ o. Agrees read.info o read.fields read.floor) shown_ (known.account_read_holds.ensures.sound known.if-not-account_read_holds.is)) before.0),
         now.1))
 
-pub holding-reads_hold_checked-loop-at-init {𝓁} : ⦃code : Hidden {𝓁}⦄ → holding-reads_hold_checked-loop-at-init-goal {𝓁}
+pub holding-reads_hold_checked-loop-at-init {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → holding-reads_hold_checked-loop-at-init-goal {𝓁}
 holding-reads_hold_checked-loop-at-init generics known =
-    (known.loop-index.invariant.0, λ _ bad. absurd (grind only bad), λ it held below.
+    (known.loop-index.invariant.0, λ _ bad. absurd (grind only bad), λ _ _ bad. absurd (grind only bad), λ it held below.
       let before = known.loop-index.invariant.1 it held below in
       (all_seen (Same_account it.now known.args.journal.old.world) known.loop-index.index known.args.reads.now.accounts
           (grind_qf (known.len.ensures.value, known.loop-index-test.is)) before.0,

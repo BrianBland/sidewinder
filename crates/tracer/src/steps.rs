@@ -6,7 +6,7 @@ use evm::Journal;
 use evm::Left;
 use evm::Sight;
 use evm::Stepped;
-use keyed::HashMap;
+use keyed::lawful::HashMap;
 use u256::U256;
 
 use crate::run::Settled;
@@ -57,29 +57,38 @@ pub struct Steps {
     failed: bool,
 }
 
-fn put_blob(out: &mut Vec<u8>, bytes: &[u8]) {
+fn put_blob(out: &mut Vec<u8>, bytes: &[u8]) -> bool {
+    if bytes.len().checked_mul(2).and_then(|n| n.checked_add(3)).and_then(|n| out.len().checked_add(n)).is_none() {
+        return false;
+    }
     out.push(b'"');
     hex::encode_prefixed(bytes, out);
     out.push(b'"');
+    true
 }
 
-fn put_memory(out: &mut Vec<u8>, memory: &[u8]) {
-    out.reserve(memory.len() / 32 * 69 + 80);
+fn put_memory(out: &mut Vec<u8>, memory: &[u8]) -> bool {
+    out.reserve((memory.len() / 32).saturating_mul(69).saturating_add(80));
     let mut at = 0;
     while at < memory.len() {
         if at > 0 {
             out.push(b',');
         }
-        let end = memory.len().min(at + 32);
+        let end = memory.len().min(at.saturating_add(32));
         if end - at == 32 {
-            put_blob(out, &memory[at..end]);
+            if !put_blob(out, &memory[at..end]) {
+                return false;
+            }
         } else {
             let mut word = [0u8; 32];
             word[..end - at].copy_from_slice(&memory[at..end]);
-            put_blob(out, &word);
+            if !put_blob(out, &word) {
+                return false;
+            }
         }
         at = end;
     }
+    true
 }
 
 fn remember(slots: &mut Vec<(U256, U256)>, key: U256, value: U256) {
@@ -121,8 +130,8 @@ impl Steps {
         if self.options.limit != 0 && self.shown > self.options.limit {
             return true;
         }
-        let ahead = sight.memory.len() / 32 * 69;
-        if self.options.enable_memory && self.text.len() + ahead > self.most_bytes {
+        let ahead = (sight.memory.len() / 32).saturating_mul(69);
+        if self.options.enable_memory && self.text.len().saturating_add(ahead) > self.most_bytes {
             self.full = true;
             return false;
         }
@@ -139,16 +148,22 @@ impl Steps {
             body.push(b']');
         }
         if self.options.enable_return_data && !sight.return_data.is_empty() {
-            if self.text.len() + sight.return_data.len() * 2 > self.most_bytes {
+            if self.text.len().saturating_add(sight.return_data.len().saturating_mul(2)) > self.most_bytes {
                 self.full = true;
                 return false;
             }
             body.extend_from_slice(b",\"returnData\":");
-            put_blob(body, sight.return_data);
+            if !put_blob(body, sight.return_data) {
+                self.full = true;
+                return false;
+            }
         }
         if self.options.enable_memory && !sight.memory.is_empty() {
             body.extend_from_slice(b",\"memory\":[");
-            put_memory(body, sight.memory);
+            if !put_memory(body, sight.memory) {
+                self.full = true;
+                return false;
+            }
             body.push(b']');
         }
         let height = sight.stack.len();
@@ -166,7 +181,7 @@ impl Steps {
             gas: sight.gas,
             reservoir: sight.state_gas,
             depth: sight.depth,
-            refund: (sight.refund + self.granted).max(0) as u64,
+            refund: sight.refund.saturating_add(self.granted).max(0) as u64,
             account: sight.account,
             touches,
         });
@@ -212,7 +227,13 @@ impl Steps {
         if let (Some((address, key, value)), None) = (pending.touches, &stepped.fault) {
             let value = match value {
                 Some(value) => value,
-                None => journal.sload(pending.account, key).0,
+                None => {
+                    if pending.account >= journal.account_count() || journal.slot_count(pending.account) >= u32::MAX as usize {
+                        self.full = true;
+                        return;
+                    }
+                    journal.sload(pending.account, key).0
+                }
             };
             let slots = self.storage.entry(address).or_default();
             remember(slots, key, value);
@@ -232,8 +253,8 @@ impl Steps {
             put_decimal(text, pending.refund);
         }
         text.push(b'}');
-        self.count += 1;
-        self.shown += (text.len() - start) as u64;
+        self.count = self.count.saturating_add(1);
+        self.shown = self.shown.saturating_add(text.len().saturating_sub(start) as u64);
         if text.len() > self.most_bytes {
             self.full = true;
         }
@@ -255,7 +276,7 @@ impl Steps {
         put_decimal(&mut text, settled.gas_used);
         text.extend_from_slice(if self.failed { b",\"failed\":true" } else { b",\"failed\":false" });
         text.extend_from_slice(b",\"returnValue\":");
-        put_blob(&mut text, self.output.as_slice());
+        let _ = put_blob(&mut text, self.output.as_slice());
         if settled.amsterdam {
             text.extend_from_slice(b",\"regularGasUsed\":");
             put_decimal(&mut text, settled.block_execution);

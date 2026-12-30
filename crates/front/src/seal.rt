@@ -26,7 +26,7 @@ impl Seal {
         payload::encode_payload(Version::V4, header, &hash, &[], &mut skeleton)?;
         let mut length: usize = 0;
         for raw in added.iter() {
-            length = length.saturating_add(2 * raw.len()).saturating_add(5);
+            length = length.saturating_add(raw.len().saturating_mul(2)).saturating_add(5);
         }
         let mut text: Vec<u8> = Vec::with_capacity(length);
         let mut position = if restart { 0 } else { before };
@@ -35,6 +35,12 @@ impl Seal {
                 text.push(b',');
             }
             text.push(b'"');
+            let Some(doubled) = raw.len().checked_mul(2) else {
+                return Err(payload::Error::DecompressedTooLarge);
+            };
+            if text.len().checked_add(2).and_then(|n| n.checked_add(doubled)).is_none() {
+                return Err(payload::Error::DecompressedTooLarge);
+            }
             hex::encode_prefixed(raw, &mut text);
             text.push(b'"');
             position = position.saturating_add(1);

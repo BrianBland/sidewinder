@@ -89,8 +89,58 @@ fn rank(columns: u128, column: usize) -> usize {
     (columns & (1u128 << column).wrapping_sub(1)).count_ones() as usize
 }
 
+pub(crate) trait KzgOps {
+    type Recovery;
+    fn versioned_hash(&self, commitment: &[u8; POINT]) -> B256;
+    fn extend(&self, blob: &[u8]) -> Option<Vec<u8>>;
+    fn recovery(&self, columns: &[usize]) -> Option<Self::Recovery>;
+    fn blob(&self, recovery: &Self::Recovery, cells: &[&[u8]]) -> Option<Vec<u8>>;
+    fn grid_holds(&self, commitments: &[&[u8]], places: &[(usize, usize)], cells: &[&[u8]], proofs: &[&[u8]]) -> bool;
+    fn blob_holds(&self, blob: &[u8], commitment: &[u8; POINT], proof: &[u8; POINT]) -> bool;
+}
+
+impl KzgOps for kzg::Cells {
+    type Recovery = kzg::cells::Recovery;
+
+    fn versioned_hash(&self, commitment: &[u8; POINT]) -> B256
+        panics_only_if { specs.Unmarked }
+    {
+        kzg_to_versioned_hash(commitment)
+    }
+
+    fn extend(&self, blob: &[u8]) -> Option<Vec<u8>>
+        panics_only_if { specs.Unmarked }
+    {
+        kzg::Cells::extend(self, blob)
+    }
+
+    fn recovery(&self, columns: &[usize]) -> Option<Self::Recovery>
+        panics_only_if { specs.Unmarked }
+    {
+        kzg::Cells::recovery(self, columns)
+    }
+
+    fn blob(&self, recovery: &Self::Recovery, cells: &[&[u8]]) -> Option<Vec<u8>>
+        panics_only_if { specs.Unmarked }
+    {
+        kzg::Cells::blob(self, recovery, cells)
+    }
+
+    fn grid_holds(&self, commitments: &[&[u8]], places: &[(usize, usize)], cells: &[&[u8]], proofs: &[&[u8]]) -> bool
+        panics_only_if { specs.Unmarked }
+    {
+        kzg::Cells::grid_holds(self, commitments, places, cells, proofs)
+    }
+
+    fn blob_holds(&self, blob: &[u8], commitment: &[u8; POINT], proof: &[u8; POINT]) -> bool
+        panics_only_if { specs.Unmarked }
+    {
+        kzg::Cells::blob_holds(self, blob, commitment, proof)
+    }
+}
+
 impl Sidecar {
-    pub(crate) fn assemble(wrapped: &Wrapped, cells: Option<&Cells>, hashes: Vec<B256>, kzg: &kzg::Cells) -> Result<Sidecar, Refusal> {
+    pub(crate) fn assemble<K: KzgOps>(wrapped: &Wrapped, cells: Option<&Cells>, hashes: Vec<B256>, kzg: &K) -> Result<Sidecar, Refusal> {
         let count = hashes.len();
         let each = if wrapped.version == 0 { 1 } else { COLUMNS };
         if wrapped.commitments.len() != count || wrapped.proofs.len() != count.saturating_mul(each) {
@@ -98,7 +148,7 @@ impl Sidecar {
         }
         for (commitment, hash) in wrapped.commitments.iter().zip(hashes.iter()) {
             let Some(bytes) = commitment.first_chunk::<POINT>() else { return Err(Refusal::SidecarShape) };
-            if kzg_to_versioned_hash(bytes) != *hash {
+            if kzg.versioned_hash(bytes) != *hash {
                 return Err(Refusal::SidecarShape);
             }
         }
@@ -186,7 +236,7 @@ impl Sidecar {
         total
     }
 
-    fn restore(&mut self, kzg: &kzg::Cells) -> bool {
+    fn restore<K: KzgOps>(&mut self, kzg: &K) -> bool {
         if self.whole() || self.columns.count_ones() < COLUMNS as u32 / 2 {
             return true;
         }
@@ -200,10 +250,9 @@ impl Sidecar {
         let mut whole: Vec<Vec<u8>> = Vec::with_capacity(self.held.len());
         for row in self.held.iter() {
             let cells: Vec<&[u8]> = row.chunks(BYTES_PER_CELL).take(COLUMNS / 2).collect();
-            match kzg.blob(&recovery, cells.as_slice()).and_then(|blob| kzg.extend(blob.as_slice())) {
-                Some(cells) => whole.push(cells),
-                None => return false,
-            }
+            let Some(blob) = kzg.blob(&recovery, cells.as_slice()) else { return false };
+            let Some(cells) = kzg.extend(blob.as_slice()) else { return false };
+            whole.push(cells);
         }
         self.held = whole;
         self.columns = u128::MAX;
@@ -211,7 +260,7 @@ impl Sidecar {
     }
 }
 
-fn holds(sidecars: &[&Sidecar], kzg: &kzg::Cells) -> bool {
+fn holds<K: KzgOps>(sidecars: &[&Sidecar], kzg: &K) -> bool {
     let mut commitments: Vec<&[u8]> = Vec::new();
     let mut places: Vec<(usize, usize)> = Vec::new();
     let mut cells: Vec<&[u8]> = Vec::new();
@@ -233,7 +282,7 @@ fn holds(sidecars: &[&Sidecar], kzg: &kzg::Cells) -> bool {
     kzg.grid_holds(commitments.as_slice(), places.as_slice(), cells.as_slice(), proofs.as_slice())
 }
 
-fn blobs_hold(sidecar: &Sidecar, kzg: &kzg::Cells) -> bool {
+fn blobs_hold<K: KzgOps>(sidecar: &Sidecar, kzg: &K) -> bool {
     for index in 0..sidecar.count() {
         let (Some(commitment), Some(proof), Some(held)) = (sidecar.commitment(index), sidecar.proof(index, 0), sidecar.held.get(index)) else { return false };
         if !kzg.blob_holds(held.as_slice(), commitment, proof) {
@@ -243,7 +292,7 @@ fn blobs_hold(sidecar: &Sidecar, kzg: &kzg::Cells) -> bool {
     true
 }
 
-fn judge(sidecars: &[&Sidecar], kzg: &kzg::Cells, out: &mut Vec<bool>) {
+fn judge<K: KzgOps>(sidecars: &[&Sidecar], kzg: &K, out: &mut Vec<bool>) {
     if sidecars.is_empty() {
         return;
     }
@@ -258,7 +307,7 @@ fn judge(sidecars: &[&Sidecar], kzg: &kzg::Cells, out: &mut Vec<bool>) {
     }
 }
 
-pub(crate) fn verify(sidecars: &mut [&mut Sidecar], kzg: &kzg::Cells) -> Vec<bool> {
+pub(crate) fn verify<K: KzgOps>(sidecars: &mut [&mut Sidecar], kzg: &K) -> Vec<bool> {
     let celled: Vec<&Sidecar> = sidecars.iter().filter(|sidecar| sidecar.version == 1).map(|sidecar| &**sidecar).collect();
     let mut judged: Vec<bool> = Vec::with_capacity(celled.len());
     judge(celled.as_slice(), kzg, &mut judged);

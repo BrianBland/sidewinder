@@ -1,4 +1,5 @@
 #![dialect(Rust)]
+#![never_panics]
 
 pub mod header;
 pub mod probe;

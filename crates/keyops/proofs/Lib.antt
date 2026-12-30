@@ -1,1 +1,62 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from Rattle.keyops.crate.needs use
+    impl-KeyOps-for-Native-compress-compress_pubkey-allowed-goal,
+    impl-KeyOps-for-Native-decompress-decompress_pubkey-allowed-goal,
+    impl-KeyOps-for-Native-ecdh-ecdh_compressed-allowed-goal,
+    impl-KeyOps-for-Native-ecdh_x-ecdh-allowed-goal,
+    impl-KeyOps-for-Native-is_low_s-is_low_s-allowed-goal,
+    impl-KeyOps-for-Native-public_key-public_key-allowed-goal,
+    impl-KeyOps-for-Native-recover_address-recover_address-allowed-goal,
+    impl-KeyOps-for-Native-recover_many-recover_many-allowed-goal,
+    impl-KeyOps-for-Native-recover_public_key-recover_pubkey-allowed-goal,
+    impl-KeyOps-for-Native-sign-sign_recoverable-allowed-goal,
+    impl-KeyOps-for-Native-sign_recoverable-sign_recoverable-allowed-goal,
+    impl-KeyOps-for-Native-verify-verify-allowed-goal,
+    impl-KeyOps-for-Native-x25519_public-public_key-allowed-goal,
+    impl-KeyOps-for-Native-x25519_shared-shared_secret-allowed-goal
+from Rattle.keyops.specs use unmarked
+
+pub impl-KeyOps-for-Native-public_key-public_key-allowed {𝓁} : impl-KeyOps-for-Native-public_key-public_key-allowed-goal {𝓁}
+impl-KeyOps-for-Native-public_key-public_key-allowed _ = λ _. unmarked
+
+pub impl-KeyOps-for-Native-compress-compress_pubkey-allowed {𝓁} : impl-KeyOps-for-Native-compress-compress_pubkey-allowed-goal {𝓁}
+impl-KeyOps-for-Native-compress-compress_pubkey-allowed _ = λ _. unmarked
+
+pub impl-KeyOps-for-Native-decompress-decompress_pubkey-allowed {𝓁} : impl-KeyOps-for-Native-decompress-decompress_pubkey-allowed-goal {𝓁}
+impl-KeyOps-for-Native-decompress-decompress_pubkey-allowed _ = λ _. unmarked
+
+pub impl-KeyOps-for-Native-ecdh-ecdh_compressed-allowed {𝓁} : impl-KeyOps-for-Native-ecdh-ecdh_compressed-allowed-goal {𝓁}
+impl-KeyOps-for-Native-ecdh-ecdh_compressed-allowed _ = λ _. unmarked
+
+pub impl-KeyOps-for-Native-sign-sign_recoverable-allowed {𝓁} : impl-KeyOps-for-Native-sign-sign_recoverable-allowed-goal {𝓁}
+impl-KeyOps-for-Native-sign-sign_recoverable-allowed _ = λ _. unmarked
+
+pub impl-KeyOps-for-Native-is_low_s-is_low_s-allowed {𝓁} : impl-KeyOps-for-Native-is_low_s-is_low_s-allowed-goal {𝓁}
+impl-KeyOps-for-Native-is_low_s-is_low_s-allowed _ = λ _. unmarked
+
+pub impl-KeyOps-for-Native-verify-verify-allowed {𝓁} : impl-KeyOps-for-Native-verify-verify-allowed-goal {𝓁}
+impl-KeyOps-for-Native-verify-verify-allowed _ = λ _. unmarked
+
+pub impl-KeyOps-for-Native-ecdh_x-ecdh-allowed {𝓁} : impl-KeyOps-for-Native-ecdh_x-ecdh-allowed-goal {𝓁}
+impl-KeyOps-for-Native-ecdh_x-ecdh-allowed _ = λ _. unmarked
+
+pub impl-KeyOps-for-Native-sign_recoverable-sign_recoverable-allowed {𝓁} : impl-KeyOps-for-Native-sign_recoverable-sign_recoverable-allowed-goal {𝓁}
+impl-KeyOps-for-Native-sign_recoverable-sign_recoverable-allowed _ = λ _. unmarked
+
+pub impl-KeyOps-for-Native-recover_public_key-recover_pubkey-allowed {𝓁} : impl-KeyOps-for-Native-recover_public_key-recover_pubkey-allowed-goal {𝓁}
+impl-KeyOps-for-Native-recover_public_key-recover_pubkey-allowed _ = λ _. unmarked
+
+pub impl-KeyOps-for-Native-recover_address-recover_address-allowed {𝓁} : impl-KeyOps-for-Native-recover_address-recover_address-allowed-goal {𝓁}
+impl-KeyOps-for-Native-recover_address-recover_address-allowed _ = λ _. unmarked
+
+pub impl-KeyOps-for-Native-recover_many-recover_many-allowed {𝓁} : impl-KeyOps-for-Native-recover_many-recover_many-allowed-goal {𝓁}
+impl-KeyOps-for-Native-recover_many-recover_many-allowed _ = λ _. unmarked
+
+pub impl-KeyOps-for-Native-x25519_public-public_key-allowed {𝓁} : impl-KeyOps-for-Native-x25519_public-public_key-allowed-goal {𝓁}
+impl-KeyOps-for-Native-x25519_public-public_key-allowed _ = λ _. unmarked
+
+pub impl-KeyOps-for-Native-x25519_shared-shared_secret-allowed {𝓁} : impl-KeyOps-for-Native-x25519_shared-shared_secret-allowed-goal {𝓁}
+impl-KeyOps-for-Native-x25519_shared-shared_secret-allowed _ = λ _. unmarked

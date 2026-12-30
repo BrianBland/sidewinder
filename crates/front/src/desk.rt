@@ -96,6 +96,18 @@ pub struct Front<I> {
     halted: bool,
 }
 
+impl Drop for Waiter {
+    fn drop(&mut self)
+        panics_only_if { specs.Unmarked }
+    {}
+}
+
+impl<I> Drop for Front<I> {
+    fn drop(&mut self)
+        panics_only_if { bounds-panic ⊎ specs.Unmarked }
+    {}
+}
+
 #[never_panics]
 fn whole(bytes: Vec<u8>) -> Vec<Chunk> {
     let mut chunks: Vec<Chunk> = Vec::with_capacity(1);
@@ -139,7 +151,9 @@ fn envelope(to: &Address, body: Vec<Chunk>) -> Vec<Chunk> {
 }
 
 impl<I: Intake> Front<I> {
-    pub fn new(ends: Ends, intake: I, helpers: usize) -> Front<I> {
+    pub fn new(ends: Ends, intake: I, helpers: usize) -> Front<I>
+        panics_only_if { bounds-panic ⊎ specs.Unmarked ⊎ specs.Threaded }
+    {
         let intake = Arc::new(intake);
         let helpers = Helpers::new(helpers, &intake, &ends.front_bell);
         Front {
@@ -207,7 +221,9 @@ impl<I: Intake> Front<I> {
         self.finished.push_back((client, whole(out)));
     }
 
-    fn serve(&mut self, to: &Address, payload: [u8; 8], version: EnvelopeVersion, track: &Arc<Track>, arrived: u64) -> Option<Vec<Chunk>> {
+    fn serve(&mut self, to: &Address, payload: [u8; 8], version: EnvelopeVersion, track: &Arc<Track>, arrived: u64) -> Option<Vec<Chunk>>
+        panics_only_if { bounds-panic ⊎ specs.Unmarked }
+    {
         if version.payload_version() != Version::V4 {
             return Some(refusal(to, engine::UNSUPPORTED_FORK, engine::message_for(engine::UNSUPPORTED_FORK)));
         }
@@ -255,7 +271,7 @@ impl<I: Intake> Front<I> {
         }
     }
 
-    fn roll_of(&self, request: &Request) -> Option<Arc<Roll>> {
+    fn roll_of(&mut self, request: &Request) -> Option<Arc<Roll>> {
         let submitted = match request {
             Request::NewPayload(submitted) => submitted,
             _ => return None,
@@ -266,7 +282,9 @@ impl<I: Intake> Front<I> {
         Some(roll)
     }
 
-    fn forward(&mut self, to: Address, request: Request<'static>, roll: Option<Arc<Roll>>) {
+    fn forward(&mut self, to: Address, request: Request<'static>, roll: Option<Arc<Roll>>)
+        panics_only_if { bounds-panic ⊎ specs.Unmarked }
+    {
         if self.halted {
             let body = refusal(&to, SERVER_ERROR, b"engine stopped");
             self.complete(to.client, to.part, body);
@@ -276,7 +294,9 @@ impl<I: Intake> Front<I> {
         self.ends.call(Job::Call { client: to.client, part: to.part, id: to.id, silent: to.silent, request, roll });
     }
 
-    fn hand_over(&mut self, slice: &Slice, owners: Vec<Address>) {
+    fn hand_over(&mut self, slice: &Slice, owners: Vec<Address>)
+        panics_only_if { bounds-panic ⊎ specs.Unmarked }
+    {
         let admitted = match slice.admitted.get() {
             Some(admitted) => admitted,
             None => return,
@@ -298,7 +318,9 @@ impl<I: Intake> Front<I> {
         self.ends.engine_bell.ring();
     }
 
-    fn move_line(&mut self) {
+    fn move_line(&mut self)
+        panics_only_if { bounds-panic ⊎ specs.Unmarked }
+    {
         let mut inline = true;
         loop {
             match self.line.front() {
@@ -322,7 +344,9 @@ impl<I: Intake> Front<I> {
         }
     }
 
-    fn take_notes(&mut self) {
+    fn take_notes(&mut self)
+        panics_only_if { bounds-panic ⊎ specs.Unmarked }
+    {
         while let Some(node) = self.ends.notes.advance() {
             match node.value() {
                 Some(Note::Opened { id, track }) => {
@@ -347,7 +371,9 @@ impl<I: Intake> Front<I> {
         }
     }
 
-    fn retry_waiters(&mut self) {
+    fn retry_waiters(&mut self)
+        panics_only_if { bounds-panic ⊎ specs.Unmarked }
+    {
         if self.waiters.is_empty() {
             return;
         }
@@ -364,7 +390,9 @@ impl<I: Intake> Front<I> {
         }
     }
 
-    fn halt(&mut self) {
+    fn halt(&mut self)
+        panics_only_if { bounds-panic ⊎ specs.Unmarked }
+    {
         if self.halted || !self.ends.stopped.load(Ordering::Acquire) {
             return;
         }
@@ -378,7 +406,9 @@ impl<I: Intake> Front<I> {
 }
 
 impl<I: Intake> Desk for Front<I> {
-    fn submit(&mut self, client: u64, scope: Scope, body: &[u8]) -> Submitted {
+    fn submit(&mut self, client: u64, scope: Scope, body: &[u8]) -> Submitted
+        panics_only_if { bounds-panic ⊎ specs.Unmarked }
+    {
         let arrived = sys::time::monotonic_nanos();
         self.take_notes();
         let decoded = rpc::decode_body(scope, body);
@@ -435,7 +465,9 @@ impl<I: Intake> Desk for Front<I> {
         }
     }
 
-    fn work(&mut self) -> bool {
+    fn work(&mut self) -> bool
+        panics_only_if { bounds-panic ⊎ specs.Unmarked }
+    {
         self.ends.front_bell.quiet();
         self.take_notes();
         self.retry_waiters();

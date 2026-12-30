@@ -104,6 +104,24 @@ fn drop_idle(writes: &mut Vec<AccountWrite>)
     );
 }
 
+#[never_panics]
+fn open_account<D: Database>(journal: &Journal<D>, index: usize) -> Option<&evm::Account>
+    ensures {
+        elim result [
+            Some a ↦ (get_elem? journal.now.world.accounts index ≡ Some a.now) × (a.now.storage_cleared ≡ false)
+            | None ↦ specs.cleared_in (get_elem? journal.now.world.accounts index) ≡ true
+        ]
+    }
+{
+    if index < journal.account_count() {
+        let account = journal.account(index);
+        if !account.storage_cleared {
+            return Some(account);
+        }
+    }
+    None
+}
+
 pub fn fold_symbols<D: Database>(
     journal: &Journal<D>,
     writes: &mut Vec<AccountWrite>,
@@ -123,16 +141,17 @@ pub fn fold_symbols<D: Database>(
         let symbol = &symbols[index];
         index += 1;
         let id = index as u32;
-        let account = journal.account(symbol.account);
-        if !symbol.pinned && !account.storage_cleared {
-            forget(&mut reads.storage, &symbol.address, &symbol.key);
-            guard_all(&mut guards, journal.predicates(), symbol, id);
-            let (tag, present) = slot_value(account.slots.as_slice(), symbol.slot);
-            if tag == id {
-                unwrite(writes, &symbol.address, &symbol.key);
-                let delta = present.sub(symbol.value);
-                if !delta.is_zero() {
-                    deltas.push(SlotDelta { address: symbol.address, key: symbol.key, delta });
+        if !symbol.pinned {
+            if let Some(account) = open_account(journal, symbol.account) {
+                forget(&mut reads.storage, &symbol.address, &symbol.key);
+                guard_all(&mut guards, journal.predicates(), symbol, id);
+                let (tag, present) = slot_value(account.slots.as_slice(), symbol.slot);
+                if tag == id {
+                    unwrite(writes, &symbol.address, &symbol.key);
+                    let delta = present.sub(symbol.value);
+                    if !delta.is_zero() {
+                        deltas.push(SlotDelta { address: symbol.address, key: symbol.key, delta });
+                    }
                 }
             }
         }

@@ -34,7 +34,7 @@ pub struct SignatureRecoverer;
 
 impl RecoverAuthority for SignatureRecoverer {
     fn recover(&self, digest: &B256, y_parity: u8, r: &U256, s: &U256) -> Option<Address>
-        panics_only_if { ⊤ }
+        panics_only_if { specs.Unmarked }
     {
         let r_bytes = r.to_be_bytes();
         let s_bytes = s.to_be_bytes();
@@ -43,7 +43,7 @@ impl RecoverAuthority for SignatureRecoverer {
 }
 
 pub fn recover_sender(tx: &Transaction) -> Option<Address>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
 {
     sender_of(tx, &SignatureRecoverer)
 }
@@ -54,7 +54,7 @@ pub fn rollup_standing(spec: &Spec, chain_id: u64, most_gas: u64, tx: &Transacti
 }
 
 pub fn recover_senders(raws: &[&[u8]]) -> Vec<Option<Address>>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
 {
     recover_senders_by::<Native>(raws)
 }
@@ -150,7 +150,9 @@ pub fn execute_transaction<D: Database, N: NativeSet>(
     sender: &Address,
     block_gas_remaining: u64,
     block_da_footprint_remaining: u64,
-) -> Result<TxOutcome, TxError> {
+) -> Result<TxOutcome, TxError>
+    panics_only_if { bounds-panic ⊎ specs.Unmarked }
+{
     match execute_with_fees(
         machine,
         journal,
@@ -179,7 +181,9 @@ pub fn execute_with_fees<D: Database, N: NativeSet>(
     block_da_footprint_remaining: u64,
     defer_fee_credits: bool,
     known_size: Option<u32>,
-) -> Result<(TxOutcome, Option<FeeCredits>), TxError> {
+) -> Result<(TxOutcome, Option<FeeCredits>), TxError>
+    panics_only_if { bounds-panic ⊎ specs.Unmarked }
+{
     run_transaction(
         machine,
         journal,

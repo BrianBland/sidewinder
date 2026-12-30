@@ -302,7 +302,7 @@ fn decode_message<'a>(typed: &'a [u8]) -> Result<Message<'a>, Error> {
 }
 
 pub fn decode<'a>(datagram: &'a [u8]) -> Result<Packet<'a>, Error>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
 {
     decode_by::<Native>(datagram)
 }
@@ -383,7 +383,7 @@ pub fn encode_ping(
     enr_sequence: Option<u64>,
     out: &mut Vec<u8>,
 ) -> Result<[u8; 32], Error>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
 {
     encode_ping_by::<Native>(secret, from, to, expiration, enr_sequence, out)
 }
@@ -416,7 +416,7 @@ pub fn encode_pong(
     enr_sequence: Option<u64>,
     out: &mut Vec<u8>,
 ) -> Result<[u8; 32], Error>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
 {
     encode_pong_by::<Native>(secret, to, ping_hash, expiration, enr_sequence, out)
 }
@@ -441,7 +441,7 @@ pub fn encode_pong_by<K: KeyOps>(
 }
 
 pub fn encode_find_node(secret: &[u8; 32], target: &[u8; 64], expiration: u64, out: &mut Vec<u8>) -> Result<[u8; 32], Error>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
 {
     encode_find_node_by::<Native>(secret, target, expiration, out)
 }
@@ -454,7 +454,7 @@ pub fn encode_find_node_by<K: KeyOps>(secret: &[u8; 32], target: &[u8; 64], expi
 }
 
 pub fn encode_neighbors(secret: &[u8; 32], nodes: &[Node], expiration: u64, out: &mut Vec<u8>) -> Result<[u8; 32], Error>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
 {
     encode_neighbors_by::<Native>(secret, nodes, expiration, out)
 }
@@ -476,7 +476,7 @@ pub fn encode_neighbors_by<K: KeyOps>(secret: &[u8; 32], nodes: &[Node], expirat
 }
 
 pub fn encode_enr_request(secret: &[u8; 32], expiration: u64, out: &mut Vec<u8>) -> Result<[u8; 32], Error>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
 {
     encode_enr_request_by::<Native>(secret, expiration, out)
 }
@@ -493,7 +493,7 @@ pub fn encode_enr_response(
     record: &[u8],
     out: &mut Vec<u8>,
 ) -> Result<[u8; 32], Error>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
 {
     encode_enr_response_by::<Native>(secret, request_hash, record, out)
 }

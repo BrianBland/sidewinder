@@ -84,7 +84,7 @@ fn part(raw: &[u8], start: usize, end: usize) -> &[u8] {
 
 impl Enr {
     pub fn decode(raw: &[u8]) -> Result<Enr, EnrError>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         Enr::decode_by::<Native>(raw)
     }
@@ -226,7 +226,7 @@ impl Enr {
     }
 
     pub fn sign(secret: &[u8; 32], seq: u64, entries: &[(&[u8], &[u8])]) -> Result<Enr, EnrError>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         Enr::sign_by::<Native>(secret, seq, entries)
     }
@@ -286,7 +286,7 @@ impl Enr {
     }
 
     pub fn from_text(text: &[u8]) -> Result<Enr, EnrError>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         Enr::from_text_by::<Native>(text)
     }

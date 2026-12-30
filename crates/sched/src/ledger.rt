@@ -24,7 +24,8 @@ impl Ledger {
         self.length.load(Ordering::Acquire)
     }
 
-    pub fn finish(&self, tx: u32, since: u32, reads: &Reads, touched: &[u64], doubtful: &mut Vec<u32>) -> Option<bool> {
+    pub fn finish(&self, tx: u32, since: u32, reads: &Reads, touched: &[u64], doubtful: &mut Vec<u32>) -> Option<bool>
+    {
         let mut guard = locked(&self.pages);
         let pages: &mut Pages = &mut *guard;
         if (tx as usize) >= pages.reads_len() {
@@ -36,7 +37,8 @@ impl Ledger {
         Some(overtaken)
     }
 
-    pub fn note(&self, tx: u32, touched: &[u64], doubtful: &mut Vec<u32>) {
+    pub fn note(&self, tx: u32, touched: &[u64], doubtful: &mut Vec<u32>)
+    {
         if touched.len() == 0 {
             return;
         }

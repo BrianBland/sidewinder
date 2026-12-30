@@ -14,7 +14,7 @@ pub from Rattle.evm.specs.Control use Entered, Landed
 pub from Rattle.evm.specs.Instructions use gas_of
 pub from Rattle.evm.specs.Paper use Frugal, worth
 pub from Rattle.step.specs.Memory use Whole, priceless
-pub from Rattle.evm.specs.Walking use Acted, Closed, Dark, Does, Fresh, Ground, Held, Leapt, Opened, Reaching, Setting, Settled, Stands, Walked, answered, machine
+pub from Rattle.evm.specs.Walking use Acted, Closed, Dark, Does, Fresh, Ground, Held, Leapt, Opened, Padded, Reaching, Setting, Settled, Stands, Walked, answered, ended_pc, machine, settled_pc, turn_pc
 pub from Rattle.evm.specs.Looking use Around, BLOCK, COPIES, Heading, Paid, Sees, Sight, TELLS, looks, source, stays, told_word
 pub from Rattle.gas.specs use same
 pub from Rattle.step.specs.Opcodes use among

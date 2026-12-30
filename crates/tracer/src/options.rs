@@ -97,7 +97,7 @@ pub fn named(name: &[u8], config: Option<&Value>, depth: usize) -> Result<Tracer
                     if parts.iter().any(|(held, _): &(Vec<u8>, Tracer)| *held == name) {
                         return Err(b"a tracer is named twice in muxTracer".to_vec());
                     }
-                    let tracer = named(name.as_slice(), Some(&value), depth + 1)?;
+                    let tracer = named(name.as_slice(), Some(&value), depth.saturating_add(1))?;
                     parts.push((name, tracer));
                 }
             }

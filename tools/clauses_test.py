@@ -118,6 +118,16 @@ class Clauses(unittest.TestCase):
         counted = [(name, public, stated) for name, public, stated, _ in clauses.functions(GIVEN)]
         self.assertEqual(counted, [("small", True, True), ("half", True, False), ("two", True, False), ("hidden", False, True)])
 
+    def test_wide_panics_catches_top_and_true_and_ignores_named(self):
+        sample = (
+            "fn a() panics_only_if { ⊤ } {}\n"
+            "fn b() panics_only_if { True } {}\n"
+            "fn c() panics_only_if { (⊤) } {}\n"
+            "fn d() panics_only_if { specs.Unmarked } {}\n"
+            "fn e() panics_only_if { bounds-panic ⊎ specs.Unmarked } {}\n"
+        )
+        self.assertEqual(clauses.wide_panics(sample), [1, 2, 3])
+
 
 if __name__ == "__main__":
     unittest.main()

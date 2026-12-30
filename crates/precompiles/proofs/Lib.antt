@@ -2,3 +2,57 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from Rattle.precompiles.crate.needs use
+    impl-Foreign-for-Native-bls-execute-allowed-goal,
+    impl-Foreign-for-Native-bls_declared_gas-declared_gas-allowed-goal,
+    impl-Foreign-for-Native-bn254_add-ecadd-allowed-goal,
+    impl-Foreign-for-Native-bn254_add_gas-ecadd_gas-allowed-goal,
+    impl-Foreign-for-Native-bn254_mul-ecmul-allowed-goal,
+    impl-Foreign-for-Native-bn254_mul_gas-ecmul_gas-allowed-goal,
+    impl-Foreign-for-Native-bn254_pairing-ecpairing_with_rules-allowed-goal,
+    impl-Foreign-for-Native-bn254_pairing_gas-ecpairing_gas-allowed-goal,
+    impl-Foreign-for-Native-bn254_pairing_len_allowed-ecpairing_input_len_allowed-allowed-goal,
+    impl-Foreign-for-Native-ecrecover-ecrecover_precompile-allowed-goal,
+    impl-Foreign-for-Native-kzg-execute-allowed-goal,
+    impl-Foreign-for-Native-p256-precompile-allowed-goal,
+    impl-Foreign-for-Native-p256_gas-gas-allowed-goal
+from Rattle.precompiles.specs use unmarked
+
+pub impl-Foreign-for-Native-ecrecover-ecrecover_precompile-allowed {𝓁} : impl-Foreign-for-Native-ecrecover-ecrecover_precompile-allowed-goal {𝓁}
+impl-Foreign-for-Native-ecrecover-ecrecover_precompile-allowed _ = λ _. unmarked
+
+pub impl-Foreign-for-Native-bn254_add_gas-ecadd_gas-allowed {𝓁} : impl-Foreign-for-Native-bn254_add_gas-ecadd_gas-allowed-goal {𝓁}
+impl-Foreign-for-Native-bn254_add_gas-ecadd_gas-allowed _ = λ _. unmarked
+
+pub impl-Foreign-for-Native-bn254_mul_gas-ecmul_gas-allowed {𝓁} : impl-Foreign-for-Native-bn254_mul_gas-ecmul_gas-allowed-goal {𝓁}
+impl-Foreign-for-Native-bn254_mul_gas-ecmul_gas-allowed _ = λ _. unmarked
+
+pub impl-Foreign-for-Native-bn254_pairing_gas-ecpairing_gas-allowed {𝓁} : impl-Foreign-for-Native-bn254_pairing_gas-ecpairing_gas-allowed-goal {𝓁}
+impl-Foreign-for-Native-bn254_pairing_gas-ecpairing_gas-allowed _ = λ _. unmarked
+
+pub impl-Foreign-for-Native-bn254_pairing_len_allowed-ecpairing_input_len_allowed-allowed {𝓁} : impl-Foreign-for-Native-bn254_pairing_len_allowed-ecpairing_input_len_allowed-allowed-goal {𝓁}
+impl-Foreign-for-Native-bn254_pairing_len_allowed-ecpairing_input_len_allowed-allowed _ = λ _. unmarked
+
+pub impl-Foreign-for-Native-bn254_add-ecadd-allowed {𝓁} : impl-Foreign-for-Native-bn254_add-ecadd-allowed-goal {𝓁}
+impl-Foreign-for-Native-bn254_add-ecadd-allowed _ = λ _. unmarked
+
+pub impl-Foreign-for-Native-bn254_mul-ecmul-allowed {𝓁} : impl-Foreign-for-Native-bn254_mul-ecmul-allowed-goal {𝓁}
+impl-Foreign-for-Native-bn254_mul-ecmul-allowed _ = λ _. unmarked
+
+pub impl-Foreign-for-Native-bn254_pairing-ecpairing_with_rules-allowed {𝓁} : impl-Foreign-for-Native-bn254_pairing-ecpairing_with_rules-allowed-goal {𝓁}
+impl-Foreign-for-Native-bn254_pairing-ecpairing_with_rules-allowed _ = λ _. unmarked
+
+pub impl-Foreign-for-Native-kzg-execute-allowed {𝓁} : impl-Foreign-for-Native-kzg-execute-allowed-goal {𝓁}
+impl-Foreign-for-Native-kzg-execute-allowed _ = λ _. unmarked
+
+pub impl-Foreign-for-Native-p256_gas-gas-allowed {𝓁} : impl-Foreign-for-Native-p256_gas-gas-allowed-goal {𝓁}
+impl-Foreign-for-Native-p256_gas-gas-allowed _ = λ _. unmarked
+
+pub impl-Foreign-for-Native-p256-precompile-allowed {𝓁} : impl-Foreign-for-Native-p256-precompile-allowed-goal {𝓁}
+impl-Foreign-for-Native-p256-precompile-allowed _ = λ _. unmarked
+
+pub impl-Foreign-for-Native-bls-execute-allowed {𝓁} : impl-Foreign-for-Native-bls-execute-allowed-goal {𝓁}
+impl-Foreign-for-Native-bls-execute-allowed _ = λ _. unmarked
+
+pub impl-Foreign-for-Native-bls_declared_gas-declared_gas-allowed {𝓁} : impl-Foreign-for-Native-bls_declared_gas-declared_gas-allowed-goal {𝓁}
+impl-Foreign-for-Native-bls_declared_gas-declared_gas-allowed _ = λ _. unmarked

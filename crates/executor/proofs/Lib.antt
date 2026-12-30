@@ -6,18 +6,41 @@ pub mod Folding
 pub mod Posting
 pub mod Reads
 
+from Rattle.std.contracts use collections-hash_set-HashSet-read-Hidden as Sets
+from Rattle.std.contracts use collections-hash_map-map-HashMap-read-Hidden as Maps
 from Rattle.evm.contracts use types-Bytecode-read-Hidden as Hidden
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
 from Rattle.executor.crate.needs use
     block-impl-BlockExecutor-a-D-N-record-invariant_of-self-goal,
     roll-receipt_leaves-loop-index-preserved-goal,
+    sealing-seal_all-add-gas-allowed-goal,
     sealing-seal_all-loop-unsealed-preserved-goal, sealing-seal_all-returns-goal
 from Rattle.core.specs.Numbers.Int use saturated
-from Rattle.executor.specs use OnlyMinted, InOrder, Sealed, Unsealed, gas_of
+from Rattle.executor.specs use OnlyMinted, InOrder, Sealed, Unsealed, gas_of, unmarked
+from Rattle.executor.crate.needs use
+    transaction-impl-RecoverAuthority-for-SignatureRecoverer-recover-recover_address-allowed-goal,
+    transaction-recover_senders-recover_senders_by-allowed-goal,
+    roll-impl-Senders-a-get-sender-allowed-goal,
+    roll-impl-Senders-a-prepared-signed-allowed-goal,
+    ethereum-execute_ethereum-execute_ethereum_by-allowed-goal,
+    simulate-impl-Simulator-a-D-N-execute-execute_by-allowed-goal,
+    simulate-impl-Simulator-a-D-N-estimate-estimate_by-allowed-goal,
+    speculative-scout-scout_by-allowed-goal,
+    block-begin_block-system_call-allowed-goal,
+    block-begin_block-system_call-in-Some-allowed-goal,
+    block-impl-BlockExecutor-a-D-N-system_call-system_call-allowed-goal,
+    block-impl-BlockExecutor-a-D-N-perform-run_raw-type_byte-allowed-goal,
+    block-impl-BlockExecutor-a-D-N-perform_ethereum-execute_ethereum-outcome-allowed-goal,
+    speculative-speculate_absolute-execute_ethereum-executed-allowed-goal,
+    speculative-speculate-execute_ethereum-allowed-goal,
+    watching-run_unit-execute_ethereum-ran-allowed-goal,
+    watching-run_unit-run_transaction-outcome-allowed-goal,
+    transaction-execute_with_fees-run_transaction-allowed-goal
 from Rattle.executor.specs.Lemmas.Sealing use gas_next, in_order_next
 from Rattle.executor.crate.needs use
     ending-conclude-returns-clause-behind-goal, ending-conclude-returns-clause-fit-goal, ending-fail_deposit-returns-clause-fit-goal, ending-open_deposit-returns-clause-led-goal,
     listing-apply_authorizations-returns-clause-led-goal, listing-warm_access_list-returns-clause-led-goal,
+    listing-warm_access_list-returns-then-not-warm_entry-clause-led-goal,
     listing-warm_entry-returns-clause-led-goal, paying-admit-returns-clause-led-goal, paying-charge-returns-clause-led-goal,
     paying-credit-returns-clause-led-goal, paying-credit_fees-returns-clause-led-goal, paying-find_sender-returns-clause-led-goal,
     ending-conclude-returns-clause-logs-goal, ending-conclude-returns-clause-settled-goal, ending-doomed-returns-goal,
@@ -35,6 +58,12 @@ from Rattle.executor.crate.needs use
 from Rattle.executor.crate.needs use
     paying-admit-returns-clause-whole-goal, running-run_raw-returns-clause-done-goal, running-sender_of-returns-goal,
     running-sender_of-returns-then-not-signature_in_range-goal,
+    running-run_deposit-returns-then-account_count-truncating_cast-2-clause-refused-goal,
+    running-run_deposit-returns-then-account_count-truncating_cast-2-clause-kept-goal,
+    running-run_deposit-returns-then-not-warm_access_list-clause-refused-goal,
+    running-run_deposit-returns-then-not-warm_access_list-clause-kept-goal,
+    running-run_deposit-returns-then-account_count-truncating_cast-3-clause-refused-goal,
+    running-run_deposit-returns-then-account_count-truncating_cast-3-clause-kept-goal,
     running-run_deposit-returns-in-None-clause-done-goal,
     running-run_deposit-returns-in-None-clause-kept-goal,
     running-run_deposit-returns-in-Halt-clause-done-goal,
@@ -44,8 +73,15 @@ from Rattle.executor.crate.needs use
     running-run_signed-returns-in_err-paid-clause-kept-goal,
     running-run_signed-returns-in-None-clause-refused-goal,
     running-run_signed-returns-in-None-clause-kept-goal,
+    running-run_signed-returns-then-not-warm_access_list-clause-refused-goal,
+    running-run_signed-returns-then-not-warm_access_list-clause-kept-goal,
+    running-run_signed-returns-in-None-2-clause-refused-goal,
+    running-run_signed-returns-in-None-2-clause-kept-goal,
+    running-run_signed-returns-then-account_count-sub-clause-refused-goal,
+    running-run_signed-returns-then-account_count-sub-clause-kept-goal,
     running-run_signed-returns-clause-done-goal,
     running-run_signed-returns-clause-kept-goal,
+    running-run_transaction-returns-in_err-outcome-clause-complete-goal,
     running-run_transaction-returns-clause-done-goal
 from Rattle.chainspec.specs use fork_has
 from Rattle.chainspec.types use DaFootprint, FastLzL1Fees, fork-Fork as Fork
@@ -53,8 +89,8 @@ from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
 from Rattle.evm.specs use Face, Rebalanced, Turned, minus, or_else, paid_out
 from Rattle.evm.specs.Lemmas.Leading use
     fit_closed, fit_led, fit_quiet, fit_reverted, led_code, led_loaded, led_marked, led_none, led_rebalanced, led_trans, still_has
-from Rattle.evm.specs use Led, plus, revert, set_nonce
-from Rattle.evm.specs.Lemmas.NoTrace use Fit
+from Rattle.evm.specs use Base, Led, Same, plus, revert, set_nonce
+from Rattle.evm.specs.Lemmas.NoTrace use Fit, no_trace
 from Rattle.evm.specs.Lemmas.Pointing use code_shown
 from Rattle.evm.specs use face_of
 from Rattle.executor.specs use Sends, text
@@ -186,7 +222,7 @@ applying-known_account-returns-then-same_bytes known base told b got =
       | inr way ↦ absurd (grind only (way.value-is, got))
       ]
 
-pub paying-find_sender-returns-clause-same {𝓁} : ⦃code : Hidden {𝓁}⦄ → paying-find_sender-returns-clause-same-goal {𝓁}
+pub paying-find_sender-returns-clause-same {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → paying-find_sender-returns-clause-same-goal {𝓁}
 paying-find_sender-returns-clause-same generics known it state plain =
     let got = known.load_account-account.ensures.loaded it state in
     let still = known.nonce-nonce.ensures in
@@ -200,7 +236,7 @@ paying-find_sender-returns-clause-same generics known it state plain =
         (grind only (known.code-code.ensures.step, still.world)),
       known.code-code.ensures.behind it state_v)
 
-pub paying-find_sender-returns-clause-found {𝓁} : ⦃code : Hidden {𝓁}⦄ → paying-find_sender-returns-clause-found-goal {𝓁}
+pub paying-find_sender-returns-clause-found {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → paying-find_sender-returns-clause-found-goal {𝓁}
 paying-find_sender-returns-clause-found generics known it account state plain is =
     let got = known.load_account-account.ensures.loaded it state in
     let still = known.nonce-nonce.ensures in
@@ -230,7 +266,7 @@ paying-find_sender-returns-clause-found generics known it account state plain is
             (subst (Sends known.args.tx_nonce known.nonce-nonce.result) code (known.sender_fault.ensures.sound way.in-None.is)))
     ]
 
-pub paying-find_sender-returns-clause-complete {𝓁} : ⦃code : Hidden {𝓁}⦄ → paying-find_sender-returns-clause-complete-goal {𝓁}
+pub paying-find_sender-returns-clause-complete {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → paying-find_sender-returns-clause-complete-goal {𝓁}
 paying-find_sender-returns-clause-complete generics known it e state plain sends is =
     let got = known.load_account-account.ensures.loaded it state in
     let still = known.nonce-nonce.ensures in
@@ -259,7 +295,7 @@ paying-find_sender-returns-clause-complete generics known it e state plain sends
       | inr way ↦ grind only (is, way.value-is)
     ]
 
-pub paying-charge-returns-clause-taken {𝓁} : ⦃code : Hidden {𝓁}⦄ → paying-charge-returns-clause-taken-goal {𝓁}
+pub paying-charge-returns-clause-taken {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → paying-charge-returns-clause-taken-goal {𝓁}
 paying-charge-returns-clause-taken generics known base sender _ at =
     let place = known.args.account in
     let u = known.args.journal.old.world in
@@ -291,7 +327,7 @@ paying-charge-returns-clause-taken generics known base sender _ at =
         }
     ]
 
-pub paying-admit-returns-in-None-4-clause-complete {𝓁} : ⦃code : Hidden {𝓁}⦄ → paying-admit-returns-in-None-4-clause-complete-goal {𝓁}
+pub paying-admit-returns-in-None-4-clause-complete {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → paying-admit-returns-in-None-4-clause-complete-goal {𝓁}
 paying-admit-returns-in-None-4-clause-complete generics known it t l1 e state plain follows formed shows input small sizes info fair room sends funds held _ =
     let info_is : known.in-Some.field-0 ≡ l1 = grind only (info, known.in-Some.is) in
     let size = known.size_of-size.ensures.value sizes in
@@ -318,7 +354,7 @@ paying-admit-returns-in-None-4-clause-complete generics known it t l1 e state pl
       (grind only (cheap, shows.price))
       (grind only (needs.0, l1_is, operator_is, shows.gas, shows.price, shows.amount, funds, held))
 
-pub paying-admit-returns-then-not-charge-clause-complete {𝓁} : ⦃code : Hidden {𝓁}⦄ → paying-admit-returns-then-not-charge-clause-complete-goal {𝓁}
+pub paying-admit-returns-then-not-charge-clause-complete {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → paying-admit-returns-then-not-charge-clause-complete-goal {𝓁}
 paying-admit-returns-then-not-charge-clause-complete generics known it t l1 e state plain follows formed shows input small sizes info fair room sends funds held _ =
     let info_is : known.in-Some.field-0 ≡ l1 = grind only (info, known.in-Some.is) in
     let size = known.size_of-size.ensures.value sizes in
@@ -344,7 +380,7 @@ paying-admit-returns-then-not-charge-clause-complete generics known it t l1 e st
         ∙ ap (λ f. value f.balance) (still.accounts sender) in
     absurd (grind only (known.charge.ensures.poor known.if-not-charge.is, balance_is, needs.1, l1_is, operator_is, shows.gas, shows.price, shows.amount, funds))
 
-pub paying-admit-returns-clause-charged {𝓁} : ⦃code : Hidden {𝓁}⦄ → paying-admit-returns-clause-charged-goal {𝓁}
+pub paying-admit-returns-clause-charged {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → paying-admit-returns-clause-charged-goal {𝓁}
 paying-admit-returns-clause-charged generics known it t l1 a state plain follows formed shows input small sizes info is =
     let terms = known.terms_of-gas_price.ensures.sound known.args.fork t known.in_ok-gas_price.field-0 follows formed shows input small known.in_ok-gas_price.is in
     let info_is : known.in-Some.field-0 ≡ l1 = grind only (info, known.in-Some.is) in
@@ -420,7 +456,7 @@ paying-admit-returns-clause-charged generics known it t l1 a state plain follows
     holds _ (Ok it) = it
     holds other (Err _) = other
 
-pub listing-warm_entry-loop-index-preserved {𝓁} : ⦃code : Hidden {𝓁}⦄ → listing-warm_entry-loop-index-preserved-goal {𝓁}
+pub listing-warm_entry-loop-index-preserved {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → listing-warm_entry-loop-index-preserved-goal {𝓁}
 listing-warm_entry-loop-index-preserved generics known =
     let inv = known.loop-index.invariant in
     (grind only (known.index.is, known.loop-index-test.is),
@@ -446,8 +482,8 @@ listing-warm_entry-loop-index-preserved generics known =
             (known.warm_slot.ensures.led it so_far.1),
           (known.warm_slot.ensures.warmed it so_far.1).1))
 
-pub listing-warm_entry-returns-clause-warmed {𝓁} : ⦃code : Hidden {𝓁}⦄ → listing-warm_entry-returns-clause-warmed-goal {𝓁}
-listing-warm_entry-returns-clause-warmed generics known it e from addr good packed =
+pub listing-warm_entry-returns-clause-warmed {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → listing-warm_entry-returns-clause-warmed-goal {𝓁}
+listing-warm_entry-returns-clause-warmed generics known _ it e from addr good packed =
     let inv = known.loop-index.invariant in
     let so_far = inv.2 it e from addr good packed in
     let all : take known.loop-index.index e.keys ≡ e.keys =
@@ -457,7 +493,7 @@ listing-warm_entry-returns-clause-warmed generics known it e from addr good pack
         (subst (λ keys. Entered it.now e.address keys known.args.journal.old.world known.loop-index.journal.world) all so_far.0),
       ap (λ j. generics.D-Database.state j.db) known.end-journal ∙ so_far.1)
 
-pub listing-warm_access_list-loop-cursor-preserved {𝓁} : ⦃code : Hidden {𝓁}⦄ → listing-warm_access_list-loop-cursor-preserved-goal {𝓁}
+pub listing-warm_access_list-loop-cursor-preserved {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → listing-warm_access_list-loop-cursor-preserved-goal {𝓁}
 listing-warm_access_list-loop-cursor-preserved generics known =
     let inv = known.loop-cursor.invariant in
     (known.warm_entry.ensures.empty ∙ inv.0,
@@ -487,15 +523,15 @@ listing-warm_access_list-loop-cursor-preserved generics known =
         let got = known.next.ensures.yields raw e more known.loop-cursor.invariant.1 ahead in
         let is : got.0 ≡ known.in-Some.field-0 = some-injective _ _ (sym got.1 ∙ known.in-Some.is) in
         let warmed =
-          known.warm_entry.ensures.warmed it e state (ap (λ x. x.address) (sym is) ∙ got.2) ahead.good.0
+          known.warm_entry.ensures.warmed (grind only known.if-not-warm_entry.is) it e state (ap (λ x. x.address) (sym is) ∙ got.2) ahead.good.0
             (ap (λ x. x.packed_storage_keys.now) (sym is) ∙ got.3) in
         (before ++ [ e ], more, append_assoc before [ e ] more ∙ parts, got.4,
           listed_next it.now before e known.args.journal.old.world known.loop-cursor.journal.world known.borrow-warm_entry.new.world
             done warmed.0,
           warmed.1)
 
-pub listing-warm_access_list-returns-clause-warmed {𝓁} : ⦃code : Hidden {𝓁}⦄ → listing-warm_access_list-returns-clause-warmed-goal {𝓁}
-listing-warm_access_list-returns-clause-warmed generics known it t from formed shows =
+pub listing-warm_access_list-returns-clause-warmed {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → listing-warm_access_list-returns-clause-warmed-goal {𝓁}
+listing-warm_access_list-returns-clause-warmed generics known _ it t from formed shows =
     let inv = known.loop-cursor.invariant in
     let now = inv.2 it t from formed shows in
     subst
@@ -514,7 +550,7 @@ listing-warm_access_list-returns-clause-warmed generics known it t from formed s
         let got = known.next.ensures.yields known.args.tx.now.raw.now e more known.loop-cursor.invariant.1 ahead in
         absurd (grind only (got.1, known.in-None.is))
 
-pub listing-apply_authorizations-loop-cursor-preserved {𝓁} : ⦃code : Hidden {𝓁}⦄ → listing-apply_authorizations-loop-cursor-preserved-goal {𝓁}
+pub listing-apply_authorizations-loop-cursor-preserved {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → listing-apply_authorizations-loop-cursor-preserved-goal {𝓁}
 listing-apply_authorizations-loop-cursor-preserved generics known =
     let inv = known.loop-cursor.invariant in
     (λ it t from plain formed shows.
@@ -582,14 +618,17 @@ listing-apply_authorizations-loop-cursor-preserved generics known =
           kept.0,
           kept.1 ∙ empty)
 
-pub listing-apply_authorizations-returns-clause-heard {𝓁} : ⦃code : Hidden {𝓁}⦄ → listing-apply_authorizations-returns-clause-heard-goal {𝓁}
-listing-apply_authorizations-returns-clause-heard generics known it t from plain formed shows =
+pub listing-apply_authorizations-returns-clause-heard {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → listing-apply_authorizations-returns-clause-heard-goal {𝓁}
+listing-apply_authorizations-returns-clause-heard generics known r is it t from plain formed shows =
     let now = known.loop-cursor.invariant.0 it t from plain formed shows in
-    subst
-      (λ j. AllHeard it.now known.args.chain_id t.delegations known.loop-cursor.refund known.args.journal.old.world j.world
-        × (generics.D-Database.state j.db ≡ Some it) × (j.empty_code ≡ known.args.journal.old.empty_code))
-      (sym known.end-journal)
-      (go now.0 now.1 now.2 now.3 now.4, now.5, now.6)
+    subst (λ n. AllHeard it.now known.args.chain_id t.delegations n known.args.journal.old.world known.args.journal.new.world
+        × (generics.D-Database.state known.args.journal.new.db ≡ Some it) × (known.args.journal.new.empty_code ≡ known.args.journal.old.empty_code))
+      (some-injective _ _ is)
+      (subst
+        (λ j. AllHeard it.now known.args.chain_id t.delegations known.loop-cursor.refund known.args.journal.old.world j.world
+          × (generics.D-Database.state j.db ≡ Some it) × (j.empty_code ≡ known.args.journal.old.empty_code))
+        (sym known.end-journal)
+        (go now.0 now.1 now.2 now.3 now.4, now.5, now.6))
   where
     go : (before left : List Delegation)
         → before ++ left ≡ t.delegations
@@ -604,7 +643,7 @@ listing-apply_authorizations-returns-clause-heard generics known it t from plain
         let got = known.next.ensures.yields known.args.tx.now.raw.now d more ahead in
         absurd (grind only (got.1, known.in-None.is))
 
-pub ending-doomed-returns {𝓁} : ⦃code : Hidden {𝓁}⦄ → ending-doomed-returns-goal {𝓁}
+pub ending-doomed-returns {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → ending-doomed-returns-goal {𝓁}
 ending-doomed-returns generics known base =
     let w = known.args.journal.now.world in
     let address = known.args.address.now in
@@ -617,14 +656,14 @@ ending-doomed-returns generics known base =
         way.value-is ∙ sym (ap (λ o. (or_else (fresh_account address (base.info address) 0) o).destroyed) (none_by _ w.accounts none))
     ]
 
-pub paying-credit-returns-clause-gained {𝓁} : ⦃code : Hidden {𝓁}⦄ → paying-credit-returns-clause-gained-goal {𝓁}
+pub paying-credit-returns-clause-gained {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → paying-credit-returns-clause-gained-goal {𝓁}
 paying-credit-returns-clause-gained generics known it from =
     let got = known.load_account-account.ensures.loaded it from in
     (gained it.now known.args.address.now (value known.args.amount) known.args.journal.old.world known.borrow-load_account.new.world
         known.args.journal.new.world known.load_account-account.result got.0 known.add_balance.ensures.moved,
       ap generics.D-Database.state known.add_balance.ensures.db ∙ got.1)
 
-pub paying-credit_fees-returns-clause-shared {𝓁} : ⦃code : Hidden {𝓁}⦄ → paying-credit_fees-returns-clause-shared-goal {𝓁}
+pub paying-credit_fees-returns-clause-shared {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → paying-credit_fees-returns-clause-shared-goal {𝓁}
 paying-credit_fees-returns-clause-shared generics known it from =
     let fees = known.args.fees.now in
     let coinbase = known.args.coinbase.now in
@@ -655,14 +694,14 @@ paying-credit_fees-returns-clause-shared generics known it from =
     named i e is w v there here p =
         subst (λ x. Gained it.now x.recipient (value x.amount) w v) (some-injective _ _ (sym there ∙ here)) p
 
-pub paying-credit_commit-returns-clause-gained {𝓁} : ⦃code : Hidden {𝓁}⦄ → paying-credit_commit-returns-clause-gained-goal {𝓁}
+pub paying-credit_commit-returns-clause-gained {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → paying-credit_commit-returns-clause-gained-goal {𝓁}
 paying-credit_commit-returns-clause-gained generics known it from true_base =
     let got = known.load_account_commit-account.ensures.value it from true_base in
     (gained_outside it.now known.args.address.now (value known.args.amount) known.args.journal.old.world known.borrow-load_account_commit.new.world
         known.args.journal.new.world known.load_account_commit-account.result got.0 known.commit_credit.ensures.step,
       ap generics.D-Database.state known.commit_credit.ensures.db ∙ got.1)
 
-pub paying-credit_fees_commit-returns-clause-shared {𝓁} : ⦃code : Hidden {𝓁}⦄ → paying-credit_fees_commit-returns-clause-shared-goal {𝓁}
+pub paying-credit_fees_commit-returns-clause-shared {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → paying-credit_fees_commit-returns-clause-shared-goal {𝓁}
 paying-credit_fees_commit-returns-clause-shared generics known it from =
     let fees = known.args.fees.now in
     let coinbase = known.args.coinbase.now in
@@ -693,7 +732,7 @@ paying-credit_fees_commit-returns-clause-shared generics known it from =
     named i e is w v there here p =
         subst (λ x. Gained it.now x.recipient (value x.amount) w v) (some-injective _ _ (sym there ∙ here)) p
 
-pub ending-fail_deposit-returns-clause-minted {𝓁} : ⦃code : Hidden {𝓁}⦄ → ending-fail_deposit-returns-clause-minted-goal {𝓁}
+pub ending-fail_deposit-returns-clause-minted {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → ending-fail_deposit-returns-clause-minted-goal {𝓁}
 ending-fail_deposit-returns-clause-minted generics known it acts before from fit possible did undo logs =
     let reverted = ap generics.D-Database.state (known.take_logs.ensures.db ∙ known.revert.ensures.db) ∙ from in
     let got = known.load_account-account.ensures.loaded it reverted in
@@ -705,7 +744,7 @@ ending-fail_deposit-returns-clause-minted generics known it acts before from fit
         known.take_logs.ensures.left got.0 known.add_balance.ensures.moved known.set_nonce.ensures.step known.end_tx.ensures.step),
       ap generics.D-Database.state (known.end_tx.ensures.db ∙ known.set_nonce.ensures.db ∙ known.add_balance.ensures.db) ∙ got.1)
 
-pub ending-open_deposit-returns-clause-minted {𝓁} : ⦃code : Hidden {𝓁}⦄ → ending-open_deposit-returns-clause-minted-goal {𝓁}
+pub ending-open_deposit-returns-clause-minted {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → ending-open_deposit-returns-clause-minted-goal {𝓁}
 ending-open_deposit-returns-clause-minted generics known base sender at =
     let place = known.args.account in
     let u = known.args.journal.old.world in
@@ -753,7 +792,7 @@ ending-open_deposit-returns-clause-minted generics known base sender at =
         ]
     }
 
-pub ending-conclude-returns-clause-logs {𝓁} : ⦃code : Hidden {𝓁}⦄ → ending-conclude-returns-clause-logs-goal {𝓁}
+pub ending-conclude-returns-clause-logs {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → ending-conclude-returns-clause-logs-goal {𝓁}
 ending-conclude-returns-clause-logs generics known it from =
     let got = known.load_account-account.ensures.loaded it from in
     let back = known.borrow-credit.new.world in
@@ -776,7 +815,7 @@ ending-conclude-returns-clause-logs generics known it from =
         way.value-is ∙ way.new.ensures.value ∙ ap (λ b. cond b known.args.journal.old.world.logs []) (sym way.if-success.is)
     ]
 
-pub ending-conclude-returns-clause-settled {𝓁} : ⦃code : Hidden {𝓁}⦄ → ending-conclude-returns-clause-settled-goal {𝓁}
+pub ending-conclude-returns-clause-settled {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → ending-conclude-returns-clause-settled-goal {𝓁}
 ending-conclude-returns-clause-settled generics known it from enough floor fair whole =
     let got = known.load_account-account.ensures.loaded it from in
     let u = known.args.journal.old.world in
@@ -814,7 +853,7 @@ ending-conclude-returns-clause-settled generics known it from enough floor fair 
         known.end_tx.ensures.step
           ∙ ap (λ x. closed (marks x.undo) x) (known.take_logs-logs.ensures.left ∙ ap (λ x. record x { logs = [] }) is)
 
-pub paying-find_sender-returns-clause-led {𝓁} : ⦃code : Hidden {𝓁}⦄ → paying-find_sender-returns-clause-led-goal {𝓁}
+pub paying-find_sender-returns-clause-led {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → paying-find_sender-returns-clause-led-goal {𝓁}
 paying-find_sender-returns-clause-led generics known it state plain =
     let got = known.load_account-account.ensures.loaded it state in
     let still = known.nonce-nonce.ensures in
@@ -829,7 +868,7 @@ paying-find_sender-returns-clause-led generics known it state plain =
       known.code-code.ensures.behind it state_v,
       known.code-code.ensures.empty ∙ empty)
 
-pub paying-charge-returns-clause-led {𝓁} : ⦃code : Hidden {𝓁}⦄ → paying-charge-returns-clause-led-goal {𝓁}
+pub paying-charge-returns-clause-led {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → paying-charge-returns-clause-led-goal {𝓁}
 paying-charge-returns-clause-led generics known base =
     let place = known.args.account in
     let v = known.borrow-debit.new.world in
@@ -845,14 +884,14 @@ paying-charge-returns-clause-led generics known base =
       | inr way ↦ subst (Led base known.args.journal.old.world) (ap (λ j. j.world) (sym way.end-journal)) first
     ]
 
-pub paying-admit-returns-clause-led {𝓁} : ⦃code : Hidden {𝓁}⦄ → paying-admit-returns-clause-led-goal {𝓁}
+pub paying-admit-returns-clause-led {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → paying-admit-returns-clause-led-goal {𝓁}
 paying-admit-returns-clause-led generics known it state plain =
     let found = known.find_sender-account.ensures.led it state plain in
     (led_trans it.now known.args.journal.old.world known.borrow-find_sender.new.world known.args.journal.new.world found.0 (known.charge.ensures.led it.now),
       ap generics.D-Database.state known.charge.ensures.db ∙ found.1,
       known.charge.ensures.empty ∙ found.2)
 
-pub paying-credit-returns-clause-led {𝓁} : ⦃code : Hidden {𝓁}⦄ → paying-credit-returns-clause-led-goal {𝓁}
+pub paying-credit-returns-clause-led {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → paying-credit-returns-clause-led-goal {𝓁}
 paying-credit-returns-clause-led generics known it state =
     let got = known.load_account-account.ensures.loaded it state in
     let v = known.borrow-load_account.new.world in
@@ -862,7 +901,7 @@ paying-credit-returns-clause-led generics known it state =
           known.add_balance.ensures.moved),
       ap generics.D-Database.state known.add_balance.ensures.db ∙ got.1)
 
-pub paying-credit_fees-returns-clause-led {𝓁} : ⦃code : Hidden {𝓁}⦄ → paying-credit_fees-returns-clause-led-goal {𝓁}
+pub paying-credit_fees-returns-clause-led {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → paying-credit_fees-returns-clause-led-goal {𝓁}
 paying-credit_fees-returns-clause-led generics known it state =
     let one = known.credit.ensures.led it state in
     let two = known.credit-2.ensures.led it one.1 in
@@ -875,17 +914,25 @@ paying-credit_fees-returns-clause-led generics known it state =
         four.0,
       four.1)
 
-pub listing-warm_entry-returns-clause-led {𝓁} : ⦃code : Hidden {𝓁}⦄ → listing-warm_entry-returns-clause-led-goal {𝓁}
+pub listing-warm_entry-returns-clause-led {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → listing-warm_entry-returns-clause-led-goal {𝓁}
 listing-warm_entry-returns-clause-led generics known it state =
     subst (λ j. Led it.now known.args.journal.old.world j.world × (generics.D-Database.state j.db ≡ Some it)) (sym known.end-journal)
       (known.loop-index.invariant.3 it state)
 
-pub listing-warm_access_list-returns-clause-led {𝓁} : ⦃code : Hidden {𝓁}⦄ → listing-warm_access_list-returns-clause-led-goal {𝓁}
+pub listing-warm_access_list-returns-clause-led {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → listing-warm_access_list-returns-clause-led-goal {𝓁}
 listing-warm_access_list-returns-clause-led generics known it state =
     subst (λ j. Led it.now known.args.journal.old.world j.world × (generics.D-Database.state j.db ≡ Some it)) (sym known.end-journal)
       (known.loop-cursor.invariant.3 it state)
 
-pub listing-apply_authorizations-returns-clause-led {𝓁} : ⦃code : Hidden {𝓁}⦄ → listing-apply_authorizations-returns-clause-led-goal {𝓁}
+pub listing-warm_access_list-returns-then-not-warm_entry-clause-led {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → listing-warm_access_list-returns-then-not-warm_entry-clause-led-goal {𝓁}
+listing-warm_access_list-returns-then-not-warm_entry-clause-led generics known it state =
+    let so_far = known.loop-cursor.invariant.3 it state in
+    let next = known.warm_entry.ensures.led it so_far.1 in
+    subst (λ j. Led it.now known.args.journal.old.world j.world × (generics.D-Database.state j.db ≡ Some it)) (sym known.end-journal)
+      (led_trans it.now known.args.journal.old.world known.loop-cursor.journal.world known.borrow-warm_entry.new.world so_far.0 next.0,
+        next.1)
+
+pub listing-apply_authorizations-returns-clause-led {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → listing-apply_authorizations-returns-clause-led-goal {𝓁}
 listing-apply_authorizations-returns-clause-led generics known it state plain =
     subst
       (λ j. Led it.now known.args.journal.old.world j.world × (generics.D-Database.state j.db ≡ Some it)
@@ -893,7 +940,7 @@ listing-apply_authorizations-returns-clause-led generics known it state plain =
       (sym known.end-journal)
       (known.loop-cursor.invariant.1 it state plain)
 
-pub ending-open_deposit-returns-clause-led {𝓁} : ⦃code : Hidden {𝓁}⦄ → ending-open_deposit-returns-clause-led-goal {𝓁}
+pub ending-open_deposit-returns-clause-led {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → ending-open_deposit-returns-clause-led-goal {𝓁}
 ending-open_deposit-returns-clause-led generics known base =
     let place = known.args.account in
     let v = known.borrow-set_balance.new.world in
@@ -909,7 +956,7 @@ ending-open_deposit-returns-clause-led generics known base =
       | inr way ↦ subst (Led base known.args.journal.old.world) (ap (λ j. j.world) (sym way.end-journal)) first
     ]
 
-pub ending-conclude-returns-clause-behind {𝓁} : ⦃code : Hidden {𝓁}⦄ → ending-conclude-returns-clause-behind-goal {𝓁}
+pub ending-conclude-returns-clause-behind {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → ending-conclude-returns-clause-behind-goal {𝓁}
 ending-conclude-returns-clause-behind generics known it state =
     let got = known.load_account-account.ensures.loaded it state in
     let back = ap generics.D-Database.state known.credit.ensures.db ∙ got.1 in
@@ -919,7 +966,7 @@ ending-conclude-returns-clause-behind generics known it state =
       | inr way ↦ closing ∙ ap (λ j. generics.D-Database.state j.db) way.journal-is ∙ (way.credit_fees.ensures.led it back).1
     ]
 
-pub ending-conclude-returns-clause-fit {𝓁} : ⦃code : Hidden {𝓁}⦄ → ending-conclude-returns-clause-fit-goal {𝓁}
+pub ending-conclude-returns-clause-fit {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → ending-conclude-returns-clause-fit-goal {𝓁}
 ending-conclude-returns-clause-fit generics known it state fit =
     let got = known.load_account-account.ensures.loaded it state in
     let v = known.borrow-load_account.new.world in
@@ -942,7 +989,7 @@ ending-conclude-returns-clause-fit generics known it state fit =
         (fit_quiet known.if-defer.journal.world (fit_led it.now known.args.journal.old.world known.if-defer.journal.world fit all)) in
     subst Fit (sym known.end_tx.ensures.step) (fit_closed (marks known.borrow-take_logs.new.world.undo) known.borrow-take_logs.new.world quiet)
 
-pub ending-fail_deposit-returns-clause-fit {𝓁} : ⦃code : Hidden {𝓁}⦄ → ending-fail_deposit-returns-clause-fit-goal {𝓁}
+pub ending-fail_deposit-returns-clause-fit {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → ending-fail_deposit-returns-clause-fit-goal {𝓁}
 ending-fail_deposit-returns-clause-fit generics known it acts before from fit possible did undo logs =
     let back = known.borrow-revert.new.world in
     let clean = known.borrow-take_logs.new.world in
@@ -963,6 +1010,19 @@ ending-fail_deposit-returns-clause-fit generics known it acts before from fit po
         (led_marked it.now place (set_nonce place known.saturating_add.result) minted numbered known.set_nonce.ensures.there
           (still_has place minted known.set_nonce.ensures.there) known.set_nonce.ensures.step) in
     subst Fit (sym known.end_tx.ensures.step) (fit_closed (marks numbered.undo) numbered (fit_led it.now clean numbered quiet more))
+
+gas_of_append : (a b : List Unsealed) → gas_of (a ++ b) ≡ gas_of a + gas_of b
+gas_of_append [] b = omega
+gas_of_append (x ∷ a) b = omega (gas_of_append a b)
+
+pub sealing-seal_all-add-gas-allowed {𝓁} : sealing-seal_all-add-gas-allowed-goal {𝓁}
+sealing-seal_all-add-gas-allowed known over =
+    let now = known.loop-unsealed.invariant in
+    let it = known.in-Some.field-0 in
+    let next : known.loop-unsealed.unsealed-iterator ≡ it ∷ known.borrow-next.new = grind only (known.next.ensures.value, known.in-Some.is) in
+    let all : gas_of known.args.outcomes ≡ gas_of now.0 + it.outcome.gas_used + gas_of known.borrow-next.new =
+      ap gas_of (sym now.2 ∙ ap (λ l. now.0 ++ l) next) ∙ gas_of_append now.0 (it ∷ known.borrow-next.new) ∙ omega in
+    absurd (omega (over, now.5, all, known.requires))
 
 pub sealing-seal_all-loop-unsealed-preserved {𝓁} : sealing-seal_all-loop-unsealed-preserved-goal {𝓁}
 sealing-seal_all-loop-unsealed-preserved known =
@@ -991,7 +1051,7 @@ abbrev admitted : Admitted → Result Admitted TxError → Admitted
 admitted _ (Ok it) = it
 admitted other (Err _) = other
 
-pub paying-admit-returns-clause-whole {𝓁} : ⦃code : Hidden {𝓁}⦄ → paying-admit-returns-clause-whole-goal {𝓁}
+pub paying-admit-returns-clause-whole {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → paying-admit-returns-clause-whole-goal {𝓁}
 paying-admit-returns-clause-whole generics known l1 a info is =
     let info_is : known.in-Some.field-0 ≡ l1 = grind only (info, known.in-Some.is) in
     let raw = known.args.tx.now.raw.now in
@@ -1021,8 +1081,8 @@ paying-admit-returns-clause-whole generics known l1 a info is =
 within : (left limit first : ℕ) → left ≤ limit - first → left ≤ limit
 within left limit first below = omega only below
 
-pub running-run_deposit-returns-in-None-clause-done {𝓁} : ⦃code : Hidden {𝓁}⦄ → running-run_deposit-returns-in-None-clause-done-goal {𝓁}
-running-run_deposit-returns-in-None-clause-done generics known it t obeys state ready formed shows kind small =
+pub running-run_deposit-returns-in-None-clause-done {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → running-run_deposit-returns-in-None-clause-done-goal {𝓁}
+running-run_deposit-returns-in-None-clause-done generics known it t out obeys state ready formed shows kind small is =
     let u = known.args.journal.old.world in
     let h = known.borrow-nonce.new.world in
     let v = known.args.journal.new.world in
@@ -1041,7 +1101,7 @@ running-run_deposit-returns-in-None-clause-done generics known it t obeys state 
     let terms = known.deposit_terms.ensures in
       let none = led_none it.now h in
       let dead = known.failed_deposit.ensures in
-      record {
+      subst (Deposited (generics.E-Engine.does known.args.context.now.spec) it.now known.args.context.now t u v) (ok_same _ out _ refl is) (record {
         nonce = dead.receipt.0 ∙ ap Some (nonce_read it.now from u h place known.nonce-nonce.result loaded seen ∙ ap (λ a. (face it.now u a).nonce) shows.from_address);
         version = dead.receipt.1 ∙ known.receipt_version.ensures.value;
         footprint_is = dead.bare.0;
@@ -1057,9 +1117,9 @@ running-run_deposit-returns-in-None-clause-done generics known it t obeys state 
             much (known.fail_deposit.ensures.minted it none.0 h state_h fit_h none.1 none.2 known.checkpoint-start.ensures.undo
               known.checkpoint-start.ensures.logs).0
         })
-      }
+      })
 
-pub running-run_deposit-returns-in-None-clause-kept {𝓁} : ⦃code : Hidden {𝓁}⦄ → running-run_deposit-returns-in-None-clause-kept-goal {𝓁}
+pub running-run_deposit-returns-in-None-clause-kept {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → running-run_deposit-returns-in-None-clause-kept-goal {𝓁}
 running-run_deposit-returns-in-None-clause-kept generics known it obeys state ready =
     let u = known.args.journal.old.world in
     let h = known.borrow-nonce.new.world in
@@ -1079,8 +1139,8 @@ running-run_deposit-returns-in-None-clause-kept generics known it obeys state re
       known.fail_deposit.ensures.fit it none.0 h state_h fit_h none.1 none.2 known.checkpoint-start.ensures.undo known.checkpoint-start.ensures.logs,
       subst (λ m. generics.E-Engine.obeys m known.args.context.now.spec) (sym known.end-machine) obeys)
 
-pub running-run_deposit-returns-in-Halt-clause-done {𝓁} : ⦃code : Hidden {𝓁}⦄ → running-run_deposit-returns-in-Halt-clause-done-goal {𝓁}
-running-run_deposit-returns-in-Halt-clause-done generics known it t obeys state ready formed shows kind small =
+pub running-run_deposit-returns-in-Halt-clause-done {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → running-run_deposit-returns-in-Halt-clause-done-goal {𝓁}
+running-run_deposit-returns-in-Halt-clause-done generics known it t out obeys state ready formed shows kind small is =
     let u = known.args.journal.old.world in
     let h = known.borrow-nonce.new.world in
     let v = known.args.journal.new.world in
@@ -1142,11 +1202,11 @@ running-run_deposit-returns-in-Halt-clause-done generics known it t obeys state 
     let began : Began (generics.E-Engine.does known.args.context.now.spec) it.now known.args.context.now t u known.run-result.result ran =
       record {
         minted = m; minting = minting; warmed = warm;
-        warming = (known.warm_access_list.ensures.warmed it t state_m formed shows).0;
+        warming = (known.warm_access_list.ensures.warmed (grind only known.if-not-warm_access_list.is) it t state_m formed shows).0;
         running = running
       } in
       let dead = known.failed_deposit-in-Halt.ensures in
-      record {
+      subst (Deposited (generics.E-Engine.does known.args.context.now.spec) it.now known.args.context.now t u v) (ok_same _ out _ refl is) (record {
         nonce = dead.receipt.0 ∙ ap Some (nonce_read it.now from u h place known.nonce-nonce.result loaded seen ∙ ap (λ a. (face it.now u a).nonce) shows.from_address);
         version = dead.receipt.1 ∙ known.receipt_version-in-Halt.ensures.value;
         footprint_is = dead.bare.0;
@@ -1161,9 +1221,9 @@ running-run_deposit-returns-in-Halt-clause-done generics known it t obeys state 
             much (known.fail_deposit-in-Halt.ensures.minted it led_ran.0 h run.3 fit_h led_ran.1 led_ran.2 known.checkpoint-start.ensures.undo
               known.checkpoint-start.ensures.logs).0
         })
-      }
+      })
 
-pub running-run_deposit-returns-in-Halt-clause-kept {𝓁} : ⦃code : Hidden {𝓁}⦄ → running-run_deposit-returns-in-Halt-clause-kept-goal {𝓁}
+pub running-run_deposit-returns-in-Halt-clause-kept {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → running-run_deposit-returns-in-Halt-clause-kept-goal {𝓁}
 running-run_deposit-returns-in-Halt-clause-kept generics known it obeys state ready =
     let u = known.args.journal.old.world in
     let h = known.borrow-nonce.new.world in
@@ -1193,8 +1253,8 @@ running-run_deposit-returns-in-Halt-clause-kept generics known it obeys state re
       known.fail_deposit-in-Halt.ensures.fit it led_ran.0 h run.3 fit_h led_ran.1 led_ran.2 known.checkpoint-start.ensures.undo known.checkpoint-start.ensures.logs,
       run.5)
 
-pub running-run_deposit-returns-clause-done {𝓁} : ⦃code : Hidden {𝓁}⦄ → running-run_deposit-returns-clause-done-goal {𝓁}
-running-run_deposit-returns-clause-done generics known it t obeys state ready formed shows kind small =
+pub running-run_deposit-returns-clause-done {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → running-run_deposit-returns-clause-done-goal {𝓁}
+running-run_deposit-returns-clause-done generics known it t out obeys state ready formed shows kind small is =
     let u = known.args.journal.old.world in
     let h = known.borrow-nonce.new.world in
     let v = known.args.journal.new.world in
@@ -1256,7 +1316,7 @@ running-run_deposit-returns-clause-done generics known it t obeys state ready fo
     let began : Began (generics.E-Engine.does known.args.context.now.spec) it.now known.args.context.now t u known.run-result.result ran =
       record {
         minted = m; minting = minting; warmed = warm;
-        warming = (known.warm_access_list.ensures.warmed it t state_m formed shows).0;
+        warming = (known.warm_access_list.ensures.warmed (grind only known.if-not-warm_access_list.is) it t state_m formed shows).0;
         running = running
       } in
     let gas_is =
@@ -1267,7 +1327,7 @@ running-run_deposit-returns-clause-done generics known it t obeys state ready fo
         inl way ↦ ap above_zero way.value-field-1-is ∙ ap (λ b. cond b (above_zero known.run-result.result.gas_refund) 0) (sym way.value-field-0-is)
         | inr way ↦ ap above_zero way.value-field-1-is ∙ ap (λ b. cond b (above_zero known.run-result.result.gas_refund) 0) (sym way.value-field-0-is)
       ] in
-    record {
+    subst (Deposited (generics.E-Engine.does known.args.context.now.spec) it.now known.args.context.now t u v) (ok_same _ out _ refl is) (record {
       nonce = ap Some (nonce_read it.now from u h place known.nonce-nonce.result loaded seen ∙ ap (λ a. (face it.now u a).nonce) shows.from_address);
       version = known.receipt_version-2.ensures.value;
       footprint_is = refl;
@@ -1293,9 +1353,9 @@ running-run_deposit-returns-clause-done generics known it t obeys state ready fo
           ];
         ended = known.end_tx.ensures.step ∙ ap (λ x. closed (marks x.undo) x) known.take_logs-logs.ensures.left
       })
-    }
+    })
 
-pub running-run_deposit-returns-clause-kept {𝓁} : ⦃code : Hidden {𝓁}⦄ → running-run_deposit-returns-clause-kept-goal {𝓁}
+pub running-run_deposit-returns-clause-kept {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → running-run_deposit-returns-clause-kept-goal {𝓁}
 running-run_deposit-returns-clause-kept generics known it obeys state ready =
     let u = known.args.journal.old.world in
     let h = known.borrow-nonce.new.world in
@@ -1328,17 +1388,262 @@ running-run_deposit-returns-clause-kept generics known it obeys state ready =
           (subst Fit (sym known.take_logs-logs.ensures.left) (fit_quiet ran (fit_led it.now h ran fit_h led_ran)))),
       run.5)
 
-pub running-run_signed-returns-in-None-clause-refused {𝓁} : ⦃code : Hidden {𝓁}⦄ → running-run_signed-returns-in-None-clause-refused-goal {𝓁}
-running-run_signed-returns-in-None-clause-refused generics known it e state ready is =
+revert_same : (base : Base) (u v r : World) (ul ll : ℕ)
+    → Fit u → Led base u v → ul ≡ length u.undo → ll ≡ length u.logs → r ≡ revert ul ll v
+    → Same base u r
+revert_same base u v r ul ll fit led undo logs step =
+    subst (Same base u) (sym (step ∙ (λ i. revert (undo i) (logs i) (led.2 i)))) (no_trace base led.0 u fit led.1)
+
+revert_fit : (base : Base) (u v r : World) (ul ll : ℕ)
+    → Fit u → Led base u v → ul ≡ length u.undo → ll ≡ length u.logs → r ≡ revert ul ll v
+    → Fit r
+revert_fit base u v r ul ll fit led undo logs step =
+    subst Fit (sym (step ∙ (λ i. revert (undo i) (logs i) (led.2 i)))) (fit_reverted base led.0 u fit led.1)
+
+pub running-run_deposit-returns-then-account_count-truncating_cast-2-clause-refused {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → running-run_deposit-returns-then-account_count-truncating_cast-2-clause-refused-goal {𝓁}
+running-run_deposit-returns-then-account_count-truncating_cast-2-clause-refused generics known it e obeys state ready is =
+    let u = known.args.journal.old.world in
+    let h = known.borrow-nonce.new.world in
+    let got = known.load_account-sender_account.ensures.loaded it state in
+    let led_h : Led it.now u h =
+      subst (Led it.now u) (sym known.nonce-nonce.ensures.world)
+        (led_loaded it.now known.args.tx.now.from u known.borrow-load_account.new.world known.load_account-sender_account.result got.0) in
+    revert_same it.now u h known.args.journal.new.world known.checkpoint-before.result.undo_len known.checkpoint-before.result.logs_len
+      ready.fit led_h known.checkpoint-before.ensures.undo known.checkpoint-before.ensures.logs known.revert.ensures.step
+
+pub running-run_deposit-returns-then-account_count-truncating_cast-2-clause-kept {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → running-run_deposit-returns-then-account_count-truncating_cast-2-clause-kept-goal {𝓁}
+running-run_deposit-returns-then-account_count-truncating_cast-2-clause-kept generics known it obeys state ready =
+    let u = known.args.journal.old.world in
+    let h = known.borrow-nonce.new.world in
+    let got = known.load_account-sender_account.ensures.loaded it state in
+    let led_h : Led it.now u h =
+      subst (Led it.now u) (sym known.nonce-nonce.ensures.world)
+        (led_loaded it.now known.args.tx.now.from u known.borrow-load_account.new.world known.load_account-sender_account.result got.0) in
+    (ap generics.D-Database.state (known.revert.ensures.db ∙ known.nonce-nonce.ensures.db) ∙ got.1,
+      known.revert.ensures.empty ∙ known.nonce-nonce.ensures.empty ∙ known.load_account-sender_account.ensures.empty,
+      revert_fit it.now u h known.args.journal.new.world known.checkpoint-before.result.undo_len known.checkpoint-before.result.logs_len
+        ready.fit led_h known.checkpoint-before.ensures.undo known.checkpoint-before.ensures.logs known.revert.ensures.step,
+      subst (λ m. generics.E-Engine.obeys m known.args.context.now.spec) (sym known.end-machine) obeys)
+
+pub running-run_deposit-returns-then-not-warm_access_list-clause-refused {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → running-run_deposit-returns-then-not-warm_access_list-clause-refused-goal {𝓁}
+running-run_deposit-returns-then-not-warm_access_list-clause-refused generics known it e obeys state ready is =
+    let u = known.args.journal.old.world in
+    let h = known.borrow-nonce.new.world in
+    let m = known.borrow-open_deposit.new.world in
+    let warm = known.borrow-warm_access_list.new.world in
+    let got = known.load_account-sender_account.ensures.loaded it state in
+    let state_h = ap generics.D-Database.state known.nonce-nonce.ensures.db ∙ got.1 in
+    let state_m = ap generics.D-Database.state known.open_deposit.ensures.db ∙ state_h in
+    let led_h : Led it.now u h =
+      subst (Led it.now u) (sym known.nonce-nonce.ensures.world)
+        (led_loaded it.now known.args.tx.now.from u known.borrow-load_account.new.world known.load_account-sender_account.result got.0) in
+    let led_warm : Led it.now u warm =
+      led_trans it.now u m warm (led_trans it.now u h m led_h (known.open_deposit.ensures.led it.now)) (known.warm_access_list.ensures.led it state_m).0 in
+    revert_same it.now u warm known.args.journal.new.world known.checkpoint-before.result.undo_len known.checkpoint-before.result.logs_len
+      ready.fit led_warm known.checkpoint-before.ensures.undo known.checkpoint-before.ensures.logs known.revert-then-not-warm_access_list.ensures.step
+
+pub running-run_deposit-returns-then-not-warm_access_list-clause-kept {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → running-run_deposit-returns-then-not-warm_access_list-clause-kept-goal {𝓁}
+running-run_deposit-returns-then-not-warm_access_list-clause-kept generics known it obeys state ready =
+    let u = known.args.journal.old.world in
+    let h = known.borrow-nonce.new.world in
+    let m = known.borrow-open_deposit.new.world in
+    let warm = known.borrow-warm_access_list.new.world in
+    let got = known.load_account-sender_account.ensures.loaded it state in
+    let state_h = ap generics.D-Database.state known.nonce-nonce.ensures.db ∙ got.1 in
+    let state_m = ap generics.D-Database.state known.open_deposit.ensures.db ∙ state_h in
+    let warm_led = known.warm_access_list.ensures.led it state_m in
+    let led_h : Led it.now u h =
+      subst (Led it.now u) (sym known.nonce-nonce.ensures.world)
+        (led_loaded it.now known.args.tx.now.from u known.borrow-load_account.new.world known.load_account-sender_account.result got.0) in
+    let led_warm : Led it.now u warm =
+      led_trans it.now u m warm (led_trans it.now u h m led_h (known.open_deposit.ensures.led it.now)) warm_led.0 in
+    (ap generics.D-Database.state known.revert-then-not-warm_access_list.ensures.db ∙ warm_led.1,
+      known.revert-then-not-warm_access_list.ensures.empty ∙ known.warm_access_list.ensures.empty ∙ known.open_deposit.ensures.empty ∙ known.nonce-nonce.ensures.empty ∙ known.load_account-sender_account.ensures.empty,
+      revert_fit it.now u warm known.args.journal.new.world known.checkpoint-before.result.undo_len known.checkpoint-before.result.logs_len
+        ready.fit led_warm known.checkpoint-before.ensures.undo known.checkpoint-before.ensures.logs known.revert-then-not-warm_access_list.ensures.step,
+      subst (λ m. generics.E-Engine.obeys m known.args.context.now.spec) (sym known.end-machine) obeys)
+
+pub running-run_deposit-returns-then-account_count-truncating_cast-3-clause-refused {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → running-run_deposit-returns-then-account_count-truncating_cast-3-clause-refused-goal {𝓁}
+running-run_deposit-returns-then-account_count-truncating_cast-3-clause-refused generics known it e obeys state ready is =
+    let u = known.args.journal.old.world in
+    let h = known.borrow-nonce.new.world in
+    let m = known.borrow-open_deposit.new.world in
+    let warm = known.borrow-warm_access_list.new.world in
+    let ran = known.borrow-run-2.new.world in
+    let got = known.load_account-sender_account.ensures.loaded it state in
+    let state_h = ap generics.D-Database.state known.nonce-nonce.ensures.db ∙ got.1 in
+    let state_m = ap generics.D-Database.state known.open_deposit.ensures.db ∙ state_h in
+    let empty_warm = known.warm_access_list.ensures.empty ∙ known.open_deposit.ensures.empty ∙ known.nonce-nonce.ensures.empty ∙ known.load_account-sender_account.ensures.empty in
+    let warm_led = known.warm_access_list.ensures.led it state_m in
+    let led_h : Led it.now u h =
+      subst (Led it.now u) (sym known.nonce-nonce.ensures.world)
+        (led_loaded it.now known.args.tx.now.from u known.borrow-load_account.new.world known.load_account-sender_account.result got.0) in
+    let led_warm : Led it.now u warm =
+      led_trans it.now u m warm (led_trans it.now u h m led_h (known.open_deposit.ensures.led it.now)) warm_led.0 in
+    let run =
+      known.run-result.ensures.value known.args.context.now.spec it obeys warm_led.1 (ready.plain ∙ sym empty_warm) (fit_led it.now u warm ready.fit led_warm) in
+    let led_ran : Led it.now u ran = led_trans it.now u warm ran led_warm run.2 in
+    revert_same it.now u ran known.args.journal.new.world known.checkpoint-before.result.undo_len known.checkpoint-before.result.logs_len
+      ready.fit led_ran known.checkpoint-before.ensures.undo known.checkpoint-before.ensures.logs known.revert-then-account_count-truncating_cast.ensures.step
+
+pub running-run_deposit-returns-then-account_count-truncating_cast-3-clause-kept {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → running-run_deposit-returns-then-account_count-truncating_cast-3-clause-kept-goal {𝓁}
+running-run_deposit-returns-then-account_count-truncating_cast-3-clause-kept generics known it obeys state ready =
+    let u = known.args.journal.old.world in
+    let h = known.borrow-nonce.new.world in
+    let m = known.borrow-open_deposit.new.world in
+    let warm = known.borrow-warm_access_list.new.world in
+    let ran = known.borrow-run-2.new.world in
+    let got = known.load_account-sender_account.ensures.loaded it state in
+    let state_h = ap generics.D-Database.state known.nonce-nonce.ensures.db ∙ got.1 in
+    let state_m = ap generics.D-Database.state known.open_deposit.ensures.db ∙ state_h in
+    let empty_warm = known.warm_access_list.ensures.empty ∙ known.open_deposit.ensures.empty ∙ known.nonce-nonce.ensures.empty ∙ known.load_account-sender_account.ensures.empty in
+    let warm_led = known.warm_access_list.ensures.led it state_m in
+    let led_h : Led it.now u h =
+      subst (Led it.now u) (sym known.nonce-nonce.ensures.world)
+        (led_loaded it.now known.args.tx.now.from u known.borrow-load_account.new.world known.load_account-sender_account.result got.0) in
+    let led_warm : Led it.now u warm =
+      led_trans it.now u m warm (led_trans it.now u h m led_h (known.open_deposit.ensures.led it.now)) warm_led.0 in
+    let run =
+      known.run-result.ensures.value known.args.context.now.spec it obeys warm_led.1 (ready.plain ∙ sym empty_warm) (fit_led it.now u warm ready.fit led_warm) in
+    let led_ran : Led it.now u ran = led_trans it.now u warm ran led_warm run.2 in
+    (ap generics.D-Database.state known.revert-then-account_count-truncating_cast.ensures.db ∙ run.3,
+      known.revert-then-account_count-truncating_cast.ensures.empty ∙ run.4 ∙ empty_warm,
+      revert_fit it.now u ran known.args.journal.new.world known.checkpoint-before.result.undo_len known.checkpoint-before.result.logs_len
+        ready.fit led_ran known.checkpoint-before.ensures.undo known.checkpoint-before.ensures.logs known.revert-then-account_count-truncating_cast.ensures.step,
+      run.5)
+
+pub running-run_signed-returns-in-None-clause-refused {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → running-run_signed-returns-in-None-clause-refused-goal {𝓁}
+running-run_signed-returns-in-None-clause-refused generics known it e obeys state ready is =
     absurd (known.admit-paid.ensures.informed known.in_ok-paid.field-0 known.in_ok-paid.is
       (not_lent known.args.context.now.l1_info known.as_ref.result known.as_ref.ensures.value known.in-None.is))
 
-pub running-run_signed-returns-in-None-clause-kept {𝓁} : ⦃code : Hidden {𝓁}⦄ → running-run_signed-returns-in-None-clause-kept-goal {𝓁}
+pub running-run_signed-returns-in-None-clause-kept {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → running-run_signed-returns-in-None-clause-kept-goal {𝓁}
 running-run_signed-returns-in-None-clause-kept generics known it obeys state ready =
     absurd (known.admit-paid.ensures.informed known.in_ok-paid.field-0 known.in_ok-paid.is
       (not_lent known.args.context.now.l1_info known.as_ref.result known.as_ref.ensures.value known.in-None.is))
 
-pub running-run_signed-returns-in_err-paid-clause-kept {𝓁} : ⦃code : Hidden {𝓁}⦄ → running-run_signed-returns-in_err-paid-clause-kept-goal {𝓁}
+pub running-run_signed-returns-then-not-warm_access_list-clause-refused {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → running-run_signed-returns-then-not-warm_access_list-clause-refused-goal {𝓁}
+running-run_signed-returns-then-not-warm_access_list-clause-refused generics known it e obeys state ready is =
+    let u = known.args.journal.old.world in
+    let a = known.borrow-admit.new.world in
+    let m = known.borrow-warm_access_list.new.world in
+    let admitted_led = known.admit-paid.ensures.led it state ready.plain in
+    let warm_led = known.warm_access_list.ensures.led it admitted_led.1 in
+    let led_m = led_trans it.now u a m admitted_led.0 warm_led.0 in
+    revert_same it.now u m known.args.journal.new.world known.checkpoint-before.result.undo_len known.checkpoint-before.result.logs_len
+      ready.fit led_m known.checkpoint-before.ensures.undo known.checkpoint-before.ensures.logs known.revert.ensures.step
+
+pub running-run_signed-returns-then-not-warm_access_list-clause-kept {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → running-run_signed-returns-then-not-warm_access_list-clause-kept-goal {𝓁}
+running-run_signed-returns-then-not-warm_access_list-clause-kept generics known it obeys state ready =
+    let u = known.args.journal.old.world in
+    let a = known.borrow-admit.new.world in
+    let m = known.borrow-warm_access_list.new.world in
+    let admitted_led = known.admit-paid.ensures.led it state ready.plain in
+    let warm_led = known.warm_access_list.ensures.led it admitted_led.1 in
+    let led_m = led_trans it.now u a m admitted_led.0 warm_led.0 in
+    (ap generics.D-Database.state known.revert.ensures.db ∙ warm_led.1,
+      known.revert.ensures.empty ∙ known.warm_access_list.ensures.empty ∙ admitted_led.2,
+      revert_fit it.now u m known.args.journal.new.world known.checkpoint-before.result.undo_len known.checkpoint-before.result.logs_len
+        ready.fit led_m known.checkpoint-before.ensures.undo known.checkpoint-before.ensures.logs known.revert.ensures.step,
+      subst (λ m. generics.E-Engine.obeys m known.args.context.now.spec) (sym known.end-machine) obeys)
+
+pub running-run_signed-returns-in-None-2-clause-refused {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → running-run_signed-returns-in-None-2-clause-refused-goal {𝓁}
+running-run_signed-returns-in-None-2-clause-refused generics known it e obeys state ready is =
+    let u = known.args.journal.old.world in
+    let a = known.borrow-admit.new.world in
+    let m = known.borrow-warm_access_list.new.world in
+    let h = known.borrow-apply_authorizations.new.world in
+    let admitted_led = known.admit-paid.ensures.led it state ready.plain in
+    let warm_led = known.warm_access_list.ensures.led it admitted_led.1 in
+    let empty_warm = known.warm_access_list.ensures.empty ∙ admitted_led.2 in
+    let auth_led = known.apply_authorizations.ensures.led it warm_led.1 (ready.plain ∙ sym empty_warm) in
+    let led_h = led_trans it.now u m h (led_trans it.now u a m admitted_led.0 warm_led.0) auth_led.0 in
+    revert_same it.now u h known.args.journal.new.world known.checkpoint-before.result.undo_len known.checkpoint-before.result.logs_len
+      ready.fit led_h known.checkpoint-before.ensures.undo known.checkpoint-before.ensures.logs known.revert-in-None.ensures.step
+
+pub running-run_signed-returns-in-None-2-clause-kept {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → running-run_signed-returns-in-None-2-clause-kept-goal {𝓁}
+running-run_signed-returns-in-None-2-clause-kept generics known it obeys state ready =
+    let u = known.args.journal.old.world in
+    let a = known.borrow-admit.new.world in
+    let m = known.borrow-warm_access_list.new.world in
+    let h = known.borrow-apply_authorizations.new.world in
+    let admitted_led = known.admit-paid.ensures.led it state ready.plain in
+    let warm_led = known.warm_access_list.ensures.led it admitted_led.1 in
+    let empty_warm = known.warm_access_list.ensures.empty ∙ admitted_led.2 in
+    let auth_led = known.apply_authorizations.ensures.led it warm_led.1 (ready.plain ∙ sym empty_warm) in
+    let led_h = led_trans it.now u m h (led_trans it.now u a m admitted_led.0 warm_led.0) auth_led.0 in
+    (ap generics.D-Database.state known.revert-in-None.ensures.db ∙ auth_led.1,
+      known.revert-in-None.ensures.empty ∙ auth_led.2 ∙ empty_warm,
+      revert_fit it.now u h known.args.journal.new.world known.checkpoint-before.result.undo_len known.checkpoint-before.result.logs_len
+        ready.fit led_h known.checkpoint-before.ensures.undo known.checkpoint-before.ensures.logs known.revert-in-None.ensures.step,
+      subst (λ m. generics.E-Engine.obeys m known.args.context.now.spec) (sym known.end-machine) obeys)
+
+pub running-run_signed-returns-then-account_count-sub-clause-refused {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → running-run_signed-returns-then-account_count-sub-clause-refused-goal {𝓁}
+running-run_signed-returns-then-account_count-sub-clause-refused generics known it e obeys state ready is =
+    let c = known.args.context.now in
+    let u = known.args.journal.old.world in
+    let a = known.borrow-admit.new.world in
+    let m = known.borrow-warm_access_list.new.world in
+    let h = known.match-tx_type.journal.world in
+    let ran = known.borrow-run-2.new.world in
+    let admitted_led = known.admit-paid.ensures.led it state ready.plain in
+    let warm_led = known.warm_access_list.ensures.led it admitted_led.1 in
+    let empty_warm = known.warm_access_list.ensures.empty ∙ admitted_led.2 in
+    let after : Led it.now m h × (generics.D-Database.state known.match-tx_type.journal.db ≡ Some it)
+          × (known.match-tx_type.journal.empty_code ≡ known.args.journal.old.empty_code) =
+      elim known.match-tx_type.branch [
+        inl way ↦
+          let led = way.apply_authorizations.ensures.led it warm_led.1 (ready.plain ∙ sym empty_warm) in
+          (subst (λ j. Led it.now m j.world) (sym way.journal-is) led.0,
+            ap (λ j. generics.D-Database.state j.db) way.journal-is ∙ led.1,
+            ap (λ j. j.empty_code) way.journal-is ∙ led.2 ∙ empty_warm)
+        | inr way ↦
+          (subst (λ j. Led it.now m j.world) (sym way.journal-is) (led_none it.now m),
+            ap (λ j. generics.D-Database.state j.db) way.journal-is ∙ warm_led.1,
+            ap (λ j. j.empty_code) way.journal-is ∙ empty_warm)
+      ] in
+    let led_heard : Led it.now u h = led_trans it.now u m h (led_trans it.now u a m admitted_led.0 warm_led.0) after.0 in
+    let run =
+      known.run-result.ensures.value c.spec it obeys after.1 (ready.plain ∙ sym after.2) (fit_led it.now u h ready.fit led_heard) in
+    let led_ran : Led it.now u ran = led_trans it.now u h ran led_heard run.2 in
+    revert_same it.now u ran known.args.journal.new.world known.checkpoint-before.result.undo_len known.checkpoint-before.result.logs_len
+      ready.fit led_ran known.checkpoint-before.ensures.undo known.checkpoint-before.ensures.logs known.revert-then-account_count-sub.ensures.step
+
+pub running-run_signed-returns-then-account_count-sub-clause-kept {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → running-run_signed-returns-then-account_count-sub-clause-kept-goal {𝓁}
+running-run_signed-returns-then-account_count-sub-clause-kept generics known it obeys state ready =
+    let c = known.args.context.now in
+    let u = known.args.journal.old.world in
+    let a = known.borrow-admit.new.world in
+    let m = known.borrow-warm_access_list.new.world in
+    let h = known.match-tx_type.journal.world in
+    let ran = known.borrow-run-2.new.world in
+    let admitted_led = known.admit-paid.ensures.led it state ready.plain in
+    let warm_led = known.warm_access_list.ensures.led it admitted_led.1 in
+    let empty_warm = known.warm_access_list.ensures.empty ∙ admitted_led.2 in
+    let after : Led it.now m h × (generics.D-Database.state known.match-tx_type.journal.db ≡ Some it)
+          × (known.match-tx_type.journal.empty_code ≡ known.args.journal.old.empty_code) =
+      elim known.match-tx_type.branch [
+        inl way ↦
+          let led = way.apply_authorizations.ensures.led it warm_led.1 (ready.plain ∙ sym empty_warm) in
+          (subst (λ j. Led it.now m j.world) (sym way.journal-is) led.0,
+            ap (λ j. generics.D-Database.state j.db) way.journal-is ∙ led.1,
+            ap (λ j. j.empty_code) way.journal-is ∙ led.2 ∙ empty_warm)
+        | inr way ↦
+          (subst (λ j. Led it.now m j.world) (sym way.journal-is) (led_none it.now m),
+            ap (λ j. generics.D-Database.state j.db) way.journal-is ∙ warm_led.1,
+            ap (λ j. j.empty_code) way.journal-is ∙ empty_warm)
+      ] in
+    let led_heard : Led it.now u h = led_trans it.now u m h (led_trans it.now u a m admitted_led.0 warm_led.0) after.0 in
+    let run =
+      known.run-result.ensures.value c.spec it obeys after.1 (ready.plain ∙ sym after.2) (fit_led it.now u h ready.fit led_heard) in
+    let led_ran : Led it.now u ran = led_trans it.now u h ran led_heard run.2 in
+    (ap generics.D-Database.state known.revert-then-account_count-sub.ensures.db ∙ run.3,
+      known.revert-then-account_count-sub.ensures.empty ∙ run.4 ∙ after.2,
+      revert_fit it.now u ran known.args.journal.new.world known.checkpoint-before.result.undo_len known.checkpoint-before.result.logs_len
+        ready.fit led_ran known.checkpoint-before.ensures.undo known.checkpoint-before.ensures.logs known.revert-then-account_count-sub.ensures.step,
+      run.5)
+
+pub running-run_signed-returns-in_err-paid-clause-kept {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → running-run_signed-returns-in_err-paid-clause-kept-goal {𝓁}
 running-run_signed-returns-in_err-paid-clause-kept generics known it obeys state ready =
     let led = known.admit-paid.ensures.led it state ready.plain in
     let same = sym known.end-journal in
@@ -1347,7 +1652,7 @@ running-run_signed-returns-in_err-paid-clause-kept generics known it obeys state
       subst (λ j. Fit j.world) same (fit_led it.now known.args.journal.old.world known.borrow-admit.new.world ready.fit led.0),
       subst (λ m. generics.E-Engine.obeys m known.args.context.now.spec) (sym known.end-machine) obeys)
 
-pub running-run_signed-returns-clause-done {𝓁} : ⦃code : Hidden {𝓁}⦄ → running-run_signed-returns-clause-done-goal {𝓁}
+pub running-run_signed-returns-clause-done {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → running-run_signed-returns-clause-done-goal {𝓁}
 running-run_signed-returns-clause-done generics known it t out later obeys state ready formed shows small sizes is =
     let c = known.args.context.now in
     let u = known.args.journal.old.world in
@@ -1363,7 +1668,7 @@ running-run_signed-returns-clause-done generics known it t out later obeys state
           × (known.match-tx_type.journal.empty_code ≡ known.args.journal.old.empty_code) =
       elim known.match-tx_type.branch [
         inl way ↦
-          let led = way.apply_authorizations-given_back.ensures.led it warm_led.1 (ready.plain ∙ sym empty_warm) in
+          let led = way.apply_authorizations.ensures.led it warm_led.1 (ready.plain ∙ sym empty_warm) in
           (subst (λ j. Led it.now m j.world) (sym way.journal-is) led.0,
             ap (λ j. generics.D-Database.state j.db) way.journal-is ∙ led.1,
             ap (λ j. j.empty_code) way.journal-is ∙ led.2 ∙ empty_warm)
@@ -1384,13 +1689,13 @@ running-run_signed-returns-clause-done generics known it t out later obeys state
         (lent c.l1_info known.as_ref.result l1 known.as_ref.ensures.value known.in-Some.is) known.in_ok-paid.is in
     let fair = charge.0 in
     let priced = charge.1 in
-    let warming = known.warm_access_list.ensures.warmed it t admitted_led.1 formed shows in
+    let warming = known.warm_access_list.ensures.warmed (grind only known.if-not-warm_access_list.is) it t admitted_led.1 formed shows in
     let hearing : AllHeard it.now c.chain_id t.delegations known.match-tx_type.given_back m h =
       elim known.match-tx_type.branch [
         inl way ↦
-          let heard = way.apply_authorizations-given_back.ensures.heard it t warm_led.1 (ready.plain ∙ sym empty_warm) formed shows in
+          let heard = way.apply_authorizations.ensures.heard way.in-Some-apply_authorizations.field-0 way.in-Some-apply_authorizations.is it t warm_led.1 (ready.plain ∙ sym empty_warm) formed shows in
           subst (λ n. AllHeard it.now c.chain_id t.delegations n m h) (sym way.given_back-is)
-            (subst (λ j. AllHeard it.now c.chain_id t.delegations way.apply_authorizations-given_back.result m j.world) (sym way.journal-is) heard.0)
+            (subst (λ j. AllHeard it.now c.chain_id t.delegations way.in-Some-apply_authorizations.field-0 m j.world) (sym way.journal-is) heard.0)
         | inr way ↦
           subst (λ n. AllHeard it.now c.chain_id t.delegations n m h) (sym way.given_back-is)
             (subst (λ j. AllHeard it.now c.chain_id t.delegations 0 m j.world) (sym way.journal-is)
@@ -1484,7 +1789,7 @@ running-run_signed-returns-clause-done generics known it t out later obeys state
           no_version = refl
         }))
 
-pub running-run_signed-returns-clause-kept {𝓁} : ⦃code : Hidden {𝓁}⦄ → running-run_signed-returns-clause-kept-goal {𝓁}
+pub running-run_signed-returns-clause-kept {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → running-run_signed-returns-clause-kept-goal {𝓁}
 running-run_signed-returns-clause-kept generics known it obeys state ready =
     let c = known.args.context.now in
     let u = known.args.journal.old.world in
@@ -1500,7 +1805,7 @@ running-run_signed-returns-clause-kept generics known it obeys state ready =
           × (known.match-tx_type.journal.empty_code ≡ known.args.journal.old.empty_code) =
       elim known.match-tx_type.branch [
         inl way ↦
-          let led = way.apply_authorizations-given_back.ensures.led it warm_led.1 (ready.plain ∙ sym empty_warm) in
+          let led = way.apply_authorizations.ensures.led it warm_led.1 (ready.plain ∙ sym empty_warm) in
           (subst (λ j. Led it.now m j.world) (sym way.journal-is) led.0,
             ap (λ j. generics.D-Database.state j.db) way.journal-is ∙ led.1,
             ap (λ j. j.empty_code) way.journal-is ∙ led.2 ∙ empty_warm)
@@ -1517,7 +1822,12 @@ running-run_signed-returns-clause-kept generics known it obeys state ready =
       known.conclude-gas_used.ensures.fit it run.3 (fit_led it.now u ran ready.fit (led_trans it.now u h ran led_heard run.2)),
       run.5)
 
-pub running-run_transaction-returns-clause-done {𝓁} : ⦃code : Hidden {𝓁}⦄ → running-run_transaction-returns-clause-done-goal {𝓁}
+pub running-run_transaction-returns-in_err-outcome-clause-complete {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → running-run_transaction-returns-in_err-outcome-clause-complete-goal {𝓁}
+running-run_transaction-returns-in_err-outcome-clause-complete generics known it t e state ready formed shows small sizes accept not_imp is =
+    let is_imp = known.run_deposit-outcome.ensures.only_impossible known.in_err-outcome.field-0 known.in_err-outcome.is in
+    absurd (grind only (not_imp, is_imp, is))
+
+pub running-run_transaction-returns-clause-done {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → running-run_transaction-returns-clause-done-goal {𝓁}
 running-run_transaction-returns-clause-done generics known it t out later obeys state ready formed shows small sizes is =
     inr (known.run_signed.ensures.done it t out later obeys state ready formed shows small sizes is)
 
@@ -1550,7 +1860,7 @@ running-sender_of-returns generics known t formed shows =
             (subst (λ digest. answers digest sig.recovery_id r s known.recover.result)
               (known.signing_hash.ensures.signs t known.in-Some.field-0 shows known.in-Some.is) known.recover.ensures.value))))
 
-pub running-run_raw-returns-clause-done {𝓁} : ⦃code : Hidden {𝓁}⦄ → running-run_raw-returns-clause-done-goal {𝓁}
+pub running-run_raw-returns-clause-done {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → running-run_raw-returns-clause-done-goal {𝓁}
 running-run_raw-returns-clause-done generics known it byte out later obeys state ready small sizes is =
     let c = known.args.context.now in
     let tx = known.in-Ok.field-0 in
@@ -1601,14 +1911,14 @@ running-run_raw-returns-clause-done generics known it byte out later obeys state
         footprint_fits = bounds.1
       })
 
-pub ending-pay_later-returns-clause-fit {𝓁} : ⦃code : Hidden {𝓁}⦄ → ending-pay_later-returns-clause-fit-goal {𝓁}
+pub ending-pay_later-returns-clause-fit {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → ending-pay_later-returns-clause-fit-goal {𝓁}
 ending-pay_later-returns-clause-fit generics known it state fit =
     let one = known.credit_fees.ensures.led it state in
     let mid = known.borrow-credit_fees.new.world in
     (subst Fit (sym known.end_tx.ensures.step) (fit_closed (marks mid.undo) mid (fit_led it.now known.args.journal.old.world mid fit one.0)),
       ap generics.D-Database.state known.end_tx.ensures.db ∙ one.1)
 
-pub ending-pay_later-returns-clause-level {𝓁} : ⦃code : Hidden {𝓁}⦄ → ending-pay_later-returns-clause-level-goal {𝓁}
+pub ending-pay_later-returns-clause-level {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → ending-pay_later-returns-clause-level-goal {𝓁}
 ending-pay_later-returns-clause-level generics known it all w paid state rest_w rest_paid burned shared bare fits is =
     let u = known.args.journal.old.world in
     let mid = known.borrow-credit_fees.new.world in
@@ -1619,7 +1929,7 @@ ending-pay_later-returns-clause-level generics known it all w paid state rest_w 
       (known.credit_fees.ensures.shared it state).0
       (subst (Finished it.now mid) (sym known.end_tx.ensures.step) (ended it.now mid (fit_led it.now u mid rest_u.0 one) marked))
 
-pub ending-close_commit-returns-clause-closed {𝓁} : ⦃code : Hidden {𝓁}⦄ → ending-close_commit-returns-clause-closed-goal {𝓁}
+pub ending-close_commit-returns-clause-closed {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → ending-close_commit-returns-clause-closed-goal {𝓁}
 ending-close_commit-returns-clause-closed generics known it state under =
     let u = known.args.journal.old.world in
     elim known.after-match-fees.branch [
@@ -1652,7 +1962,7 @@ ending-close_commit-returns-clause-closed generics known it state under =
           (sym (known.finish_commit.ensures.step ∙ ap (λ x. closed x.commit_touched x.world) is))
           (committed_all it.now j.commit_touched j.world kept.0 kept.1)
 
-pub ending-close_commit-returns-clause-rests {𝓁} : ⦃code : Hidden {𝓁}⦄ → ending-close_commit-returns-clause-rests-goal {𝓁}
+pub ending-close_commit-returns-clause-rests {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → ending-close_commit-returns-clause-rests-goal {𝓁}
 ending-close_commit-returns-clause-rests generics known under =
     subst (λ which. Underway which known.args.journal.new.world) (sym known.finish_commit.ensures.none_left)
       (subst (Underway []) (sym known.finish_commit.ensures.step)
@@ -1662,13 +1972,13 @@ ending-close_commit-returns-clause-rests generics known under =
             | inr way ↦ subst (λ j. Underway j.commit_touched j.world) (sym way.journal-is) under
           ])))
 
-pub ending-close_commit-returns-clause-level {𝓁} : ⦃code : Hidden {𝓁}⦄ → ending-close_commit-returns-clause-level-goal {𝓁}
+pub ending-close_commit-returns-clause-level {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → ending-close_commit-returns-clause-level-goal {𝓁}
 ending-close_commit-returns-clause-level generics known it all left w paid state under given rest_w rest_paid burned shared bare fits is =
     let end = ending-close_commit-returns-clause-closed generics known it state under in
     level_later it.now known.args.coinbase.now all left w paid known.args.journal.old.world end.0.paid known.args.journal.new.world rest_w rest_paid burned shared bare fits is
       (end.0.with_fees left given) end.0.finished
 
-pub posting-apply_credits_commit-loop-index-preserved {𝓁} : ⦃code : Hidden {𝓁}⦄ → posting-apply_credits_commit-loop-index-preserved-goal {𝓁}
+pub posting-apply_credits_commit-loop-index-preserved {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → posting-apply_credits_commit-loop-index-preserved-goal {𝓁}
 posting-apply_credits_commit-loop-index-preserved generics known =
     let n = known.loop-index.index in
     let c = known.element-credits.value in
@@ -1694,8 +2004,8 @@ posting-apply_credits_commit-loop-index-preserved generics known =
                 known.borrow-credit_commit.new.world past.0 one.0)),
           one.1))
 
-pub posting-apply_credits_commit-returns-clause-shared {𝓁} : ⦃code : Hidden {𝓁}⦄ → posting-apply_credits_commit-returns-clause-shared-goal {𝓁}
-posting-apply_credits_commit-returns-clause-shared generics known it from right =
+pub posting-apply_credits_commit-returns-clause-shared {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → posting-apply_credits_commit-returns-clause-shared-goal {𝓁}
+posting-apply_credits_commit-returns-clause-shared generics known _ it from right =
     let past = known.loop-index.invariant.3 it from right in
     let all : take known.loop-index.index known.args.credits.now ≡ known.args.credits.now =
       took_all known.loop-index.index known.args.credits.now (omega only (known.loop-index-test.is, known.len.ensures.value)) in
@@ -1704,7 +2014,7 @@ posting-apply_credits_commit-returns-clause-shared generics known it from right 
           (sym known.end-journal) past.0),
       ap (λ j. generics.D-Database.state j.db) known.end-journal ∙ past.1)
 
-pub block-impl-BlockExecutor-a-D-N-record-invariant_of-self {𝓁} : ⦃code : Hidden {𝓁}⦄ → block-impl-BlockExecutor-a-D-N-record-invariant_of-self-goal {𝓁}
+pub block-impl-BlockExecutor-a-D-N-record-invariant_of-self {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → block-impl-BlockExecutor-a-D-N-record-invariant_of-self-goal {𝓁}
 block-impl-BlockExecutor-a-D-N-record-invariant_of-self generics known =
     record {
       deferred_gas = elim known.match-as_mut.branch [
@@ -1721,7 +2031,8 @@ block-impl-BlockExecutor-a-D-N-record-invariant_of-self generics known =
           let after : known.borrow-as_mut.new ≡ None =
             known.as_mut.ensures.updates ∙ ap (λ o. elim o [ Some v ↦ Some v.new | None ↦ None ]) way.in-None.is in
           subst (λ o. elim o [ Some items ↦ gas_of items ≡ known.with-used.result.gas | None ↦ ⊤ ]) (sym after) tt
-      ]
+      ];
+      lane_room = known.ranges.self-invariant.lane_room
     }
 
 in_push : {A : Type 0} (xs : List A) (y : A) (i : ℕ) (p : A)
@@ -1747,3 +2058,57 @@ roll-receipt_leaves-loop-index-preserved known i p at =
         (omega only (ap (λ x. x.0) last, ap (λ x. x.1) last, known.len-start.ensures.value, known.len-4.ensures.value, grew),
           omega only (ap (λ x. x.1) last, known.len-4.ensures.value))
     ]
+
+pub transaction-impl-RecoverAuthority-for-SignatureRecoverer-recover-recover_address-allowed {𝓁} : transaction-impl-RecoverAuthority-for-SignatureRecoverer-recover-recover_address-allowed-goal {𝓁}
+transaction-impl-RecoverAuthority-for-SignatureRecoverer-recover-recover_address-allowed _ = λ _. unmarked
+
+pub transaction-recover_senders-recover_senders_by-allowed {𝓁} : transaction-recover_senders-recover_senders_by-allowed-goal {𝓁}
+transaction-recover_senders-recover_senders_by-allowed _ = λ _. unmarked
+
+pub roll-impl-Senders-a-get-sender-allowed {𝓁} : roll-impl-Senders-a-get-sender-allowed-goal {𝓁}
+roll-impl-Senders-a-get-sender-allowed _ = λ _. unmarked
+
+pub roll-impl-Senders-a-prepared-signed-allowed {𝓁} : roll-impl-Senders-a-prepared-signed-allowed-goal {𝓁}
+roll-impl-Senders-a-prepared-signed-allowed _ = λ _. unmarked
+
+pub ethereum-execute_ethereum-execute_ethereum_by-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → ethereum-execute_ethereum-execute_ethereum_by-allowed-goal {𝓁}
+ethereum-execute_ethereum-execute_ethereum_by-allowed _ _ = λ _. inr unmarked
+
+pub simulate-impl-Simulator-a-D-N-execute-execute_by-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → simulate-impl-Simulator-a-D-N-execute-execute_by-allowed-goal {𝓁}
+simulate-impl-Simulator-a-D-N-execute-execute_by-allowed _ _ = λ _. inr unmarked
+
+pub simulate-impl-Simulator-a-D-N-estimate-estimate_by-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → simulate-impl-Simulator-a-D-N-estimate-estimate_by-allowed-goal {𝓁}
+simulate-impl-Simulator-a-D-N-estimate-estimate_by-allowed _ _ = λ _. inr unmarked
+
+pub speculative-scout-scout_by-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → speculative-scout-scout_by-allowed-goal {𝓁}
+speculative-scout-scout_by-allowed _ _ = λ _. inr unmarked
+
+pub block-begin_block-system_call-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → block-begin_block-system_call-allowed-goal {𝓁}
+block-begin_block-system_call-allowed _ _ = λ _. inr (inr unmarked)
+
+pub block-begin_block-system_call-in-Some-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → block-begin_block-system_call-in-Some-allowed-goal {𝓁}
+block-begin_block-system_call-in-Some-allowed _ _ = λ _. inr (inr unmarked)
+
+pub block-impl-BlockExecutor-a-D-N-system_call-system_call-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → block-impl-BlockExecutor-a-D-N-system_call-system_call-allowed-goal {𝓁}
+block-impl-BlockExecutor-a-D-N-system_call-system_call-allowed _ _ = λ _. inr unmarked
+
+pub block-impl-BlockExecutor-a-D-N-perform-run_raw-type_byte-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → block-impl-BlockExecutor-a-D-N-perform-run_raw-type_byte-allowed-goal {𝓁}
+block-impl-BlockExecutor-a-D-N-perform-run_raw-type_byte-allowed _ _ = λ _. inr unmarked
+
+pub block-impl-BlockExecutor-a-D-N-perform_ethereum-execute_ethereum-outcome-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → block-impl-BlockExecutor-a-D-N-perform_ethereum-execute_ethereum-outcome-allowed-goal {𝓁}
+block-impl-BlockExecutor-a-D-N-perform_ethereum-execute_ethereum-outcome-allowed _ _ = λ _. inr unmarked
+
+pub speculative-speculate_absolute-execute_ethereum-executed-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → speculative-speculate_absolute-execute_ethereum-executed-allowed-goal {𝓁}
+speculative-speculate_absolute-execute_ethereum-executed-allowed _ _ = λ _. inr unmarked
+
+pub speculative-speculate-execute_ethereum-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → speculative-speculate-execute_ethereum-allowed-goal {𝓁}
+speculative-speculate-execute_ethereum-allowed _ _ = λ _. inr unmarked
+
+pub watching-run_unit-execute_ethereum-ran-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → watching-run_unit-execute_ethereum-ran-allowed-goal {𝓁}
+watching-run_unit-execute_ethereum-ran-allowed _ _ = λ _. inr unmarked
+
+pub watching-run_unit-run_transaction-outcome-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → watching-run_unit-run_transaction-outcome-allowed-goal {𝓁}
+watching-run_unit-run_transaction-outcome-allowed _ _ = λ _. inr unmarked
+
+pub transaction-execute_with_fees-run_transaction-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → transaction-execute_with_fees-run_transaction-allowed-goal {𝓁}
+transaction-execute_with_fees-run_transaction-allowed _ _ = λ _. inr unmarked

@@ -216,13 +216,13 @@ impl Handshake {
     }
 
     pub fn initiator(static_secret: &[u8; 32], ephemeral_secret: &[u8; 32], payload: &[u8]) -> Result<Handshake, Error>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         Handshake::new::<Native>(static_secret, ephemeral_secret, payload, true)
     }
 
     pub fn responder(static_secret: &[u8; 32], ephemeral_secret: &[u8; 32], payload: &[u8]) -> Result<Handshake, Error>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         Handshake::new::<Native>(static_secret, ephemeral_secret, payload, false)
     }
@@ -332,7 +332,7 @@ impl Handshake {
     }
 
     pub fn receive(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<Step, Error>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         self.receive_by::<Native>(input, out)
     }

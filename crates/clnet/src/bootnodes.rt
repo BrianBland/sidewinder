@@ -17,7 +17,7 @@ pub const BASE_SEPOLIA: [&[u8]; 2] = [
 ];
 
 pub fn parse(texts: &[&[u8]]) -> Vec<Enr>
-panics_only_if { ⊤ }
+panics_only_if { specs.Unmarked }
 {
     parse_by::<Native>(texts)
 }

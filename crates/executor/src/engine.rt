@@ -12,11 +12,11 @@ use evm::Watch;
 
 use crate::watching::Watched;
 
-pub(crate) trait Engine {
+pub(crate) trait Engine<D: Database, P, N> {
     ghost does: { specs.Spec → specs.Run } = { λ _ _ _ _ _ _ _. ⊤ };
     ghost obeys: { Self → specs.Spec → Type 0 } = { λ _ _. ⊥ };
 
-    fn run<D: Database, P: PrecompileSet, N: NativeSet>(
+    fn run(
         &mut self,
         journal: &mut Journal<D>,
         env: &Env,
@@ -33,9 +33,9 @@ pub(crate) trait Engine {
         };
 }
 
-impl Engine for Machine {
+impl<D: Database, P: PrecompileSet, N: NativeSet> Engine<D, P, N> for Machine {
     #[inline(always)]
-    fn run<D: Database, P: PrecompileSet, N: NativeSet>(
+    fn run(
         &mut self,
         journal: &mut Journal<D>,
         env: &Env,
@@ -47,8 +47,8 @@ impl Engine for Machine {
     }
 }
 
-impl<'a, W: Watch> Engine for Watched<'a, W> {
-    fn run<D: Database, P: PrecompileSet, N: NativeSet>(
+impl<'a, D: Database, P: PrecompileSet, N: NativeSet, W: Watch> Engine<D, P, N> for Watched<'a, W> {
+    fn run(
         &mut self,
         journal: &mut Journal<D>,
         env: &Env,

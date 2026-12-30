@@ -37,6 +37,7 @@ impl Model for World {
 fn seek_account(places: &Places, accounts: &[Account], tag: u32, address: &Address) -> Option<usize>
     requires { specs.FiledAccounts places.now accounts.now × (tag ≡ specs.address_tag places.now.keys address.now) }
     ensures { result ≡ specs.place_by (specs.is_account address.now) accounts.now }
+    ensures there { (place : _) → result ≡ Some place → place < length accounts.now }
 {
     let mut at = places.first(tag);
     while let Some(place) = places.next(tag, &mut at) {
@@ -85,6 +86,7 @@ impl World {
     pub(super) fn find(&self, address: &Address) -> Option<usize>
         ensures place { result ≡ specs.account_place address.now self.now }
         ensures held { (place : _) → result ≡ Some place → specs.Names (λ a. a.address) address.now self.now.accounts place }
+        ensures there { (place : _) → result ≡ Some place → place < length self.now.accounts }
         ensures room { length self.now.accounts < 2 ^ 32 }
         ensures only {
             (place : _) (a : _) → get_elem? self.now.accounts place ≡ Some a → a.address ≡ address.now → result ≡ Some place
@@ -368,6 +370,7 @@ impl World {
         ensures held { specs.Names (λ a. a.address) address.now self.new.accounts result }
         ensures there { specs.HasAccount result self.new }
         ensures grew { length self.old.accounts ≤ length self.new.accounts }
+        ensures at_most { length self.new.accounts ≤ length self.old.accounts + 1 }
         ensures fresh_or_kept {
             (a : _) → get_elem? self.new.accounts result ≡ Some a
               → ((specs.account_place address.now self.old ≡ Some result) × (get_elem? self.old.accounts result ≡ Some a))
@@ -904,6 +907,7 @@ impl World {
     }
 
     #[cfg(test)]
+    #[never_panics]
     pub(super) fn renumber(&mut self, tx: u64)
         ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
     {

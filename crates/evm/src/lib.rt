@@ -1,4 +1,6 @@
 #![dialect(Rust)]
+#![never_panics]
+#![targets("x86_64-linux")]
 
 mod amsterdam;
 mod analysis;

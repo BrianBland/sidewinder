@@ -33,11 +33,16 @@ fn walk<F: Fn(&Frame) -> bool>(frames: &Frames, hides: F) -> Walk {
         if at == 0 {
             continue;
         }
-        walk.places[at] = walk.subtraces[frame.parent];
+        let parent_count = walk.subtraces.get(frame.parent).copied().unwrap_or(0);
+        if let Some(slot) = walk.places.get_mut(at) {
+            *slot = parent_count;
+        }
         if hides(frame) {
-            walk.hidden[at] = true;
-        } else {
-            walk.subtraces[frame.parent] += 1;
+            if let Some(slot) = walk.hidden.get_mut(at) {
+                *slot = true;
+            }
+        } else if let Some(slot) = walk.subtraces.get_mut(frame.parent) {
+            *slot = slot.saturating_add(1);
         }
     }
     walk
@@ -140,12 +145,12 @@ pub fn write_flat(writer: &mut Writer, frames: &Frames, natives: bool, convert: 
     let mut path: Vec<u32> = Vec::new();
     writer.begin_array();
     for (at, frame) in frames.all.iter().enumerate() {
-        if walk.hidden[at] {
+        if walk.hidden.get(at).copied().unwrap_or(false) {
             continue;
         }
         path.truncate(frame.depth.saturating_sub(1));
         if at != 0 {
-            path.push(walk.places[at]);
+            path.push(walk.places.get(at).copied().unwrap_or(0));
         }
         let (gas, used) = if at == 0 { (settled.gas_limit, settled.gas_used) } else { (frame.gas, frame.used) };
         writer.begin_object();
@@ -176,7 +181,7 @@ pub fn write_flat(writer: &mut Writer, frames: &Frames, natives: bool, convert: 
             write_output(writer, frames, frame, used, None, address, frame.creates());
         }
         writer.key(b"subtraces");
-        writer.number_u64(walk.subtraces[at] as u64);
+        writer.number_u64(walk.subtraces.get(at).copied().unwrap_or(0) as u64);
         writer.key(b"traceAddress");
         write_path(writer, path.as_slice());
         match &location.transaction {
@@ -230,12 +235,12 @@ pub fn write_frames(writer: &mut Writer, frames: &Frames, wanted: &Wanted, settl
     let walk = walk(frames, |frame| frame.native && frame.value.is_zero());
     let mut path: Vec<u32> = Vec::new();
     for (at, frame) in frames.all.iter().enumerate() {
-        if walk.hidden[at] {
+        if walk.hidden.get(at).copied().unwrap_or(false) {
             continue;
         }
         path.truncate(frame.depth.saturating_sub(1));
         if at != 0 {
-            path.push(walk.places[at]);
+            path.push(walk.places.get(at).copied().unwrap_or(0));
         }
         if !wanted.takes(frame, path.as_slice()) {
             continue;
@@ -259,7 +264,7 @@ pub fn write_frames(writer: &mut Writer, frames: &Frames, wanted: &Wanted, settl
             write_output(writer, frames, frame, used, state, address, creates);
         }
         writer.key(b"subtraces");
-        writer.number_u64(walk.subtraces[at] as u64);
+        writer.number_u64(walk.subtraces.get(at).copied().unwrap_or(0) as u64);
         writer.key(b"traceAddress");
         write_path(writer, path.as_slice());
         write_transaction(writer, location);

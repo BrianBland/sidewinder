@@ -27,7 +27,9 @@ fn panic_text(code: u64) -> &'static [u8] {
 }
 
 fn sequence_len(text: &[u8]) -> usize {
-    let first = text[0];
+    let Some(&first) = text.first() else {
+        return 0;
+    };
     if first < 0x80 {
         return 1;
     }
@@ -62,8 +64,11 @@ pub fn put_text(out: &mut Vec<u8>, text: &[u8]) {
             out.extend_from_slice(&[0xef, 0xbf, 0xbd]);
             at += 1;
         } else {
-            out.extend_from_slice(&text[at..at + len]);
-            at += len;
+            let end = at.saturating_add(len);
+            if let Some(slice) = text.get(at..end) {
+                out.extend_from_slice(slice);
+            }
+            at = end;
         }
     }
 }
@@ -85,9 +90,14 @@ pub fn revert_reason(output: &[u8]) -> Vec<u8> {
         let Some(len) = word_at(data, start) else {
             return reason;
         };
-        let start = start + 32;
-        if len.fits_u64() && len.low_u64() <= (data.len() - start) as u64 {
-            put_text(&mut reason, &data[start..start + len.low_u64() as usize]);
+        let Some(start) = start.checked_add(32) else {
+            return reason;
+        };
+        if start <= data.len() && len.fits_u64() && len.low_u64() <= (data.len() - start) as u64 {
+            let end = start.saturating_add(len.low_u64() as usize);
+            if let Some(slice) = data.get(start..end) {
+                put_text(&mut reason, slice);
+            }
         }
     } else if output[..4] == PANIC {
         let Some(code) = word_at(data, 0) else {
@@ -99,7 +109,9 @@ pub fn revert_reason(output: &[u8]) -> Vec<u8> {
             let mut digits = Vec::new();
             put_quantity(&mut digits, &code);
             reason.extend_from_slice(b"unknown panic code: ");
-            reason.extend_from_slice(&digits[1..digits.len() - 1]);
+            if digits.len() >= 2 {
+                reason.extend_from_slice(&digits[1..digits.len() - 1]);
+            }
         }
     }
     reason

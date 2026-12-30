@@ -6,7 +6,7 @@ use evm::Address;
 use evm::FrozenCode;
 use evm::B256;
 use executor::AccountWrite;
-use keyed::HashMap;
+use keyed::lawful::HashMap;
 use sched::StateReader;
 use u256::U256;
 
@@ -27,17 +27,8 @@ pub struct Versions {
 }
 
 fn before<T: Copy>(changes: &[(u32, T)], index: u32) -> Option<(u32, T)> {
-    let mut low = 0;
-    let mut high = changes.len();
-    while low < high {
-        let middle = (low + high) / 2;
-        if changes[middle].0 < index {
-            low = middle + 1;
-        } else {
-            high = middle;
-        }
-    }
-    if low == 0 { None } else { Some(changes[low - 1]) }
+    let low = changes.partition_point(|(at, _)| *at < index);
+    if low == 0 { None } else { changes.get(low - 1).copied() }
 }
 
 fn last_before(marks: &[u32], index: u32) -> Option<u32> {
@@ -65,14 +56,14 @@ impl Versions {
 
     fn history(&mut self, address: &Address) -> &mut History {
         if !self.accounts.contains_key(address) {
-            self.size += PER_ACCOUNT;
+            self.size = self.size.saturating_add(PER_ACCOUNT);
         }
         self.accounts.entry(*address).or_default()
     }
 
     pub fn record(&mut self, index: u32, writes: &[AccountWrite], codes: &[(B256, Vec<u8>)]) {
         for write in writes.iter() {
-            self.size += PER_CHANGE * (1 + write.storage.len());
+            self.size = self.size.saturating_add(PER_CHANGE.saturating_mul(write.storage.len().saturating_add(1)));
             let history = self.history(&write.address);
             if let Some(balance) = write.balance {
                 history.balances.push((index, balance));
@@ -91,7 +82,7 @@ impl Versions {
             }
         }
         for (hash, code) in codes.iter() {
-            self.size += code.len();
+            self.size = self.size.saturating_add(code.len());
             self.codes.insert(*hash, code.clone());
         }
     }
@@ -108,7 +99,7 @@ impl Versions {
             history.nonces.extend_from_slice(list.nonces_of(entry));
             for slot in list.slots_of(entry).iter() {
                 let values = list.values_of(slot);
-                size += PER_CHANGE * values.len();
+                size = size.saturating_add(PER_CHANGE.saturating_mul(values.len()));
                 history.slots.insert(slot.key.0, values.to_vec());
             }
             let mut codes = Vec::new();
@@ -116,9 +107,9 @@ impl Versions {
                 history.codes.push((index, hash));
                 codes.push((hash, code));
             }
-            versions.size += size;
+            versions.size = versions.size.saturating_add(size);
             for (hash, code) in codes {
-                versions.size += code.len();
+                versions.size = versions.size.saturating_add(code.len());
                 versions.codes.insert(hash, code.to_vec());
             }
         }

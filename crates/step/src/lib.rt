@@ -1,5 +1,6 @@
 #![dialect(Rust)]
 #![never_panics]
+#![targets("x86_64-linux")]
 
 pub mod code;
 pub mod compute;

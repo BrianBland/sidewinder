@@ -43,7 +43,7 @@ pub fn encrypt(
     shared_mac_data: &[u8],
     out: &mut Vec<u8>,
 ) -> Result<(), Error>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
 {
     encrypt_by::<Native>(remote_key, ephemeral_secret, iv, plaintext, shared_mac_data, out)
 }
@@ -79,7 +79,7 @@ pub fn encrypt_by<K: KeyOps>(
 }
 
 pub fn decrypt(secret: &[u8; 32], message: &[u8], shared_mac_data: &[u8], out: &mut Vec<u8>) -> Result<(), Error>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
 {
     decrypt_by::<Native>(secret, message, shared_mac_data, out)
 }

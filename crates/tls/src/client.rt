@@ -69,7 +69,7 @@ fn equal(left: &[u8], right: &[u8; 32]) -> bool {
 
 impl Client {
     pub fn without_identity_check(host: &[u8], random: &[u8; 32], session: &[u8; 32], secret: &[u8; 32]) -> Client
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         Client::without_identity_check_by::<Native>(host, random, session, secret)
     }
@@ -136,7 +136,7 @@ impl Client {
     }
 
     pub fn receive(&mut self, bytes: &[u8], plain: &mut Vec<u8>) -> Result<(), Error>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         self.receive_by::<Native>(bytes, plain)
     }

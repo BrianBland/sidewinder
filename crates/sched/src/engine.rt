@@ -153,7 +153,8 @@ pub(crate) struct Board {
     deadline: u64,
 }
 
-fn orphaned<S, L>(shared: &Shared<'_, S, L>, tx: u32, incarnation: u32) -> bool {
+fn orphaned<S, L>(shared: &Shared<'_, S, L>, tx: u32, incarnation: u32) -> bool
+{
     let mut scheduler = locked(&shared.board.scheduler);
     if scheduler.owns(tx, incarnation) {
         return false;
@@ -168,7 +169,8 @@ enum Next {
     Leave,
 }
 
-fn next_task<S: StateReader, L>(shared: &Shared<'_, S, L>) -> Next {
+fn next_task<S: StateReader, L>(shared: &Shared<'_, S, L>) -> Next
+{
     let mut scheduler = locked(&shared.board.scheduler);
     loop {
         let late = shared.board.deadline != 0 && sys::time::monotonic_nanos() > shared.board.deadline;
@@ -204,7 +206,8 @@ fn next_task<S: StateReader, L>(shared: &Shared<'_, S, L>) -> Next {
     }
 }
 
-fn suspend<S, L>(shared: &Shared<'_, S, L>, tx: u32, incarnation: u32, blocker: u32) -> bool {
+fn suspend<S, L>(shared: &Shared<'_, S, L>, tx: u32, incarnation: u32, blocker: u32) -> bool
+{
     if blocker == 0 {
         return false;
     }
@@ -227,7 +230,8 @@ fn execute<'a, S: StateReader, L: Lanes>(
     view: View<'a, S>,
     tx: u32,
     incarnation: u32,
-) -> (Task, View<'a, S>) {
+) -> (Task, View<'a, S>)
+{
     let mut view = view;
     let (Some(version), Some(&previous), Some(slot_lock), Some(&raw)) = (
         tx.checked_add(1),
@@ -412,7 +416,8 @@ fn scout<'a, S: StateReader, L: Lanes>(
     machine: &mut Machine,
     view: View<'a, S>,
     chore: Chore,
-) -> View<'a, S> {
+) -> View<'a, S>
+{
     let mut view = view;
     let began = sys::time::monotonic_nanos();
     lane.begin();
@@ -452,7 +457,8 @@ fn rewrites(speculation: &Speculation, conflict: &Conflict) -> bool {
     false
 }
 
-fn validate<S: StateReader, L>(shared: &Shared<'_, S, L>, ground: &Ground<'_, S>, tx: u32, incarnation: u32) -> Task {
+fn validate<S: StateReader, L>(shared: &Shared<'_, S, L>, ground: &Ground<'_, S>, tx: u32, incarnation: u32) -> Task
+{
     let (Some(version), Some(slot_lock)) = (tx.checked_add(1), shared.board.slots.get(tx as usize)) else {
         locked(&shared.board.scheduler).halt();
         shared.board.wake.notify_all();
@@ -504,12 +510,14 @@ fn validate<S: StateReader, L>(shared: &Shared<'_, S, L>, ground: &Ground<'_, S>
     next
 }
 
-pub(crate) fn work<'a, S: StateReader, L: Lanes>(shared: &'a Shared<'a, S, L>) {
+pub(crate) fn work<'a, S: StateReader, L: Lanes>(shared: &'a Shared<'a, S, L>)
+{
     let view = run_tasks(shared);
     view.publish();
 }
 
-fn run_tasks<'a, S: StateReader, L: Lanes>(shared: &'a Shared<'a, S, L>) -> View<'a, S> {
+fn run_tasks<'a, S: StateReader, L: Lanes>(shared: &'a Shared<'a, S, L>) -> View<'a, S>
+{
     let mut lane = shared.lanes.open();
     let mut context = shared.context;
     let mut block = 0;
@@ -567,7 +575,8 @@ pub fn speculate_all<S: StateReader + Sync, L: Lanes + Sync>(
     transactions: &[&[u8]],
     senders: Option<&[Address]>,
     workers: usize,
-) -> (Vec<Option<Speculation>>, Report) {
+) -> (Vec<Option<Speculation>>, Report)
+{
     speculate_served_with::<S, L, Unserved, NoSettler>(context, base, lanes, overlay, overlay_codes, transactions, senders, Vec::new(), 0, workers, None, None)
 }
 
@@ -646,15 +655,18 @@ impl<D: Database, N: NativeSet> Settler for BlockExecutor<'_, D, N> {
         BlockExecutor::holds_same_base(self, speculation)
     }
 
-    fn apply(&mut self, speculation: Speculation) {
+    fn apply(&mut self, speculation: Speculation)
+    {
         let _ = BlockExecutor::apply(self, speculation);
     }
 
-    fn apply_same_base(&mut self, speculation: Speculation) {
+    fn apply_same_base(&mut self, speculation: Speculation)
+    {
         let _ = BlockExecutor::apply_same_base(self, speculation);
     }
 
-    fn carry_out(&mut self, raw: &[u8], sender: Option<&Address>, trail: bool) -> Option<Changes> {
+    fn carry_out(&mut self, raw: &[u8], sender: Option<&Address>, trail: bool) -> Option<Changes>
+    {
         if trail {
             return self.execute_trailed(raw, sender).ok();
         }
@@ -699,51 +711,63 @@ impl Serve for Unserved {
 pub(crate) struct DynSettler<'a>(pub(crate) &'a mut dyn Settler);
 
 impl Settler for DynSettler<'_> {
-    fn keeps(&self, tx: usize) -> bool {
+    fn keeps(&self, tx: usize) -> bool
+    {
         self.0.keeps(tx)
     }
 
-    fn direct(&mut self, tx: u32, sender: &Address, memory: Option<&Memory>) -> Direct {
+    fn direct(&mut self, tx: u32, sender: &Address, memory: Option<&Memory>) -> Direct
+    {
         self.0.direct(tx, sender, memory)
     }
 
-    fn perform(&mut self, tx: u32, sender: Option<&Address>) -> Option<Changes> {
+    fn perform(&mut self, tx: u32, sender: Option<&Address>) -> Option<Changes>
+    {
         self.0.perform(tx, sender)
     }
 
-    fn carry_out(&mut self, raw: &[u8], sender: Option<&Address>, trail: bool) -> Option<Changes> {
+    fn carry_out(&mut self, raw: &[u8], sender: Option<&Address>, trail: bool) -> Option<Changes>
+    {
         self.0.carry_out(raw, sender, trail)
     }
 
-    fn gas(&self) -> u64 {
+    fn gas(&self) -> u64
+    {
         self.0.gas()
     }
 
-    fn holds(&mut self, speculation: &Speculation) -> bool {
+    fn holds(&mut self, speculation: &Speculation) -> bool
+    {
         self.0.holds(speculation)
     }
 
-    fn holds_same_base(&mut self, speculation: &Speculation) -> bool {
+    fn holds_same_base(&mut self, speculation: &Speculation) -> bool
+    {
         self.0.holds_same_base(speculation)
     }
 
-    fn apply(&mut self, speculation: Speculation) {
+    fn apply(&mut self, speculation: Speculation)
+    {
         self.0.apply(speculation);
     }
 
-    fn apply_same_base(&mut self, speculation: Speculation) {
+    fn apply_same_base(&mut self, speculation: Speculation)
+    {
         self.0.apply_same_base(speculation);
     }
 
-    fn leads(&mut self, tx: u32) -> bool {
+    fn leads(&mut self, tx: u32) -> bool
+    {
         self.0.leads(tx)
     }
 
-    fn rests(&self) -> bool {
+    fn rests(&self) -> bool
+    {
         self.0.rests()
     }
 
-    fn run(&mut self, memory: &Memory, tx: u32, sender: Option<&Address>) -> Option<Speculation> {
+    fn run(&mut self, memory: &Memory, tx: u32, sender: Option<&Address>) -> Option<Speculation>
+    {
         self.0.run(memory, tx, sender)
     }
 }
@@ -813,7 +837,8 @@ pub fn speculate_served<S: StateReader + Sync, L: Lanes + Sync, V: Serve>(
     workers: usize,
     serve: Option<&mut V>,
     settler: Option<&mut dyn Settler>,
-) -> (Vec<Option<Speculation>>, Report) {
+) -> (Vec<Option<Speculation>>, Report)
+{
     match settler {
         Some(settler) => {
             let mut wrapped = DynSettler(settler);
@@ -836,7 +861,8 @@ pub(crate) fn speculate_served_with<S: StateReader + Sync, L: Lanes + Sync, V: S
     workers: usize,
     mut serve: Option<&mut V>,
     settler: Option<&mut T>,
-) -> (Vec<Option<Speculation>>, Report) {
+) -> (Vec<Option<Speculation>>, Report)
+{
     let count = transactions.len();
     let mut report = Report::empty();
     let mut speculations: Vec<Option<Speculation>> = Vec::new();
@@ -873,7 +899,7 @@ pub(crate) fn speculate_served_with<S: StateReader + Sync, L: Lanes + Sync, V: S
         std::thread::scope(|scope| {
             let mut spawned: usize = 1;
             while spawned < threads {
-                let _ = scope.spawn(move || work(shared_ref));
+                let _ = scope.spawn(move || { work(shared_ref) });
                 spawned += 1;
             }
             work(shared_ref);
@@ -883,13 +909,15 @@ pub(crate) fn speculate_served_with<S: StateReader + Sync, L: Lanes + Sync, V: S
     (speculations, report)
 }
 
-fn doubt(memory: &Memory, version: u32, locations: &[Location], sender: &Option<Address>) -> Vec<u64> {
+fn doubt(memory: &Memory, version: u32, locations: &[Location], sender: &Option<Address>) -> Vec<u64>
+{
     let settled = sender.map(Location::Nonce);
     let doubtful: Vec<Location> = locations.iter().copied().filter(|location| Some(*location) != settled).collect();
     memory.mark(version, doubtful.as_slice())
 }
 
-fn foretell(memory: &Memory, slots: &[Mutex<TxSlot>], earlier: u32, sender: Address, next: Option<u64>) -> bool {
+fn foretell(memory: &Memory, slots: &[Mutex<TxSlot>], earlier: u32, sender: Address, next: Option<u64>) -> bool
+{
     let (Some(slot_lock), Some(version)) = (slots.get(earlier as usize), earlier.checked_add(1)) else {
         return false;
     };
@@ -916,7 +944,8 @@ impl Board {
         known: Vec<Option<Speculation>>,
         deadline: u64,
         climbers: Climbers,
-    ) -> Board {
+    ) -> Board
+    {
         let count = transactions.count();
         let _ = coinbase;
         let purposes = (0..count).map(|index| if settler.is_some_and(|settler| settler.keeps(index)) { 0 } else { transactions.purpose_of(index) }).collect();
@@ -1012,23 +1041,26 @@ impl Board {
         }
     }
 
-    pub(crate) fn teach(&mut self, climbers: Climbers) {
+    pub(crate) fn teach(&mut self, climbers: Climbers)
+    {
         self.memory.expect(&climbers);
         self.climbers = Mutex::new(climbers);
     }
 
-    pub(crate) fn hold_workers(mut self) -> Board {
+    pub(crate) fn hold_workers(mut self) -> Board
+    {
         locked(&self.scheduler).hold();
         self.held = true;
         self
     }
 
-    pub(crate) fn serve<V: Serve, T: Settler>(&self, serve: &mut V, workers: u32, settler: Option<&mut T>) -> u32 {
+    pub(crate) fn serve<V: Serve, T: Settler>(&self, serve: &mut V, workers: u32, settler: Option<&mut T>) -> u32
+    {
         let mut cursor = Cursor { next: 0, asked: None, seen: None, tried: None, kept: 0, stuck: false, work: 0, lessons: 0, solo: Solo::new(serve.habit()), owed: Vec::new() };
         match settler {
             Some(settler) => {
                 cursor.solo.pass(sys::time::monotonic_nanos(), settler.gas());
-                serve.serve(workers, &mut |rested| self.settle_next(&mut cursor, settler, rested));
+                serve.serve(workers, &mut |rested| { self.settle_next(&mut cursor, settler, rested) });
                 serve.keep_habit(cursor.solo.habit());
             }
             None => serve.serve(workers, &mut |_| false),
@@ -1055,7 +1087,6 @@ impl Board {
         }
     }
 
-    #[never_panics]
     pub(crate) fn scouting(mut self, on: bool) -> Board {
         self.errands = Errands::new(on);
         self
@@ -1071,13 +1102,15 @@ impl Board {
         self.errands.wanted()
     }
 
-    pub(crate) fn send(&self, mission: &Arc<Mission>) {
+    pub(crate) fn send(&self, mission: &Arc<Mission>)
+    {
         self.errands.post(mission);
         drop(locked(&self.scheduler));
         self.wake.notify_all();
     }
 
-    fn wake(&self, cursor: &mut Cursor) {
+    fn wake(&self, cursor: &mut Cursor)
+    {
         let owed = std::mem::replace(&mut cursor.owed, Vec::new());
         let first = owed.first().map(|(tx, _, _)| *tx);
         if (cursor.next as usize) < self.slots.len() {
@@ -1098,7 +1131,8 @@ impl Board {
         self.wake.notify_all();
     }
 
-    fn settle_next<T: Settler>(&self, cursor: &mut Cursor, settler: &mut T, rested: bool) -> bool {
+    fn settle_next<T: Settler>(&self, cursor: &mut Cursor, settler: &mut T, rested: bool) -> bool
+    {
         let kept = self.kept.get(cursor.kept) == Some(&cursor.next);
         let moved = self.settle_one(cursor, settler, rested, kept);
         if moved && self.held && cursor.next as usize == self.slots.len() {
@@ -1133,7 +1167,8 @@ impl Board {
         moved
     }
 
-    fn settle_one<T: Settler>(&self, cursor: &mut Cursor, settler: &mut T, rested: bool, kept: bool) -> bool {
+    fn settle_one<T: Settler>(&self, cursor: &mut Cursor, settler: &mut T, rested: bool, kept: bool) -> bool
+    {
         if cursor.stuck || cursor.next as usize >= self.slots.len() {
             return false;
         }
@@ -1159,7 +1194,10 @@ impl Board {
             }
             cursor.seen = Some(landed);
         }
-        let unseen = cursor.asked.is_some_and(|(tx, incarnation)| tx == cursor.next && self.upheld(tx, incarnation));
+        let unseen = match cursor.asked {
+            Some((tx, incarnation)) => tx == cursor.next && self.upheld(tx, incarnation),
+            None => false,
+        };
         let free = rested || cursor.solo.on();
         if !unseen && (!free || cursor.tried == Some((cursor.next, landed)) || !(settler.leads(cursor.next) || locked(&self.scheduler).stalled())) {
             return false;
@@ -1184,7 +1222,8 @@ impl Board {
         }
     }
 
-    fn settle_kept<T: Settler>(&self, cursor: &mut Cursor, settler: &mut T, most: u32) -> bool {
+    fn settle_kept<T: Settler>(&self, cursor: &mut Cursor, settler: &mut T, most: u32) -> bool
+    {
         let from = cursor.next;
         let mut refused = false;
         while cursor.next.saturating_sub(from) < most && self.kept.get(cursor.kept) == Some(&cursor.next) {
@@ -1229,7 +1268,8 @@ impl Board {
         moved
     }
 
-    fn recheck(&self, cursor: &mut Cursor, incarnation: u32) {
+    fn recheck(&self, cursor: &mut Cursor, incarnation: u32)
+    {
         let head = Some((cursor.next, incarnation));
         let mut scheduler = locked(&self.scheduler);
         if scheduler.staffed() && cursor.asked != head {
@@ -1240,12 +1280,14 @@ impl Board {
         }
     }
 
-    fn upheld(&self, tx: u32, incarnation: u32) -> bool {
+    fn upheld(&self, tx: u32, incarnation: u32) -> bool
+    {
         let scheduler = locked(&self.scheduler);
         scheduler.status(tx) == crate::scheduler::Status::Executed && scheduler.incarnation(tx) == incarnation && !scheduler.doubted(tx)
     }
 
-    fn settle_executed<T: Settler>(&self, tx: u32, settler: &mut T) -> Verdict {
+    fn settle_executed<T: Settler>(&self, tx: u32, settler: &mut T) -> Verdict
+    {
         let Some(slot_lock) = self.slots.get(tx as usize) else {
             return Verdict::Unready;
         };
@@ -1273,7 +1315,8 @@ impl Board {
         Verdict::Settled(nanos)
     }
 
-    fn lead<T: Settler>(&self, cursor: &mut Cursor, settler: &mut T) -> Option<bool> {
+    fn lead<T: Settler>(&self, cursor: &mut Cursor, settler: &mut T) -> Option<bool>
+    {
         let tx = cursor.next;
         let version = tx.checked_add(1)?;
         let slot_lock = self.slots.get(tx as usize)?;
@@ -1339,7 +1382,8 @@ impl Board {
         Some(true)
     }
 
-    fn touch(&self, tx: u32, touched: &[u64]) {
+    fn touch(&self, tx: u32, touched: &[u64])
+    {
         let mut readers: Vec<u32> = Vec::new();
         self.ledger.note(tx, touched, &mut readers);
         if readers.len() != 0 {
@@ -1347,7 +1391,8 @@ impl Board {
         }
     }
 
-    fn land(&self, tx: u32, touched: &[u64], locations: Vec<Location>) {
+    fn land(&self, tx: u32, touched: &[u64], locations: Vec<Location>)
+    {
         if let (Some(version), Some(slot_lock)) = (tx.checked_add(1), self.slots.get(tx as usize)) {
             self.memory.ran(version);
             locked(slot_lock).locations = locations;
@@ -1358,7 +1403,8 @@ impl Board {
         self.led.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(crate) fn harvest(&self, report: &mut Report, speculations: &mut Vec<Option<Speculation>>) {
+    pub(crate) fn harvest(&self, report: &mut Report, speculations: &mut Vec<Option<Speculation>>)
+    {
         report.executions = self.executions.load(Ordering::Relaxed);
         report.led = self.led.load(Ordering::Relaxed);
         report.rests = self.rests.load(Ordering::Relaxed);

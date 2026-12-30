@@ -85,7 +85,12 @@ fn mload(
     gas: u64,
 ) -> Option<(usize, usize, u64)>
     ensures { (code : List ℕ) → usize_bits ≡ 64 → specs.Stepped code 0x51 base gas pc memory.old memory.new stack.old stack.new sp result }
-    panics_only_if { (length memory.old < base) ⊎ ((length memory.old - base) % 32 ≢ 0) ⊎ (usize_bits ≢ 64) }
+    ensures aligned {
+        base ≤ length memory.old → (length memory.old - base) % 32 ≡ 0
+            → (base ≤ length memory.new) × ((length memory.new - base) % 32 ≡ 0)
+    }
+    ensures keeps_pc { elim result [ Some (_, n, _) ↦ n ≡ pc | None ↦ ⊤ ] }
+    panics_only_if { (length memory.old < base) ⊎ ((length memory.old - base) % 32 ≢ 0) }
 {
     let (start, left) = memory_word(memory, base, gas, peek(stack, sp, 1))?;
     slot::put_be(&mut stack[place(sp, 1)], window(memory.as_slice(), start));
@@ -102,7 +107,12 @@ fn mstore(
     gas: u64,
 ) -> Option<(usize, usize, u64)>
     ensures { (code : List ℕ) → usize_bits ≡ 64 → specs.Stepped code 0x52 base gas pc memory.old memory.new stack.old stack.new sp result }
-    panics_only_if { (length memory.old < base) ⊎ ((length memory.old - base) % 32 ≢ 0) ⊎ (usize_bits ≢ 64) }
+    ensures aligned {
+        base ≤ length memory.old → (length memory.old - base) % 32 ≡ 0
+            → (base ≤ length memory.new) × ((length memory.new - base) % 32 ≡ 0)
+    }
+    ensures keeps_pc { elim result [ Some (_, n, _) ↦ n ≡ pc | None ↦ ⊤ ] }
+    panics_only_if { (length memory.old < base) ⊎ ((length memory.old - base) % 32 ≢ 0) }
 {
     let (start, left) = memory_word(memory, base, gas, peek(stack, sp, 1))?;
     let mut bytes = [0u8; 32];
@@ -121,7 +131,12 @@ fn mstore8(
     gas: u64,
 ) -> Option<(usize, usize, u64)>
     ensures { (code : List ℕ) → usize_bits ≡ 64 → specs.Stepped code 0x53 base gas pc memory.old memory.new stack.old stack.new sp result }
-    panics_only_if { (length memory.old < base) ⊎ ((length memory.old - base) % 32 ≢ 0) ⊎ (usize_bits ≢ 64) }
+    ensures aligned {
+        base ≤ length memory.old → (length memory.old - base) % 32 ≡ 0
+            → (base ≤ length memory.new) × ((length memory.new - base) % 32 ≡ 0)
+    }
+    ensures keeps_pc { elim result [ Some (_, n, _) ↦ n ≡ pc | None ↦ ⊤ ] }
+    panics_only_if { (length memory.old < base) ⊎ ((length memory.old - base) % 32 ≢ 0) }
 {
     let value = peek(stack, sp, 2);
     let (start, _, left) = memory_region(memory, base, gas, peek(stack, sp, 1), U256::ONE)?;
@@ -139,7 +154,12 @@ fn mcopy(
     gas: u64,
 ) -> Option<(usize, usize, u64)>
     ensures { (code : List ℕ) → usize_bits ≡ 64 → specs.Stepped code 0x5e base gas pc memory.old memory.new stack.old stack.new sp result }
-    panics_only_if { (length memory.old < base) ⊎ ((length memory.old - base) % 32 ≢ 0) ⊎ (usize_bits ≢ 64) }
+    ensures aligned {
+        base ≤ length memory.old → (length memory.old - base) % 32 ≡ 0
+            → (base ≤ length memory.new) × ((length memory.new - base) % 32 ≡ 0)
+    }
+    ensures keeps_pc { elim result [ Some (_, n, _) ↦ n ≡ pc | None ↦ ⊤ ] }
+    panics_only_if { (length memory.old < base) ⊎ ((length memory.old - base) % 32 ≢ 0) }
 {
     let dest = peek(stack, sp, 1);
     let source = peek(stack, sp, 2);
@@ -174,9 +194,15 @@ pub fn step(
         usize_bits ≡ 64 → specs.plain op ≡ true → pc + 32 ≤ length code.now
             → specs.Stepped code.now op base gas pc memory.old memory.new stack.old stack.new sp result
     }
+    ensures aligned {
+        base ≤ length memory.old → (length memory.old - base) % 32 ≡ 0
+            → (base ≤ length memory.new) × ((length memory.new - base) % 32 ≡ 0)
+    }
+    ensures advances {
+        pc + 32 ≤ length code.now → elim result [ Some (_, n, _) ↦ n ≤ pc + 32 | None ↦ ⊤ ]
+    }
     panics_only_if {
         (length memory.old < base) ⊎ ((length memory.old - base) % 32 ≢ 0) ⊎ (length code.now < pc + 32) ⊎ (specs.plain op ≡ false)
-            ⊎ (usize_bits ≢ 64)
     }
 {
     match op {

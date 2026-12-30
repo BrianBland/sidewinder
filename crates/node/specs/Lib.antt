@@ -7,7 +7,8 @@ pub from Rattle.evm.specs use Behind, Bytecode, coded, same, zero_word
 pub from Rattle.node.specs.Storing use
     Agree, Below, Entries, Held, Relaid, Settles, code_at, held, info_at, kept, settled_on, state_of, untouched, codes_run, gone_run, infos_run, word_among, words_run,
     word_at
-pub from Rattle.types.specs use Header, InOrder, IsHeader, header_of, header_wire
+pub from Rattle.executor.specs use Relocked, Threaded, relocked, threaded
+pub from Rattle.types.specs use Header, InOrder, IsHeader, Unmarked, header_of, header_wire, unmarked
 from Rattle.u256.specs use value
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], drop, false, length, take, true, ℕ, ⊤, ◌+◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌

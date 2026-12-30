@@ -1,10 +1,14 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Journal ⦃this_target : ThisTarget⦄ where
 
+from Rattle.std.contracts use collections-hash_map-map-HashMap-read-Hidden as Maps
 from Prim.Native.Nat use suc, zero
 from Rattle.core.specs.Lemmas.Auto use auto, with_lists
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_same, has_some
 from Rattle.evm.crate.needs use
+    auth-apply_authorization-recover-allowed-goal,
+    host-access_held-contains-allowed-goal,
+    host-access_held-prewarmed-allowed-goal,
     journal-impl-Journal-D-code-code_by_hash-code-allowed-goal,
     journal-impl-Journal-D-commit_delta-invariant_of-self-2-goal,
     journal-impl-Journal-D-commit_delta-invariant_of-self-goal,
@@ -41,14 +45,18 @@ from Rattle.evm.crate.needs use
     journal-world-impl-World-set_tag-returns-clause-has_slot-goal,
     journal-world-impl-World-warm_slot-returns-clause-has_slot-goal,
     journal-world-impl-World-warm_slot-returns-then-accessed_tx-now-clause-has_slot-goal,
+    storing-place-ahead-allowed-goal,
     touches-impl-Journal-D-bequeath-invariant_of-self-goal,
     touches-impl-Journal-D-note_account-invariant_of-self-goal,
-    touches-impl-Journal-D-note_slot-invariant_of-self-goal
+    touches-impl-Journal-D-note_slot-invariant_of-self-goal,
+    walk-act-learn-allowed-goal,
+    walk-act-reach-allowed-goal,
+    walk-act-reach-reached-allowed-goal
 from Rattle.evm.contracts use journal-Journal-invariant-as-written
 from Rattle.evm.specs use Account, HasSlot, Undo, Within, World, account_place, counts, is_account, marking, newly_marked, place_by, same, slot_name, u32, unchanged
 from Rattle.evm.specs.Lemmas.Grown use adjust_length, at_adjust
 from Rattle.evm.specs.Lemmas.Undoable use counted_account, counted_slot, undo_inside
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, false, inl, inr, length, refl, true, ℕ, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, false, inl, inr, length, refl, true, usize_bits, ℕ, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?, length-map
 from std.Option use some-injective
 from std.Path use ap, subst, sym, ◌∙◌
@@ -114,7 +122,7 @@ place_bound p (x ∷ xs) i found = go (p x) refl found (λ j hit. place_bound p 
         go2 None _ eq _ = absurd (grind only eq)
         go2 (Some j) hit eq below = let next : j + 1 ≡ i = grind only eq in omega only (below j hit, next)
 
-pub journal-impl-Journal-D-new-invariant_of-result {𝓁} : journal-impl-Journal-D-new-invariant_of-result-goal {𝓁}
+pub journal-impl-Journal-D-new-invariant_of-result {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-new-invariant_of-result-goal {𝓁}
 journal-impl-Journal-D-new-invariant_of-result generics known =
     record {
       marked_within = λ k i found. empty_within (λ x. x < length known.new.result.accounts) k i (ap (λ l. get_elem? l k) (sym known.new-8.ensures.value) ∙ found);
@@ -124,7 +132,7 @@ journal-impl-Journal-D-new-invariant_of-result generics known =
          λ k i found. empty_within (λ x. x < length known.new.result.accounts) k i (ap (λ l. get_elem? l k) (sym known.new-9.ensures.value.2) ∙ found))
     }
 
-pub journal-impl-Journal-D-commit_touch-invariant_of-self {𝓁} : journal-impl-Journal-D-commit_touch-invariant_of-self-goal {𝓁}
+pub journal-impl-Journal-D-commit_touch-invariant_of-self {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-commit_touch-invariant_of-self-goal {𝓁}
 journal-impl-Journal-D-commit_touch-invariant_of-self generics known =
     let same_len : length known.borrow-commit_mark-2.new.accounts ≡ length known.args.self.old.world.accounts = known.commit_mark.ensures.accounts_len in
     record {
@@ -139,7 +147,7 @@ journal-impl-Journal-D-commit_touch-invariant_of-self generics known =
          λ k i found. omega only (same_len, known.ranges.self-invariant.touches_within.2 k i found))
     }
 
-pub journal-impl-Journal-D-commit_slot-invariant_of-self {𝓁} : journal-impl-Journal-D-commit_slot-invariant_of-self-goal {𝓁}
+pub journal-impl-Journal-D-commit_slot-invariant_of-self {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-commit_slot-invariant_of-self-goal {𝓁}
 journal-impl-Journal-D-commit_slot-invariant_of-self generics known =
     let same_len : length known.borrow-amend-in-Some.new.accounts ≡ length known.args.self.old.world.accounts = known.amend.ensures.accounts_len in
     record {
@@ -155,7 +163,7 @@ journal-impl-Journal-D-commit_slot-invariant_of-self generics known =
          λ k i found. omega only (same_len, known.ranges.self-invariant.touches_within.2 k i found))
     }
 
-pub journal-impl-Journal-D-commit_slot-invariant_of-self-2 {𝓁} : journal-impl-Journal-D-commit_slot-invariant_of-self-2-goal {𝓁}
+pub journal-impl-Journal-D-commit_slot-invariant_of-self-2 {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-commit_slot-invariant_of-self-2-goal {𝓁}
 journal-impl-Journal-D-commit_slot-invariant_of-self-2 generics known =
     let same_len : length known.borrow-bring-2.new.accounts ≡ length known.args.self.old.world.accounts = known.bring.ensures.accounts_len in
     record {
@@ -171,7 +179,7 @@ journal-impl-Journal-D-commit_slot-invariant_of-self-2 generics known =
          λ k i found. omega only (same_len, known.ranges.self-invariant.touches_within.2 k i found))
     }
 
-pub journal-impl-Journal-D-commit_delta-invariant_of-self {𝓁} : journal-impl-Journal-D-commit_delta-invariant_of-self-goal {𝓁}
+pub journal-impl-Journal-D-commit_delta-invariant_of-self {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-commit_delta-invariant_of-self-goal {𝓁}
 journal-impl-Journal-D-commit_delta-invariant_of-self generics known =
     let same_len : length known.borrow-amend-in-Some.new.accounts ≡ length known.args.self.old.world.accounts = known.amend.ensures.accounts_len in
     record {
@@ -187,7 +195,7 @@ journal-impl-Journal-D-commit_delta-invariant_of-self generics known =
          λ k i found. omega only (same_len, known.ranges.self-invariant.touches_within.2 k i found))
     }
 
-pub journal-impl-Journal-D-commit_delta-invariant_of-self-2 {𝓁} : journal-impl-Journal-D-commit_delta-invariant_of-self-2-goal {𝓁}
+pub journal-impl-Journal-D-commit_delta-invariant_of-self-2 {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-commit_delta-invariant_of-self-2-goal {𝓁}
 journal-impl-Journal-D-commit_delta-invariant_of-self-2 generics known =
     let same_len : length known.borrow-bring-2.new.accounts ≡ length known.args.self.old.world.accounts = known.bring.ensures.accounts_len in
     record {
@@ -203,37 +211,58 @@ journal-impl-Journal-D-commit_delta-invariant_of-self-2 generics known =
          λ k i found. omega only (same_len, known.ranges.self-invariant.touches_within.2 k i found))
     }
 
-pub journal-impl-Journal-D-fetch_account-basic_from_base-db_info-allowed {𝓁} : journal-impl-Journal-D-fetch_account-basic_from_base-db_info-allowed-goal {𝓁}
+pub journal-impl-Journal-D-fetch_account-basic_from_base-db_info-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-fetch_account-basic_from_base-db_info-allowed-goal {𝓁}
 journal-impl-Journal-D-fetch_account-basic_from_base-db_info-allowed generics known p = inl (inr (inl (inr (inr (inr (inr (inr (inl (_, (_, p))))))))))
 
-pub journal-impl-Journal-D-load_account_commit-basic_since-db_info-allowed {𝓁} : journal-impl-Journal-D-load_account_commit-basic_since-db_info-allowed-goal {𝓁}
+pub journal-impl-Journal-D-load_account_commit-basic_since-db_info-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-load_account_commit-basic_since-db_info-allowed-goal {𝓁}
 journal-impl-Journal-D-load_account_commit-basic_since-db_info-allowed generics known p = inl (inr (inl (inr (inr (inr (inr (inr (inr (inr (inl (_, (_, (_, p)))))))))))))
 
-pub journal-impl-Journal-D-load_account_commit-basic-db_info-allowed {𝓁} : journal-impl-Journal-D-load_account_commit-basic-db_info-allowed-goal {𝓁}
+pub journal-impl-Journal-D-load_account_commit-basic-db_info-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-load_account_commit-basic-db_info-allowed-goal {𝓁}
 journal-impl-Journal-D-load_account_commit-basic-db_info-allowed generics known p = inl (inr (inl (inl (_, (_, p)))))
 
-pub journal-impl-Journal-D-commit_slot-storage_since-db_value-allowed {𝓁} : journal-impl-Journal-D-commit_slot-storage_since-db_value-allowed-goal {𝓁}
+pub journal-impl-Journal-D-commit_slot-storage_since-db_value-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-commit_slot-storage_since-db_value-allowed-goal {𝓁}
 journal-impl-Journal-D-commit_slot-storage_since-db_value-allowed generics known p = inl (inr (inl (inr (inr (inr (inr (inr (inr (inr (inr (inl (_, (_, (_, (_, p)))))))))))))))
 
-pub journal-impl-Journal-D-commit_slot-storage-db_value-allowed {𝓁} : journal-impl-Journal-D-commit_slot-storage-db_value-allowed-goal {𝓁}
+pub journal-impl-Journal-D-commit_slot-storage-db_value-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-commit_slot-storage-db_value-allowed-goal {𝓁}
 journal-impl-Journal-D-commit_slot-storage-db_value-allowed generics known p = inl (inr (inl (inr (inr (inl (_, (_, (_, p))))))))
 
-pub journal-impl-Journal-D-commit_delta-storage-db_value-allowed {𝓁} : journal-impl-Journal-D-commit_delta-storage-db_value-allowed-goal {𝓁}
+pub journal-impl-Journal-D-commit_delta-storage-db_value-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-commit_delta-storage-db_value-allowed-goal {𝓁}
 journal-impl-Journal-D-commit_delta-storage-db_value-allowed generics known p = inl (inr (inl (inr (inr (inl (_, (_, (_, p))))))))
 
-pub journal-impl-Journal-D-code-code_by_hash-code-allowed {𝓁} : journal-impl-Journal-D-code-code_by_hash-code-allowed-goal {𝓁}
+pub journal-impl-Journal-D-code-code_by_hash-code-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-code-code_by_hash-code-allowed-goal {𝓁}
 journal-impl-Journal-D-code-code_by_hash-code-allowed generics known p = inl (inr (inl (inr (inl (_, (_, p))))))
 
-pub journal-impl-Journal-D-has_collision-has_storage-allowed {𝓁} : journal-impl-Journal-D-has_collision-has_storage-allowed-goal {𝓁}
+pub journal-impl-Journal-D-has_collision-has_storage-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-has_collision-has_storage-allowed-goal {𝓁}
 journal-impl-Journal-D-has_collision-has_storage-allowed generics known p = inl (inr (inl (inr (inr (inr (inr (inl (_, (_, p)))))))))
 
-pub journal-impl-Journal-D-slot_stalls-stalls-allowed {𝓁} : journal-impl-Journal-D-slot_stalls-stalls-allowed-goal {𝓁}
+pub journal-impl-Journal-D-slot_stalls-stalls-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-slot_stalls-stalls-allowed-goal {𝓁}
 journal-impl-Journal-D-slot_stalls-stalls-allowed generics known p = inl (inr (inl (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (_, (_, (_, p)))))))))))))))
 
-pub journal-impl-Journal-D-fetch_slot-storage_from_base-loaded-allowed {𝓁} : journal-impl-Journal-D-fetch_slot-storage_from_base-loaded-allowed-goal {𝓁}
+pub journal-impl-Journal-D-fetch_slot-storage_from_base-loaded-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-fetch_slot-storage_from_base-loaded-allowed-goal {𝓁}
 journal-impl-Journal-D-fetch_slot-storage_from_base-loaded-allowed generics known p = inl (inr (inl (inr (inr (inr (inr (inr (inr (inl (_, (_, (_, p))))))))))))
 
-pub journal-impl-Journal-D-warm_slot-slot_position-slot-allowed {𝓁} : journal-impl-Journal-D-warm_slot-slot_position-slot-allowed-goal {𝓁}
+pub auth-apply_authorization-recover-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → auth-apply_authorization-recover-allowed-goal {𝓁}
+auth-apply_authorization-recover-allowed generics known p = inl (inr (inr (inr (inl (inl (_, (_, (_, (_, (_, p))))))))))
+
+pub host-access_held-contains-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → host-access_held-contains-allowed-goal {𝓁}
+host-access_held-contains-allowed generics known p = inl (inr (inr (inr (inl (inl (_, (_, p)))))))
+
+pub host-access_held-prewarmed-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → host-access_held-prewarmed-allowed-goal {𝓁}
+host-access_held-prewarmed-allowed generics known p = inl (inr (inr (inr (inr (inr (inl (inr (inr (inr (inl (_, (_, p))))))))))))
+
+pub storing-place-ahead-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → storing-place-ahead-allowed-goal {𝓁}
+storing-place-ahead-allowed generics known p = inl (inr (inr (inr (inr (inr (inr (inl (inl (_, (_, (_, (_, (_, (_, p))))))))))))))
+
+pub walk-act-learn-allowed {𝓁} : walk-act-learn-allowed-goal {𝓁}
+walk-act-learn-allowed generics known p = inl (inr (inl (inl (_, (_, (_, p))))))
+
+pub walk-act-reach-allowed {𝓁} : walk-act-reach-allowed-goal {𝓁}
+walk-act-reach-allowed generics known p = inl (inr (inl (inr (inl (_, (_, (_, (_, (_, (_, (_, p)))))))))))
+
+pub walk-act-reach-reached-allowed {𝓁} : walk-act-reach-reached-allowed-goal {𝓁}
+walk-act-reach-reached-allowed generics known p = inl (inr (inl (inr (inl (_, (_, (_, (_, (_, (_, (_, p)))))))))))
+
+pub journal-impl-Journal-D-warm_slot-slot_position-slot-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-warm_slot-slot_position-slot-allowed-goal {𝓁}
 journal-impl-Journal-D-warm_slot-slot_position-slot-allowed generics known bad =
     elim bad [
       inl bp ↦ inl bp
@@ -302,7 +331,7 @@ journal-impl-Past-a-undone-account-in-AccountWarmed-allowed known far =
     let ac = subst (λ e. Within e (counts known.args.self.now.world.now.accounts) (length known.args.self.now.world.now.fleeting)) known.in-AccountWarmed.is held in
     absurd (omega only (far, counted_account known.in-AccountWarmed.account known.args.self.now.world.now.accounts ac))
 
-pub journal-impl-Journal-D-written_since-account-holder-allowed {𝓁} : journal-impl-Journal-D-written_since-account-holder-allowed-goal {𝓁}
+pub journal-impl-Journal-D-written_since-account-holder-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-written_since-account-holder-allowed-goal {𝓁}
 journal-impl-Journal-D-written_since-account-holder-allowed generics known far =
     let held = undo_inside known.undo-undo.result.now known.loop-index.index known.element-undo.value
           known.args.self.now.world.accounts (length known.args.self.now.world.fleeting)
@@ -311,7 +340,7 @@ journal-impl-Journal-D-written_since-account-holder-allowed generics known far =
     let got = counted_slot known.in-Storage.account known.in-Storage.slot known.args.self.now.world.accounts st in
     absurd (omega only (far, at_bound known.args.self.now.world.accounts known.in-Storage.account got.1))
 
-pub journal-impl-Journal-D-written_since-check_bound-in-Storage-allowed {𝓁} : journal-impl-Journal-D-written_since-check_bound-in-Storage-allowed-goal {𝓁}
+pub journal-impl-Journal-D-written_since-check_bound-in-Storage-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-written_since-check_bound-in-Storage-allowed-goal {𝓁}
 journal-impl-Journal-D-written_since-check_bound-in-Storage-allowed generics known far =
     let held = undo_inside known.undo-undo.result.now known.loop-index.index known.element-undo.value
           known.args.self.now.world.accounts (length known.args.self.now.world.fleeting)
@@ -393,7 +422,7 @@ journal-world-impl-World-bring-load_slot-position-allowed known bad =
           subst (λ w. (length w.accounts ≤ known.args.account) ⊎ ((a : Account) × (get_elem? w.accounts known.args.account ≡ Some a) × (2 ^ 32 ≤ length a.slots + 1))) way.self-is bad
     ]
 
-pub touches-impl-Journal-D-bequeath-invariant_of-self {𝓁} : touches-impl-Journal-D-bequeath-invariant_of-self-goal {𝓁}
+pub touches-impl-Journal-D-bequeath-invariant_of-self {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → touches-impl-Journal-D-bequeath-invariant_of-self-goal {𝓁}
 touches-impl-Journal-D-bequeath-invariant_of-self generics known =
     elim known.if-is_created_in_tx.branch [
       inl way ↦
@@ -411,7 +440,7 @@ touches-impl-Journal-D-bequeath-invariant_of-self generics known =
       | inr way ↦ subst (journal-Journal-invariant-as-written {𝓁} generics.D.Value) (sym way.self-is) known.ranges-returned-self-2.self-invariant
     ]
 
-pub touches-impl-Journal-D-note_account-invariant_of-self {𝓁} : touches-impl-Journal-D-note_account-invariant_of-self-goal {𝓁}
+pub touches-impl-Journal-D-note_account-invariant_of-self {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → touches-impl-Journal-D-note_account-invariant_of-self-goal {𝓁}
 touches-impl-Journal-D-note_account-invariant_of-self generics known =
     let held = known.ranges.self-invariant in
     let inside : u32 known.args.account < length known.args.self.old.world.accounts = omega in
@@ -426,7 +455,7 @@ touches-impl-Journal-D-note_account-invariant_of-self generics known =
         ], held.touches_within.1, held.touches_within.2)
     }
 
-pub touches-impl-Journal-D-note_slot-invariant_of-self {𝓁} : touches-impl-Journal-D-note_slot-invariant_of-self-goal {𝓁}
+pub touches-impl-Journal-D-note_slot-invariant_of-self {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → touches-impl-Journal-D-note_slot-invariant_of-self-goal {𝓁}
 touches-impl-Journal-D-note_slot-invariant_of-self generics known =
     let held = known.ranges.self-invariant in
     record {

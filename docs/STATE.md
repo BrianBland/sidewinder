@@ -32,7 +32,7 @@ Details: [ETHEREUM.md](ETHEREUM.md), [SNAPSYNC.md](SNAPSYNC.md).
 ### Execution
 - The Ethereum state tests pass, 58,542 of 58,542: Paris 1,564, Shanghai 1,745, Cancun 16,847, Prague 18,869, Osaka 19,517. So do those of the Amsterdam test release v21.0.3, 16,907 of 16,907. They pass six ways: on the plain interpreter and with every block of code compiled at its first visit, each on a portable and a native build, and on both engines for warm code with every contract warm from its first call.
 - Speculative parallel execution (`--parallel N`) gives the same result as serial execution on 1,887 captured mainnet blocks (61,477 transactions) with 1 to 31 workers.
-- Contracts that have become warm are decoded once and run on a second interpreter engine: a portable one, which is proved memory-safe, or a direct-threaded one on processors with AVX-512, which is not ([PROOFS.md](PROOFS.md)).
+- The node interprets a contract in the plain bytecode loop, which is proved, until the JIT has compiled it. Tools without a JIT run warm contracts on a second engine over decoded programs: a portable one, which is proved memory-safe, or a direct-threaded one on processors with AVX-512, which is not ([PROOFS.md](PROOFS.md)).
 - Serial execution with prewarm is the flag default (`--parallel 0`).
 - Runahead (`--runahead 1`, off by default): a copy of the machine runs on past a cold read and posts the reads it reaches.
 - The JIT (`--jit N`) compiles hot contract code to x86-64. `./sidewinder run` turns it on at 16 visits; `tools/node/run.py` leaves it off unless asked. Loops without memory or host operations keep their values in registers.
@@ -75,7 +75,7 @@ Details: [NET.md](NET.md).
 
 ### Checks
 - `tools/gate.sh [crates...]` runs the hygiene checks, the Rattle proofs and tests over `tools/rattle_green.txt`, the rustc build and tests of every crate (`tools/rustc_check.py`, which also type-checks every `tools/*/driver.rs`; `SW_TARGET_CPU` sets the processor of its release pass, `SW_RUSTC_PASSES=release` leaves the debug pass out), and `tools/fixtures/*.sh`.
-- 110 of 118 crates are proved memory-safe, and 81 of them never to panic ([PROOFS.md](PROOFS.md), [UNPROVED.md](UNPROVED.md)).
+- 110 of 118 crates are proved memory-safe, and 90 of them never to panic ([PROOFS.md](PROOFS.md), [UNPROVED.md](UNPROVED.md)).
 - `tools/siege` runs a whole node against hostile peers, kills, failing system calls and full disks. The stride cases include a wrong deposit credit and restarts after kills and torn writes.
 - 58 fuzz targets with no open findings. Twenty-five bugs planted on purpose are all found; six were missed until the inputs were improved ([FUZZING.md](FUZZING.md)).
 

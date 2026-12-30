@@ -266,6 +266,33 @@ def cover():
     print(f"{'whole repository':<18}{f'{a} of {b}':>24}{f'{c} of {d}':>22}")
 
 
+def wide_panics(source):
+    """Lines of `panics_only_if` clauses whose body is `⊤` or `True`."""
+    found = tokens(source)
+    bad = []
+    for index, (kind, text, start, _) in enumerate(found):
+        if kind != "word" or text != "panics_only_if":
+            continue
+        named = index + 1 < len(found) and found[index + 1][0] == "word"
+        open_at = index + 1 + named
+        if open_at >= len(found) or found[open_at][1] != "{":
+            continue
+        end = clause_end(source, found[open_at][2])
+        body = source[found[open_at][2] + 1:end - 1]
+        inner = []
+        for line in body.splitlines():
+            cut = line.find("--")
+            if cut >= 0 and (cut == 0 or line[cut - 1].isspace()):
+                line = line[:cut]
+            inner.append(line)
+        body = " ".join(inner).strip()
+        while body.startswith("(") and body.endswith(")"):
+            body = body[1:-1].strip()
+        if body in ("⊤", "True"):
+            bad.append(source.count("\n", 0, start) + 1)
+    return bad
+
+
 def never_panics():
     marked = []
     for crate in sorted(os.listdir(CRATES)):
@@ -276,6 +303,17 @@ def never_panics():
     if marked != listed:
         lost, new = sorted(set(listed) - set(marked)), sorted(set(marked) - set(listed))
         sys.exit(f"{NEVER_PANICS}: without the mark in src/lib.rt: {lost}; marked but not listed: {new}")
+    wide = []
+    for crate in marked:
+        for folder, _, names in os.walk(os.path.join(CRATES, crate, "src")):
+            for name in sorted(names):
+                if not name.endswith(".rt"):
+                    continue
+                path = os.path.join(folder, name)
+                for line in wide_panics(read(path)):
+                    wide.append(f"{os.path.relpath(path, ROOT)}:{line}")
+    if wide:
+        sys.exit("marked crate with panics_only_if { ⊤ }: " + ", ".join(wide))
     print(f"{len(marked)} crates never panic")
 
 

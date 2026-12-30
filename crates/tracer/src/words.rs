@@ -14,7 +14,9 @@ pub fn put_quantity(out: &mut Vec<u8>, word: &U256) {
         start += 1;
     }
     out.extend_from_slice(b"\"0x");
-    out.extend_from_slice(&text[start..]);
+    if let Some(rest) = text.get(start..) {
+        out.extend_from_slice(rest);
+    }
     out.push(b'"');
 }
 
@@ -28,7 +30,7 @@ pub fn put_decimal(out: &mut Vec<u8>, value: u64) {
     let mut text = [0u8; 20];
     let mut start = 20;
     let mut rest = value;
-    loop {
+    while start > 0 && start <= 20 {
         start -= 1;
         text[start] = b'0' + (rest % 10) as u8;
         rest /= 10;
@@ -36,7 +38,9 @@ pub fn put_decimal(out: &mut Vec<u8>, value: u64) {
             break;
         }
     }
-    out.extend_from_slice(&text[start..]);
+    if let Some(digits) = text.get(start..) {
+        out.extend_from_slice(digits);
+    }
 }
 
 pub fn put_signed(out: &mut Vec<u8>, value: i64) {
@@ -60,8 +64,8 @@ pub fn signed_quantity(writer: &mut Writer, value: i64) {
     writer.raw(if value < 0 { b"\"-0x" } else { b"\"0x" });
     let size = value.unsigned_abs();
     let digits = if size == 0 { 1 } else { 16 - size.leading_zeros() as usize / 4 };
-    let mut place = digits;
-    while place > 0 {
+    let mut place = digits.min(16);
+    while place > 0 && place <= 16 {
         place -= 1;
         let digit = (size >> (4 * place)) as u8 & 15;
         writer.buf.push(if digit < 10 { b'0' + digit } else { b'a' + digit - 10 });

@@ -2,7 +2,8 @@ use std::rc::Rc;
 use u256::U256;
 
 use crate::amsterdam::moves_of;
-use crate::interpreter::{Choice, CHOICE};
+use crate::chosen::choice;
+use crate::interpreter::Choice;
 use crate::precompile::{IdentityOnly, NoNatives};
 use crate::types::{AccountInfo, Address, BlockEnv, Bytecode, Database, Env, Glimpse, Spec, TxEnv, Vision, B256};
 use crate::amsterdam_tests::Nobody;
@@ -175,7 +176,7 @@ pub fn run_watched<W: Watch>(case: &Case, mode: Choice, stall_pct: u64, watch: &
     let to = if case.create { None } else { Some(contract(0)) };
     let input: &[u8] = if case.create { case.codes[0].as_slice() } else { case.input.as_slice() };
     let msg = Message { caller: CALLER, to, value: U256::from_u64(case.value), input, gas_limit: case.gas };
-    CHOICE.set(mode);
+    choice::set(mode);
     let res = if case.spec.amsterdam {
         journal.record_touches(true);
         let opening = Opening { state_gas: case.state_gas, authorizations: &[] };
@@ -185,7 +186,7 @@ pub fn run_watched<W: Watch>(case: &Case, mode: Choice, stall_pct: u64, watch: &
     } else {
         machine.transact_watched(&mut journal, &env, &pre, &NoNatives, &msg, watch)
     };
-    CHOICE.set(Choice::Natural);
+    choice::set(Choice::Natural);
     let touches = format!("{:?}", journal.take_touches());
     let mut logs = Vec::new();
     for log in journal.logs() {
@@ -1818,9 +1819,9 @@ fn tx_sequence(case: &Case, mode: Choice, stall_pct: u64, count: usize) -> Vec<S
         let mut input = case.input.clone();
         input.push(k as u8);
         let msg = Message { caller: CALLER, to: Some(contract(k % case.codes.len())), value: U256::ZERO, input: input.as_slice(), gas_limit: case.gas };
-        CHOICE.set(mode);
+        choice::set(mode);
         let res = machine.transact(&mut journal, &env, &pre, &NoNatives, &msg);
-        CHOICE.set(Choice::Natural);
+        choice::set(Choice::Natural);
         let nlogs = journal.logs().len();
         let reads = format!("{:?}{:?}", journal.read_set().accounts, journal.read_set().storage);
         let diff = journal.finalize();

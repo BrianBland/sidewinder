@@ -2,3 +2,47 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from Rattle.front.crate.needs use
+    link-impl-Drop-for-Ends-drop-drop-value-alarm-allowed-goal,
+    link-impl-Drop-for-Outbox-drop-drop-value-alarm-allowed-goal,
+    link-impl-Ends-call-deref-2-allowed-goal,
+    link-link-drop-alarm-allowed-goal,
+    link-link-drop-alarm-allowed-2-goal,
+    recovery-assist-work-allowed-goal,
+    recovery-impl-Helpers-new-closure-1-FnOnce-call_once-assist-allowed-goal,
+    recovery-impl-Helpers-new-spawn-spawned-allowed-goal,
+    track-impl-Drop-for-Track-drop-drop-value-alarm-allowed-goal,
+    track-impl-Track-close-deref-then-was-eq0-allowed-goal
+from Rattle.front.specs use threaded, unmarked
+from Rattle.std.contracts use string-String-read-Hidden as Strings
+from RattleGenerated.Prelude use inr
+
+pub link-link-drop-alarm-allowed {𝓁} : link-link-drop-alarm-allowed-goal {𝓁}
+link-link-drop-alarm-allowed _ = λ _. unmarked
+
+pub link-link-drop-alarm-allowed-2 {𝓁} : link-link-drop-alarm-allowed-2-goal {𝓁}
+link-link-drop-alarm-allowed-2 _ = λ _. unmarked
+
+pub link-impl-Ends-call-deref-2-allowed {𝓁} : link-impl-Ends-call-deref-2-allowed-goal {𝓁}
+link-impl-Ends-call-deref-2-allowed _ = λ _. unmarked
+
+pub link-impl-Drop-for-Outbox-drop-drop-value-alarm-allowed {𝓁} : link-impl-Drop-for-Outbox-drop-drop-value-alarm-allowed-goal {𝓁}
+link-impl-Drop-for-Outbox-drop-drop-value-alarm-allowed _ = λ _. unmarked
+
+pub link-impl-Drop-for-Ends-drop-drop-value-alarm-allowed {𝓁} : link-impl-Drop-for-Ends-drop-drop-value-alarm-allowed-goal {𝓁}
+link-impl-Drop-for-Ends-drop-drop-value-alarm-allowed _ = λ _. unmarked
+
+pub recovery-assist-work-allowed {𝓁} : ⦃strings : Strings {𝓁}⦄ → recovery-assist-work-allowed-goal {𝓁}
+recovery-assist-work-allowed _ _ = λ _. inr unmarked
+
+pub recovery-impl-Helpers-new-closure-1-FnOnce-call_once-assist-allowed {𝓁} : ⦃strings : Strings {𝓁}⦄ → recovery-impl-Helpers-new-closure-1-FnOnce-call_once-assist-allowed-goal {𝓁}
+recovery-impl-Helpers-new-closure-1-FnOnce-call_once-assist-allowed _ _ = λ _. unmarked
+
+pub recovery-impl-Helpers-new-spawn-spawned-allowed {𝓁} : ⦃strings : Strings {𝓁}⦄ → recovery-impl-Helpers-new-spawn-spawned-allowed-goal {𝓁}
+recovery-impl-Helpers-new-spawn-spawned-allowed _ _ = λ _. inr threaded
+
+pub track-impl-Track-close-deref-then-was-eq0-allowed {𝓁} : track-impl-Track-close-deref-then-was-eq0-allowed-goal {𝓁}
+track-impl-Track-close-deref-then-was-eq0-allowed _ = λ _. unmarked
+
+pub track-impl-Drop-for-Track-drop-drop-value-alarm-allowed {𝓁} : track-impl-Drop-for-Track-drop-drop-value-alarm-allowed-goal {𝓁}
+track-impl-Drop-for-Track-drop-drop-value-alarm-allowed _ = λ _. unmarked

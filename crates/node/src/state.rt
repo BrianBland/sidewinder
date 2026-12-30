@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 
 use keyed::lawful;
-use keyed::{same_hash, HashMap, Shelf};
+use keyed::{same_hash, Shelf};
 use std::rc::Rc;
 
 use evm::AccountDiff;
@@ -45,11 +45,11 @@ pub trait Shelves {
 pub struct Hashed;
 
 impl Shelves for Hashed {
-    type Accounts = HashMap<Address, Option<AccountInfo>>;
-    type Words = HashMap<[u64; 4], U256>;
-    type Storage = HashMap<Address, HashMap<[u64; 4], U256>>;
-    type Wiped = HashMap<Address, bool>;
-    type Codes = HashMap<B256, Rc<Bytecode>>;
+    type Accounts = lawful::HashMap<Address, Option<AccountInfo>>;
+    type Words = lawful::HashMap<[u64; 4], U256>;
+    type Storage = lawful::HashMap<Address, lawful::HashMap<[u64; 4], U256>>;
+    type Wiped = lawful::HashMap<Address, bool>;
+    type Codes = lawful::HashMap<B256, Rc<Bytecode>>;
 }
 
 pub type CodeCache = Codes<Hashed>;
@@ -127,7 +127,7 @@ impl<M: Shelves> Codes<M> {
         if self.budget == 0 {
             return;
         }
-        self.young_bytes = self.young_bytes.saturating_add(code.padded().len() * 2);
+        self.young_bytes = self.young_bytes.saturating_add(code.padded().len().saturating_mul(2));
         self.young.put(*code_hash, code);
         if self.young_bytes > self.budget / 2 {
             self.old = std::mem::replace(&mut self.young, M::Codes::bare());

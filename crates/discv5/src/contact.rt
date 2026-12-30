@@ -76,7 +76,7 @@ fn parse_ip4(text: &[u8]) -> Option<[u8; 4]> {
 
 impl Contact {
     pub fn new(public_key: &[u8; 64], endpoint: Endpoint) -> Option<Contact>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         Contact::new_by::<Native>(public_key, endpoint)
     }
@@ -117,7 +117,7 @@ impl Contact {
     }
 
     pub fn from_enode(text: &[u8]) -> Option<Contact>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         Contact::from_enode_by::<Native>(text)
     }

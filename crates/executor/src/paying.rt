@@ -125,6 +125,10 @@ fn find_sender<D: Database>(journal: &mut Journal<D>, sender: &Address, tx_nonce
           → specs.Led it.now journal.old.world journal.new.world × (D-Database.state journal.new.db ≡ Some it)
             × (journal.new.empty_code ≡ journal.old.empty_code)
     }
+    ensures there { (a : _) → result ≡ Ok a → a < length journal.new.world.accounts }
+    spec {
+        λ run. partial (λ call journal _ _. panics_only_if (bounds-panic call ⊎ (2 ^ 32 ≤ length journal.old.world.accounts + 1))) requires run ensures
+    }
 {
     let account = journal.load_account(sender);
     let nonce = journal.nonce(account);
@@ -137,6 +141,7 @@ fn find_sender<D: Database>(journal: &mut Journal<D>, sender: &Address, tx_nonce
 
 #[inline]
 fn charge<D: Database>(journal: &mut Journal<D>, account: usize, required: U256, upfront: U256, next_nonce: Option<u64>) -> bool
+    panics_only_if { length journal.old.world.accounts ≤ account }
     ensures db { journal.new.db ≡ journal.old.db }
     ensures refused { result ≡ false → journal.new.world ≡ journal.old.world }
     ensures poor { result ≡ false → specs.balance_at account journal.old.world < specs.value required }
@@ -210,6 +215,9 @@ pub(crate) fn admit<D: Database>(
           → specs.Led it.now journal.old.world journal.new.world × (D-Database.state journal.new.db ≡ Some it)
             × (journal.new.empty_code ≡ journal.old.empty_code)
     }
+    spec {
+        λ run. partial (λ call journal _ _ _ _ _ _ _ _ _. panics_only_if (bounds-panic call ⊎ (2 ^ 32 ≤ length journal.old.world.accounts + 1))) requires run ensures
+    }
 {
     let Terms { gas_price, intrinsic } = terms_of(spec, chain_id, base_fee, limits.gas, tx, input)?;
     let info = match info {
@@ -250,6 +258,10 @@ fn credit<D: Database>(journal: &mut Journal<D>, address: &Address, amount: U256
         (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it
           → specs.Led it.now journal.old.world journal.new.world × (D-Database.state journal.new.db ≡ Some it)
     }
+    ensures at_most { length journal.new.world.accounts ≤ length journal.old.world.accounts + 1 }
+    spec {
+        λ run. partial (λ call journal _ _. panics_only_if (bounds-panic call ⊎ (2 ^ 32 ≤ length journal.old.world.accounts + 1))) requires run ensures
+    }
 {
     let account = journal.load_account(address);
     journal.add_balance(account, amount);
@@ -265,6 +277,10 @@ pub fn credit_fees<D: Database>(journal: &mut Journal<D>, coinbase: &Address, fe
     ensures led {
         (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it
           → specs.Led it.now journal.old.world journal.new.world × (D-Database.state journal.new.db ≡ Some it)
+    }
+    ensures at_most { length journal.new.world.accounts ≤ length journal.old.world.accounts + 4 }
+    spec {
+        λ run. partial (λ call journal _ _. panics_only_if (bounds-panic call ⊎ (2 ^ 32 ≤ length journal.old.world.accounts + 4))) requires run ensures
     }
 {
     let owed = crate::fees::vault_credits(*coinbase, fees);
@@ -284,6 +300,10 @@ pub(crate) fn credit_commit<D: Database>(journal: &mut Journal<D>, address: &Add
             × (D-Database.state journal.new.db ≡ Some it)
     }
     ensures kept { Underway journal.old.commit_touched journal.old.world → Underway journal.new.commit_touched journal.new.world }
+    ensures at_most { length journal.new.world.accounts ≤ length journal.old.world.accounts + 1 }
+    spec {
+        λ run. partial (λ call journal _ _ _. panics_only_if (bounds-panic call ⊎ (2 ^ 32 ≤ length journal.old.world.accounts + 1))) requires run ensures
+    }
 {
     let account = journal.load_account_commit(address, known_base);
     journal.commit_credit(account, amount);
@@ -298,6 +318,10 @@ pub fn credit_fees_commit<D: Database>(journal: &mut Journal<D>, coinbase: &Addr
             × (D-Database.state journal.new.db ≡ Some it)
     }
     ensures kept { Underway journal.old.commit_touched journal.old.world → Underway journal.new.commit_touched journal.new.world }
+    ensures at_most { length journal.new.world.accounts ≤ length journal.old.world.accounts + 4 }
+    spec {
+        λ run. partial (λ call journal _ _. panics_only_if (bounds-panic call ⊎ (2 ^ 32 ≤ length journal.old.world.accounts + 4))) requires run ensures
+    }
 {
     let owed = crate::fees::vault_credits(*coinbase, fees);
     credit_commit(journal, &owed[0].recipient, owed[0].amount, None);

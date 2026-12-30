@@ -66,7 +66,9 @@ pub struct Outbox {
     alarm: Alarm,
 }
 
-pub fn link(alarm: Alarm) -> Result<(Ends, Inbox, Outbox), Errno> {
+pub fn link(alarm: Alarm) -> Result<(Ends, Inbox, Outbox), Errno>
+    panics_only_if { specs.Unmarked }
+{
     let engine_bell = Arc::new(Bell::new()?);
     let front_bell = Arc::new(Bell::new()?);
     let stopped = Arc::new(AtomicBool::new(false));
@@ -81,7 +83,9 @@ pub fn link(alarm: Alarm) -> Result<(Ends, Inbox, Outbox), Errno> {
 }
 
 impl Ends {
-    pub(crate) fn call(&mut self, job: Job) {
+    pub(crate) fn call(&mut self, job: Job)
+        panics_only_if { specs.Unmarked }
+    {
         self.asked.sent.fetch_add(1, Ordering::AcqRel);
         self.jobs.push(job);
         self.engine_bell.ring();
@@ -100,7 +104,9 @@ impl Inbox {
         self.bell.wait(timeout_millis);
     }
 
-    pub fn next(&mut self) -> Option<Arc<Node<Job>>> {
+    pub fn next(&mut self) -> Option<Arc<Node<Job>>>
+        panics_only_if { specs.Unmarked }
+    {
         let node = self.jobs.advance()?;
         if let Some(Job::Call { .. }) = node.value() {
             self.asked.taken.fetch_add(1, Ordering::AcqRel);
@@ -110,23 +116,31 @@ impl Inbox {
 }
 
 impl Outbox {
-    pub fn open(&mut self, id: [u8; 8]) -> Publisher {
+    pub fn open(&mut self, id: [u8; 8]) -> Publisher
+        panics_only_if { specs.Unmarked }
+    {
         let publisher = Publisher::new(self.bell.clone(), self.alarm.clone());
         self.notes.push(Note::Opened { id, track: publisher.track().clone() });
         publisher
     }
 
-    pub fn clear(&mut self) {
+    pub fn clear(&mut self)
+        panics_only_if { specs.Unmarked }
+    {
         self.notes.push(Note::Cleared);
     }
 
-    pub fn answer(&mut self, client: u64, part: usize, body: Vec<u8>) {
+    pub fn answer(&mut self, client: u64, part: usize, body: Vec<u8>)
+        panics_only_if { specs.Unmarked }
+    {
         self.notes.push(Note::Answer { client, part, body: Arc::new(body) });
         self.unrung = false;
         self.bell.ring();
     }
 
-    pub fn verdict(&mut self, client: u64, part: usize, hash: [u8; 32], refusal: Option<&'static str>) {
+    pub fn verdict(&mut self, client: u64, part: usize, hash: [u8; 32], refusal: Option<&'static str>)
+        panics_only_if { specs.Unmarked }
+    {
         self.notes.push(Note::Verdict { client, part, hash, refusal });
         self.unrung = true;
     }
@@ -141,8 +155,34 @@ impl Outbox {
 }
 
 impl Drop for Outbox {
-    fn drop(&mut self) {
+    fn drop(&mut self)
+        panics_only_if { specs.Unmarked }
+    {
         self.stopped.store(true, Ordering::Release);
         self.bell.ring();
     }
+}
+
+impl Drop for Inbox {
+    fn drop(&mut self)
+        panics_only_if { specs.Unmarked }
+    {}
+}
+
+impl Drop for Ends {
+    fn drop(&mut self)
+        panics_only_if { specs.Unmarked }
+    {}
+}
+
+impl Drop for Job {
+    fn drop(&mut self)
+        panics_only_if { specs.Unmarked }
+    {}
+}
+
+impl Drop for Note {
+    fn drop(&mut self)
+        panics_only_if { specs.Unmarked }
+    {}
 }

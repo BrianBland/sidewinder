@@ -36,11 +36,11 @@ pub(crate) struct Left<'a> {
 }
 
 #[inline]
-fn slots_commit<D: Database>(journal: &mut Journal<D>, account: usize, slots: &[SlotWrite], same_base: bool)
+fn slots_commit<D: Database>(journal: &mut Journal<D>, account: usize, slots: &[SlotWrite], same_base: bool) -> bool
     ensures empty { journal.new.empty_code ≡ journal.old.empty_code }
     ensures kept { Underway journal.old.commit_touched journal.old.world → Underway journal.new.commit_touched journal.new.world }
     ensures posted {
-        (it : specs.Behind) (store : _) (address : _) → D-Database.state journal.old.db ≡ Some it
+        result ≡ true → (it : specs.Behind) (store : _) (address : _) → D-Database.state journal.old.db ≡ Some it
           → specs.account_place address journal.old.world ≡ Some account
           → (same_base ≡ true → specs.SlotsTrue (it.beneath.word address) slots.now)
           → specs.Posted it.now store (λ _ s. s) (specs.one_slots address slots.now) journal.old.world journal.new.world
@@ -49,10 +49,14 @@ fn slots_commit<D: Database>(journal: &mut Journal<D>, account: usize, slots: &[
 {
     let mut at = 0usize;
     while at < slots.len() {
+        if account >= journal.account_count() || journal.slot_count(account) >= u32::MAX as usize {
+            return false;
+        }
         let slot = &slots[at];
         journal.commit_slot(account, slot.key, slot.value, known_slot(slot, same_base));
         at += 1;
     }
+    true
 }
 
 #[inline]
@@ -62,11 +66,11 @@ fn write_commit<D: Database>(
     reads: &[AccountRead],
     codes: &[(B256, Vec<u8>)],
     same_base: bool,
-)
+) -> bool
     ensures empty { journal.new.empty_code ≡ journal.old.empty_code }
     ensures kept { Underway journal.old.commit_touched journal.old.world → Underway journal.new.commit_touched journal.new.world }
     ensures posted {
-        (it : specs.Behind) (store : _) → D-Database.state journal.old.db ≡ Some it
+        result ≡ true → (it : specs.Behind) (store : _) → D-Database.state journal.old.db ≡ Some it
           → (same_base ≡ true → specs.BaseTrue it.beneath.info reads.now × specs.SlotsTrue (it.beneath.word write.now.address) write.now.storage)
           → specs.Right store codes.now → store specs.empty_code_hash ≡ journal.old.empty_code
           → specs.Known codes.now write.now
@@ -75,6 +79,9 @@ fn write_commit<D: Database>(
             × (D-Database.state journal.new.db ≡ Some it)
     }
 {
+    if journal.account_count() >= u32::MAX as usize {
+        return false;
+    }
     let known_base = if same_base && journal.held_account(&write.address).is_none() {
         known_account(reads, &write.address)
     } else {
@@ -100,7 +107,7 @@ fn write_commit<D: Database>(
             }
         }
     }
-    slots_commit(journal, account, write.storage.as_slice(), same_base);
+    slots_commit(journal, account, write.storage.as_slice(), same_base)
 }
 
 pub(crate) fn apply_writes_commit<D: Database>(
@@ -109,11 +116,11 @@ pub(crate) fn apply_writes_commit<D: Database>(
     reads: &[AccountRead],
     codes: &[(B256, Vec<u8>)],
     same_base: bool,
-)
+) -> bool
     ensures empty { journal.new.empty_code ≡ journal.old.empty_code }
     ensures kept { Underway journal.old.commit_touched journal.old.world → Underway journal.new.commit_touched journal.new.world }
     ensures posted {
-        (it : specs.Behind) (store : _) → D-Database.state journal.old.db ≡ Some it
+        result ≡ true → (it : specs.Behind) (store : _) → D-Database.state journal.old.db ≡ Some it
           → (same_base ≡ true → specs.BaseTrue it.beneath.info reads.now × specs.StartsTrue it.beneath.word writes.now)
           → specs.Right store codes.now → store specs.empty_code_hash ≡ journal.old.empty_code
           → specs.Supplied codes.now writes.now → specs.Once writes.now → specs.Opens writes.now (specs.books it.now journal.old.world)
@@ -123,16 +130,19 @@ pub(crate) fn apply_writes_commit<D: Database>(
 {
     let mut index = 0usize;
     while index < writes.len() {
-        write_commit(journal, &writes[index], reads, codes, same_base);
+        if !write_commit(journal, &writes[index], reads, codes, same_base) {
+            return false;
+        }
         index += 1;
     }
+    true
 }
 
-pub(crate) fn apply_deltas_commit<D: Database>(journal: &mut Journal<D>, deltas: &[SlotDelta])
+pub(crate) fn apply_deltas_commit<D: Database>(journal: &mut Journal<D>, deltas: &[SlotDelta]) -> bool
     ensures empty { journal.new.empty_code ≡ journal.old.empty_code }
     ensures kept { Underway journal.old.commit_touched journal.old.world → Underway journal.new.commit_touched journal.new.world }
     ensures posted {
-        (it : specs.Behind) (store : _) → D-Database.state journal.old.db ≡ Some it
+        result ≡ true → (it : specs.Behind) (store : _) → D-Database.state journal.old.db ≡ Some it
           → specs.Posted it.now store (λ _ s. s) (specs.add_deltas deltas.now) journal.old.world journal.new.world
             × (D-Database.state journal.new.db ≡ Some it)
     }
@@ -154,14 +164,21 @@ pub(crate) fn apply_deltas_commit<D: Database>(journal: &mut Journal<D>, deltas:
         let account = match held {
             Some(found) => found,
             None => {
+                if journal.account_count() >= u32::MAX as usize {
+                    return false;
+                }
                 let found = journal.load_account_commit(&delta.address, None);
                 cached = Some((delta.address, found));
                 found
             }
         };
+        if account >= journal.account_count() || journal.slot_count(account) >= u32::MAX as usize {
+            return false;
+        }
         journal.commit_delta(account, delta.key, delta.delta);
         index += 1;
     }
+    true
 }
 
 pub(crate) fn apply_credits_commit<D: Database>(
@@ -169,17 +186,20 @@ pub(crate) fn apply_credits_commit<D: Database>(
     credits: &[(Address, U256)],
     reads: &[AccountRead],
     same_base: bool,
-)
+) -> bool
     ensures empty { journal.new.empty_code ≡ journal.old.empty_code }
     ensures kept { Underway journal.old.commit_touched journal.old.world → Underway journal.new.commit_touched journal.new.world }
     ensures shared {
-        (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it → (same_base ≡ true → specs.BaseTrue it.beneath.info reads.now)
+        result ≡ true → (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it → (same_base ≡ true → specs.BaseTrue it.beneath.info reads.now)
           → specs.Shared it.now (specs.named_in credits.now) (specs.credited credits.now) journal.old.world journal.new.world
             × (D-Database.state journal.new.db ≡ Some it)
     }
 {
     let mut index = 0usize;
     while index < credits.len() {
+        if journal.account_count() >= u32::MAX as usize {
+            return false;
+        }
         let credit = &credits[index];
         let known_base = if same_base && journal.held_account(&credit.0).is_none() {
             known_account(reads, &credit.0)
@@ -189,6 +209,7 @@ pub(crate) fn apply_credits_commit<D: Database>(
         credit_commit(journal, &credit.0, credit.1, known_base);
         index += 1;
     }
+    true
 }
 
 pub(crate) fn commit_run<D: Database>(
@@ -198,11 +219,11 @@ pub(crate) fn commit_run<D: Database>(
     reads: &[AccountRead],
     codes: &[(B256, Vec<u8>)],
     same_base: bool,
-)
+) -> bool
     ensures empty { journal.new.empty_code ≡ journal.old.empty_code }
-    ensures none_left { journal.new.commit_touched ≡ [] }
+    ensures none_left { result ≡ true → journal.new.commit_touched ≡ [] }
     ensures left {
-        (it : specs.Behind) (store : _) → D-Database.state journal.old.db ≡ Some it
+        result ≡ true → (it : specs.Behind) (store : _) → D-Database.state journal.old.db ≡ Some it
           → Underway journal.old.commit_touched journal.old.world
           → specs.Settled it.now store journal.old.empty_code journal.old.world
           → specs.Fitting it store same_base reads.now codes.now left.writes.now journal.old.world
@@ -214,8 +235,18 @@ pub(crate) fn commit_run<D: Database>(
             × (D-Database.state journal.new.db ≡ Some it)
     }
 {
-    apply_writes_commit(journal, left.writes, reads, codes, same_base);
-    apply_deltas_commit(journal, left.deltas);
-    apply_credits_commit(journal, left.credits, reads, same_base);
+    if !apply_writes_commit(journal, left.writes, reads, codes, same_base) {
+        return false;
+    }
+    if !apply_deltas_commit(journal, left.deltas) {
+        return false;
+    }
+    if !apply_credits_commit(journal, left.credits, reads, same_base) {
+        return false;
+    }
+    if journal.account_count() > (u32::MAX as usize) - 4 {
+        return false;
+    }
     close_commit(journal, coinbase, left.fees);
+    true
 }

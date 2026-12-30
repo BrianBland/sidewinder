@@ -63,13 +63,13 @@ pub struct Config {
 
 impl Config {
     pub fn base_mainnet() -> Config
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         Config::base_mainnet_by::<Native>()
     }
 
     pub fn base_sepolia() -> Config
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         Config::base_sepolia_by::<Native>()
     }

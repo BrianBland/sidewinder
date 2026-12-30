@@ -26,7 +26,7 @@ pub struct BlobSidecar<'a> {
 }
 
 pub fn recover_sender<'a>(tx: &types::Transaction<'a>) -> Option<[u8; 20]>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
 {
     match signed(tx) {
         Some((hash, signature)) => Native::recover_address(&hash, &signature.r, &signature.s, signature.recovery_id),
@@ -58,7 +58,7 @@ fn find_blob<'a>(sidecars: &[BlobSidecar<'a>], versioned_hash: &[u8; 32]) -> Opt
 }
 
 pub fn collect_inbox_data<'a>(raw_transactions: &[&[u8]], batch_inbox: &[u8; 20], blobs_enabled: bool, sidecars: &[BlobSidecar<'a>]) -> Vec<InboxData>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
 {
     collect_inbox_data_by::<Native>(raw_transactions, batch_inbox, blobs_enabled, sidecars)
 }

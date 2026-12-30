@@ -48,7 +48,9 @@ impl Versions {
         self.entries.len()
     }
 
-    pub fn at(&self, position: usize) -> Entry {
+    pub fn at(&self, position: usize) -> Entry
+        panics_only_if { length self.now.entries.entries ≤ position }
+    {
         self.entries.at(position)
     }
 

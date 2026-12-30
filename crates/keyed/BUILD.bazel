@@ -5,7 +5,7 @@ rattle_library(
     const_eval = True,
     crate_features = ["rattle"],
     unproved_tests = ["tests"],
-    deps = ["@rattle//library/std"],
+    deps = ["@rattle//library/std", "//crates/types"],
 )
 
 rattle_test(

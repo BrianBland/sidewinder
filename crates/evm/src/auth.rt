@@ -70,6 +70,7 @@ fn designator(a: &Address) -> [u8; 23]
 }
 
 fn delegate<D: Database>(journal: &mut Journal<D>, account: usize, to: &Address, nonce: u64)
+    panics_only_if { length journal.old.world.accounts ≤ account }
     ensures db { journal.new.db ≡ journal.old.db }
     ensures empty { journal.new.empty_code ≡ journal.old.empty_code }
     ensures turned {
@@ -118,6 +119,9 @@ pub fn apply_authorization<D: Database, R: RecoverAuthority>(
     ensures led {
         (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it → it.now.code specs.empty_code_hash ≡ journal.old.empty_code
           → specs.Led it.now journal.old.world journal.new.world
+    }
+    spec {
+        λ run. partial (λ call journal _ _ _. panics_only_if (bounds-panic call ⊎ (2 ^ 32 ≤ length journal.old.world.accounts + 1))) requires run ensures
     }
 {
     if !well_formed(chain_id, authorization) {

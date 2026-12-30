@@ -24,9 +24,13 @@ elnet
 engine
 enr
 ethbuilder
+ethereum
 ethwire
+evm
+executor
 fastlz
 forkchoice
+front
 gas
 genesis
 gossiprules
@@ -37,6 +41,7 @@ hmac
 http
 identify
 inflate
+jit
 json
 jsonrpc
 jwt
@@ -51,6 +56,8 @@ meter
 modexp
 multiaddr
 multistream
+native
+node
 noise
 page
 pagemap
@@ -74,7 +81,9 @@ statetransition
 step
 sys
 tls
+tracer
 trie
+txpool
 types
 u256
 yamux

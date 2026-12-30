@@ -40,7 +40,7 @@ impl Entropy {
     }
 
     pub fn secret_key(&mut self) -> ([u8; 32], [u8; 64])
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         self.secret_key_by::<Native>()
     }

@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use keyed::HashMap;
+use keyed::lawful::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -51,72 +51,99 @@ pub trait StateReader {
     fn storage(&self, address: &Address, slot: &U256) -> Option<U256>;
     fn code(&self, code_hash: &B256) -> Option<Vec<u8>>;
     fn block_hash(&self, number: u64) -> Option<B256>;
+    #[never_panics]
     fn has_storage(&self, _address: &Address) -> bool {
         false
     }
+    #[never_panics]
     fn leave(&self) {}
+    #[never_panics]
     fn executed(&self) {}
+    #[never_panics]
     fn waited(&self, _raw: &[u8], _nanos: u64) {}
+    #[never_panics]
     fn expired(&self) -> bool {
         false
     }
+    #[never_panics]
     fn patience(&self) -> u32 {
         u32::MAX
     }
+    #[never_panics]
     fn waits(&self) -> u32 {
         0
     }
+    #[never_panics]
     fn probing(&self) -> bool {
         false
     }
+    #[never_panics]
     fn account_within(&self, address: &Address, _wait: &mut Wait) -> Option<Option<AccountInfo>> {
         self.account(address)
     }
+    #[never_panics]
     fn storage_within(&self, address: &Address, slot: &U256, _wait: &mut Wait) -> Option<U256> {
         self.storage(address, slot)
     }
+    #[never_panics]
     fn code_within(&self, code_hash: &B256, _wait: &mut Wait) -> Option<Vec<u8>> {
         self.code(code_hash)
     }
+    #[never_panics]
     fn image(&self, _code_hash: &B256) -> Option<Arc<FrozenCode>> {
         None
     }
+    #[never_panics]
     fn publish(&self, _code_hash: &B256, _image: FrozenCode) {}
+    #[never_panics]
     fn ahead(&self) -> bool {
         false
     }
+    #[never_panics]
     fn resident_account(&self, _address: &Address, _wait: &mut Wait) -> Option<Option<AccountInfo>> {
         None
     }
+    #[never_panics]
     fn resident_storage(&self, _address: &Address, _key: &U256, _wait: &mut Wait) -> Option<U256> {
         None
     }
+    #[never_panics]
     fn stalls(&self, _address: &Address, _slot: Option<&U256>) -> Option<u64> {
         None
     }
+    #[never_panics]
     fn scouts(&self) -> bool {
         false
     }
+    #[never_panics]
     fn call_back(&self) {}
+    #[never_panics]
     fn landed(&self, _address: &Address, _slot: Option<&U256>, _ticket: &mut u64) -> bool {
         true
     }
+    #[never_panics]
     fn glimpse_account(&self, _address: &Address) -> Option<Option<AccountInfo>> {
         None
     }
+    #[never_panics]
     fn glimpse_storage(&self, _address: &Address, _slot: &U256) -> Option<U256> {
         None
     }
+    #[never_panics]
     fn glimpse_code(&self, _code_hash: &B256) -> Option<Vec<u8>> {
         None
     }
+    #[never_panics]
     fn foreseen(&self, _vision: &Vision) {}
+    #[never_panics]
     fn wrote(&self, _speculation: &Speculation) {}
+    #[never_panics]
     fn hint(&self, _address: &Address) -> bool {
         false
     }
 }
 
+#[never_panics]
 pub fn publish_codes<S: StateReader>(base: &S, codes: &HashMap<B256, Rc<Bytecode>>) {
     for (code_hash, code) in codes.iter() {
         if (code.analyzed() || code.delegation_target().is_some()) && base.image(code_hash).is_none() {
@@ -288,15 +315,54 @@ pub struct ReaderDb<'a, S> {
 }
 
 impl<'a, S: StateReader> ReaderDb<'a, S> {
+    #[never_panics]
     pub fn new(base: &'a S) -> ReaderDb<'a, S> {
         ReaderDb { base, codes: HashMap::default(), empty: Rc::new(Bytecode::empty()), missing: 0 }
     }
 
+    #[never_panics]
     pub fn publish(&self) {
         publish_codes(self.base, &self.codes);
     }
 }
 
+#[never_panics]
+pub fn load_code_patient<S: StateReader>(
+    base: &S,
+    cache: &mut HashMap<B256, Rc<Bytecode>>,
+    empty: &Rc<Bytecode>,
+    code_hash: &B256,
+) -> Option<Rc<Bytecode>> {
+    if *code_hash == KECCAK_EMPTY {
+        return Some(Rc::clone(empty));
+    }
+    let cached: Option<Rc<Bytecode>> = match cache.get(code_hash) {
+        Some(code) => Some(Rc::clone(code)),
+        None => None,
+    };
+    match cached {
+        Some(code) => return Some(code),
+        None => {}
+    }
+    match base.image(code_hash) {
+        Some(image) => {
+            let code = Rc::new(Bytecode::thaw(&image));
+            cache.insert(*code_hash, Rc::clone(&code));
+            return Some(code);
+        }
+        None => {}
+    }
+    match base.code(code_hash) {
+        Some(bytes) => {
+            let code = Rc::new(Bytecode::new(bytes.as_slice()));
+            cache.insert(*code_hash, Rc::clone(&code));
+            Some(code)
+        }
+        None => None,
+    }
+}
+
+#[never_panics]
 pub fn load_code<S: StateReader>(
     base: &S,
     cache: &mut HashMap<B256, Rc<Bytecode>>,
@@ -334,6 +400,7 @@ pub fn load_code<S: StateReader>(
 }
 
 impl<'a, S: StateReader> Database for ReaderDb<'a, S> {
+    #[never_panics]
     fn basic(&mut self, address: &Address) -> Option<AccountInfo> {
         match self.base.account(address) {
             Some(found) => found,
@@ -344,8 +411,9 @@ impl<'a, S: StateReader> Database for ReaderDb<'a, S> {
         }
     }
 
+    #[never_panics]
     fn code_by_hash(&mut self, code_hash: &B256) -> Rc<Bytecode> {
-        match load_code(self.base, &mut self.codes, &self.empty, code_hash, &mut Wait::patient()) {
+        match load_code_patient(self.base, &mut self.codes, &self.empty, code_hash) {
             Some(code) => code,
             None => {
                 self.missing = self.missing.saturating_add(1);
@@ -354,6 +422,7 @@ impl<'a, S: StateReader> Database for ReaderDb<'a, S> {
         }
     }
 
+    #[never_panics]
     fn storage(&mut self, address: &Address, slot: &U256) -> U256 {
         match self.base.storage(address, slot) {
             Some(value) => value,
@@ -364,6 +433,7 @@ impl<'a, S: StateReader> Database for ReaderDb<'a, S> {
         }
     }
 
+    #[never_panics]
     fn block_hash(&mut self, number: u64) -> B256 {
         match self.base.block_hash(number) {
             Some(hash) => hash,
@@ -374,15 +444,23 @@ impl<'a, S: StateReader> Database for ReaderDb<'a, S> {
         }
     }
 
+    #[never_panics]
     fn has_storage(&mut self, address: &Address) -> bool {
         self.base.has_storage(address)
     }
 
+    #[never_panics]
     fn basic_since(&mut self, _address: &Address, base: Option<AccountInfo>) -> Option<AccountInfo> {
         base
     }
 
+    #[never_panics]
     fn storage_since(&mut self, _address: &Address, _slot: &U256, base: U256) -> U256 {
         base
     }
+}
+
+impl<S> Drop for ReaderDb<'_, S> {
+    #[never_panics]
+    fn drop(&mut self) {}
 }

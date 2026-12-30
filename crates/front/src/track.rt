@@ -51,7 +51,9 @@ impl Track {
         Some(seals)
     }
 
-    pub fn close(&self) -> Option<u32> {
+    pub fn close(&self) -> Option<u32>
+        panics_only_if { specs.Unmarked }
+    {
         if self.state.load(Ordering::Acquire) & COUNT == 0 {
             return None;
         }
@@ -67,7 +69,9 @@ impl Track {
         self.state.fetch_and(!WANTED, Ordering::AcqRel) & COUNT == 0
     }
 
-    pub fn claim(&self) -> Claim {
+    pub fn claim(&self) -> Claim
+        panics_only_if { specs.Unmarked }
+    {
         let mut seen = self.state.load(Ordering::Acquire);
         loop {
             match self.close() {
@@ -133,8 +137,16 @@ impl Publisher {
     }
 }
 
+impl Drop for Track {
+    fn drop(&mut self)
+        panics_only_if { specs.Unmarked }
+    {}
+}
+
 impl Drop for Publisher {
-    fn drop(&mut self) {
+    fn drop(&mut self)
+        panics_only_if { specs.Unmarked }
+    {
         let was = self.track.state.fetch_or(FAILED, Ordering::AcqRel);
         if was & WANTED != 0 {
             self.bell.ring();

@@ -1,0 +1,2483 @@
+#![dialect(Rust)]
+
+use keyed::lawful::{HashMap, HashSet};
+use keyed::Keyed;
+use std::rc::Rc;
+use u256::U256;
+
+use crate::amsterdam::{is_outer, moves_of, plain_of, OPERAND};
+use crate::analysis::{GAS_MASK, GROWTH_SHIFT, HEIGHT_MASK, JUMPDEST_FLAG, REQUIRED_SHIFT};
+use crate::branch::{guess, observe, Guess};
+use crate::errand::{Aside, Errand};
+use crate::gas::{
+    ACCOUNT_WRITE, CALL_VALUE, CODE_COPY, CODE_DEPOSIT_BYTE, COLD_ACCOUNT, COLD_ACCOUNT_ACCESS, COLD_SLOAD, CREATE_ACCESS, KECCAK_WORD,
+    NEW_ACCOUNT, SLOT_WRITE, SSTORE_RESET, SSTORE_SENTRY, SSTORE_SET, VALUE_CALL, WARM_ACCESS, amsterdam_sstore, call_cap, call_gas,
+    copy_cost, create_cost, exp_cost, keccak_cost, log_cost, sstore_cost, word_count,
+};
+use crate::host::{copy_padded, copy_padded_within, grow_region, grow_word, CallKind, Frame, Surveyed, CALL_DEPTH_LIMIT, STACK_LIMIT};
+use step::code::{push_small, push_wide};
+use step::memory::calldata_word;
+use crate::journal::{Checkpoint, Journal, Past, SstoreState, Undone};
+use crate::machine::{create2_address, create_address};
+use crate::opcode::OpInfo;
+use crate::precompile::{NativeSet, PrecompileResult, PrecompileSet, PrecompileStatus};
+use crate::shade::Shade;
+use crate::types::{
+    address_to_word, word_to_address, AccountInfo, Address, Bytecode, Database, Env, Glimpse, Spec, Vision, VisionEnd,
+    B256, KECCAK_EMPTY,
+};
+
+const MEMORY_WORD: u64 = 3;
+const WORK_LIMIT: u32 = 20_000;
+const POLL_WORK: u32 = 32;
+const OP_CEILING: usize = 2048;
+const GLIMPSE_WORK: u32 = 8;
+const UNDO_WORK: usize = 8;
+const PRECOMPILE_CEILING: u64 = 6000;
+const START_CEILING: usize = 256 << 10;
+const MEMORY_CEILING: usize = 4 << 20;
+const REPEAT_LIMIT: u32 = 64;
+const UNKNOWN_RETURN: usize = 32;
+const UNKNOWN_CODE: U256 = U256([64, 0, 0, 0]);
+const STACK_MASK: usize = 1023;
+const SURVEY_WORK: u32 = 20_000;
+const SURVEY_ERRANDS: usize = 32;
+const ERRAND_INPUT: usize = 64 << 10;
+const TRIES: u32 = 8;
+const SURVEY_REST: u8 = 5;
+
+type Place = (Address, [u64; 4]);
+
+#[derive(Clone, Copy)]
+struct Cell {
+    present: U256,
+    original: U256,
+    unknown: bool,
+    pending: bool,
+    warm: bool,
+    dirty: bool,
+}
+
+#[derive(Clone)]
+struct Figure {
+    pending: bool,
+    balance: U256,
+    balance_unknown: bool,
+    moved: bool,
+    nonce: u64,
+    code_hash: B256,
+    code: Option<Rc<Bytecode>>,
+    warm: bool,
+    fresh: bool,
+}
+
+enum Trace {
+    Cell { place: Place, previous: Cell },
+    Figure { address: Address, previous: Figure },
+    Transient { place: Place, previous: (U256, bool) },
+}
+
+#[derive(Clone, Copy)]
+enum Rewind {
+    Trace(usize),
+    Real(Checkpoint),
+}
+
+struct Level {
+    code: Rc<Bytecode>,
+    pc: usize,
+    gas: u64,
+    sp: usize,
+    stack_base: usize,
+    memory_base: usize,
+    address: Address,
+    caller: Address,
+    value: U256,
+    value_unknown: bool,
+    input_offset: usize,
+    input_len: usize,
+    is_static: bool,
+    is_create: bool,
+    depth: usize,
+    rewind: Rewind,
+    return_offset: usize,
+    return_len: usize,
+    entered: bool,
+    predicted: bool,
+    loose: bool,
+    repeats: HashMap<usize, u32>,
+    serial: u32,
+}
+
+struct Returned {
+    bytes: Vec<u8>,
+    shade: Shade,
+    loose: bool,
+}
+
+struct World {
+    cells: HashMap<Place, Cell>,
+    figures: HashMap<Address, Figure>,
+    transient: HashMap<Place, (U256, bool)>,
+    trace: Vec<Trace>,
+}
+
+pub struct Ghost {
+    stack: Vec<U256>,
+    marks: Vec<bool>,
+    memory: Vec<u8>,
+    shade: Shade,
+    returned: Returned,
+    levels: Vec<Level>,
+    world: World,
+    sent: HashSet<u64>,
+    marks_of: Keyed,
+}
+
+pub struct Backdrop<'a> {
+    pub parents: &'a [Frame],
+    pub below: &'a [U256],
+    pub shadow: &'a mut Ghost,
+    pub stalled: bool,
+}
+
+pub struct Stall<'a> {
+    pub frame: &'a Frame,
+    pub pc: usize,
+    pub sp: usize,
+    pub gas: u64,
+    pub stack: &'a [U256; 1024],
+    pub memory: &'a [u8],
+    pub return_data: &'a [u8],
+}
+
+pub struct Rules<'a, P, N> {
+    pub env: &'a Env,
+    pub spec: &'a Spec,
+    pub table: &'a [OpInfo; 256],
+    pub precompiles: &'a P,
+    pub natives: &'a N,
+}
+
+struct Scene<'a, D> {
+    db: &'a mut D,
+    past: Past<'a>,
+    world: &'a mut World,
+    work: u32,
+    due: u32,
+    most: u32,
+    surveying: bool,
+    hunches: &'a mut Hunches,
+}
+
+#[derive(Default)]
+struct Hunches {
+    trail: Vec<Hunch>,
+    flipped: Vec<Hunch>,
+    opened: u32,
+    wary: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Hunch {
+    code: u64,
+    pc: usize,
+    usual: bool,
+    level: u32,
+}
+
+impl Hunches {
+    #[never_panics]
+    fn empty() -> Hunches {
+        Hunches { trail: Vec::new(), flipped: Vec::new(), opened: 0, wary: false }
+    }
+
+    #[never_panics]
+    fn begin(&mut self, wary: bool) {
+        self.trail.clear();
+        self.opened = 0;
+        self.wary = wary;
+        if !wary {
+            self.flipped.clear();
+        }
+    }
+
+    #[never_panics]
+    fn open(&mut self) -> u32 {
+        self.opened = self.opened.saturating_add(1);
+        self.opened
+    }
+
+    #[never_panics]
+    fn settle(&mut self, level: u32, code: u64, pc: usize, usual: bool) -> bool {
+        let mut i: usize = 0;
+        while i < self.flipped.len() {
+            if self.flipped[i].code == code && self.flipped[i].pc == pc {
+                return !usual;
+            }
+            i += 1;
+        }
+        self.trail.push(Hunch { code, pc, usual, level });
+        usual
+    }
+
+    #[never_panics]
+    fn regret(&mut self, level: u32) -> bool {
+        if !self.wary {
+            return false;
+        }
+        let mut i = self.trail.len();
+        while i > 0 {
+            i -= 1;
+            if let Some(&hunch) = self.trail.get(i) {
+                if hunch.level == level {
+                    self.flipped.push(hunch);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[never_panics]
+    fn learn(&mut self) {
+        let mut i: usize = 0;
+        while i < self.flipped.len() {
+            let hunch = self.flipped[i];
+            observe(hunch.code, hunch.pc, !hunch.usual);
+            i += 1;
+        }
+        self.flipped.clear();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Survey {
+    Cut,
+    Ended,
+    Failed,
+    Regretted,
+}
+
+struct Dial {
+    kind: CallKind,
+    gas_limit: u64,
+    target: Address,
+    code: Option<Rc<Bytecode>>,
+    value: U256,
+    value_unknown: bool,
+    input_offset: usize,
+    input_len: usize,
+    return_offset: usize,
+    return_len: usize,
+}
+
+struct Sprout {
+    gas_limit: u64,
+    value: U256,
+    value_unknown: bool,
+    offset: usize,
+    len: usize,
+    salt: Option<U256>,
+}
+
+enum Turn {
+    Stopped,
+    Stop,
+    Return { offset: usize, len: usize },
+    Revert { offset: usize, len: usize },
+    Fail,
+    Lost,
+    Call(Dial),
+    Create(Sprout),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Close {
+    Good,
+    Reverted,
+    Failed,
+}
+
+struct Landing {
+    close: Close,
+    doubtful: bool,
+    gas: u64,
+    created: Option<Address>,
+    created_unknown: bool,
+    code: Option<Rc<Bytecode>>,
+}
+
+impl World {
+    #[never_panics]
+    fn clear(&mut self) {
+        self.cells.clear();
+        self.figures.clear();
+        self.transient.clear();
+        self.trace.clear();
+    }
+}
+
+impl Returned {
+    #[never_panics]
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.shade.clear();
+        self.loose = false;
+    }
+
+    #[never_panics]
+    fn blur(&mut self, len: usize) {
+        self.clear();
+        let size = if len == 0 { UNKNOWN_RETURN } else { len };
+        self.bytes.resize(size, 0u8);
+        self.shade.set(0, size, true);
+        self.loose = true;
+    }
+
+    #[never_panics]
+    fn expect(&mut self, len: usize) {
+        self.blur(len);
+        self.loose = false;
+        if let Some(cell) = self.bytes.get_mut(UNKNOWN_RETURN - 1) {
+            *cell = 1;
+        }
+    }
+}
+
+impl Ghost {
+    #[never_panics]
+    pub fn new() -> Ghost {
+        Ghost {
+            stack: Vec::new(),
+            marks: Vec::new(),
+            memory: Vec::new(),
+            shade: Shade::new(),
+            returned: Returned { bytes: Vec::new(), shade: Shade::new(), loose: false },
+            levels: Vec::new(),
+            world: World {
+                cells: HashMap::default(),
+                figures: HashMap::default(),
+                transient: HashMap::default(),
+                trace: Vec::new(),
+            },
+            sent: HashSet::default(),
+            marks_of: Keyed::default(),
+        }
+    }
+
+    #[never_panics]
+    pub(crate) fn renew(&mut self) {
+        if !self.sent.is_empty() {
+            self.sent.clear();
+        }
+    }
+
+    #[never_panics]
+    fn fit(&mut self, base: usize) -> bool {
+        let Some(needed) = base.checked_add(STACK_LIMIT) else {
+            return false;
+        };
+        if self.stack.len() < needed {
+            self.stack.resize(needed, U256::ZERO);
+        }
+        if self.marks.len() < needed {
+            self.marks.resize(needed, false);
+        }
+        true
+    }
+
+    #[never_panics]
+    fn adopt_stack(&mut self, base: usize, words: &[U256]) {
+        let Some(end) = base.checked_add(words.len()) else {
+            return;
+        };
+        if !self.fit(base) {
+            return;
+        }
+        if let Some(dst) = self.stack.get_mut(base..end) {
+            dst.copy_from_slice(words);
+        }
+        if let Some(dst) = self.marks.get_mut(base..end) {
+            dst.fill(false);
+        }
+    }
+
+    #[never_panics]
+    fn push(&mut self, level: &mut Level, value: U256, unknown: bool) {
+        if level.sp >= STACK_LIMIT {
+            return;
+        }
+        if let Some(at) = level.stack_base.checked_add(level.sp & STACK_MASK) {
+            if let Some(slot) = self.stack.get_mut(at) {
+                *slot = value;
+            }
+            if let Some(mark) = self.marks.get_mut(at) {
+                *mark = unknown;
+            }
+        }
+        level.sp += 1;
+    }
+
+    #[never_panics]
+    fn reflect(&mut self, real: &[u8], level: &Level, end: usize) -> u32 {
+        let start = level.memory_base;
+        if start <= end {
+            if let (Some(dst), Some(src)) = (self.memory.get_mut(start..end), real.get(start..end)) {
+                dst.copy_from_slice(src);
+            }
+        }
+        if let Some(input_end) = level.input_offset.checked_add(level.input_len) {
+            if let (Some(dst), Some(src)) = (self.memory.get_mut(level.input_offset..input_end), real.get(level.input_offset..input_end)) {
+                dst.copy_from_slice(src);
+            }
+        }
+        (end.saturating_sub(start).saturating_add(level.input_len) / 64) as u32
+    }
+
+    #[never_panics]
+    fn capture(&mut self, offset: usize, len: usize) {
+        self.returned.clear();
+        if let Some(end) = offset.checked_add(len) {
+            if let Some(src) = self.memory.get(offset..end) {
+                self.returned.bytes.extend_from_slice(src);
+                self.returned.shade.copy_from(&self.shade, offset, 0, len);
+            }
+        }
+    }
+
+    #[never_panics]
+    fn hand_over(&mut self, offset: usize, len: usize) {
+        let available = self.returned.bytes.len();
+        let count = if available < len { available } else { len };
+        if count > 0 {
+            if let Some(end) = offset.checked_add(count) {
+                if let Some(dst) = self.memory.get_mut(offset..end) {
+                    dst.copy_from_slice(&self.returned.bytes[0..count]);
+                    self.shade.copy_from(&self.returned.shade, 0, offset, count);
+                }
+            }
+        }
+    }
+}
+
+#[never_panics]
+fn level_of(frame: &Frame) -> Level {
+    Level {
+        code: Rc::clone(&frame.code),
+        pc: frame.pc,
+        gas: frame.gas,
+        sp: frame.sp,
+        stack_base: frame.stack_base,
+        memory_base: frame.memory_base,
+        address: frame.address,
+        caller: frame.caller,
+        value: frame.value,
+        value_unknown: false,
+        input_offset: frame.input_offset,
+        input_len: frame.input_len,
+        is_static: frame.is_static,
+        is_create: frame.is_create,
+        depth: frame.depth,
+        rewind: Rewind::Real(frame.checkpoint),
+        return_offset: frame.return_offset,
+        return_len: frame.return_len,
+        entered: false,
+        predicted: false,
+        loose: false,
+        repeats: HashMap::default(),
+        serial: u32::MAX.saturating_sub(frame.depth as u32),
+    }
+}
+
+impl Figure {
+    #[never_panics]
+    fn known(info: Option<AccountInfo>, balance_unknown: bool) -> Figure {
+        let info = match info {
+            Some(info) => info,
+            None => AccountInfo::empty(),
+        };
+        Figure {
+            pending: false,
+            balance: info.balance,
+            balance_unknown,
+            moved: false,
+            nonce: info.nonce,
+            code_hash: info.code_hash,
+            code: None,
+            warm: false,
+            fresh: false,
+        }
+    }
+
+    #[never_panics]
+    fn absent() -> Figure {
+        let mut figure = Figure::known(None, true);
+        figure.pending = true;
+        figure
+    }
+
+    #[never_panics]
+    fn is_empty(&self) -> bool {
+        self.nonce == 0 && self.code_hash == KECCAK_EMPTY && !self.balance_unknown && self.balance.is_zero()
+    }
+
+    #[never_panics]
+    fn emptiness_unknown(&self) -> bool {
+        self.pending || (self.balance_unknown && self.nonce == 0 && self.code_hash == KECCAK_EMPTY)
+    }
+}
+
+impl<'a, D: Database> Scene<'a, D> {
+    #[never_panics]
+    fn labour(&mut self, units: usize) -> bool {
+        if units > OP_CEILING {
+            return false;
+        }
+        self.work = self.work.saturating_add(units as u32);
+        true
+    }
+
+    #[never_panics]
+    fn halt(&mut self) {
+        self.work = self.most;
+        self.due = 0;
+    }
+
+    #[never_panics]
+    fn done(&mut self) -> bool {
+        self.due = self.work.saturating_add(POLL_WORK);
+        self.work >= self.most || (!self.surveying && self.db.landed())
+    }
+
+    #[never_panics]
+    fn sight(&mut self, address: &Address) -> Figure {
+        match self.past.account(address) {
+            Some(account) => {
+                let mut figure = Figure::known(Some(account.info), false);
+                figure.code = match &account.code {
+                    Some(code) => Some(Rc::clone(code)),
+                    None => None,
+                };
+                figure.warm = self.past.account_warm(account);
+                figure
+            }
+            None => {
+                self.work = self.work.saturating_add(GLIMPSE_WORK);
+                match self.db.glimpse_account(address) {
+                    Glimpse::Pending => Figure::absent(),
+                    Glimpse::Known { info, balance_unknown } => Figure::known(info, balance_unknown),
+                }
+            }
+        }
+    }
+
+    #[never_panics]
+    fn figure(&mut self, address: &Address) -> Figure {
+        let held: Option<Figure> = match self.world.figures.get(address) {
+            Some(figure) => Some(figure.clone()),
+            None => None,
+        };
+        let figure = match held {
+            None => self.sight(address),
+            Some(figure) => {
+                if !figure.pending {
+                    return figure;
+                }
+                let mut seen = self.sight(address);
+                if seen.pending {
+                    return figure;
+                }
+                seen.warm = figure.warm;
+                if figure.moved {
+                    seen.moved = true;
+                    seen.balance_unknown = true;
+                }
+                seen
+            }
+        };
+        self.world.figures.insert(*address, figure.clone());
+        figure
+    }
+
+    #[never_panics]
+    fn alter(&mut self, address: &Address, figure: Figure) {
+        match self.world.figures.insert(*address, figure) {
+            Some(previous) => self.world.trace.push(Trace::Figure { address: *address, previous }),
+            None => {}
+        }
+    }
+
+    #[never_panics]
+    fn warm(&mut self, address: &Address) -> bool {
+        let mut figure = self.figure(address);
+        if figure.warm {
+            return false;
+        }
+        figure.warm = true;
+        self.alter(address, figure);
+        true
+    }
+
+    #[never_panics]
+    fn code(&mut self, address: &Address) -> Option<Rc<Bytecode>> {
+        let mut figure = self.figure(address);
+        if figure.pending {
+            return None;
+        }
+        match &figure.code {
+            Some(code) => return Some(Rc::clone(code)),
+            None => {}
+        }
+        let code = if figure.code_hash == KECCAK_EMPTY {
+            Rc::new(Bytecode::empty())
+        } else {
+            self.work = self.work.saturating_add(GLIMPSE_WORK);
+            match self.db.glimpse_code(&figure.code_hash) {
+                Some(code) => code,
+                None => return None,
+            }
+        };
+        figure.code = Some(Rc::clone(&code));
+        self.world.figures.insert(*address, figure);
+        Some(code)
+    }
+
+    #[never_panics]
+    fn cell(&mut self, address: &Address, key: U256) -> Cell {
+        let place = (*address, key.0);
+        let held: Option<Cell> = match self.world.cells.get(&place) {
+            Some(cell) => Some(*cell),
+            None => None,
+        };
+        let mut cell = match held {
+            Some(cell) => {
+                if !cell.pending {
+                    return cell;
+                }
+                cell
+            }
+            None => {
+                match self.past.slot(address, key) {
+                    Some(slot) => {
+                        let cell = Cell {
+                            present: slot.present,
+                            original: slot.original,
+                            unknown: false,
+                            pending: false,
+                            warm: slot.warm,
+                            dirty: false,
+                        };
+                        self.world.cells.insert(place, cell);
+                        return cell;
+                    }
+                    None => {}
+                }
+                Cell { present: U256::ZERO, original: U256::ZERO, unknown: true, pending: true, warm: false, dirty: false }
+            }
+        };
+        let fresh = match self.world.figures.get(address) {
+            Some(figure) => figure.fresh,
+            None => false,
+        };
+        let value = if fresh {
+            Some(U256::ZERO)
+        } else {
+            self.work = self.work.saturating_add(GLIMPSE_WORK);
+            self.db.glimpse_slot(address, &key)
+        };
+        match value {
+            Some(value) => {
+                cell.present = value;
+                cell.original = value;
+                cell.unknown = false;
+                cell.pending = false;
+            }
+            None => {}
+        }
+        self.world.cells.insert(place, cell);
+        cell
+    }
+
+    #[never_panics]
+    fn put(&mut self, address: &Address, key: U256, cell: Cell) {
+        let place = (*address, key.0);
+        match self.world.cells.insert(place, cell) {
+            Some(previous) => self.world.trace.push(Trace::Cell { place, previous }),
+            None => {}
+        }
+    }
+
+    #[never_panics]
+    fn load(&mut self, address: &Address, key: U256) -> (Cell, bool) {
+        let mut cell = self.cell(address, key);
+        if cell.warm {
+            return (cell, false);
+        }
+        cell.warm = true;
+        cell.original = cell.present;
+        self.put(address, key, cell);
+        (cell, true)
+    }
+
+    #[never_panics]
+    fn store(&mut self, address: &Address, key: U256, value: U256, unknown: bool, amsterdam: bool) -> (u64, bool) {
+        let (mut cell, cold) = self.load(address, key);
+        let exact = !cell.unknown && !unknown && !cell.dirty;
+        let cost = if amsterdam {
+            let toll = amsterdam_sstore(&SstoreState { original: cell.original, present: cell.present, cold }, value);
+            toll.access.saturating_add(toll.write)
+        } else if exact {
+            sstore_cost(&SstoreState { original: cell.original, present: cell.present, cold }, value)
+        } else {
+            let base = if cell.dirty {
+                WARM_ACCESS
+            } else if !cell.unknown && cell.original.is_zero() {
+                SSTORE_SET
+            } else {
+                SSTORE_RESET
+            };
+            if cold { base.saturating_add(COLD_SLOAD) } else { base }
+        };
+        if unknown || cell.unknown {
+            cell.dirty = true;
+        }
+        cell.present = value;
+        cell.unknown = unknown;
+        cell.pending = false;
+        self.put(address, key, cell);
+        (cost, exact)
+    }
+
+    #[never_panics]
+    fn transient(&self, address: &Address, key: U256) -> (U256, bool) {
+        match self.world.transient.get(&(*address, key.0)) {
+            Some(value) => *value,
+            None => (self.past.transient(address, key), false),
+        }
+    }
+
+    #[never_panics]
+    fn set_transient(&mut self, address: &Address, key: U256, value: U256, unknown: bool) {
+        let previous = self.transient(address, key);
+        let place = (*address, key.0);
+        self.world.trace.push(Trace::Transient { place, previous });
+        self.world.transient.insert(place, (value, unknown));
+    }
+
+    #[never_panics]
+    fn shift_balance(&mut self, address: &Address, amount: U256, unknown: bool, add: bool) {
+        let mut figure = self.figure(address);
+        figure.balance = if add { figure.balance.add(amount) } else { figure.balance.sub(amount) };
+        figure.balance_unknown = figure.balance_unknown || unknown;
+        figure.moved = true;
+        self.alter(address, figure);
+    }
+
+    #[never_panics]
+    fn transfer(&mut self, from: &Address, to: &Address, amount: U256, unknown: bool) {
+        if (amount.is_zero() && !unknown) || from == to {
+            return;
+        }
+        self.shift_balance(from, amount, unknown, false);
+        self.shift_balance(to, amount, unknown, true);
+    }
+
+    #[never_panics]
+    fn cannot_pay(&mut self, address: &Address, amount: U256, unknown: bool) -> bool {
+        if unknown || amount.is_zero() {
+            return false;
+        }
+        let figure = self.figure(address);
+        !figure.balance_unknown && figure.balance.lt(amount)
+    }
+
+    #[never_panics]
+    fn rollback(&mut self, rewind: Rewind) {
+        let floor = match rewind {
+            Rewind::Trace(floor) => floor,
+            Rewind::Real(_) => 0,
+        };
+        while self.world.trace.len() > floor {
+            match self.world.trace.pop() {
+                Some(Trace::Cell { place, previous }) => {
+                    self.world.cells.insert(place, previous);
+                }
+                Some(Trace::Figure { address, previous }) => {
+                    self.world.figures.insert(address, previous);
+                }
+                Some(Trace::Transient { place, previous }) => {
+                    self.world.transient.insert(place, previous);
+                }
+                None => {}
+            }
+        }
+        let checkpoint = match rewind {
+            Rewind::Trace(_) => return,
+            Rewind::Real(checkpoint) => checkpoint,
+        };
+        if !self.labour(self.past.written_since(checkpoint).saturating_mul(UNDO_WORK)) {
+            self.halt();
+            return;
+        }
+        for undone in self.past.undone(checkpoint) {
+            match undone {
+                Undone::Slot { address, key, value } => {
+                    let mut cell = self.cell(&address, key);
+                    cell.present = value;
+                    cell.unknown = false;
+                    self.world.cells.insert((address, key.0), cell);
+                }
+                Undone::SlotWarmth { address, key } => {
+                    let mut cell = self.cell(&address, key);
+                    cell.warm = false;
+                    self.world.cells.insert((address, key.0), cell);
+                }
+                Undone::Transient { address, key, value } => {
+                    self.world.transient.insert((address, key), (value, false));
+                }
+                Undone::Balance { address, value } => {
+                    let mut figure = self.figure(&address);
+                    figure.balance = value;
+                    self.world.figures.insert(address, figure);
+                }
+                Undone::Nonce { address, value } => {
+                    let mut figure = self.figure(&address);
+                    figure.nonce = value;
+                    self.world.figures.insert(address, figure);
+                }
+                Undone::Code { address, hash, code } => {
+                    let mut figure = self.figure(&address);
+                    figure.code_hash = hash;
+                    figure.code = code;
+                    self.world.figures.insert(address, figure);
+                }
+                Undone::AccountWarmth { address } => {
+                    let mut figure = self.figure(&address);
+                    figure.warm = false;
+                    self.world.figures.insert(address, figure);
+                }
+            }
+        }
+    }
+}
+
+#[never_panics]
+fn overlap(offset: U256, available: usize, len: usize) -> (usize, usize) {
+    if !offset.fits_u64() || offset.low_u64() >= (available as u64) {
+        return (0, 0);
+    }
+    let start = offset.low_u64() as usize;
+    let left = available - start;
+    (start, if left < len { left } else { len })
+}
+
+#[inline]
+#[never_panics]
+fn growth(held: usize, gas: u64, offset: U256, len: U256) -> usize {
+    if len.is_zero() || !offset.fits_u64() || !len.fits_u64() {
+        return 0;
+    }
+    let end = offset.low_u64().saturating_add(len.low_u64());
+    if end <= held as u64 {
+        return 0;
+    }
+    let grown = end - held as u64;
+    if (grown / 32).saturating_mul(MEMORY_WORD) > gas {
+        return 0;
+    }
+    grown as usize
+}
+
+#[inline]
+#[never_panics]
+fn at(sp: usize, depth: usize) -> usize
+    ensures { result < 1024 }
+{
+    sp.wrapping_sub(depth) & STACK_MASK
+}
+
+macro_rules! fail {
+    ($level:ident, $gas:ident) => {{
+        $level.gas = $gas;
+        return Turn::Fail;
+    }};
+}
+
+macro_rules! charge {
+    ($level:ident, $gas:ident, $amount:expr) => {{
+        let amount: u64 = $amount;
+        if $gas < amount {
+            fail!($level, $gas);
+        }
+        $gas -= amount;
+    }};
+}
+
+macro_rules! labour {
+    ($scene:ident, $units:expr) => {{
+        if !$scene.labour($units) {
+            return Turn::Stopped;
+        }
+    }};
+}
+
+macro_rules! region {
+    ($level:ident, $gas:ident, $memory:ident, $scene:ident, $offset:expr, $len:expr, $unsure:expr) => {{
+        let (offset, wanted): (U256, U256) = ($offset, $len);
+        if $memory.len() < $level.memory_base {
+            $level.gas = $gas;
+            return Turn::Lost;
+        }
+        labour!($scene, growth($memory.len() - $level.memory_base, $gas, offset, wanted) / 64);
+        match grow_region($memory, $level.memory_base, $gas, offset, wanted) {
+            Some((start, len, left)) => {
+                $gas = left;
+                (start, len)
+            }
+            None => {
+                if $unsure {
+                    $level.gas = $gas;
+                    return Turn::Lost;
+                }
+                fail!($level, $gas);
+            }
+        }
+    }};
+}
+
+macro_rules! word_region {
+    ($level:ident, $gas:ident, $memory:ident, $scene:ident, $offset:expr, $unsure:expr) => {{
+        let offset: U256 = $offset;
+        if $memory.len() < $level.memory_base {
+            $level.gas = $gas;
+            return Turn::Lost;
+        }
+        labour!($scene, growth($memory.len() - $level.memory_base, $gas, offset, U256::from_u64(32)) / 64);
+        match grow_word($memory, $level.memory_base, $gas, offset) {
+            Some((start, left)) => {
+                $gas = left;
+                start
+            }
+            None => {
+                if $unsure {
+                    $level.gas = $gas;
+                    return Turn::Lost;
+                }
+                fail!($level, $gas);
+            }
+        }
+    }};
+}
+
+macro_rules! enter {
+    ($level:ident, $gas:ident, $sp:ident, $info:expr) => {{
+        let packed: u64 = $info;
+        charge!($level, $gas, packed & GAS_MASK);
+        if $sp < (((packed >> REQUIRED_SHIFT) & HEIGHT_MASK) as usize) {
+            fail!($level, $gas);
+        }
+        let growth = ((packed >> GROWTH_SHIFT) & HEIGHT_MASK) as usize;
+        if growth > STACK_LIMIT || $sp > STACK_LIMIT - growth {
+            fail!($level, $gas);
+        }
+    }};
+}
+
+macro_rules! enter_at {
+    ($level:ident, $gas:ident, $sp:ident, $pc:ident, $blocks:ident) => {{
+        let entered: u64 = $blocks.lookup($pc);
+        enter!($level, $gas, $sp, entered);
+        $pc = $pc.wrapping_add((entered >> 63) as usize);
+    }};
+}
+
+macro_rules! binary {
+    ($stack:ident, $marks:ident, $sp:ident, $a:ident, $b:ident, $value:expr) => {{
+        let $a = $stack[at($sp, 1)];
+        let $b = $stack[at($sp, 2)];
+        $stack[at($sp, 2)] = $value;
+        $marks[at($sp, 2)] = $marks[at($sp, 1)] | $marks[at($sp, 2)];
+        $sp = $sp.wrapping_sub(1);
+    }};
+}
+
+macro_rules! absorbing {
+    ($stack:ident, $marks:ident, $sp:ident, $a:ident, $b:ident, $value:expr) => {{
+        let $a = $stack[at($sp, 1)];
+        let $b = $stack[at($sp, 2)];
+        let left = $marks[at($sp, 1)];
+        let right = $marks[at($sp, 2)];
+        $stack[at($sp, 2)] = $value;
+        $marks[at($sp, 2)] = (left | right) && !(!left && $a.is_zero()) && !(!right && $b.is_zero());
+        $sp = $sp.wrapping_sub(1);
+    }};
+}
+
+macro_rules! unary {
+    ($stack:ident, $sp:ident, $a:ident, $value:expr) => {{
+        let $a = $stack[at($sp, 1)];
+        $stack[at($sp, 1)] = $value;
+    }};
+}
+
+macro_rules! put {
+    ($stack:ident, $marks:ident, $sp:ident, $depth:expr, $value:expr, $unknown:expr) => {{
+        let value: U256 = $value;
+        let unknown: bool = $unknown;
+        let slot = at($sp, $depth);
+        $stack[slot] = value;
+        $marks[slot] = unknown;
+    }};
+}
+
+macro_rules! push {
+    ($stack:ident, $marks:ident, $sp:ident, $value:expr, $unknown:expr) => {{
+        put!($stack, $marks, $sp, 0, $value, $unknown);
+        $sp = $sp.wrapping_add(1);
+    }};
+}
+
+macro_rules! leave {
+    ($level:ident, $pc:ident, $sp:ident, $gas:ident, $turn:expr) => {{
+        $level.pc = $pc;
+        $level.sp = $sp;
+        $level.gas = $gas;
+        return $turn;
+    }};
+}
+
+#[never_panics]
+fn access_cost<P: PrecompileSet, N: NativeSet>(rules: &Rules<P, N>, address: &Address, cold: bool) -> u64 {
+    if cold && !rules.precompiles.contains(address) && !rules.natives.prewarmed(address) {
+        unseen_cost(rules.spec)
+    } else {
+        WARM_ACCESS
+    }
+}
+
+#[never_panics]
+fn unseen_cost(spec: &Spec) -> u64 {
+    if spec.amsterdam { COLD_ACCOUNT } else { COLD_ACCOUNT_ACCESS }
+}
+
+#[never_panics]
+fn walk<D: Database, P: PrecompileSet, N: NativeSet>(
+    level: &mut Level,
+    stack: &mut [U256; STACK_LIMIT],
+    marks: &mut [bool; STACK_LIMIT],
+    memory: &mut Vec<u8>,
+    shade: &mut Shade,
+    returned: &mut Returned,
+    scene: &mut Scene<D>,
+    rules: &Rules<P, N>,
+    vision: &mut Vision,
+) -> Turn {
+    let code_handle = Rc::clone(&level.code);
+    let Some((code, blocks)) = code_handle.script(rules.table, rules.spec.fork) else {
+        return Turn::Lost;
+    };
+    let env = rules.env;
+    let amsterdam = rules.spec.amsterdam;
+    let mut closing = false;
+    let mut pc = level.pc;
+    let mut sp = level.sp;
+    let mut gas = level.gas;
+    if level.entered {
+        level.entered = false;
+    } else {
+        enter_at!(level, gas, sp, pc, blocks);
+    }
+    loop {
+        scene.work = scene.work.saturating_add(1);
+        if scene.work >= scene.due && scene.done() {
+            return Turn::Stopped;
+        }
+        if closing {
+            closing = false;
+            enter_at!(level, gas, sp, pc, blocks);
+        }
+        let Some(&raw_op) = code.get(pc) else {
+            return Turn::Lost;
+        };
+        let mut op = raw_op;
+        if amsterdam && is_outer(op) {
+            op = plain_of(op);
+            if sp < rules.table[op as usize].pops as usize {
+                fail!(level, gas);
+            }
+            closing = matches!(op, 0x31 | 0x3b | 0x3c | 0x3f | 0x54);
+        }
+        pc = pc.wrapping_add(1);
+        match op {
+            0x00 => leave!(level, pc, sp, gas, Turn::Stop),
+            0x01 => binary!(stack, marks, sp, a, b, a.add(b)),
+            0x02 => absorbing!(stack, marks, sp, a, b, a.mul(b)),
+            0x03 => binary!(stack, marks, sp, a, b, a.sub(b)),
+            0x04 => binary!(stack, marks, sp, a, b, a.div(b)),
+            0x05 => binary!(stack, marks, sp, a, b, a.sdiv(b)),
+            0x06 => binary!(stack, marks, sp, a, b, a.rem(b)),
+            0x07 => binary!(stack, marks, sp, a, b, a.smod(b)),
+            0x08 | 0x09 => {
+                let a = stack[at(sp, 1)];
+                let b = stack[at(sp, 2)];
+                let modulus = stack[at(sp, 3)];
+                let unknown = marks[at(sp, 1)] | marks[at(sp, 2)] | marks[at(sp, 3)];
+                let value = if op == 0x08 { a.addmod(b, modulus) } else { a.mulmod(b, modulus) };
+                put!(stack, marks, sp, 3, value, unknown);
+                sp = sp.wrapping_sub(2);
+            }
+            0x0a => {
+                let base = stack[at(sp, 1)];
+                let exponent = stack[at(sp, 2)];
+                let unknown = marks[at(sp, 1)] | marks[at(sp, 2)];
+                if marks[at(sp, 2)] {
+                    level.loose = true;
+                }
+                let bytes = ((exponent.bit_len() as u64).saturating_add(7)) / 8;
+                charge!(level, gas, exp_cost(exponent.bit_len()));
+                labour!(scene, 16usize.saturating_mul(bytes as usize));
+                put!(stack, marks, sp, 2, base.exp(exponent), unknown);
+                sp = sp.wrapping_sub(1);
+            }
+            0x0b => binary!(stack, marks, sp, byte_index, value, value.signextend(byte_index)),
+            0x10 => binary!(stack, marks, sp, a, b, U256::from_bool(a.lt(b))),
+            0x11 => binary!(stack, marks, sp, a, b, U256::from_bool(b.lt(a))),
+            0x12 => binary!(stack, marks, sp, a, b, U256::from_bool(a.slt(b))),
+            0x13 => binary!(stack, marks, sp, a, b, U256::from_bool(a.sgt(b))),
+            0x14 => binary!(stack, marks, sp, a, b, U256::from_bool(a == b)),
+            0x15 => unary!(stack, sp, a, U256::from_bool(a.is_zero())),
+            0x16 => absorbing!(stack, marks, sp, a, b, a.and(b)),
+            0x17 => binary!(stack, marks, sp, a, b, a.or(b)),
+            0x18 => binary!(stack, marks, sp, a, b, a.xor(b)),
+            0x19 => unary!(stack, sp, a, a.not()),
+            0x1a => binary!(stack, marks, sp, index, value, value.byte(index)),
+            0x1b => binary!(stack, marks, sp, amount, value, value.shl(amount)),
+            0x1c => binary!(stack, marks, sp, amount, value, value.shr(amount)),
+            0x1d => binary!(stack, marks, sp, amount, value, value.sar(amount)),
+            0x1e => {
+                if !rules.spec.eip7939_clz {
+                    fail!(level, gas);
+                }
+                unary!(stack, sp, a, a.clz());
+            }
+            0x20 => {
+                let unsure = marks[at(sp, 1)] | marks[at(sp, 2)];
+                let (start, len) = region!(level, gas, memory, scene, stack[at(sp, 1)], stack[at(sp, 2)], unsure);
+                charge!(level, gas, keccak_cost(len as u64));
+                if !scene.labour(len / 4) || shade.covers(start, len) {
+                    put!(stack, marks, sp, 2, U256::ZERO, true);
+                } else {
+                    let digest = crate::kcache::keccak_cached(&memory[start..start + len]);
+                    put!(stack, marks, sp, 2, digest, false);
+                }
+                sp = sp.wrapping_sub(1);
+            }
+            0x30 => push!(stack, marks, sp, address_to_word(&level.address), false),
+            0x31 | 0x3b | 0x3f => {
+                if amsterdam && op == 0x3b {
+                    charge!(level, gas, CODE_COPY);
+                }
+                if marks[at(sp, 1)] {
+                    level.loose = true;
+                    charge!(level, gas, unseen_cost(rules.spec));
+                    put!(stack, marks, sp, 1, U256::ZERO, true);
+                } else {
+                    let address = word_to_address(stack[at(sp, 1)]);
+                    let cold = scene.warm(&address);
+                    charge!(level, gas, access_cost(rules, &address, cold));
+                    let figure = scene.figure(&address);
+                    if op == 0x31 {
+                        put!(stack, marks, sp, 1, figure.balance, figure.balance_unknown);
+                    } else if op == 0x3f {
+                        let hash = if figure.is_empty() { U256::ZERO } else { U256::from_be_bytes(&figure.code_hash) };
+                        put!(stack, marks, sp, 1, hash, figure.emptiness_unknown());
+                    } else {
+                        match scene.code(&address) {
+                            Some(found) => put!(stack, marks, sp, 1, U256::from_u64(found.len() as u64), false),
+                            None => put!(stack, marks, sp, 1, U256::ONE, true),
+                        }
+                    }
+                }
+            }
+            0x32 => push!(stack, marks, sp, address_to_word(&env.tx.origin), false),
+            0x33 => push!(stack, marks, sp, address_to_word(&level.caller), false),
+            0x34 => push!(stack, marks, sp, level.value, level.value_unknown),
+            0x35 => {
+                let index = stack[at(sp, 1)];
+                let (from, count) = overlap(index, level.input_len, 32);
+                let unknown = shade.covers(level.input_offset.saturating_add(from), count);
+                let word = match level.input_offset.checked_add(level.input_len) {
+                    Some(end) if end <= memory.len() => calldata_word(memory.as_slice(), level.input_offset, level.input_len, index),
+                    _ => U256::ZERO,
+                };
+                put!(stack, marks, sp, 1, word, unknown);
+            }
+            0x36 => push!(stack, marks, sp, U256::from_u64(level.input_len as u64), false),
+            0x37 => {
+                let source = stack[at(sp, 2)];
+                let unsure = marks[at(sp, 1)] | marks[at(sp, 3)];
+                let (start, len) = region!(level, gas, memory, scene, stack[at(sp, 1)], stack[at(sp, 3)], unsure);
+                charge!(level, gas, copy_cost(len as u64));
+                labour!(scene, len / 64);
+                if let Some(end) = level.input_offset.checked_add(level.input_len) {
+                    if end <= memory.len() {
+                        copy_padded_within(memory, start, len, level.input_offset, level.input_len, source);
+                    }
+                }
+                let (from, count) = overlap(source, level.input_len, len);
+                shade.copy_within(level.input_offset.saturating_add(from), start, count);
+                shade.set(start.saturating_add(count), len.saturating_sub(count), false);
+                sp = sp.wrapping_sub(3);
+            }
+            0x38 => push!(stack, marks, sp, U256::from_u64(code_handle.len() as u64), false),
+            0x39 => {
+                let source = stack[at(sp, 2)];
+                let unsure = marks[at(sp, 1)] | marks[at(sp, 3)];
+                let (start, len) = region!(level, gas, memory, scene, stack[at(sp, 1)], stack[at(sp, 3)], unsure);
+                charge!(level, gas, copy_cost(len as u64));
+                labour!(scene, len / 64);
+                copy_padded(memory, start, len, code_handle.bytes(), source);
+                shade.set(start, len, false);
+                sp = sp.wrapping_sub(3);
+            }
+            0x3a => push!(stack, marks, sp, env.tx.gas_price, false),
+            0x3c => {
+                let source = stack[at(sp, 3)];
+                let mut found: Option<Rc<Bytecode>> = None;
+                if amsterdam {
+                    charge!(level, gas, CODE_COPY);
+                }
+                if marks[at(sp, 1)] {
+                    level.loose = true;
+                    charge!(level, gas, unseen_cost(rules.spec));
+                } else {
+                    let address = word_to_address(stack[at(sp, 1)]);
+                    let cold = scene.warm(&address);
+                    charge!(level, gas, access_cost(rules, &address, cold));
+                    found = scene.code(&address);
+                }
+                let unsure = marks[at(sp, 2)] | marks[at(sp, 4)];
+                let wanted = if marks[at(sp, 4)] && stack[at(sp, 4)].lt(UNKNOWN_CODE) { UNKNOWN_CODE } else { stack[at(sp, 4)] };
+                let (start, len) = region!(level, gas, memory, scene, stack[at(sp, 2)], wanted, unsure);
+                charge!(level, gas, copy_cost(len as u64));
+                labour!(scene, len / 64);
+                match found {
+                    Some(found) => {
+                        copy_padded(memory, start, len, found.bytes(), source);
+                        shade.set(start, len, false);
+                    }
+                    None => {
+                        memory[start..start + len].fill(0u8);
+                        shade.set(start, len, true);
+                    }
+                }
+                sp = sp.wrapping_sub(4);
+            }
+            0x3d => push!(stack, marks, sp, U256::from_u64(returned.bytes.len() as u64), returned.loose),
+            0x3e => {
+                let source = stack[at(sp, 2)];
+                let mut requested = stack[at(sp, 3)];
+                let unsure = marks[at(sp, 1)] | marks[at(sp, 2)] | marks[at(sp, 3)] | returned.loose;
+                let available = returned.bytes.len() as u64;
+                let inside = source.fits_u64()
+                    && requested.fits_u64()
+                    && source.low_u64() <= available
+                    && requested.low_u64() <= available - source.low_u64();
+                if !inside {
+                    if !unsure {
+                        fail!(level, gas);
+                    }
+                    if !requested.fits_u64() || requested.low_u64() > (START_CEILING as u64) {
+                        requested = U256::ZERO;
+                    }
+                }
+                let (start, len) = region!(level, gas, memory, scene, stack[at(sp, 1)], requested, unsure);
+                charge!(level, gas, copy_cost(len as u64));
+                labour!(scene, len / 64);
+                copy_padded(memory, start, len, returned.bytes.as_slice(), source);
+                let (from, count) = overlap(source, returned.bytes.len(), len);
+                shade.copy_from(&returned.shade, from, start, count);
+                shade.set(start.saturating_add(count), len.saturating_sub(count), returned.loose);
+                sp = sp.wrapping_sub(3);
+            }
+            0x40 => put!(stack, marks, sp, 1, U256::ZERO, true),
+            0x41 => push!(stack, marks, sp, address_to_word(&env.block.coinbase), false),
+            0x42 => push!(stack, marks, sp, U256::from_u64(env.block.timestamp), false),
+            0x43 => push!(stack, marks, sp, U256::from_u64(env.block.number), false),
+            0x44 => push!(stack, marks, sp, U256::from_be_bytes(&env.block.prevrandao), false),
+            0x45 => push!(stack, marks, sp, U256::from_u64(env.block.gas_limit), false),
+            0x46 => push!(stack, marks, sp, U256::from_u64(env.chain_id), false),
+            0x47 => {
+                let figure = scene.figure(&level.address);
+                push!(stack, marks, sp, figure.balance, figure.balance_unknown);
+            }
+            0x48 => push!(stack, marks, sp, env.block.basefee, false),
+            0x49 => {
+                let index = stack[at(sp, 1)];
+                let mut result = U256::ZERO;
+                if index.fits_u64() && index.low_u64() < (env.tx.blob_hashes.len() as u64) {
+                    result = U256::from_be_bytes(&env.tx.blob_hashes[index.low_u64() as usize]);
+                }
+                stack[at(sp, 1)] = result;
+            }
+            0x4a => push!(stack, marks, sp, env.block.blob_basefee, false),
+            0x50 => {
+                sp = sp.wrapping_sub(1);
+            }
+            0x51 => {
+                let start = word_region!(level, gas, memory, scene, stack[at(sp, 1)], marks[at(sp, 1)]);
+                let word = U256::from_be_slice(&memory[start..start + 32]);
+                put!(stack, marks, sp, 1, word, shade.covers(start, 32));
+            }
+            0x52 => {
+                let value = stack[at(sp, 2)];
+                let start = word_region!(level, gas, memory, scene, stack[at(sp, 1)], marks[at(sp, 1)]);
+                memory[start..start + 32].copy_from_slice(value.to_be_bytes().as_slice());
+                shade.set(start, 32, marks[at(sp, 2)]);
+                sp = sp.wrapping_sub(2);
+            }
+            0x53 => {
+                let value = stack[at(sp, 2)];
+                let (start, _) = region!(level, gas, memory, scene, stack[at(sp, 1)], U256::ONE, marks[at(sp, 1)]);
+                if let Some(cell) = memory.get_mut(start) {
+                    *cell = (value.low_u64() & 0xff) as u8;
+                }
+                shade.set(start, 1, marks[at(sp, 2)]);
+                sp = sp.wrapping_sub(2);
+            }
+            0x54 => {
+                if marks[at(sp, 1)] {
+                    level.loose = true;
+                    charge!(level, gas, COLD_SLOAD);
+                    put!(stack, marks, sp, 1, U256::ZERO, true);
+                } else {
+                    let (cell, cold) = scene.load(&level.address, stack[at(sp, 1)]);
+                    charge!(level, gas, if cold { COLD_SLOAD } else { WARM_ACCESS });
+                    put!(stack, marks, sp, 1, cell.present, cell.unknown);
+                }
+            }
+            0x55 => {
+                if level.is_static || gas <= SSTORE_SENTRY {
+                    fail!(level, gas);
+                }
+                if marks[at(sp, 1)] {
+                    level.loose = true;
+                    charge!(level, gas, if amsterdam { COLD_SLOAD + SLOT_WRITE } else { SSTORE_RESET });
+                } else {
+                    let (cost, exact) =
+                        scene.store(&level.address, stack[at(sp, 1)], stack[at(sp, 2)], marks[at(sp, 2)], amsterdam);
+                    if !exact || amsterdam {
+                        level.loose = true;
+                    }
+                    charge!(level, gas, cost);
+                }
+                sp = sp.wrapping_sub(2);
+                enter_at!(level, gas, sp, pc, blocks);
+            }
+            0x56 | 0x57 => {
+                let target = stack[at(sp, 1)];
+                let lost = marks[at(sp, 1)];
+                let mut taken = true;
+                let mut landed: u64 = 0;
+                let mut destination: usize = 0;
+                if target.fits_u64() {
+                    destination = target.low_u64() as usize;
+                    landed = blocks.lookup(destination);
+                }
+                let valid = (landed & JUMPDEST_FLAG) != 0;
+                if op == 0x57 {
+                    taken = !stack[at(sp, 2)].is_zero();
+                    if !lost && valid {
+                        let here = pc.wrapping_sub(1);
+                        let identity = code_handle.identity();
+                        if marks[at(sp, 2)] {
+                            taken = foretell(level, vision, scene.hunches, identity, here, code, code_handle.len(), destination);
+                        } else if !level.predicted {
+                            observe(identity, here, taken);
+                        }
+                    } else if marks[at(sp, 2)] {
+                        level.predicted = true;
+                        vision.guesses = vision.guesses.saturating_add(1);
+                        taken = false;
+                    }
+                    sp = sp.wrapping_sub(2);
+                } else {
+                    sp = sp.wrapping_sub(1);
+                }
+                if taken {
+                    if lost {
+                        leave!(level, pc, sp, gas, Turn::Lost);
+                    }
+                    if !valid {
+                        fail!(level, gas);
+                    }
+                    enter!(level, gas, sp, landed);
+                    pc = destination.wrapping_add(1);
+                } else {
+                    enter_at!(level, gas, sp, pc, blocks);
+                }
+            }
+            0x58 => push!(stack, marks, sp, U256::from_u64(pc.wrapping_sub(1) as u64), false),
+            0x59 => {
+                if memory.len() < level.memory_base {
+                    leave!(level, pc, sp, gas, Turn::Lost);
+                }
+                push!(stack, marks, sp, U256::from_u64((memory.len() - level.memory_base) as u64), false);
+            }
+            0x5a => {
+                push!(stack, marks, sp, U256::from_u64(gas), false);
+                enter_at!(level, gas, sp, pc, blocks);
+            }
+            0x5b => {
+                pc = pc.wrapping_sub(1);
+                enter_at!(level, gas, sp, pc, blocks);
+            }
+            0x5c => {
+                if marks[at(sp, 1)] {
+                    stack[at(sp, 1)] = U256::ZERO;
+                } else {
+                    let (value, unknown) = scene.transient(&level.address, stack[at(sp, 1)]);
+                    put!(stack, marks, sp, 1, value, unknown);
+                }
+            }
+            0x5d => {
+                if level.is_static {
+                    fail!(level, gas);
+                }
+                if !marks[at(sp, 1)] {
+                    scene.set_transient(&level.address, stack[at(sp, 1)], stack[at(sp, 2)], marks[at(sp, 2)]);
+                }
+                sp = sp.wrapping_sub(2);
+            }
+            0x5e => {
+                let dest = stack[at(sp, 1)];
+                let source = stack[at(sp, 2)];
+                let len = stack[at(sp, 3)];
+                let unsure = marks[at(sp, 1)] | marks[at(sp, 2)] | marks[at(sp, 3)];
+                let farthest = if dest.gt(source) { dest } else { source };
+                let _ = region!(level, gas, memory, scene, farthest, len, unsure);
+                if !len.is_zero() {
+                    let count = len.low_u64() as usize;
+                    charge!(level, gas, copy_cost(count as u64));
+                    labour!(scene, count / 64);
+                    if let (Some(from), Some(to)) = (
+                        level.memory_base.checked_add(source.low_u64() as usize),
+                        level.memory_base.checked_add(dest.low_u64() as usize),
+                    ) {
+                        if let (Some(from_end), Some(to_end)) = (from.checked_add(count), to.checked_add(count)) {
+                            if from_end <= memory.len() && to_end <= memory.len() {
+                                memory.as_mut_slice().copy_within(from..from_end, to);
+                                shade.copy_within(from, to, count);
+                            }
+                        }
+                    }
+                }
+                sp = sp.wrapping_sub(3);
+            }
+            0x5f => push!(stack, marks, sp, U256::ZERO, false),
+            0x60..=0x67 => {
+                let count = (op - 0x5f) as usize;
+                let Some(wide) = pc.checked_add(8) else {
+                    return Turn::Lost;
+                };
+                if wide > code.len() {
+                    return Turn::Lost;
+                }
+                push!(stack, marks, sp, push_small(code, pc, count), false);
+                pc = pc + count;
+            }
+            0x68..=0x7f => {
+                let count = (op - 0x5f) as usize;
+                let Some(end) = pc.checked_add(count) else {
+                    return Turn::Lost;
+                };
+                if end > code.len() {
+                    return Turn::Lost;
+                }
+                push!(stack, marks, sp, push_wide(code, pc, count), false);
+                pc = end;
+            }
+            0x80..=0x8f => {
+                let from = at(sp, (op - 0x7f) as usize);
+                push!(stack, marks, sp, stack[from], marks[from]);
+            }
+            0x90..=0x9f => {
+                let upper = at(sp, 1);
+                let lower = at(sp, (op - 0x8e) as usize);
+                stack.swap(upper, lower);
+                marks.swap(upper, lower);
+            }
+            0xa0..=0xa4 => {
+                if level.is_static {
+                    fail!(level, gas);
+                }
+                let unsure = marks[at(sp, 1)] | marks[at(sp, 2)];
+                let (_, len) = region!(level, gas, memory, scene, stack[at(sp, 1)], stack[at(sp, 2)], unsure);
+                charge!(level, gas, log_cost(len as u64));
+                sp = sp.wrapping_sub(2 + ((op - 0xa0) as usize));
+            }
+            0xf0 | 0xf5 => {
+                if level.is_static {
+                    fail!(level, gas);
+                }
+                let value = stack[at(sp, 1)];
+                let value_unknown = marks[at(sp, 1)];
+                let offset = stack[at(sp, 2)];
+                let size = stack[at(sp, 3)];
+                let unsure = marks[at(sp, 2)] | marks[at(sp, 3)];
+                let mut salt: Option<U256> = None;
+                let mut vague = false;
+                if op == 0xf5 {
+                    salt = Some(stack[at(sp, 4)]);
+                    vague = marks[at(sp, 4)];
+                    sp = sp.wrapping_sub(4);
+                } else {
+                    sp = sp.wrapping_sub(3);
+                }
+                if !size.fits_u64() || size.low_u64() > (rules.spec.max_initcode_size as u64) {
+                    if unsure {
+                        leave!(level, pc, sp, gas, Turn::Lost);
+                    }
+                    fail!(level, gas);
+                }
+                let (start, len) = region!(level, gas, memory, scene, offset, size, unsure);
+                charge!(level, gas, create_cost(len as u64, rules.spec.eip3860_initcode, op == 0xf5));
+                if amsterdam {
+                    level.loose = true;
+                    charge!(level, gas, CREATE_ACCESS);
+                }
+                if vague || !scene.labour(len / 2) || shade.covers(start, len) {
+                    vision.skips = vision.skips.saturating_add(1);
+                    level.loose = true;
+                    returned.clear();
+                    push!(stack, marks, sp, U256::ZERO, true);
+                    enter_at!(level, gas, sp, pc, blocks);
+                } else {
+                    let gas_limit = call_cap(gas);
+                    gas -= gas_limit;
+                    leave!(
+                        level,
+                        pc,
+                        sp,
+                        gas,
+                        Turn::Create(Sprout { gas_limit, value, value_unknown, offset: start, len, salt })
+                    );
+                }
+            }
+            0xf1 | 0xf2 | 0xf4 | 0xfa => {
+                let requested = stack[at(sp, 1)];
+                let requested_unknown = marks[at(sp, 1)];
+                let target = word_to_address(stack[at(sp, 2)]);
+                let target_unknown = marks[at(sp, 2)];
+                let has_value = op == 0xf1 || op == 0xf2;
+                let value = if has_value { stack[at(sp, 3)] } else { U256::ZERO };
+                let value_unknown = has_value && marks[at(sp, 3)];
+                let top = if has_value { sp.wrapping_sub(3) } else { sp.wrapping_sub(2) };
+                let input_unsure = marks[at(top, 1)] | marks[at(top, 2)];
+                let output_unsure = marks[at(top, 3)] | marks[at(top, 4)];
+                sp = top.wrapping_sub(4);
+                if op == 0xf1 && level.is_static && !value.is_zero() && !value_unknown {
+                    fail!(level, gas);
+                }
+                let (input_offset, input_len) =
+                    region!(level, gas, memory, scene, stack[at(top, 1)], stack[at(top, 2)], input_unsure);
+                let (return_offset, return_len) =
+                    region!(level, gas, memory, scene, stack[at(top, 3)], stack[at(top, 4)], output_unsure);
+                labour!(scene, input_len.saturating_add(return_len) / 32);
+                let precompiled = !target_unknown && rules.precompiles.contains(&target);
+                let mut code_found: Option<Rc<Bytecode>> = None;
+                let mut cost = unseen_cost(rules.spec);
+                if !target_unknown {
+                    let cold = scene.warm(&target);
+                    cost = access_cost(rules, &target, cold);
+                    if precompiled {
+                        code_found = Some(Rc::new(Bytecode::empty()));
+                    } else if amsterdam || !rules.natives.contains(&target) {
+                        code_found = scene.code(&target);
+                        let delegate = match &code_found {
+                            Some(found) if rules.spec.eip7702_delegation => found.delegation_target(),
+                            _ => None,
+                        };
+                        match delegate {
+                            Some(delegate) => {
+                                let cold = scene.warm(&delegate);
+                                cost = cost.saturating_add(access_cost(rules, &delegate, cold));
+                                code_found = scene.code(&delegate);
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                if value_unknown {
+                    level.loose = true;
+                } else if amsterdam && !value.is_zero() {
+                    level.loose = true;
+                    cost = cost.saturating_add(VALUE_CALL);
+                } else if !value.is_zero() {
+                    cost = cost.saturating_add(CALL_VALUE);
+                    if op == 0xf1 && !target_unknown && scene.figure(&target).is_empty() {
+                        cost = cost.saturating_add(NEW_ACCOUNT);
+                    }
+                }
+                charge!(level, gas, cost);
+                match code_found {
+                    None if !scene.surveying || target_unknown || (!amsterdam && rules.natives.contains(&target)) => {
+                        vision.skips = vision.skips.saturating_add(1);
+                        level.loose = true;
+                        returned.blur(return_len);
+                        if let Some(end) = return_offset.checked_add(return_len) {
+                            if let Some(dst) = memory.get_mut(return_offset..end) {
+                                dst.fill(0u8);
+                            }
+                        }
+                        shade.set(return_offset, return_len, true);
+                        push!(stack, marks, sp, U256::ONE, true);
+                        enter_at!(level, gas, sp, pc, blocks);
+                    }
+                    found => {
+                        let requested_gas = if requested_unknown { u64::MAX } else { requested.as_u64_saturating() };
+                        let (debit, gas_limit) = call_gas(gas, requested_gas, !value.is_zero() && !value_unknown);
+                        gas -= debit;
+                        let kind = if op == 0xf1 {
+                            CallKind::Call
+                        } else if op == 0xf2 {
+                            CallKind::CallCode
+                        } else if op == 0xf4 {
+                            CallKind::DelegateCall
+                        } else {
+                            CallKind::StaticCall
+                        };
+                        leave!(
+                            level,
+                            pc,
+                            sp,
+                            gas,
+                            Turn::Call(Dial {
+                                kind,
+                                gas_limit,
+                                target,
+                                code: found,
+                                value,
+                                value_unknown,
+                                input_offset,
+                                input_len,
+                                return_offset,
+                                return_len,
+                            })
+                        );
+                    }
+                }
+            }
+            0xf3 | 0xfd => {
+                let unsure = marks[at(sp, 1)] | marks[at(sp, 2)];
+                let (offset, len) = region!(level, gas, memory, scene, stack[at(sp, 1)], stack[at(sp, 2)], unsure);
+                sp = sp.wrapping_sub(2);
+                if op == 0xf3 {
+                    leave!(level, pc, sp, gas, Turn::Return { offset, len });
+                }
+                leave!(level, pc, sp, gas, Turn::Revert { offset, len });
+            }
+            0xff => {
+                if level.is_static {
+                    fail!(level, gas);
+                }
+                let unknown = marks[at(sp, 1)];
+                let beneficiary = word_to_address(stack[at(sp, 1)]);
+                sp = sp.wrapping_sub(1);
+                if !unknown {
+                    let cold = scene.warm(&beneficiary);
+                    let mut cost: u64 = 0;
+                    if access_cost(rules, &beneficiary, cold) != WARM_ACCESS {
+                        cost += unseen_cost(rules.spec);
+                    }
+                    let own = scene.figure(&level.address);
+                    if !own.balance.is_zero() && scene.figure(&beneficiary).is_empty() {
+                        cost = cost.saturating_add(if amsterdam { ACCOUNT_WRITE } else { NEW_ACCOUNT });
+                    }
+                    charge!(level, gas, cost);
+                    scene.transfer(&level.address, &beneficiary, own.balance, own.balance_unknown);
+                }
+                leave!(level, pc, sp, gas, Turn::Stop);
+            }
+            0x4b if amsterdam => push!(stack, marks, sp, U256::from_u64(env.block.slot_number), false),
+            OPERAND if amsterdam => {}
+            0xe6..=0xe8 if amsterdam => {
+                let Some(&operand) = code_handle.padded().get(pc) else {
+                    leave!(level, pc, sp, gas, Turn::Lost);
+                };
+                match moves_of(op, operand, sp) {
+                Ok((_, lower)) if op == 0xe6 => {
+                    push!(stack, marks, sp, stack[at(sp, lower)], marks[at(sp, lower)]);
+                }
+                Ok((upper, lower)) => {
+                    stack.swap(at(sp, upper + 1), at(sp, lower + 1));
+                    marks.swap(at(sp, upper + 1), at(sp, lower + 1));
+                }
+                Err(_) => fail!(level, gas),
+                }
+            }
+            _ => fail!(level, gas),
+        }
+    }
+}
+
+#[never_panics]
+fn foretell(
+    level: &mut Level,
+    vision: &mut Vision,
+    hunches: &mut Hunches,
+    identity: u64,
+    here: usize,
+    code: &[u8],
+    len: usize,
+    destination: usize,
+) -> bool {
+    level.predicted = true;
+    vision.guesses = vision.guesses.saturating_add(1);
+    let seen = match level.repeats.get(&here) {
+        Some(count) => count.saturating_add(1),
+        None => 1,
+    };
+    level.repeats.insert(here, seen);
+    let usual = match guess(identity, here, code, len, destination, here.saturating_add(1)) {
+        Guess::Forced(taken) => return taken,
+        Guess::Learned(taken) => taken,
+        Guess::Unseen => false,
+    };
+    hunches.settle(level.serial, identity, here, if seen > REPEAT_LIMIT { !usual } else { usual })
+}
+
+#[never_panics]
+fn expected_precompile(target: &Address, input: &[u8]) -> (u64, usize) {
+    let words = word_count(input.len() as u64);
+    match (target[18], target[19]) {
+        (0, 1) => (3000, 32),
+        (0, 2) => (60u64.saturating_add(12u64.saturating_mul(words)), 32),
+        (0, 3) => (600u64.saturating_add(120u64.saturating_mul(words)), 32),
+        (0, 5) => {
+            let mut size = 32usize;
+            if input.len() >= 96 {
+                let claimed = U256::from_be_slice(&input[64..96]);
+                if claimed.fits_u64() && claimed.low_u64() <= 4096 {
+                    size = claimed.low_u64() as usize;
+                }
+            }
+            (200, size)
+        }
+        (0, 6) => (150, 64),
+        (0, 7) => (6000, 64),
+        _ => (3450, 32),
+    }
+}
+
+struct Flight<'a, D, P, N> {
+    shadow: &'a mut Ghost,
+    scene: Scene<'a, D>,
+    rules: Rules<'a, P, N>,
+    parents: &'a [Frame],
+    below: &'a [U256],
+    real: &'a [u8],
+}
+
+impl<'a, D: Database, P: PrecompileSet, N: NativeSet> Flight<'a, D, P, N> {
+    #[never_panics]
+    fn soft(&mut self, level: &mut Level, gas_limit: u64) -> Option<Level> {
+        level.gas = level.gas.saturating_add(gas_limit);
+        self.shadow.push(level, U256::ZERO, false);
+        None
+    }
+
+    #[never_panics]
+    fn begin_call(&mut self, level: &mut Level, dial: Dial) -> Option<Level> {
+        self.shadow.returned.clear();
+        if level.depth >= CALL_DEPTH_LIMIT {
+            return self.soft(level, dial.gas_limit);
+        }
+        let moves_value = matches!(dial.kind, CallKind::Call | CallKind::CallCode);
+        if moves_value && self.scene.cannot_pay(&level.address, dial.value, dial.value_unknown) {
+            return self.soft(level, dial.gas_limit);
+        }
+        let floor = self.scene.world.trace.len();
+        if matches!(dial.kind, CallKind::Call) {
+            self.scene.transfer(&level.address, &dial.target, dial.value, dial.value_unknown);
+        }
+        if self.rules.precompiles.contains(&dial.target) {
+            self.precompile(level, &dial, floor);
+            return None;
+        }
+        let code = match dial.code {
+            Some(code) if !code.is_empty() => code,
+            _ => {
+                level.gas = level.gas.saturating_add(dial.gas_limit);
+                self.shadow.push(level, U256::ONE, false);
+                return None;
+            }
+        };
+        let (address, caller, value, value_unknown) = match dial.kind {
+            CallKind::Call => (dial.target, level.address, dial.value, dial.value_unknown),
+            CallKind::StaticCall => (dial.target, level.address, U256::ZERO, false),
+            CallKind::CallCode => (level.address, level.address, dial.value, dial.value_unknown),
+            CallKind::DelegateCall => (level.address, level.caller, level.value, level.value_unknown),
+        };
+        Some(Level {
+            code,
+            pc: 0,
+            gas: dial.gas_limit,
+            sp: 0,
+            stack_base: level.stack_base.checked_add(level.sp)?,
+            memory_base: self.shadow.memory.len(),
+            address,
+            caller,
+            value,
+            value_unknown,
+            input_offset: dial.input_offset,
+            input_len: dial.input_len,
+            is_static: level.is_static || matches!(dial.kind, CallKind::StaticCall),
+            is_create: false,
+            depth: level.depth + 1,
+            rewind: Rewind::Trace(floor),
+            return_offset: dial.return_offset,
+            return_len: dial.return_len,
+            entered: false,
+            predicted: false,
+            loose: false,
+            repeats: HashMap::default(),
+            serial: self.scene.hunches.open(),
+        })
+    }
+
+    #[never_panics]
+    fn precompile(&mut self, level: &mut Level, dial: &Dial, floor: usize) {
+        let shadow = &mut *self.shadow;
+        let Some(input) = dial.input_offset.checked_add(dial.input_len).and_then(|end| shadow.memory.get(dial.input_offset..end)) else {
+            level.loose = true;
+            return;
+        };
+        let vague = shadow.shade.covers(dial.input_offset, dial.input_len);
+        let identity = dial.target[18] == 0 && dial.target[19] == 4;
+        let granted = if dial.gas_limit < PRECOMPILE_CEILING { dial.gas_limit } else { PRECOMPILE_CEILING };
+        let mut known: Option<PrecompileResult> = None;
+        if !vague || identity {
+            let result = self.rules.precompiles.run(&dial.target, input, granted, self.rules.spec);
+            let answered = result.gas_used <= granted
+                && matches!(result.status, PrecompileStatus::Success | PrecompileStatus::Revert);
+            let _ = self.scene.labour((if answered { result.gas_used } else { granted }) as usize / 4);
+            if answered || granted == dial.gas_limit {
+                known = Some(result);
+            }
+        }
+        let result = match known {
+            Some(result) => result,
+            None => {
+                let (cost, size) = expected_precompile(&dial.target, input);
+                level.loose = true;
+                level.gas = level.gas.saturating_add(dial.gas_limit.saturating_sub(cost));
+                shadow.returned.blur(size);
+                shadow.returned.bytes.truncate(size);
+                if size > 0 {
+                    if let Some(last) = shadow.returned.bytes.get_mut(size - 1) {
+                        *last = 1;
+                    }
+                }
+                shadow.returned.loose = false;
+                shadow.hand_over(dial.return_offset, dial.return_len);
+                shadow.push(level, U256::ONE, true);
+                return;
+            }
+        };
+        let affordable = result.gas_used <= dial.gas_limit;
+        let good = affordable && matches!(result.status, PrecompileStatus::Success);
+        let reverted = affordable && matches!(result.status, PrecompileStatus::Revert);
+        if good || reverted {
+            level.gas = level.gas.saturating_add(dial.gas_limit - result.gas_used);
+            shadow.returned.bytes.extend_from_slice(result.output.as_slice());
+            if good && vague && result.output.len() == dial.input_len {
+                shadow.returned.shade.copy_from(&shadow.shade, dial.input_offset, 0, dial.input_len);
+            }
+            shadow.hand_over(dial.return_offset, dial.return_len);
+        }
+        shadow.push(level, U256::from_bool(good), false);
+        if !good {
+            self.scene.rollback(Rewind::Trace(floor));
+        }
+    }
+
+    #[never_panics]
+    fn begin_create(&mut self, level: &mut Level, sprout: Sprout) -> Option<Level> {
+        self.shadow.returned.clear();
+        if level.depth >= CALL_DEPTH_LIMIT {
+            return self.soft(level, sprout.gas_limit);
+        }
+        if self.scene.cannot_pay(&level.address, sprout.value, sprout.value_unknown) {
+            return self.soft(level, sprout.gas_limit);
+        }
+        let mut creator = self.scene.figure(&level.address);
+        let nonce = creator.nonce;
+        if nonce == u64::MAX {
+            return self.soft(level, sprout.gas_limit);
+        }
+        let Some(initcode_bytes) = sprout.offset.checked_add(sprout.len).and_then(|end| self.shadow.memory.get(sprout.offset..end)) else {
+            return None;
+        };
+        let initcode = Bytecode::new(initcode_bytes);
+        creator.nonce = nonce + 1;
+        self.scene.alter(&level.address, creator);
+        let address = match sprout.salt {
+            Some(salt) => create2_address(&level.address, salt, &keccak::keccak256(initcode.bytes())),
+            None => create_address(&level.address, nonce),
+        };
+        let _ = self.scene.warm(&address);
+        let mut figure = self.scene.figure(&address);
+        if !figure.pending && (figure.nonce != 0 || figure.code_hash != KECCAK_EMPTY) {
+            self.shadow.push(level, U256::ZERO, false);
+            return None;
+        }
+        let floor = self.scene.world.trace.len();
+        figure.pending = false;
+        figure.fresh = true;
+        figure.nonce = 1;
+        figure.code = None;
+        figure.code_hash = KECCAK_EMPTY;
+        self.scene.alter(&address, figure);
+        self.scene.transfer(&level.address, &address, sprout.value, sprout.value_unknown);
+        Some(Level {
+            code: Rc::new(initcode),
+            pc: 0,
+            gas: sprout.gas_limit,
+            sp: 0,
+            stack_base: level.stack_base.checked_add(level.sp)?,
+            memory_base: self.shadow.memory.len(),
+            address,
+            caller: level.address,
+            value: sprout.value,
+            value_unknown: sprout.value_unknown,
+            input_offset: 0,
+            input_len: 0,
+            is_static: false,
+            is_create: true,
+            depth: level.depth + 1,
+            rewind: Rewind::Trace(floor),
+            return_offset: 0,
+            return_len: 0,
+            entered: false,
+            predicted: false,
+            loose: false,
+            repeats: HashMap::default(),
+            serial: self.scene.hunches.open(),
+        })
+    }
+
+    #[never_panics]
+    fn deposit(&mut self, level: &mut Level, offset: usize, len: usize) -> Option<Rc<Bytecode>> {
+        let end = offset.checked_add(len)?;
+        let bytes = self.shadow.memory.get(offset..end)?;
+        if len > self.rules.spec.max_code_size || (len > 0 && bytes[0] == 0xef) {
+            return None;
+        }
+        let cost = if self.rules.spec.amsterdam {
+            KECCAK_WORD.saturating_mul(word_count(len as u64))
+        } else {
+            CODE_DEPOSIT_BYTE.saturating_mul(len as u64)
+        };
+        if level.gas < cost {
+            return None;
+        }
+        level.gas -= cost;
+        if !self.scene.labour(len / 4) {
+            self.scene.halt();
+            return None;
+        }
+        let code = Rc::new(Bytecode::new(bytes));
+        if len > 0 {
+            let mut figure = self.scene.figure(&level.address);
+            figure.code_hash = keccak::keccak256(bytes);
+            figure.code = Some(Rc::clone(&code));
+            self.scene.alter(&level.address, figure);
+        }
+        Some(code)
+    }
+
+    #[never_panics]
+    fn finish(&mut self, level: &mut Level, turn: Turn, last: bool) -> Landing {
+        let mut close = Close::Good;
+        let mut lost = false;
+        let mut offset = level.memory_base;
+        let mut len: usize = 0;
+        match turn {
+            Turn::Stop => {}
+            Turn::Return { offset: start, len: size } => {
+                offset = start;
+                len = size;
+            }
+            Turn::Revert { offset: start, len: size } => {
+                offset = start;
+                len = size;
+                close = Close::Reverted;
+            }
+            Turn::Lost => {
+                close = Close::Failed;
+                lost = true;
+            }
+            _ => close = Close::Failed,
+        }
+        let mut created: Option<Address> = None;
+        let mut created_unknown = false;
+        let mut code: Option<Rc<Bytecode>> = None;
+        if level.is_create {
+            created = Some(level.address);
+            if matches!(close, Close::Good) {
+                created_unknown = self.shadow.shade.covers(offset, len);
+                code = self.deposit(level, offset, len);
+                if code.is_none() {
+                    close = Close::Failed;
+                }
+            }
+        }
+        let doubtful = level.predicted || lost || (matches!(close, Close::Failed) && level.loose);
+        let mut gas = level.gas;
+        if !matches!(close, Close::Good) && doubtful {
+            self.shadow.returned.blur(level.return_len);
+        } else {
+            if matches!(close, Close::Failed) || (level.is_create && matches!(close, Close::Good)) {
+                self.shadow.returned.clear();
+            } else {
+                self.shadow.capture(offset, len);
+            }
+            if matches!(close, Close::Failed) {
+                gas = 0;
+            }
+            if !matches!(close, Close::Good) && !last {
+                self.scene.rollback(level.rewind);
+            }
+        }
+        self.shadow.memory.truncate(level.memory_base);
+        self.shadow.shade.truncate(level.memory_base);
+        Landing { close, doubtful, gas, created, created_unknown, code }
+    }
+
+    #[never_panics]
+    fn deliver(&mut self, parent: &mut Level, child: &Level, landing: &Landing) {
+        parent.gas = parent.gas.saturating_add(landing.gas);
+        let accepted = matches!(landing.close, Close::Good) || landing.doubtful;
+        let mut pushed = U256::ZERO;
+        let mut unknown = landing.doubtful;
+        match landing.created {
+            Some(address) => {
+                if accepted {
+                    pushed = address_to_word(&address);
+                    unknown = unknown || landing.created_unknown;
+                }
+            }
+            None => {
+                if accepted {
+                    pushed = U256::ONE;
+                }
+                if accepted || matches!(landing.close, Close::Reverted) {
+                    self.shadow.hand_over(child.return_offset, child.return_len);
+                }
+            }
+        }
+        if landing.doubtful {
+            parent.predicted = true;
+        }
+        self.shadow.push(parent, pushed, unknown);
+    }
+
+    #[never_panics]
+    fn advance(&mut self, level: &mut Level, vision: &mut Vision) -> Turn {
+        let base = level.stack_base;
+        if !self.shadow.fit(base) {
+            return Turn::Lost;
+        }
+        let Some(end) = base.checked_add(STACK_LIMIT) else {
+            return Turn::Lost;
+        };
+        let shadow = &mut *self.shadow;
+        let Some(stack_slice) = shadow.stack.get_mut(base..end) else {
+            return Turn::Lost;
+        };
+        let Some(marks_slice) = shadow.marks.get_mut(base..end) else {
+            return Turn::Lost;
+        };
+        let Some(stack) = stack_slice.first_chunk_mut::<STACK_LIMIT>() else {
+            return Turn::Lost;
+        };
+        let Some(marks) = marks_slice.first_chunk_mut::<STACK_LIMIT>() else {
+            return Turn::Lost;
+        };
+        walk(
+            level,
+            stack,
+            marks,
+            &mut shadow.memory,
+            &mut shadow.shade,
+            &mut shadow.returned,
+            &mut self.scene,
+            &self.rules,
+            vision,
+        )
+    }
+
+    #[never_panics]
+    fn above(&mut self, remaining: &mut usize, end: usize) -> Option<Level> {
+        match self.shadow.levels.pop() {
+            Some(level) => return Some(level),
+            None => {}
+        }
+        if *remaining == 0 {
+            return None;
+        }
+        *remaining -= 1;
+        let frame = self.parents.get(*remaining)?;
+        let from = frame.stack_base;
+        let level = level_of(frame);
+        if let Some(stack_end) = from.checked_add(frame.sp) {
+            if let Some(words) = self.below.get(from..stack_end) {
+                self.shadow.adopt_stack(from, words);
+            }
+        }
+        let copied = self.shadow.reflect(self.real, &level, end);
+        self.scene.work = self.scene.work.saturating_add((frame.sp / 2) as u32).saturating_add(copied);
+        Some(level)
+    }
+
+    #[never_panics]
+    fn regrets(&mut self, level: &Level, ended: &Turn) -> bool {
+        let failed = !matches!(ended, Turn::Stop | Turn::Return { .. });
+        failed && self.scene.work < self.scene.most / 2 && self.scene.hunches.regret(level.serial)
+    }
+
+    #[never_panics]
+    fn fly(&mut self, start: Level, vision: &mut Vision) -> bool {
+        let mut remaining = self.parents.len();
+        let mut level = start;
+        loop {
+            match self.advance(&mut level, vision) {
+                Turn::Stopped => return false,
+                Turn::Call(dial) => match self.begin_call(&mut level, dial) {
+                    Some(child) => {
+                        let parent = std::mem::replace(&mut level, child);
+                        self.shadow.levels.push(parent);
+                    }
+                    None => {}
+                },
+                Turn::Create(sprout) => match self.begin_create(&mut level, sprout) {
+                    Some(child) => {
+                        let parent = std::mem::replace(&mut level, child);
+                        self.shadow.levels.push(parent);
+                    }
+                    None => {}
+                },
+                ended => {
+                    if self.regrets(&level, &ended) {
+                        return true;
+                    }
+                    let above = self.above(&mut remaining, level.memory_base);
+                    let landing = self.finish(&mut level, ended, above.is_none());
+                    if self.scene.work >= self.scene.most {
+                        return false;
+                    }
+                    match above {
+                        Some(mut parent) => {
+                            self.deliver(&mut parent, &level, &landing);
+                            level = parent;
+                        }
+                        None => {
+                            let mut output: Vec<u8> = Vec::new();
+                            match &landing.code {
+                                Some(code) => output.extend_from_slice(code.bytes()),
+                                None => output.extend_from_slice(self.shadow.returned.bytes.as_slice()),
+                            }
+                            vision.ending = Some(VisionEnd {
+                                success: matches!(landing.close, Close::Good),
+                                gas_left: landing.gas,
+                                output,
+                            });
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[never_panics]
+    fn note(&mut self, level: &mut Level, dial: Dial, vision: &mut Vision, errands: &mut Vec<Errand>, own: bool) {
+        let shadow = &mut *self.shadow;
+        let selector = dial.input_len % 32;
+        if dial.input_len > ERRAND_INPUT || shadow.shade.covers(dial.input_offset, selector) {
+            vision.skips = vision.skips.saturating_add(1);
+        } else {
+            let Some(input_slice) = dial.input_offset.checked_add(dial.input_len).and_then(|end| shadow.memory.get(dial.input_offset..end)) else {
+                vision.skips = vision.skips.saturating_add(1);
+                return;
+            };
+            let mut errand = Errand {
+                kind: dial.kind,
+                address: level.address,
+                caller: level.caller,
+                value: level.value,
+                is_static: level.is_static,
+                target: dial.target,
+                amount: if dial.value_unknown { U256::ZERO } else { dial.value },
+                gas_limit: dial.gas_limit,
+                input: input_slice.to_vec(),
+            };
+            let mut vague = dial.value_unknown || level.value_unknown;
+            let mut known = errand.input.clone();
+            if shadow.shade.covers(dial.input_offset, dial.input_len) {
+                vague = true;
+                let mut at = selector;
+                while at.saturating_add(32) <= errand.input.len() && at.saturating_add(32) <= known.len() {
+                    if shadow.shade.covers(dial.input_offset.saturating_add(at), 32) {
+                        let word = &mut errand.input[at..at + 32];
+                        let mut all_zero = true;
+                        let mut j: usize = 0;
+                        while j < 32 {
+                            if word[j] != 0 {
+                                all_zero = false;
+                                break;
+                            }
+                            j += 1;
+                        }
+                        if all_zero {
+                            word[31] = 1;
+                        }
+                        known[at..at + 32].fill(0);
+                    }
+                    at += 32;
+                }
+            }
+            vision.skips = vision.skips.saturating_add(vague as u32);
+            if shadow.sent.insert(errand.mark(&known, &shadow.marks_of)) && !own {
+                errands.push(errand);
+            }
+        }
+        level.gas = level.gas.saturating_add(dial.gas_limit);
+        shadow.returned.expect(dial.return_len);
+        shadow.hand_over(dial.return_offset, dial.return_len);
+        shadow.push(level, U256::ONE, false);
+    }
+
+    #[never_panics]
+    fn survey(&mut self, start: Level, vision: &mut Vision, errands: &mut Vec<Errand>, calling: bool) -> Survey {
+        let mut level = start;
+        let mut own = calling;
+        loop {
+            match self.advance(&mut level, vision) {
+                Turn::Stopped => return Survey::Cut,
+                Turn::Call(dial) => {
+                    let codeless = matches!(&dial.code, Some(code) if code.is_empty());
+                    if codeless || self.rules.precompiles.contains(&dial.target) {
+                        let _ = self.begin_call(&mut level, dial);
+                    } else if errands.len() == SURVEY_ERRANDS {
+                        return Survey::Cut;
+                    } else {
+                        self.note(&mut level, dial, vision, errands, std::mem::take(&mut own));
+                    }
+                }
+                Turn::Create(sprout) => {
+                    level.gas = level.gas.saturating_add(sprout.gas_limit);
+                    self.shadow.returned.clear();
+                    self.shadow.push(&mut level, U256::ONE, true);
+                }
+                ended if self.regrets(&level, &ended) => return Survey::Regretted,
+                Turn::Stop | Turn::Return { .. } => return Survey::Ended,
+                _ => return Survey::Failed,
+            }
+        }
+    }
+}
+
+#[never_panics]
+fn unmapped() -> World {
+    World { cells: HashMap::default(), figures: HashMap::default(), transient: HashMap::default(), trace: Vec::new() }
+}
+
+#[never_panics]
+fn send_scouts<D: Database, P: PrecompileSet, N: NativeSet>(
+    stall: &Stall,
+    journal: &mut Journal<D>,
+    rules: &Rules<P, N>,
+    backdrop: &mut Backdrop,
+)
+    ensures world { journal.new.world ≡ journal.old.world }
+{
+    let mut work: u32 = 0;
+    let mut depth: usize = 0;
+    while depth <= backdrop.parents.len() && work < SURVEY_WORK {
+        let own = depth == backdrop.parents.len();
+        let frame = if own { stall.frame } else { &backdrop.parents[depth] };
+        let child = match depth.checked_add(1).and_then(|next| backdrop.parents.get(next)) {
+            Some(child) => child,
+            None => stall.frame,
+        };
+        let current_depth = depth;
+        let gas = if own { stall.gas } else { frame.gas };
+        let last = frame.surveyed.get();
+        if last.closed || last.gas == gas || (!own && child.is_create) {
+            if own {
+                break;
+            }
+            depth += 1;
+            continue;
+        }
+        if last.rest > 0 {
+            frame.surveyed.set(Surveyed { gas, rest: last.rest - 1, ..last });
+            if own {
+                break;
+            }
+            depth += 1;
+            continue;
+        }
+        let mut errands: Vec<Errand> = Vec::new();
+        let mut hunches = Hunches::empty();
+        let closed;
+        let mut tries: u32 = 0;
+        loop {
+            hunches.begin(tries < TRIES);
+            let (level, copied) = set_level(stall, backdrop, current_depth);
+            work = work.saturating_add(copied);
+            let shadow = &mut *backdrop.shadow;
+            let mut world = std::mem::replace(&mut shadow.world, unmapped());
+            let mut vision = Vision { work: 0, guesses: 0, skips: 0, ending: None };
+            let (db, past) = journal.past();
+            let mut flight = Flight {
+                shadow,
+                scene: Scene { db, past, world: &mut world, work, due: 0, most: SURVEY_WORK, surveying: true, hunches: &mut hunches },
+                rules: Rules { env: rules.env, spec: rules.spec, table: rules.table, precompiles: rules.precompiles, natives: rules.natives },
+                parents: &[],
+                below: &[],
+                real: &[],
+            };
+            let calling = own && matches!(frame.code.bytes().get(stall.pc), Some(0xf1 | 0xf2 | 0xf4 | 0xfa));
+            let survey = flight.survey(level, &mut vision, &mut errands, calling);
+            work = flight.scene.work;
+            backdrop.shadow.world = world;
+            if matches!(survey, Survey::Regretted) {
+                tries = tries.saturating_add(1);
+                continue;
+            }
+            hunches.learn();
+            closed = vision.skips == 0 && (matches!(survey, Survey::Ended) || (matches!(survey, Survey::Failed) && vision.guesses == 0));
+            break;
+        }
+        let vain = if errands.is_empty() { SURVEY_REST.min(last.vain.saturating_add(1)) } else { 0 };
+        frame.surveyed.set(Surveyed { gas, vain, rest: (1u8 << (vain as u32)).saturating_sub(1), closed });
+        if !errands.is_empty() {
+            let since = if own { None } else { Some(child.checkpoint) };
+            let (db, past) = journal.past();
+            let aside = Aside::of(&past, since, rules.env);
+            db.dispatch(errands, aside);
+        }
+        if own {
+            break;
+        }
+        depth += 1;
+    }
+}
+
+#[never_panics]
+fn set_level(stall: &Stall, backdrop: &mut Backdrop, depth: usize) -> (Level, u32) {
+    let shadow = &mut *backdrop.shadow;
+    shadow.shade.clear();
+    shadow.returned.clear();
+    shadow.levels.clear();
+    shadow.world.clear();
+    if depth >= backdrop.parents.len() {
+        let mut level = level_of(stall.frame);
+        shadow.memory.resize(stall.memory.len(), 0u8);
+        let copied = shadow.reflect(stall.memory, &level, stall.memory.len());
+        shadow.returned.bytes.extend_from_slice(stall.return_data);
+        level.pc = stall.pc;
+        level.sp = stall.sp;
+        level.gas = stall.gas;
+        level.entered = true;
+        let sp = stall.sp.min(stall.stack.len());
+        shadow.adopt_stack(level.stack_base, &stall.stack[0..sp]);
+        return (level, copied);
+    }
+    let frame = &backdrop.parents[depth];
+    let child = match depth.checked_add(1).and_then(|next| backdrop.parents.get(next)) {
+        Some(child) => child,
+        None => stall.frame,
+    };
+    let mut level = level_of(frame);
+    shadow.memory.resize(child.memory_base, 0u8);
+    let copied = shadow.reflect(stall.memory, &level, child.memory_base);
+    if let Some(end) = frame.stack_base.checked_add(frame.sp) {
+        if let Some(words) = backdrop.below.get(frame.stack_base..end) {
+            shadow.adopt_stack(level.stack_base, words);
+        }
+    }
+    shadow.returned.expect(child.return_len);
+    shadow.hand_over(child.return_offset, child.return_len);
+    shadow.push(&mut level, U256::ONE, false);
+    let mut deeper: u64 = 0;
+    let mut i = depth + 1;
+    while i < backdrop.parents.len() {
+        deeper = deeper.saturating_add(backdrop.parents[i].gas);
+        i += 1;
+    }
+    level.gas = level.gas.saturating_add(deeper).saturating_add(stall.gas);
+    (level, copied)
+}
+
+#[cold]
+#[inline(never)]
+#[never_panics]
+pub fn run_ahead<D: Database, P: PrecompileSet, N: NativeSet>(
+    stall: Stall,
+    journal: &mut Journal<D>,
+    rules: Rules<P, N>,
+    backdrop: &mut Backdrop,
+)
+    ensures world { journal.new.world ≡ journal.old.world }
+{
+    backdrop.stalled = true;
+    if stall.memory.len() < stall.frame.memory_base {
+        return;
+    }
+    let own = (stall.memory.len() - stall.frame.memory_base).saturating_add(stall.frame.input_len);
+    if own > START_CEILING || stall.memory.len() > MEMORY_CEILING {
+        return;
+    }
+    if journal.db.scouts() {
+        send_scouts(&stall, journal, &rules, backdrop);
+        if journal.db.landed() {
+            return;
+        }
+    }
+    let mut hunches = Hunches::empty();
+    let mut work: u32 = 0;
+    let mut tries: u32 = 0;
+    loop {
+        hunches.begin(tries < TRIES);
+        let (level, _) = set_level(&stall, backdrop, backdrop.parents.len());
+        let mut vision = Vision { work: 0, guesses: 0, skips: 0, ending: None };
+        let (db, past) = journal.past();
+        let shadow = &mut *backdrop.shadow;
+        let mut world = std::mem::replace(&mut shadow.world, unmapped());
+        let mut flight = Flight {
+            shadow,
+            scene: Scene { db, past, world: &mut world, work, due: work.saturating_add(POLL_WORK), most: WORK_LIMIT, surveying: false, hunches: &mut hunches },
+            rules: Rules { env: rules.env, spec: rules.spec, table: rules.table, precompiles: rules.precompiles, natives: rules.natives },
+            parents: backdrop.parents,
+            below: backdrop.below,
+            real: stall.memory,
+        };
+        let regretted = flight.fly(level, &mut vision);
+        work = flight.scene.work;
+        vision.work = work;
+        if !regretted {
+            flight.scene.db.foreseen(&vision);
+        }
+        backdrop.shadow.world = world;
+        if !regretted {
+            hunches.learn();
+            return;
+        }
+        tries = tries.saturating_add(1);
+    }
+}

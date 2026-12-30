@@ -4,7 +4,7 @@ from Rattle.payload.types use
 from Rattle.ssz.specs use Table, offset_at
 pub from Rattle.ssz.specs use item
 from Rattle.ssz.types use decode-Error as SszError
-pub from Rattle.types.specs use Header, header_of, value
+pub from Rattle.types.specs use Header, Unmarked, header_of, unmarked, value
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, false, length, take, true, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
 

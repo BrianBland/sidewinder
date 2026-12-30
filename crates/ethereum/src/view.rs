@@ -9,11 +9,10 @@ use evm::FrozenCode;
 use evm::B256;
 use executor::AccountWrite;
 use keyed::lawful;
-use keyed::HashMap;
-use sched::load_code;
+use keyed::lawful::HashMap;
+use sched::load_code_patient;
 use sched::publish_codes;
 use sched::StateReader;
-use sched::Wait;
 use u256::U256;
 
 pub struct Codes {
@@ -67,7 +66,7 @@ impl<R: StateReader> Database for UnitDb<'_, R> {
 
     fn code_by_hash(&mut self, code_hash: &B256) -> Rc<Bytecode> {
         let empty = Rc::clone(&self.codes.empty);
-        let found = load_code(self.reader, &mut self.codes.held, &empty, code_hash, &mut Wait::patient());
+        let found = load_code_patient(self.reader, &mut self.codes.held, &empty, code_hash);
         self.known(found, empty)
     }
 

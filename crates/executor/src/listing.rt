@@ -5,16 +5,77 @@ use evm::AuthOutcome;
 use evm::Authorization;
 use evm::Database;
 use evm::Journal;
+use evm::RecoverAuthority;
 use types::AccessListEntry;
 use types::Transaction;
 use u256::U256;
 
 use crate::transaction::SignatureRecoverer;
 
-fn warm_entry<D: Database>(journal: &mut Journal<D>, entry: &AccessListEntry)
+pub(crate) fn warm_access_list_checked<D: Database>(journal: &mut Journal<D>, tx: &Transaction) -> bool {
+    let mut cursor = tx.access_list();
+    while let Some(entry) = cursor.next() {
+        let account = match journal.held_account(&entry.address) {
+            Some(account) => account,
+            None => {
+                if journal.account_count() >= u32::MAX as usize {
+                    return false;
+                }
+                journal.fetch_account(&entry.address)
+            }
+        };
+        let _ = journal.warm_account(account);
+        let count = entry.storage_key_count();
+        let mut index: usize = 0;
+        while index < count {
+            let Some(acc) = journal.held_account(&entry.address) else {
+                return false;
+            };
+            if journal.account_count() >= u32::MAX as usize || journal.slot_count(acc) >= u32::MAX as usize {
+                return false;
+            }
+            let key = entry.storage_key(index);
+            journal.warm_slot(&entry.address, U256::from_be_bytes(&key));
+            index += 1;
+        }
+    }
+    true
+}
+
+pub(crate) fn apply_authorizations_checked<D: Database, R: RecoverAuthority>(
+    journal: &mut Journal<D>,
+    chain_id: u64,
+    tx: &Transaction,
+    recoverer: &R,
+) -> Option<u64> {
+    let mut refund: u64 = 0;
+    let mut cursor = tx.authorizations();
+    while let Some(item) = cursor.next() {
+        if journal.account_count() >= u32::MAX as usize {
+            return None;
+        }
+        let authorization = Authorization {
+            chain_id: item.chain_id,
+            address: item.address,
+            nonce: item.nonce,
+            y_parity: item.y_parity,
+            r: U256::from_be_bytes(&item.r),
+            s: U256::from_be_bytes(&item.s),
+        };
+        match apply_authorization(journal, chain_id, &authorization, recoverer) {
+            AuthOutcome::Applied { authority: _, refund: amount } => {
+                refund = refund.saturating_add(amount);
+            }
+            AuthOutcome::Invalid => {}
+        }
+    }
+    Some(refund)
+}
+
+fn warm_entry<D: Database>(journal: &mut Journal<D>, entry: &AccessListEntry) -> bool
     ensures empty { journal.new.empty_code ≡ journal.old.empty_code }
     ensures warmed {
-        (it : specs.Behind) (e : specs.Entry) → D-Database.state journal.old.db ≡ Some it → entry.now.address ≡ e.address → specs.IsEntry e
+        result ≡ true → (it : specs.Behind) (e : specs.Entry) → D-Database.state journal.old.db ≡ Some it → entry.now.address ≡ e.address → specs.IsEntry e
           → entry.now.packed_storage_keys.now ≡ specs.joined (specs.strings e.keys)
           → specs.Warmed it.now (specs.same e.address) (specs.entry_slot e) journal.old.world journal.new.world
             × (D-Database.state journal.new.db ≡ Some it)
@@ -24,20 +85,32 @@ fn warm_entry<D: Database>(journal: &mut Journal<D>, entry: &AccessListEntry)
           → specs.Led it.now journal.old.world journal.new.world × (D-Database.state journal.new.db ≡ Some it)
     }
 {
+    if journal.account_count() >= u32::MAX as usize {
+        return false;
+    }
     let _ = journal.warm_address(&entry.address);
     let count = entry.storage_key_count();
     let mut index: usize = 0;
     while index < count {
+        if journal.account_count() >= u32::MAX as usize {
+            return false;
+        }
+        if let Some(place) = journal.held_account(&entry.address) {
+            if journal.slot_count(place) >= u32::MAX as usize {
+                return false;
+            }
+        }
         let key = entry.storage_key(index);
         journal.warm_slot(&entry.address, U256::from_be_bytes(&key));
         index += 1;
     }
+    true
 }
 
-pub(crate) fn warm_access_list<D: Database>(journal: &mut Journal<D>, tx: &Transaction)
+pub(crate) fn warm_access_list<D: Database>(journal: &mut Journal<D>, tx: &Transaction) -> bool
     ensures empty { journal.new.empty_code ≡ journal.old.empty_code }
     ensures warmed {
-        (it : specs.Behind) (t : specs.Transaction) → D-Database.state journal.old.db ≡ Some it → specs.Formed t → specs.Shows tx.now t
+        result ≡ true → (it : specs.Behind) (t : specs.Transaction) → D-Database.state journal.old.db ≡ Some it → specs.Formed t → specs.Shows tx.now t
           → specs.Warmed it.now (specs.listed t.entries) (specs.listed_slot t.entries) journal.old.world journal.new.world
             × (D-Database.state journal.new.db ≡ Some it)
     }
@@ -52,15 +125,19 @@ pub(crate) fn warm_access_list<D: Database>(journal: &mut Journal<D>, tx: &Trans
             Some(entry) => entry,
             None => break,
         };
-        warm_entry(journal, &entry);
+        if !warm_entry(journal, &entry) {
+            return false;
+        }
     }
+    true
 }
 
-pub(crate) fn apply_authorizations<D: Database>(journal: &mut Journal<D>, chain_id: u64, tx: &Transaction) -> u64
+pub(crate) fn apply_authorizations<D: Database>(journal: &mut Journal<D>, chain_id: u64, tx: &Transaction) -> Option<u64>
+    panics_only_if { bounds-panic ⊎ specs.Unmarked }
     ensures heard {
-        (it : specs.Behind) (t : specs.Transaction) → D-Database.state journal.old.db ≡ Some it
+        (r : _) → result ≡ Some r → (it : specs.Behind) (t : specs.Transaction) → D-Database.state journal.old.db ≡ Some it
           → it.now.code specs.empty_code_hash ≡ journal.old.empty_code → specs.Formed t → specs.Shows tx.now t
-          → specs.AllHeard it.now chain_id t.delegations result journal.old.world journal.new.world
+          → specs.AllHeard it.now chain_id t.delegations r journal.old.world journal.new.world
             × (D-Database.state journal.new.db ≡ Some it) × (journal.new.empty_code ≡ journal.old.empty_code)
     }
     ensures led {
@@ -77,6 +154,9 @@ pub(crate) fn apply_authorizations<D: Database>(journal: &mut Journal<D>, chain_
             Some(item) => item,
             None => break,
         };
+        if journal.account_count() >= u32::MAX as usize {
+            return None;
+        }
         let authorization = Authorization {
             chain_id: item.chain_id,
             address: item.address,
@@ -92,5 +172,5 @@ pub(crate) fn apply_authorizations<D: Database>(journal: &mut Journal<D>, chain_
             AuthOutcome::Invalid => {}
         }
     }
-    refund
+    Some(refund)
 }

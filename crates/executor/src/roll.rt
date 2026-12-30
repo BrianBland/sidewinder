@@ -320,7 +320,9 @@ impl<'a> Senders<'a> {
         }
     }
 
-    pub fn get(&self, index: usize) -> Option<Address> {
+    pub fn get(&self, index: usize) -> Option<Address>
+        panics_only_if { specs.Unmarked }
+    {
         match self {
             Senders::Unknown => None,
             Senders::Known(senders) => senders.get(index).copied(),
@@ -328,7 +330,9 @@ impl<'a> Senders<'a> {
         }
     }
 
-    pub fn prepared(&self, index: usize) -> Option<&'a Prepared> {
+    pub fn prepared(&self, index: usize) -> Option<&'a Prepared>
+        panics_only_if { specs.Unmarked }
+    {
         match self {
             Senders::Arriving(roll) => roll.signed(index).map(|signed| &signed.prepared),
             _ => None,

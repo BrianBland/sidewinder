@@ -54,7 +54,7 @@ pub fn sign_id(
     ephemeral_pubkey: &[u8; 33],
     recipient_id: &[u8; 32],
 ) -> Option<[u8; 64]>
-panics_only_if { ⊤ }
+panics_only_if { specs.Unmarked }
 {
     sign_id_by::<Native>(static_secret, challenge_data, ephemeral_pubkey, recipient_id)
 }
@@ -76,7 +76,7 @@ pub fn verify_id(
     ephemeral_pubkey: &[u8; 33],
     recipient_id: &[u8; 32],
 ) -> bool
-panics_only_if { ⊤ }
+panics_only_if { specs.Unmarked }
 {
     verify_id_by::<Native>(static_pubkey, signature, challenge_data, ephemeral_pubkey, recipient_id)
 }
@@ -109,7 +109,7 @@ pub fn initiate(
     challenge_data: &[u8],
     ephemeral_secret: &[u8; 32],
 ) -> Option<Initiation>
-panics_only_if { ⊤ }
+panics_only_if { specs.Unmarked }
 {
     initiate_by::<Native>(local_secret, local_id, remote_pubkey, remote_id, challenge_data, ephemeral_secret)
 }
@@ -154,7 +154,7 @@ pub fn accept(
     signature: &[u8; 64],
     ephemeral_pubkey: &[u8; 33],
 ) -> Option<SessionKeys>
-panics_only_if { ⊤ }
+panics_only_if { specs.Unmarked }
 {
     accept_by::<Native>(local_secret, local_id, remote_pubkey, remote_id, challenge_data, signature, ephemeral_pubkey)
 }

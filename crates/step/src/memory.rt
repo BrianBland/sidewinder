@@ -9,6 +9,18 @@ fn grow_memory(memory: &mut Vec<u8>, base: usize, end: u64, gas: u64) -> Option<
         base ≤ length memory.old → end ≤ 2 ^ 34 → length memory.old < base + end → base + 32 * specs.words end < 2 ^ usize_bits
             → specs.Grown base end gas memory.old memory.new result
     }
+    ensures grew {
+        base ≤ length memory.old → end ≤ 2 ^ 34 → length memory.old < base + end → base + 32 * specs.words end < 2 ^ usize_bits
+            → length memory.old ≤ length memory.new
+    }
+    ensures fits {
+        (g : _) → result ≡ Some g → base ≤ length memory.old → end ≤ 2 ^ 34 → length memory.old < base + end → base + 32 * specs.words end < 2 ^ usize_bits
+            → base + end ≤ length memory.new
+    }
+    ensures aligned {
+        base ≤ length memory.old → (length memory.old - base) % 32 ≡ 0
+            → (base ≤ length memory.new) × ((length memory.new - base) % 32 ≡ 0)
+    }
     panics_only_if { (length memory.old < base) ⊎ (2 ^ 34 < end) ⊎ (2 ^ usize_bits ≤ base + 32 * specs.words end) }
 {
     let current = (memory.len() - base) as u64;
@@ -26,7 +38,16 @@ pub fn memory_region(memory: &mut Vec<u8>, base: usize, gas: u64, offset: U256, 
         usize_bits ≡ 64 → base ≤ length memory.old → specs.Whole (drop base memory.old)
             → specs.Region base (specs.value offset) (specs.value len) gas memory.old memory.new result
     }
-    panics_only_if { (length memory.old < base) ⊎ (usize_bits ≢ 64) }
+    ensures fits {
+        base ≤ length memory.old → (s : _) (l : _) (g : _) → result ≡ Some (s, l, g)
+            → (s + l ≤ length memory.new) × (l ≡ specs.value len) × (0 < l → s ≡ base + specs.value offset)
+    }
+    ensures grew { length memory.old ≤ length memory.new }
+    ensures aligned {
+        base ≤ length memory.old → (length memory.old - base) % 32 ≡ 0
+            → (base ≤ length memory.new) × ((length memory.new - base) % 32 ≡ 0)
+    }
+    panics_only_if { length memory.old < base }
 {
     if len.is_zero() {
         return Some((base, 0, gas));
@@ -50,13 +71,21 @@ pub fn memory_region(memory: &mut Vec<u8>, base: usize, gas: u64, offset: U256, 
     Some((base + (offset_low as usize), len_low as usize, left))
 }
 
-#[inline]
+#[inline(always)]
 pub fn memory_word(memory: &mut Vec<u8>, base: usize, gas: u64, offset: U256) -> Option<(usize, u64)>
     ensures {
         usize_bits ≡ 64 → base ≤ length memory.old → specs.Whole (drop base memory.old)
             → specs.Region base (specs.value offset) 32 gas memory.old memory.new (specs.with_length 32 result)
     }
-    panics_only_if { (length memory.old < base) ⊎ (usize_bits ≢ 64) }
+    ensures fits {
+        base ≤ length memory.old → (s : _) (g : _) → result ≡ Some (s, g) → (s + 32 ≤ length memory.new) × (s ≡ base + specs.value offset)
+    }
+    ensures grew { length memory.old ≤ length memory.new }
+    ensures aligned {
+        base ≤ length memory.old → (length memory.old - base) % 32 ≡ 0
+            → (base ≤ length memory.new) × ((length memory.new - base) % 32 ≡ 0)
+    }
+    panics_only_if { length memory.old < base }
 {
     if !offset.fits_u64() {
         return None;
@@ -82,6 +111,7 @@ pub fn copy_padded(memory: &mut Vec<u8>, dest: usize, len: usize, source: &[u8],
         dest + len ≤ length memory.old
             → memory.new ≡ specs.write dest (specs.read (specs.value source_offset) len source.now) memory.old
     }
+    ensures same_len { length memory.new ≡ length memory.old }
     panics_only_if { length memory.old < dest + len }
 {
     if len == 0 {
@@ -115,6 +145,7 @@ pub fn copy_padded_within(
                 ≡ specs.write dest
                     (specs.read (specs.value source_offset) len (take source_len (drop source_base memory.old))) memory.old
     }
+    ensures same_len { length memory.new ≡ length memory.old }
     panics_only_if { (length memory.old < dest + len) ⊎ (length memory.old < source_base + source_len) }
 {
     if len == 0 {

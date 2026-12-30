@@ -41,35 +41,35 @@ impl<K: Hash + Eq, V> Shelf<K, V> for HashMap<K, V> {
 
     #[inline]
     fn has(&self, key: &K) -> bool
-        panics_only_if { ⊤ }
+        panics_only_if { bounds-panic ⊎ specs.Unmarked }
     {
         self.contains_key(key)
     }
 
     #[inline]
     fn find(&self, key: &K) -> Option<&V>
-        panics_only_if { ⊤ }
+        panics_only_if { bounds-panic ⊎ specs.Unmarked }
     {
         self.get(key)
     }
 
     #[inline]
     fn find_mut(&mut self, key: &K) -> Option<&mut V>
-        panics_only_if { ⊤ }
+        panics_only_if { bounds-panic ⊎ specs.Unmarked }
     {
         self.get_mut(key)
     }
 
     #[inline]
     fn put(&mut self, key: K, value: V)
-        panics_only_if { ⊤ }
+        panics_only_if { bounds-panic ⊎ specs.Unmarked }
     {
         self.insert(key, value);
     }
 
     #[inline]
     fn take_out(&mut self, key: &K) -> Option<V>
-        panics_only_if { ⊤ }
+        panics_only_if { bounds-panic ⊎ specs.Unmarked }
     {
         self.remove(key)
     }

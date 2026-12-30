@@ -4,7 +4,8 @@ pub from Rattle.ethereum.specs.Fees use Blobs, Exponential, NextExcess
 pub from Rattle.ethereum.specs.Headers use
     Child, Exactly, Executes, InForce, Present, Shaped, Small, Sound, Usual, Valid, blobs_in, or_zero
 pub from Rattle.ethereum.specs.Requests use DepositEvent, deposit_request, word_at
-pub from Rattle.types.specs use Header, header_of
+pub from Rattle.executor.specs use Relocked, Threaded, relocked, threaded
+pub from Rattle.types.specs use Header, Unmarked, header_of, unmarked
 
 pub mod Fees
 pub mod Headers

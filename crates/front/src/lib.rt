@@ -1,4 +1,5 @@
 #![dialect(Rust)]
+#![never_panics]
 
 mod bell;
 mod desk;

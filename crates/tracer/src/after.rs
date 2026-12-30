@@ -4,7 +4,7 @@ use evm::B256;
 use evm::KECCAK_EMPTY;
 use executor::AccountWrite;
 use json::Writer;
-use keyed::HashMap;
+use keyed::lawful::HashMap;
 use sched::StateReader;
 use u256::U256;
 
@@ -51,10 +51,7 @@ impl<'a, R: StateReader> After<'a, R> {
     }
 
     fn write(&self, address: &Address) -> Option<&'a AccountWrite> {
-        match self.places.get(address) {
-            Some(at) => Some(&self.outcome.writes[*at]),
-            None => None,
-        }
+        self.places.get(address).and_then(|at| self.outcome.writes.get(*at))
     }
 
     fn code(&self, hash: &B256) -> Result<Vec<u8>, Missing> {
@@ -108,7 +105,9 @@ fn write_storage(writer: &mut Writer, slots: &[(U256, U256)]) {
 fn put_key(writer: &mut Writer, key: &U256) {
     let mut text = Vec::with_capacity(66);
     put_word(&mut text, key);
-    writer.key(&text[1..text.len() - 1]);
+    if text.len() >= 2 {
+        writer.key(&text[1..text.len() - 1]);
+    }
 }
 
 fn put_address_key(writer: &mut Writer, address: &Address) {
@@ -142,7 +141,7 @@ fn write_account(writer: &mut Writer, address: &Address, info: &AccountInfo, cod
 
 fn by_address(lookups: &Lookups) -> Vec<usize> {
     let mut order: Vec<usize> = (0..lookups.accounts.len()).collect();
-    order.sort_unstable_by(|left, right| lookups.accounts[*left].0.cmp(&lookups.accounts[*right].0));
+    order.sort_unstable_by(|left, right| lookups.accounts.get(*left).map(|a| &a.0).cmp(&lookups.accounts.get(*right).map(|a| &a.0)));
     order
 }
 
@@ -156,7 +155,9 @@ struct Change {
 }
 
 fn change_of<R: StateReader>(after: &After<R>, lookups: &Lookups, place: usize, options: &Prestate) -> Result<Option<Change>, Missing> {
-    let (address, keys) = &lookups.accounts[place];
+    let Some((address, keys)) = lookups.accounts.get(place) else {
+        return Ok(None);
+    };
     let before = after.before(address)?;
     let slots = if options.disable_storage { Vec::new() } else { after.slots(address, keys.as_slice())? };
     if lookups.deleted.contains(address) {
@@ -193,7 +194,9 @@ fn shown_code<R: StateReader>(after: &After<R>, info: &AccountInfo, options: &Pr
 fn prestate<R: StateReader>(writer: &mut Writer, after: &After<R>, lookups: &Lookups, options: &Prestate, most: usize) -> Result<(), Missing> {
     writer.begin_object();
     for place in by_address(lookups) {
-        let (address, keys) = &lookups.accounts[place];
+        let Some((address, keys)) = lookups.accounts.get(place) else {
+            continue;
+        };
         let info = after.before(address)?;
         if info.is_empty() && !options.include_empty {
             continue;
@@ -306,10 +309,12 @@ fn write_mark<F: Fn(&mut Writer, bool)>(writer: &mut Writer, was: bool, is: bool
 
 fn state_diff<R: StateReader>(writer: &mut Writer, after: &After<R>, most: usize) -> Result<(), Missing> {
     let mut order: Vec<usize> = (0..after.outcome.writes.len()).collect();
-    order.sort_unstable_by(|left, right| after.outcome.writes[*left].address.cmp(&after.outcome.writes[*right].address));
+    order.sort_unstable_by(|left, right| after.outcome.writes.get(*left).map(|w| &w.address).cmp(&after.outcome.writes.get(*right).map(|w| &w.address)));
     writer.begin_object();
     for at in order {
-        let write = &after.outcome.writes[at];
+        let Some(write) = after.outcome.writes.get(at) else {
+            continue;
+        };
         let old = after.before(&write.address)?;
         let new = info_after(&old, write);
         let (was, is) = (!old.is_empty(), !new.is_empty());

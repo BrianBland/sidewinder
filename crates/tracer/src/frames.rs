@@ -78,7 +78,10 @@ impl Frames {
     }
 
     pub fn slice(&self, span: Span) -> &[u8] {
-        &self.bytes[span.start..span.start + span.len]
+        match span.start.checked_add(span.len) {
+            Some(end) => self.bytes.get(span.start..end).unwrap_or(&[]),
+            None => &[],
+        }
     }
 
     fn keep(&mut self, bytes: &[u8], near: Span) -> Span {
@@ -88,7 +91,7 @@ impl Frames {
         if near.len == bytes.len() && self.slice(near) == bytes {
             return near;
         }
-        if self.bytes.len() + self.all.len() * FRAME_BYTES + bytes.len() > self.most_bytes {
+        if self.bytes.len().saturating_add(self.all.len().saturating_mul(FRAME_BYTES)).saturating_add(bytes.len()) > self.most_bytes {
             self.full = true;
             return Span::default();
         }
@@ -101,7 +104,10 @@ impl Frames {
         let Some(frame) = self.open.last().copied() else {
             return;
         };
-        let position = self.all[frame].calls;
+        let Some(entry) = self.all.get(frame) else {
+            return;
+        };
+        let position = entry.calls;
         while self.logs.len() < count {
             self.logs.push(Owned { frame, position });
         }
@@ -115,10 +121,10 @@ impl Frames {
             self.settle_logs(entered.logs);
         }
         if self.top_only && !self.open.is_empty() {
-            self.skipped += 1;
+            self.skipped = self.skipped.saturating_add(1);
             return;
         }
-        if self.bytes.len() + (self.all.len() + 1) * FRAME_BYTES > self.most_bytes {
+        if self.bytes.len().saturating_add(self.all.len().saturating_add(1).saturating_mul(FRAME_BYTES)) > self.most_bytes {
             self.full = true;
             return;
         }
@@ -126,9 +132,11 @@ impl Frames {
         let mut parent = place;
         let mut near = Span::default();
         if let Some(top) = self.open.last().copied() {
-            self.all[top].calls += 1;
-            near = self.all[top].input;
-            parent = top;
+            if let Some(entry) = self.all.get_mut(top) {
+                entry.calls = entry.calls.saturating_add(1);
+                near = entry.input;
+                parent = top;
+            }
         }
         let input = self.keep(entered.input, near);
         self.all.push(Frame {
@@ -175,19 +183,25 @@ impl Frames {
         };
         if end == End::Success {
             self.settle_logs(journal.logs().len());
-        } else {
-            self.logs.truncate(self.all[place].first_log);
+        } else if let Some(entry) = self.all.get(place) {
+            self.logs.truncate(entry.first_log);
         }
         if left.may_end_itself || matches!(end, End::Halt(Fault::Halt(_))) {
             self.coarse = true;
         }
         self.open.pop();
-        let near = if place + 1 < self.all.len() { self.all[self.all.len() - 1].output } else { Span::default() };
+        let near = if place.saturating_add(1) < self.all.len() {
+            self.all.last().map_or(Span::default(), |entry| entry.output)
+        } else {
+            Span::default()
+        };
         let output = match end {
             End::Halt(_) => Span::default(),
             _ => self.keep(left.output, near),
         };
-        let frame = &mut self.all[place];
+        let Some(frame) = self.all.get_mut(place) else {
+            return;
+        };
         let (execution, state) = net_use(frame.gas, frame.reservoir, left.gas, &left.reserve);
         frame.used = frame.gas.saturating_sub(left.gas);
         frame.execution = execution;
@@ -198,7 +212,21 @@ impl Frames {
 }
 
 fn net_use(gas: u64, reservoir: u64, gas_left: u64, reserve: &Reserve) -> (u64, i64) {
-    let state = reservoir as i64 - reserve.left as i64 + reserve.spilled as i64;
-    let execution = gas as i64 - gas_left as i64 - reserve.spilled as i64;
-    (execution.max(0) as u64, state)
+    let state = (reservoir as i128) - (reserve.left as i128) + (reserve.spilled as i128);
+    let execution = (gas as i128) - (gas_left as i128) - (reserve.spilled as i128);
+    let state = if state < i64::MIN as i128 {
+        i64::MIN
+    } else if state > i64::MAX as i128 {
+        i64::MAX
+    } else {
+        state as i64
+    };
+    let execution = if execution <= 0 {
+        0
+    } else if execution > u64::MAX as i128 {
+        u64::MAX
+    } else {
+        execution as u64
+    };
+    (execution, state)
 }

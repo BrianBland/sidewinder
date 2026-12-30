@@ -183,7 +183,7 @@ analysis-ranks_of-loop-ranks-preserved known =
     let words = known.args.starts.now in
     let ranks = known.loop-ranks.ranks in
     let n = length ranks in
-    let (low, seen, each) = known.loop-ranks.invariant in
+    let (low, seen, each, bound) = known.loop-ranks.invariant in
     let new = known.push.ensures.value in
     let size : length known.borrow-push.new ≡ n + 1 = grind only (new, length-append ranks [ known.loop-ranks.seen ]) in
     let word : get_or words n 0 ≡ known.element-starts.value = grind only (held-at words n, known.element-starts.is, known.len-4.ensures.value) in
@@ -195,7 +195,8 @@ analysis-ranks_of-loop-ranks-preserved known =
      (λ i less. elim (placed ranks known.loop-ranks.seen i (omega (less, size))) [
           inl before ↦ ap (λ l. get_elem? l i) new ∙ before.1 ∙ each i before.0
         | inr last ↦ ap (λ l. get_elem? l i) new ∙ last.1 ∙ ap Some (seen ∙ ap (λ k. below words (64 * k)) (sym last.0))
-        ]))
+        ]),
+     omega (bound, size, known.seen.is, known.count_ones.ensures.value.1))
 
 -- The end is `len`, or that of the bytes if they are fewer.
 cut : (len end : ℕ) (bytes : List ℕ) → end ≡ min len (length bytes) → end ≤ length bytes
@@ -260,6 +261,7 @@ analysis-analyze-invariant_of-result known =
     record {
       ranked = subst (λ w. Ranked w known.ranks_of-ranks.result) same known.ranks_of-ranks.ensures.value;
       counted = so.count ∙ sym all;
+      bound = λ q on. let (_, less) = so.inside q on in omega (less, short);
     }
 
 pub analysis-scan-loop-info-preserved {𝓁} : analysis-scan-loop-info-preserved-goal {𝓁}
@@ -270,7 +272,7 @@ analysis-scan-loop-info-preserved known =
     let info = known.element-table.value in
     let held = known.loop-info.held in
     let lack = info.pops - held in
-    let so = known.loop-info.invariant in
+    let (so, ge, gas_b, req_b, peak_b, held_b) = known.loop-info.invariant in
     let near : at < known.args.len = omega (so.inside, length-take known.args.len known.args.padded.now) in
     let here = in-front known.args.padded.now known.args.len at near known.element-padded.is in
     let needs : (known.if-pops-held.required ≡ known.loop-info.required + lack) × (known.if-pops-held.peak ≡ known.loop-info.peak + lack)
@@ -296,7 +298,8 @@ analysis-scan-loop-info-preserved known =
               (ended code table known.args.start at known.loop-info.gas known.loop-info.required held known.loop-info.peak known.element-padded.value
                 info _ _ _ _ lack so here known.element-table.is refl known.gas.is required new-held new-peak) in
     let same = row-is table known.element-padded.value info known.element-table.is in
-    record {
+    let step : at + 1 ≤ known.pc.result = grind only (next, known.width.ensures.value) in
+    (record {
       ops = done.ops;
       run = done.run;
       going = done.going (ap (λ r. r.valid) same ∙ known.if-not-valid.is)
@@ -306,7 +309,12 @@ analysis-scan-loop-info-preserved known =
         known.if-padded-eq91.is
           (same-some (sym (in-front known.args.padded.now known.args.len known.pc.result known.if-pc-len.is known.element-padded-2.is) ∙ jump));
       measured = done.measured;
-    }
+    },
+     omega (ge, step),
+     omega (ge, step, gas_b, known.gas.is, known.ranges-info),
+     omega (ge, step, req_b, required, known.ranges-info),
+     omega (ge, step, peak_b, held_b, new-peak, new-held, known.ranges-info),
+     omega (ge, step, held_b, new-held, known.ranges-info))
 
 pub analysis-scan-returns {𝓁} : analysis-scan-returns-goal {𝓁}
 analysis-scan-returns known =
@@ -316,7 +324,7 @@ analysis-scan-returns known =
     let info = known.element-table.value in
     let held = known.loop-info.held in
     let lack = info.pops - held in
-    let so = known.loop-info.invariant in
+    let (so, _, _, _, _, _) = known.loop-info.invariant in
     let near : at < known.args.len = omega (so.inside, length-take known.args.len known.args.padded.now) in
     let here = in-front known.args.padded.now known.args.len at near known.element-padded.is in
     let needs : (known.if-pops-held.required ≡ known.loop-info.required + lack) × (known.if-pops-held.peak ≡ known.loop-info.peak + lack)

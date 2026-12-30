@@ -47,6 +47,6 @@ pub use scouts::{Mission, ScoutStats};
 pub use checking::{Check, Conflict};
 pub use shared::{Memory, View};
 pub use solo::Habit;
-pub use state::{load_code, publish_codes, Lane, Lanes, OwnedNatives, ReaderDb, SharedLane, SharedNatives, StateReader, Wait};
+pub use state::{load_code, load_code_patient, publish_codes, Lane, Lanes, OwnedNatives, ReaderDb, SharedLane, SharedNatives, StateReader, Wait};
 pub use stride::{execute_stride, Plan, Stride, StrideError, STRIDE_TRANSACTIONS};
 pub use versions::{Entry, Landed, Versions};

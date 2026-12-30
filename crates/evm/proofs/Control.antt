@@ -42,14 +42,14 @@ pub control-enter-returns-then-add-gt1024 {𝓁} : control-enter-returns-then-ad
 control-enter-returns-then-add-gt1024 known code table start end block low cheap =
     let enough = (block.required known.args.sp low).1 (omega (known.if-sp-truncating_cast.is, eleven known.target (known.args.word / 2 ^ 40))) in
     let over : 1024 < known.args.sp + known.args.word / 2 ^ 51 % 2 ^ 11
-          = omega (known.if-add-gt1024.is, eleven known.target (known.args.word / 2 ^ 51)) in
+          = omega (known.if-add-gt1024.is, known.add.ensures.value, bit_and-two-pow-sub-one 11 (known.args.word / 2 ^ 51)) in
     (enough, grind only ((block.growth known.args.sp enough).0, over))
 
 pub control-enter-returns {𝓁} : control-enter-returns-goal {𝓁}
 control-enter-returns known code table start end block low cheap =
     let enough = (block.required known.args.sp low).1 (omega (known.if-sp-truncating_cast.is, eleven known.target (known.args.word / 2 ^ 40))) in
     (omega (known.if-gas-cost.is, known.cost.is, bit_and-two-pow-sub-one 40 known.args.word, block.gas, cheap), enough,
-     (block.growth known.args.sp enough).1 (omega (known.if-add-gt1024.is, eleven known.target (known.args.word / 2 ^ 51))))
+     (block.growth known.args.sp enough).1 (omega (known.if-add-gt1024.is, known.add.ensures.value, bit_and-two-pow-sub-one 11 (known.args.word / 2 ^ 51))))
 
 pub control-land-returns-then-not-fits_u64 {𝓁} : control-land-returns-then-not-fits_u64-goal {𝓁}
 control-land-returns-then-not-fits_u64 known is64 code table short so there =

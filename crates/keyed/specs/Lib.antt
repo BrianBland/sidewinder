@@ -1,4 +1,5 @@
 from Prim.Native.Nat use suc, zero
+pub from Rattle.types.specs use Unmarked, unmarked
 from Rattle.core.specs.Numbers.Bits use of_little_endian
 from Rattle.core.specs.Traits.Cmp use list_eq
 from Rattle.keyed.types use Keyed, places-Places as Places

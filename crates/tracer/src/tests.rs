@@ -358,3 +358,43 @@ fn a_read_value_is_not_asked_for_again() {
     let second = Seeing::through(&held, Once(World::default(), std::cell::Cell::new(0)));
     assert_eq!((second.account(&place), second.storage(&place, &slot)), want);
 }
+
+#[test]
+fn out_of_bounds_plan_indices_do_not_panic() {
+    struct NoReaders;
+    impl crate::Readers for NoReaders {
+        type Reader = World;
+        fn reader(&self) -> Option<World> {
+            Some(World::default())
+        }
+    }
+    let cases = cases();
+    let context = context_of(&cases[0]);
+    let config = &chainspec::BASE_MAINNET;
+    let input = executor::BlockInput {
+        number: 1,
+        timestamp: 1000,
+        gas_limit: 30_000_000,
+        base_fee: U256::from_u64(7),
+        coinbase: [0; 20],
+        prevrandao: [0; 32],
+        parent_hash: [0; 32],
+        parent_beacon_block_root: None,
+        transactions: &[],
+        senders: executor::Senders::Unknown,
+    };
+    let plan = crate::Plan {
+        chain: crate::Chain::Base { config, input: &input },
+        context,
+        units: Vec::new(),
+        hash: Some([0x22; 32]),
+    };
+    assert_eq!(plan.location(0).transaction, None);
+    assert_eq!(plan.location(usize::MAX).transaction, None);
+    let readers = NoReaders;
+    let job = crate::Job { readers: &readers, natives: &NoNatives, pulse: &Steady, most_bytes: 1 << 20, workers: 1 };
+    let ledger = crate::Ledger::default();
+    assert_eq!(crate::build(&plan, &job, 1).err(), Some(Trouble::Missing));
+    assert_eq!(crate::trace_one(&plan, &job, &ledger, 0, &Tracer::Noop, &NOWHERE).err(), Some(Trouble::Missing));
+    assert_eq!(crate::frames_of_one(&plan, &job, &ledger, 0, None).err(), Some(Trouble::Missing));
+}

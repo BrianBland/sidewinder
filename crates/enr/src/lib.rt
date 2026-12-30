@@ -343,7 +343,7 @@ impl<'a> Record<'a> {
     }
 
     pub fn verify(&self) -> Result<[u8; 64], Error>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         self.verify_by::<Native>()
     }
@@ -362,7 +362,7 @@ impl<'a> Record<'a> {
     }
 
     pub fn node_id(&self) -> Result<[u8; 32], Error>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         self.node_id_by::<Native>()
     }
@@ -443,7 +443,7 @@ fn put_signed(signature: &[u8; 64], content: &[u8], out: &mut Vec<u8>) -> Result
 }
 
 pub fn sign_record<'a>(secret: &[u8; 32], sequence: u64, pairs: &[Pair<'a>], out: &mut Vec<u8>) -> Result<(), Error>
-panics_only_if { ⊤ }
+panics_only_if { specs.Unmarked }
 {
     sign_record_by::<Native>(secret, sequence, pairs, out)
 }

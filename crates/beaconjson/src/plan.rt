@@ -116,9 +116,7 @@ impl Plan {
         self.shapes[id] = shape;
     }
 
-    fn record(&mut self, schema: &Schema, id: TypeId, parts: &[TypeId], name: &str, forms: &[Form]) -> bool
-        panics_only_if { ⊤ }
-    {
+    fn record(&mut self, schema: &Schema, id: TypeId, parts: &[TypeId], name: &str, forms: &[Form]) -> bool {
         let form = match form_of(forms, name, parts.len()) {
             Some(form) => form,
             None => return false,
@@ -159,9 +157,7 @@ impl Plan {
         true
     }
 
-    pub fn cover(&mut self, schema: &Schema, id: TypeId, name: &str, forms: &[Form]) -> bool
-        panics_only_if { ⊤ }
-    {
+    pub fn cover(&mut self, schema: &Schema, id: TypeId, name: &str, forms: &[Form]) -> bool {
         match self.shape(id) {
             Shape::Unknown => {}
             Shape::Record { name: held, .. } => return *held == name,

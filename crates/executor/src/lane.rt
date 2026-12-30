@@ -72,7 +72,9 @@ fn fare_of(context: &BlockContext) -> Option<Fare> {
 
 impl Lane {
     #[never_panics]
-    pub fn new() -> Lane {
+    pub fn new() -> Lane
+        ensures empty { result.trips ≡ 0 }
+    {
         Lane { fare: None, owed: NOTHING_OWED, trips: 0 }
     }
 
@@ -93,6 +95,7 @@ impl Lane {
         prepared: Option<&Prepared>,
     ) -> Option<Ferried>
         ensures fits { (f : _) → result ≡ Some f → (21000 ≤ gas_left) × (f.da_footprint ≤ da_left) }
+        ensures room { (self.old.trips ≢ 0 → length journal.old.world.accounts + 4 < 2 ^ 32) → (self.new.trips ≢ 0 → length journal.new.world.accounts + 4 < 2 ^ 32) }
     {
         let tx = match prepared.and_then(|prepared| prepared.transfer) {
             Some(transfer) => transfer,
@@ -109,7 +112,15 @@ impl Lane {
         if toll.da_footprint > da_left {
             return None;
         }
-        let from = journal.load_account(sender);
+        let from = match journal.held_account(sender) {
+            Some(account) => account,
+            None => {
+                if journal.account_count() >= (u32::MAX as usize) - 6 {
+                    return None;
+                }
+                journal.fetch_account(sender)
+            }
+        };
         let info = &journal.account(from).info;
         if info.nonce != tx.nonce || info.nonce == u64::MAX || info.code_hash != KECCAK_EMPTY {
             return None;
@@ -119,8 +130,19 @@ impl Lane {
         if info.balance.lt(amounts.required) {
             return None;
         }
-        let to = journal.load_account(&tx.to);
-        if journal.account(to).info.code_hash != KECCAK_EMPTY {
+        let to = match journal.held_account(&tx.to) {
+            Some(account) => account,
+            None => {
+                if journal.account_count() >= (u32::MAX as usize) - 5 {
+                    return None;
+                }
+                journal.fetch_account(&tx.to)
+            }
+        };
+        if journal.account_count() >= (u32::MAX as usize) - 4 {
+            return None;
+        }
+        if journal.account(to).info.code_hash != KECCAK_EMPTY || journal.account(from).info.nonce == u64::MAX {
             return None;
         }
         journal.ferry(from, to, amounts.spent, value);
@@ -129,7 +151,12 @@ impl Lane {
         Some(Ferried { type_byte: tx.type_byte, da_footprint: toll.da_footprint, to: tx.to, nonce: tx.nonce, spent: amounts.spent, value })
     }
 
-    pub fn settle<D: Database>(&mut self, journal: &mut Journal<D>, context: &BlockContext) {
+    pub fn settle<D: Database>(&mut self, journal: &mut Journal<D>, context: &BlockContext)
+        ensures settled { self.new.trips ≡ 0 }
+        spec {
+            λ run. partial (λ call self journal _. panics_only_if (bounds-panic call ⊎ ((self.old.trips ≢ 0) × (2 ^ 32 ≤ length journal.old.world.accounts + 4)))) requires run ensures
+        }
+    {
         if self.trips == 0 {
             return;
         }

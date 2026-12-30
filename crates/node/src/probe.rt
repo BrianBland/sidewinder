@@ -22,7 +22,9 @@ pub fn probe_block<B: Backing, N: NativeSet>(
     header: &ExecHeader,
     body: Body,
     senders: Senders,
-) -> (ProbeReport, Option<Overlay<B>>) {
+) -> (ProbeReport, Option<Overlay<B>>)
+panics_only_if { bounds-panic ⊎ specs.Unmarked }
+{
     let mut report = ProbeReport { executed: 0, failed: 0 };
     let transactions = match body.transactions() {
         Some(transactions) => transactions,

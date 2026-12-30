@@ -19,7 +19,29 @@ use crate::law::Law;
 use crate::refusal::Refusal;
 use crate::sidecar::unwrap;
 use crate::sidecar::Cells;
+use crate::sidecar::KzgOps;
 use crate::sidecar::Sidecar;
+
+pub(crate) trait SignerOps {
+    fn recover_sender(&self, tx: &Transaction) -> Option<Address>;
+    fn recover_many(&self, inputs: &[RecoverInput]) -> Vec<Option<Address>>;
+}
+
+pub(crate) struct NativeSigners;
+
+impl SignerOps for NativeSigners {
+    fn recover_sender(&self, tx: &Transaction) -> Option<Address>
+        panics_only_if { specs.Unmarked }
+    {
+        executor::recover_sender(tx)
+    }
+
+    fn recover_many(&self, inputs: &[RecoverInput]) -> Vec<Option<Address>>
+        panics_only_if { specs.Unmarked }
+    {
+        secp256k1::recover_many(inputs)
+    }
+}
 
 pub const LARGEST_PLAIN: usize = 131_072;
 pub const LARGEST_BLOB: usize = 2_097_152;
@@ -88,7 +110,7 @@ pub(crate) struct Draft {
     pub sidecar: Option<Sidecar>,
 }
 
-pub(crate) fn unpack(raw: Vec<u8>, cells: Option<&Cells>, law: &Law, kzg: &kzg::Cells) -> Result<Draft, Refusal> {
+pub(crate) fn unpack<K: KzgOps>(raw: Vec<u8>, cells: Option<&Cells>, law: &Law, kzg: &K) -> Result<Draft, Refusal> {
     if raw.first() != Some(&BLOB) {
         return if raw.len() > LARGEST_PLAIN { Err(Refusal::TooLarge) } else { Ok(Draft { raw, sidecar: None }) };
     }
@@ -98,7 +120,7 @@ pub(crate) fn unpack(raw: Vec<u8>, cells: Option<&Cells>, law: &Law, kzg: &kzg::
     })
 }
 
-fn unwrapped(raw: Vec<u8>, cells: Option<&Cells>, law: &Law, kzg: &kzg::Cells) -> Result<Draft, Refusal> {
+fn unwrapped<K: KzgOps>(raw: Vec<u8>, cells: Option<&Cells>, law: &Law, kzg: &K) -> Result<Draft, Refusal> {
     if raw.len() > LARGEST_BLOB {
         return Err(Refusal::TooLarge);
     }
@@ -211,7 +233,13 @@ fn finish(draft: Draft, sender: Address, authorities: Vec<Address>, law: &Law) -
     })
 }
 
-pub fn vet_rollup(raw: Vec<u8>, sender: Option<Address>, law: &Law) -> Result<Vetted, Refusal> {
+pub fn vet_rollup(raw: Vec<u8>, sender: Option<Address>, law: &Law) -> Result<Vetted, Refusal>
+    panics_only_if { specs.Unmarked }
+{
+    vet_rollup_by(raw, sender, law, &NativeSigners)
+}
+
+fn vet_rollup_by<S: SignerOps>(raw: Vec<u8>, sender: Option<Address>, law: &Law, signers: &S) -> Result<Vetted, Refusal> {
     if raw.len() > LARGEST_PLAIN {
         return Err(Refusal::TooLarge);
     }
@@ -220,14 +248,14 @@ pub fn vet_rollup(raw: Vec<u8>, sender: Option<Address>, law: &Law) -> Result<Ve
         Ok(tx) => {
             let sender = match sender {
                 Some(sender) => sender,
-                None => executor::recover_sender(&tx).ok_or(Refusal::Signature)?,
+                None => signers.recover_sender(&tx).ok_or(Refusal::Signature)?,
             };
             let mut inputs: Vec<RecoverInput> = Vec::new();
             if tx.tx_type == TxType::Eip7702 {
                 authority_inputs(&tx, law, &mut inputs);
             }
             let mut authorities: Vec<Address> = Vec::new();
-            for authority in secp256k1::recover_many(inputs.as_slice()).iter().flatten() {
+            for authority in signers.recover_many(inputs.as_slice()).iter().flatten() {
                 if !authorities.contains(authority) {
                     authorities.push(*authority);
                 }
@@ -257,7 +285,7 @@ fn authority_inputs(tx: &Transaction, law: &Law, out: &mut Vec<RecoverInput>) {
     }
 }
 
-pub(crate) fn vet(drafts: Vec<Result<Draft, Refusal>>, law: &Law) -> Vec<Result<Vetted, Refusal>> {
+pub(crate) fn vet<S: SignerOps>(drafts: Vec<Result<Draft, Refusal>>, law: &Law, signers: &S) -> Vec<Result<Vetted, Refusal>> {
     let mut inputs: Vec<RecoverInput> = Vec::with_capacity(drafts.len());
     let mut spans: Vec<Result<(usize, usize), Refusal>> = Vec::with_capacity(drafts.len());
     for draft in drafts.iter() {
@@ -292,7 +320,7 @@ pub(crate) fn vet(drafts: Vec<Result<Draft, Refusal>>, law: &Law) -> Vec<Result<
         }
         spans.push(Ok((start, inputs.len())));
     }
-    let recovered = secp256k1::recover_many(inputs.as_slice());
+    let recovered = signers.recover_many(inputs.as_slice());
     drafts
         .into_iter()
         .zip(spans)

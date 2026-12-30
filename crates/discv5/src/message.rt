@@ -194,7 +194,7 @@ impl Message {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Message, MessageError>
-    panics_only_if { ⊤ }
+    panics_only_if { specs.Unmarked }
     {
         Message::decode_by::<Native>(bytes)
     }

@@ -88,7 +88,7 @@ impl<P: Pulse, const STEPS: bool> Watch for Lens<'_, P, STEPS> {
 
     #[inline]
     fn step<D: Database>(&mut self, _journal: &mut Journal<D>, sight: &Sight) -> bool {
-        self.count += 1;
+        self.count = self.count.wrapping_add(1);
         if self.count == BEAT {
             self.count = 0;
             if !self.pulse.beat() {

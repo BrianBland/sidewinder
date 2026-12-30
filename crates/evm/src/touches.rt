@@ -48,6 +48,7 @@ impl<D: Database> Journal<D> {
 
     pub fn bequeath(&mut self, account: usize, heir: usize)
         panics_only_if { length self.old.world.accounts ≤ account ⊎ length self.old.world.accounts ≤ heir }
+        ensures accounts_len { length self.new.world.accounts ≡ length self.old.world.accounts }
     {
         let balance = self.balance(account);
         let _ = self.transfer(account, heir, balance);
@@ -96,6 +97,7 @@ impl<D: Database> Journal<D> {
     #[inline]
     pub fn note_account(&mut self, account: usize)
         panics_only_if { length self.old.world.accounts ≤ account }
+        ensures accounts_len { length self.new.world.accounts ≡ length self.old.world.accounts }
     {
         if !self.touches.on {
             return;
@@ -123,6 +125,7 @@ impl<D: Database> Journal<D> {
     #[inline]
     pub fn note_slot(&mut self, account: usize, key: U256, cold: bool)
         panics_only_if { length self.old.world.accounts ≤ account }
+        ensures accounts_len { length self.new.world.accounts ≡ length self.old.world.accounts }
     {
         if self.touches.on && (cold || self.touches.listed) {
             assert!(account < self.account_count());

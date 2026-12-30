@@ -17,14 +17,16 @@ static TABLE: OnceLock<Box<[Entry]>> = OnceLock::new();
 
 #[cold]
 fn fresh() -> Box<[Entry]> {
-    (0..SETS)
-        .map(|_| Entry {
+    let mut entries = Vec::with_capacity(SETS);
+    for _ in 0..SETS {
+        entries.push(Entry {
             turn: AtomicU64::new(0),
             len: AtomicU64::new(0),
             input: [const { AtomicU64::new(0) }; 8],
             digest: [const { AtomicU64::new(0) }; 4],
-        })
-        .collect()
+        });
+    }
+    entries.into_boxed_slice()
 }
 
 #[inline(always)]
@@ -59,7 +61,7 @@ fn keep(near: &Entry, far: &Entry, words: &[u64; 8], len: u64, input: &[u8]) -> 
     let out = U256::from_be_bytes(&keccak::keccak256(input));
     let entry = if near.turn.load(Ordering::Relaxed) <= far.turn.load(Ordering::Relaxed) { near } else { far };
     let turn = entry.turn.load(Ordering::Relaxed);
-    if turn & 1 == 0 && entry.turn.compare_exchange(turn, turn + 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+    if turn & 1 == 0 && entry.turn.compare_exchange(turn, turn.wrapping_add(1), Ordering::Acquire, Ordering::Relaxed).is_ok() {
         fence(Ordering::Release);
         for (limb, word) in entry.input.iter().zip(words) {
             limb.store(*word, Ordering::Relaxed);
@@ -68,7 +70,7 @@ fn keep(near: &Entry, far: &Entry, words: &[u64; 8], len: u64, input: &[u8]) -> 
             limb.store(word, Ordering::Relaxed);
         }
         entry.len.store(len, Ordering::Relaxed);
-        entry.turn.store(turn + 2, Ordering::Release);
+        entry.turn.store(turn.wrapping_add(2), Ordering::Release);
     }
     out
 }
@@ -92,14 +94,26 @@ fn words_of<const N: usize>(input: &[u8; N]) -> [u64; 8] {
     words
 }
 
+#[cold]
+#[inline(never)]
+fn uncached(input: &[u8]) -> U256 {
+    U256::from_be_bytes(&keccak::keccak256(input))
+}
+
 #[inline(always)]
 fn remembered<const N: usize>(input: &[u8; N]) -> U256 {
     let words = words_of(input);
     let table = TABLE.get_or_init(fresh);
     let at = place(&words) & (SETS - 1);
-    match look(&table[at], &words, N as u64) {
+    let Some(near) = table.get(at) else {
+        return uncached(input);
+    };
+    match look(near, &words, N as u64) {
         Some(digest) => digest,
-        None => keep(&table[at], &table[at ^ 1], &words, N as u64, input),
+        None => match table.get(at ^ 1) {
+            Some(far) => keep(near, far, &words, N as u64, input),
+            None => uncached(input),
+        },
     }
 }
 

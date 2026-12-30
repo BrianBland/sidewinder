@@ -1,4 +1,5 @@
 from Prim.Native.Nat use log2, suc, zero
+pub from Rattle.types.specs use Unmarked, unmarked
 from Rattle.chainspec.specs use denim_millis_for_block_spec, fork_is_active, sat64
 from Rattle.chainspec.types use
     Delta, Denim, Everest, Fjord, Granite, Holocene, Isthmus, Jovian,

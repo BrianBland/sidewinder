@@ -74,7 +74,8 @@ fn slot_shard_of(hash: u64) -> usize
     (hash >> 32) as usize % SLOT_SHARD_COUNT
 }
 
-pub fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T>
+{
     match mutex.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
@@ -126,14 +127,16 @@ pub struct Memory {
     ghost sized: { (length accounts ≡ 64) × (length slots ≡ 256) },
 }
 
-fn shared<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+fn shared<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T>
+{
     match lock.read() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     }
 }
 
-fn exclusive<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+fn exclusive<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T>
+{
     match lock.write() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
@@ -194,13 +197,15 @@ impl Memory {
         }
     }
 
-    pub fn expect(&self, climbers: &Climbers) {
+    pub fn expect(&self, climbers: &Climbers)
+    {
         for climber in climbers.slots() {
             self.slot_shard(self.slot_key(&climber.address, &climber.key)).expect(climber);
         }
     }
 
-    pub fn renew(&self, climbers: &mut Climbers) {
+    pub fn renew(&self, climbers: &mut Climbers)
+    {
         climbers.renew(locked(&self.learned).as_slice(), self);
     }
 
@@ -219,14 +224,16 @@ impl Memory {
         self.lessons.load(Ordering::Relaxed)
     }
 
-    fn account_view(&self, address: &Address, tx: u32) -> Option<AccountView> {
+    fn account_view(&self, address: &Address, tx: u32) -> Option<AccountView>
+    {
         if !self.written.has(self.hashes.hash_one(address)) {
             return None;
         }
         shared(&self.accounts[shard_of(address)]).account(address, tx)
     }
 
-    fn slot_view(&self, address: &Address, key: &U256, tx: u32) -> SlotView {
+    fn slot_view(&self, address: &Address, key: &U256, tx: u32) -> SlotView
+    {
         let cleared = if self.cleared.load(Ordering::Acquire) == 0 || !self.written.has(self.clear_key(address)) {
             None
         } else {
@@ -259,17 +266,20 @@ impl Memory {
         Reads::of(&keys_read(&self.hashes, reads, guards))
     }
 
-    fn slot_shard(&self, hash: u64) -> RwLockWriteGuard<'_, SlotShard> {
+    fn slot_shard(&self, hash: u64) -> RwLockWriteGuard<'_, SlotShard>
+    {
         self.written.set(hash);
         exclusive(&self.slots[slot_shard_of(hash)])
     }
 
-    fn account_shard(&self, address: &Address) -> RwLockWriteGuard<'_, AccountShard> {
+    fn account_shard(&self, address: &Address) -> RwLockWriteGuard<'_, AccountShard>
+    {
         self.written.set(self.hashes.hash_one(address));
         exclusive(&self.accounts[shard_of(address)])
     }
 
-    pub fn resolve_account<S: StateReader>(&self, base: &S, address: &Address, tx: u32, wait: &mut Wait) -> AccountResolution {
+    pub fn resolve_account<S: StateReader>(&self, base: &S, address: &Address, tx: u32, wait: &mut Wait) -> AccountResolution
+    {
         let view = self.account_view(address, tx);
         let (known, missing) = match base.account_within(address, wait) {
             Some(found) => (found, false),
@@ -293,7 +303,8 @@ impl Memory {
         }
     }
 
-    pub fn resolve_slot<S: StateReader>(&self, base: &S, address: &Address, key: &U256, tx: u32, wait: &mut Wait) -> SlotResolution {
+    pub fn resolve_slot<S: StateReader>(&self, base: &S, address: &Address, key: &U256, tx: u32, wait: &mut Wait) -> SlotResolution
+    {
         let view = self.slot_view(address, key, tx);
         match view.value {
             Some(value) => SlotResolution { value, blocker: view.blocker, absolute_blocker: view.absolute_blocker, missing: false, from_base: false },
@@ -310,11 +321,13 @@ impl Memory {
         }
     }
 
-    fn needs_base(&self, address: &Address, key: &U256, tx: u32) -> bool {
+    fn needs_base(&self, address: &Address, key: &U256, tx: u32) -> bool
+    {
         self.slot_view(address, key, tx).value.is_none()
     }
 
-    fn glimpse_account<S: StateReader>(&self, base: &S, address: &Address, tx: u32) -> Glimpse {
+    fn glimpse_account<S: StateReader>(&self, base: &S, address: &Address, tx: u32) -> Glimpse
+    {
         let view = self.account_view(address, tx);
         let known = match base.glimpse_account(address) {
             Some(known) => known,
@@ -331,7 +344,8 @@ impl Memory {
         }
     }
 
-    fn glimpse_slot<S: StateReader>(&self, base: &S, address: &Address, key: &U256, tx: u32) -> Option<U256> {
+    fn glimpse_slot<S: StateReader>(&self, base: &S, address: &Address, key: &U256, tx: u32) -> Option<U256>
+    {
         let view = self.slot_view(address, key, tx);
         let value = match view.value {
             Some(value) => value,
@@ -346,7 +360,8 @@ impl Memory {
         Some(value)
     }
 
-    pub fn code(&self, code_hash: &B256) -> Option<Vec<u8>> {
+    pub fn code(&self, code_hash: &B256) -> Option<Vec<u8>>
+    {
         let codes = locked(&self.codes);
         for (hash, body) in codes.iter() {
             if *hash == *code_hash {
@@ -367,7 +382,8 @@ impl Memory {
         credits: &[(Address, U256)],
         deltas: &[SlotDelta],
         locations: &mut Vec<Location>,
-    ) -> Vec<u64> {
+    ) -> Vec<u64>
+    {
         let mut changed: Vec<u64> = Vec::new();
         if codes.len() != 0 {
             let mut known = locked(&self.codes);
@@ -436,7 +452,8 @@ impl Memory {
         changed
     }
 
-    pub fn mark(&self, tx: u32, locations: &[Location]) -> Vec<u64> {
+    pub fn mark(&self, tx: u32, locations: &[Location]) -> Vec<u64>
+    {
         let mut doubted: Vec<u64> = Vec::new();
         for location in locations {
             let marked = match location {
@@ -450,7 +467,8 @@ impl Memory {
         doubted
     }
 
-    pub fn sweep(&self, tx: u32, round: u32, locations: &[Location], changed: &mut Vec<u64>) {
+    pub fn sweep(&self, tx: u32, round: u32, locations: &[Location], changed: &mut Vec<u64>)
+    {
         for location in locations {
             let swept = match location {
                 Location::Slot(address, key) => self.slot_shard(self.slot_key(address, key)).sweep(tx, round, address, key),
@@ -462,7 +480,8 @@ impl Memory {
         }
     }
 
-    pub fn check<S: StateReader>(&self, base: &S, reads: &ReadSet, guards: &[SlotGuard], tx: u32, only_blockers: bool) -> Check {
+    pub fn check<S: StateReader>(&self, base: &S, reads: &ReadSet, guards: &[SlotGuard], tx: u32, only_blockers: bool) -> Check
+    {
         let mut wait = Wait::patient();
         wait.checking = true;
         check_reads(&mut Present { memory: self, base, tx, wait }, reads, guards, only_blockers)
@@ -470,7 +489,8 @@ impl Memory {
 }
 
 impl ClimbCheck for Memory {
-    fn climb(&self, address: &Address, key: &U256) -> Climb {
+    fn climb(&self, address: &Address, key: &U256) -> Climb
+    {
         let hash = self.hashes.hash_one((address, &key.0));
         shared(&self.slots[slot_shard_of(hash)]).climb(address, key, &self.cast)
     }
@@ -485,12 +505,14 @@ struct Present<'a, S> {
 
 impl<S: StateReader> Standing for Present<'_, S> {
     #[inline(always)]
-    fn account(&mut self, address: &Address) -> AccountResolution {
+    fn account(&mut self, address: &Address) -> AccountResolution
+    {
         self.memory.resolve_account(self.base, address, self.tx, &mut self.wait)
     }
 
     #[inline(always)]
-    fn slot(&mut self, address: &Address, key: &U256) -> SlotResolution {
+    fn slot(&mut self, address: &Address, key: &U256) -> SlotResolution
+    {
         self.memory.resolve_slot(self.base, address, key, self.tx, &mut self.wait)
     }
 }
@@ -530,7 +552,6 @@ impl<S: StateReader> StateReader for Ground<'_, S> {
         self.base.has_storage(address)
     }
 
-    #[never_panics]
     fn account(&self, address: &Address) -> Option<Option<AccountInfo>> {
         self.account_within(address, &mut Wait::patient())
     }
@@ -582,7 +603,7 @@ pub struct View<'a, S> {
     base: &'a S,
     pub ground: Ground<'a, S>,
     tx: u32,
-    codes: keyed::HashMap<B256, Rc<Bytecode>>,
+    codes: HashMap<B256, Rc<Bytecode>>,
     empty: Rc<Bytecode>,
     pub missing: u32,
     pub wait: Wait,
@@ -603,7 +624,7 @@ impl<'a, S: StateReader> View<'a, S> {
             base,
             ground: Ground::new(base),
             tx: 0,
-            codes: keyed::HashMap::default(),
+            codes: HashMap::default(),
             empty: Rc::new(Bytecode::empty()),
             missing: 0,
             wait: Wait::patient(),
@@ -624,7 +645,6 @@ impl<'a, S: StateReader> View<'a, S> {
         self
     }
 
-    #[never_panics]
     pub(crate) fn set_out(&mut self, mission: &Arc<Mission>, flits: bool) {
         self.begin(mission.tx);
         self.wait.patience = u32::MAX;
@@ -632,14 +652,12 @@ impl<'a, S: StateReader> View<'a, S> {
         self.wait.flits = flits;
     }
 
-    #[never_panics]
     pub(crate) fn come_back(&mut self) -> bool {
         self.wait.mission = None;
         self.wait.flits = false;
         std::mem::take(&mut self.wait.absent)
     }
 
-    #[never_panics]
     pub(crate) fn recall_scouts(&mut self) {
         let mut out = false;
         for mission in self.missions.drain(..) {
@@ -651,7 +669,7 @@ impl<'a, S: StateReader> View<'a, S> {
     }
 
     #[never_panics]
-    pub fn swap_codes(&mut self, codes: &mut keyed::HashMap<B256, Rc<Bytecode>>) {
+    pub fn swap_codes(&mut self, codes: &mut HashMap<B256, Rc<Bytecode>>) {
         std::mem::swap(&mut self.codes, codes);
     }
 
@@ -739,11 +757,13 @@ impl<'a, S: StateReader> View<'a, S> {
 }
 
 impl<'a, S: StateReader> Database for View<'a, S> {
-    fn basic(&mut self, address: &Address) -> Option<AccountInfo> {
+    fn basic(&mut self, address: &Address) -> Option<AccountInfo>
+    {
         self.basic_from_base(address).0
     }
 
-    fn basic_from_base(&mut self, address: &Address) -> (Option<AccountInfo>, bool) {
+    fn basic_from_base(&mut self, address: &Address) -> (Option<AccountInfo>, bool)
+    {
         if let Some(mission) = &self.wait.mission {
             if let Some(info) = mission.aside.accounts.get(address) {
                 return (Some(*info), false);
@@ -768,7 +788,8 @@ impl<'a, S: StateReader> Database for View<'a, S> {
         (resolved.info, resolved.from_base)
     }
 
-    fn code_by_hash(&mut self, code_hash: &B256) -> Rc<Bytecode> {
+    fn code_by_hash(&mut self, code_hash: &B256) -> Rc<Bytecode>
+    {
         if let Some(mission) = &self.wait.mission {
             if let Some(code) = mission.aside.codes.get(code_hash) {
                 return Rc::new(Bytecode::new(code.as_slice()));
@@ -794,11 +815,13 @@ impl<'a, S: StateReader> Database for View<'a, S> {
         }
     }
 
-    fn storage(&mut self, address: &Address, slot: &U256) -> U256 {
+    fn storage(&mut self, address: &Address, slot: &U256) -> U256
+    {
         self.storage_from_base(address, slot).0
     }
 
-    fn storage_from_base(&mut self, address: &Address, slot: &U256) -> (U256, bool) {
+    fn storage_from_base(&mut self, address: &Address, slot: &U256) -> (U256, bool)
+    {
         if let Some(mission) = &self.wait.mission {
             if let Some(value) = mission.aside.slots.get(&(*address, slot.0)) {
                 return (*value, false);
@@ -841,7 +864,8 @@ impl<'a, S: StateReader> Database for View<'a, S> {
         self.base.has_storage(address)
     }
 
-    fn stalls(&mut self, address: &Address, slot: Option<&U256>) -> bool {
+    fn stalls(&mut self, address: &Address, slot: Option<&U256>) -> bool
+    {
         if !self.ahead || self.ground.holds(address, slot) {
             return false;
         }
@@ -896,7 +920,8 @@ impl<'a, S: StateReader> Database for View<'a, S> {
         }
     }
 
-    fn glimpse_account(&mut self, address: &Address) -> Glimpse {
+    fn glimpse_account(&mut self, address: &Address) -> Glimpse
+    {
         if let Some(mission) = &self.wait.mission {
             if let Some(info) = mission.aside.accounts.get(address) {
                 return Glimpse::Known { info: Some(*info), balance_unknown: false };
@@ -905,7 +930,8 @@ impl<'a, S: StateReader> Database for View<'a, S> {
         self.memory.glimpse_account(self.base, address, self.tx)
     }
 
-    fn glimpse_slot(&mut self, address: &Address, slot: &U256) -> Option<U256> {
+    fn glimpse_slot(&mut self, address: &Address, slot: &U256) -> Option<U256>
+    {
         if let Some(mission) = &self.wait.mission {
             if let Some(value) = mission.aside.slots.get(&(*address, slot.0)) {
                 return Some(*value);
@@ -914,7 +940,8 @@ impl<'a, S: StateReader> Database for View<'a, S> {
         self.memory.glimpse_slot(self.base, address, slot, self.tx)
     }
 
-    fn glimpse_code(&mut self, code_hash: &B256) -> Option<Rc<Bytecode>> {
+    fn glimpse_code(&mut self, code_hash: &B256) -> Option<Rc<Bytecode>>
+    {
         match self.codes.get(code_hash) {
             Some(code) => return Some(Rc::clone(code)),
             None => {}
@@ -943,7 +970,8 @@ impl<'a, S: StateReader> Database for View<'a, S> {
         self.wait.mission.is_none() && self.board.is_some_and(|board| board.has_hands())
     }
 
-    fn dispatch(&mut self, errands: Vec<Errand>, aside: Aside) {
+    fn dispatch(&mut self, errands: Vec<Errand>, aside: Aside)
+    {
         if let Some(board) = self.board {
             let mission = Mission::new(self.tx, aside, errands);
             self.missions.push(Arc::clone(&mission));

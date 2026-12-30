@@ -3,7 +3,6 @@
 use chainspec::ChainConfig;
 use evm::Address;
 use evm::Bytecode;
-use evm::Database;
 use evm::Machine;
 use evm::NativeSet;
 use evm::B256;
@@ -20,7 +19,7 @@ use executor::Speculation;
 use executor::TxError;
 use l1fee::L1BlockInfo;
 
-use keyed::HashMap;
+use keyed::lawful::HashMap;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -38,6 +37,7 @@ use crate::park::Glance;
 use crate::park::Key;
 use crate::park::Parked;
 use crate::park::Server;
+use crate::park::Settled;
 use crate::park::Source;
 use crate::park::Value;
 use crate::shared::Memory;
@@ -48,10 +48,10 @@ use crate::state::Lanes;
 use crate::state::ReaderDb;
 use crate::state::StateReader;
 
-pub trait Frame {
-    fn open<'n, D: Database, N: NativeSet>(&mut self, db: D, natives: &'n N) -> Result<BlockExecutor<'n, D, N>, TxError>;
+pub trait Frame<C: StateReader, N> {
+    fn open<'c, 'n>(&mut self, db: ReaderDb<'c, C>, natives: &'n N) -> Result<BlockExecutor<'n, ReaderDb<'c, C>, N>, TxError>;
 
-    fn close<D: Database, N: NativeSet>(&mut self, _executor: &mut BlockExecutor<'_, D, N>) -> Result<(), TxError> {
+    fn close(&mut self, _executor: &mut BlockExecutor<'_, ReaderDb<'_, C>, N>) -> Result<(), TxError> {
         Ok(())
     }
 
@@ -63,8 +63,9 @@ struct BaseFrame<'f> {
     block: &'f BlockInput<'f>,
 }
 
-impl Frame for BaseFrame<'_> {
-    fn open<'n, D: Database, N: NativeSet>(&mut self, db: D, natives: &'n N) -> Result<BlockExecutor<'n, D, N>, TxError> {
+impl<C: StateReader, N: NativeSet> Frame<C, N> for BaseFrame<'_> {
+    fn open<'c, 'n>(&mut self, db: ReaderDb<'c, C>, natives: &'n N) -> Result<BlockExecutor<'n, ReaderDb<'c, C>, N>, TxError>
+    {
         BlockExecutor::new(self.config, db, natives, self.block, l1_info_of(self.block.transactions))
     }
 }
@@ -95,7 +96,8 @@ fn busy_end(block: &BlockInput) -> usize {
     }
 }
 
-fn scout<C: StateReader>(serial: &C, block: &BlockInput, from: usize, to: usize) -> bool {
+fn scout<C: StateReader>(serial: &C, block: &BlockInput, from: usize, to: usize) -> bool
+{
     let mut away = false;
     let end = to.min(block.transactions.len());
     for index in from..end {
@@ -152,18 +154,20 @@ pub fn execute_block<S: StateReader + Sync, N: NativeSet, L: Lanes + Sync>(
     lanes: &L,
     block: &BlockInput,
     workers: usize,
-) -> Result<(BlockOutput, Report), BlockError> {
+) -> Result<(BlockOutput, Report), BlockError>
+{
     execute_framed(&mut BaseFrame { config, block }, base, natives, lanes, block, workers)
 }
 
-pub fn execute_framed<F: Frame, S: StateReader + Sync, N: NativeSet, L: Lanes + Sync>(
+pub fn execute_framed<F: Frame<S, N>, S: StateReader + Sync, N: NativeSet, L: Lanes + Sync>(
     frame: &mut F,
     base: &S,
     natives: &N,
     lanes: &L,
     block: &BlockInput,
     workers: usize,
-) -> Result<(BlockOutput, Report), BlockError> {
+) -> Result<(BlockOutput, Report), BlockError>
+{
     run(frame, base, natives, block, 0, |context, overlay, codes, rest, senders, _, _| {
         let (speculations, report) =
             speculate_served_with::<S, L, Unserved, NoSettler>(context, base, lanes, overlay, codes, rest, senders, Vec::new(), 0, workers, None, None);
@@ -180,20 +184,22 @@ pub fn execute_block_served<S: Source, N: NativeSet, L: Lanes + Sync>(
     block: &BlockInput,
     workers: usize,
     probe_rounds: u32,
-) -> Result<(BlockOutput, Report), BlockError> {
+) -> Result<(BlockOutput, Report), BlockError>
+{
     execute_framed_served(&mut BaseFrame { config, block }, parked, source, natives, lanes, block, workers, probe_rounds)
 }
 
-pub fn execute_framed_served<F: Frame, S: Source, N: NativeSet, L: Lanes + Sync>(
+pub fn execute_framed_served<'a, F: Frame<Settled<'a, S>, N>, S: Source, N: NativeSet, L: Lanes + Sync>(
     frame: &mut F,
-    parked: &Parked,
-    source: &RefCell<S>,
+    parked: &'a Parked,
+    source: &'a RefCell<S>,
     natives: &N,
     lanes: &L,
     block: &BlockInput,
     workers: usize,
     probe_rounds: u32,
-) -> Result<(BlockOutput, Report), BlockError> {
+) -> Result<(BlockOutput, Report), BlockError>
+{
     let busy = busy_end(block).min(block.transactions.len());
     if let Some(slice) = block.transactions.get(..busy) {
         parked.expect(source, slice, block.senders);
@@ -257,7 +263,8 @@ impl<'e, S: Source, L: Lanes, E: Settler> Front<'e, S, L, E> {
         }
     }
 
-    fn lookup(&self, address: &Address) -> Lookup {
+    fn lookup(&self, address: &Address) -> Lookup
+    {
         let info = match self.glance.get(Key::Account(*address)) {
             Some(Value::Account(Some(Some(info)))) => info,
             Some(Value::Account(Some(None))) => return Lookup::Held,
@@ -274,7 +281,8 @@ impl<'e, S: Source, L: Lanes, E: Settler> Front<'e, S, L, E> {
         }
     }
 
-    fn scout(&mut self, tx: u32) {
+    fn scout(&mut self, tx: u32)
+    {
         let end = self.transactions.len().min((tx as usize).saturating_add(SCOUT_WINDOW));
         self.scouted = self.scouted.max((tx as usize).saturating_add(1));
         while self.scouted < end {
@@ -323,7 +331,8 @@ impl<S: Source, L: Lanes, E: Settler> Settler for Front<'_, S, L, E> {
         self.transactions.get(tx).is_some_and(|raw| is_transfer(raw))
     }
 
-    fn direct(&mut self, tx: u32, sender: &Address, memory: Option<&Memory>) -> Direct {
+    fn direct(&mut self, tx: u32, sender: &Address, memory: Option<&Memory>) -> Direct
+    {
         let Some(&raw) = self.transactions.get(tx as usize) else {
             return Direct::Refused;
         };
@@ -353,7 +362,8 @@ impl<S: Source, L: Lanes, E: Settler> Settler for Front<'_, S, L, E> {
         Direct::Done
     }
 
-    fn perform(&mut self, tx: u32, sender: Option<&Address>) -> Option<Changes> {
+    fn perform(&mut self, tx: u32, sender: Option<&Address>) -> Option<Changes>
+    {
         let raw = *self.transactions.get(tx as usize)?;
         let changes = self.executor.carry_out(raw, sender, true)?;
         self.glance.report(&changes);
@@ -370,7 +380,8 @@ impl<S: Source, L: Lanes, E: Settler> Settler for Front<'_, S, L, E> {
         true
     }
 
-    fn run(&mut self, memory: &Memory, tx: u32, sender: Option<&Address>) -> Option<Speculation> {
+    fn run(&mut self, memory: &Memory, tx: u32, sender: Option<&Address>) -> Option<Speculation>
+    {
         let raw = *self.transactions.get(tx as usize)?;
         let version = tx.checked_add(1)?;
         self.lane.begin();
@@ -396,20 +407,22 @@ pub fn execute_block_crewed<S: Source, N: NativeSet, L: Lanes + Clone + Send + S
     block: &BlockInput,
     workers: usize,
     probe_rounds: u32,
-) -> Result<(BlockOutput, Report), BlockError> {
+) -> Result<(BlockOutput, Report), BlockError>
+{
     execute_framed_crewed(&mut BaseFrame { config, block }, crew, source, natives, lanes, block, workers, probe_rounds)
 }
 
-pub fn execute_framed_crewed<F: Frame, S: Source, N: NativeSet, L: Lanes + Clone + Send + Sync + 'static>(
+pub fn execute_framed_crewed<'a, F: Frame<Settled<'a, S>, N>, S: Source, N: NativeSet, L: Lanes + Clone + Send + Sync + 'static>(
     frame: &mut F,
-    crew: &Crew<Parked, L>,
-    source: &RefCell<S>,
+    crew: &'a Crew<Parked, L>,
+    source: &'a RefCell<S>,
     natives: &N,
     lanes: &L,
     block: &BlockInput,
     workers: usize,
     probe_rounds: u32,
-) -> Result<(BlockOutput, Report), BlockError> {
+) -> Result<(BlockOutput, Report), BlockError>
+{
     let parked = crew.base();
     let busy = busy_end(block).min(block.transactions.len());
     if let Some(slice) = block.transactions.get(..busy) {
@@ -440,7 +453,7 @@ pub fn execute_framed_crewed<F: Frame, S: Source, N: NativeSet, L: Lanes + Clone
     })
 }
 
-fn run<R: Frame, C: StateReader, N: NativeSet, F>(
+fn run<R: Frame<C, N>, C: StateReader, N: NativeSet, F>(
     frame: &mut R,
     serial: &C,
     natives: &N,
@@ -477,7 +490,18 @@ where
         index += 1;
     }
     let busy = busy_end(block).min(total).max(prefix) - prefix;
-    let busy_senders: Option<Vec<Address>> = (prefix..prefix + busy).map(|index| block.senders.get(index)).collect();
+    let mut busy_senders_vec: Vec<Address> = Vec::with_capacity(busy);
+    let mut all_known = true;
+    for idx in prefix..prefix + busy {
+        match block.senders.get(idx) {
+            Some(sender) => busy_senders_vec.push(sender),
+            None => {
+                all_known = false;
+                break;
+            }
+        }
+    }
+    let busy_senders: Option<Vec<Address>> = if all_known { Some(busy_senders_vec) } else { None };
     let mut codes: Vec<(B256, Vec<u8>)> = Vec::new();
     let overlay = executor.overlay(&mut codes);
     let context = executor.context().clone();

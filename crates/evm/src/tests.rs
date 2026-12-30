@@ -473,21 +473,21 @@ fn thawed_code_keeps_bytes_and_every_analysis_entry() {
     let cancun = crate::opcode::build_table(&Spec::cancun());
     let osaka = crate::opcode::build_table(&Spec::osaka());
     assert!(!original.analyzed());
-    let plain = original.script(&cancun, Fork::Cancun).1;
+    let plain = original.script(&cancun, Fork::Cancun).unwrap().1;
     let image = original.freeze();
     let thawed = crate::Bytecode::thaw(&image);
     assert!(thawed.analyzed());
     assert!(same(thawed.bytes(), code.as_slice()));
     assert_eq!(thawed.padded().len(), original.padded().len());
-    let thawed_plain = thawed.script(&cancun, Fork::Cancun).1;
+    let thawed_plain = thawed.script(&cancun, Fork::Cancun).unwrap().1;
     let mut pc: usize = 0;
     while pc < code.len() + 8 {
         assert_eq!(thawed_plain.lookup(pc), plain.lookup(pc));
         pc += 1;
     }
-    let clz = original.script(&osaka, Fork::Osaka).1;
+    let clz = original.script(&osaka, Fork::Osaka).unwrap().1;
     let both = crate::Bytecode::thaw(&original.freeze());
-    let thawed_clz = both.script(&cancun, Fork::Osaka).1;
+    let thawed_clz = both.script(&cancun, Fork::Osaka).unwrap().1;
     pc = 0;
     while pc < code.len() + 8 {
         assert_eq!(thawed_clz.lookup(pc), clz.lookup(pc));
@@ -782,8 +782,59 @@ fn oversized_topic_count() {
 fn missing_block_rank() {
     let code = crate::Bytecode::new(&[0x00]);
     let table = crate::opcode::build_table(&Spec::cancun());
-    let (_, analysis) = code.script(&table, Fork::Cancun);
+    let (_, analysis) = code.script(&table, Fork::Cancun).unwrap();
     assert_eq!(analysis.block_at(u32::MAX), 0);
     assert_eq!(analysis.holding(usize::MAX), 0);
     assert_eq!(analysis.start_of(u32::MAX), None);
+}
+
+#[test]
+fn creation_revert_discards_synthetic_slots() {
+    let address = [1u8; 20];
+    let mut db = InMemoryDb::new();
+    db.set_account(&address, U256::ONE, 0);
+    db.set_storage(&address, U256::ZERO, U256::ONE);
+    let mut journal = Journal::new(db);
+    let account = journal.load_account(&address);
+    assert!(!journal.has_collision(account, false));
+    let mark = journal.checkpoint();
+    journal.mark_created(account);
+    assert_eq!(journal.sload(account, U256::ZERO), (U256::ZERO, true));
+    journal.revert(mark);
+    assert_eq!(journal.sload(account, U256::ZERO), (U256::ONE, true));
+}
+
+#[test]
+fn first_access_after_stamp_rollover_is_cold() {
+    let mut journal = Journal::new(InMemoryDb::new());
+    let account = journal.load_account(&[2u8; 20]);
+    journal.warm_account(account);
+    journal.sload(account, U256::ONE);
+    journal.renumber(u32::MAX as u64);
+    journal.end_tx();
+    assert!(journal.warm_account(account));
+    assert!(journal.sload(account, U256::ZERO).1);
+    assert!(journal.sload(account, U256::ONE).1);
+}
+
+#[test]
+fn shuffle_rejects_oversized_stack_height() {
+    let mut stack = [U256::ZERO; crate::host::STACK_LIMIT];
+    assert_eq!(
+        crate::amsterdam::shuffle(0xe7, 0, &mut stack, crate::host::STACK_LIMIT + 1),
+        Err(crate::HaltReason::StackOverflow)
+    );
+    assert_eq!(
+        crate::amsterdam::shuffle(0xe8, 0, &mut stack, crate::host::STACK_LIMIT + 1),
+        Err(crate::HaltReason::StackOverflow)
+    );
+}
+
+#[test]
+fn traced_spent_handles_high_gas_without_overflow() {
+    let before = crate::gas::Meter { gas: 1u64 << 63, reserve: crate::gas::Reserve::of(0) };
+    let after = crate::gas::Meter { gas: (1u64 << 63) - 3, reserve: crate::gas::Reserve::of(0) };
+    assert_eq!(crate::traced::spent(&before, &after, 0), (3, 0));
+    let low = crate::gas::Meter { gas: 1, reserve: crate::gas::Reserve::of(0) };
+    assert_eq!(crate::traced::spent(&before, &low, 0), ((1u64 << 63) - 1, 0));
 }

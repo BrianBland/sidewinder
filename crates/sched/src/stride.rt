@@ -40,7 +40,8 @@ struct Follower<'a, D, N, F> {
 }
 
 impl<D: Database, N: NativeSet, F: FnMut(&mut D, usize, StateDiff, PendingReceipts)> Follower<'_, D, N, F> {
-    fn enter(&mut self) {
+    fn enter(&mut self)
+    {
         let Some(block) = self.blocks.get(self.done) else { return };
         let Some(natives) = self.natives.get(self.done) else { return };
         let Some(db) = self.db.take() else { return };
@@ -54,7 +55,8 @@ impl<D: Database, N: NativeSet, F: FnMut(&mut D, usize, StateDiff, PendingReceip
         }
     }
 
-    fn turn(&mut self) {
+    fn turn(&mut self)
+    {
         while self.left == 0 {
             let Some(executor) = self.open.take() else { return };
             self.gas = self.gas.saturating_add(executor.gas_used());
@@ -66,7 +68,8 @@ impl<D: Database, N: NativeSet, F: FnMut(&mut D, usize, StateDiff, PendingReceip
         }
     }
 
-    fn passed(&mut self) {
+    fn passed(&mut self)
+    {
         self.left = self.left.saturating_sub(1);
         self.turn();
     }
@@ -85,19 +88,26 @@ impl<D: Database, N: NativeSet, F: FnMut(&mut D, usize, StateDiff, PendingReceip
         self.open.as_mut().is_some_and(|executor| executor.holds_same_base(speculation))
     }
 
-    fn apply(&mut self, speculation: Speculation) {
-        if self.open.as_mut().is_some_and(|executor| executor.apply(speculation)) {
-            self.passed();
+    fn apply(&mut self, speculation: Speculation)
+    {
+        if let Some(executor) = self.open.as_mut() {
+            if executor.apply(speculation) {
+                self.passed();
+            }
         }
     }
 
-    fn apply_same_base(&mut self, speculation: Speculation) {
-        if self.open.as_mut().is_some_and(|executor| executor.apply_same_base(speculation)) {
-            self.passed();
+    fn apply_same_base(&mut self, speculation: Speculation)
+    {
+        if let Some(executor) = self.open.as_mut() {
+            if executor.apply_same_base(speculation) {
+                self.passed();
+            }
         }
     }
 
-    fn perform(&mut self, tx: u32, sender: Option<&Address>) -> Option<Changes> {
+    fn perform(&mut self, tx: u32, sender: Option<&Address>) -> Option<Changes>
+    {
         let raw = self.bodies.get(tx as usize)?;
         let executor = self.open.as_mut()?;
         self.reruns = self.reruns.saturating_add(1);
@@ -125,7 +135,8 @@ pub struct Plan<N> {
 }
 
 impl<N: Clone> Plan<N> {
-    pub fn new(config: &ChainConfig, blocks: &[BlockInput], natives: &[N]) -> Result<Plan<N>, StrideError> {
+    pub fn new(config: &ChainConfig, blocks: &[BlockInput], natives: &[N]) -> Result<Plan<N>, StrideError>
+    {
         let Some(first_block) = blocks.first() else {
             return Err(StrideError::Shape);
         };
@@ -171,7 +182,8 @@ impl<N: Clone> Plan<N> {
         Ok(Plan { sequence, bodies: Arc::new(bodies), senders, board: board.hold_workers(), foreseen: false })
     }
 
-    pub fn foresee(&mut self, parked: &Parked, blocks: &[BlockInput]) {
+    pub fn foresee(&mut self, parked: &Parked, blocks: &[BlockInput])
+    {
         parked.foresee(blocks);
         self.foreseen = true;
     }
@@ -230,7 +242,8 @@ pub fn execute_stride<S: Source, D: Database, N: NativeSet + Clone + Send + Sync
     workers: usize,
     db: D,
     carry: impl FnMut(&mut D, usize, StateDiff, PendingReceipts),
-) -> Result<Stride<D>, StrideError> {
+) -> Result<Stride<D>, StrideError>
+{
     if !plan.suits(blocks) {
         return Err(StrideError::Shape);
     }

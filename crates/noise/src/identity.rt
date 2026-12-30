@@ -6,7 +6,7 @@ use keyops::{KeyOps, Native};
 use multiaddr::{decode_public_key, encode_public_key, PeerId, KEY_TYPE_SECP256K1};
 
 pub fn encode_identity_payload(identity_secret: &[u8; 32], static_public: &[u8; 32], out: &mut Vec<u8>) -> Result<(), Error>
-panics_only_if { ⊤ }
+panics_only_if { specs.Unmarked }
 {
     encode_identity_payload_by::<Native>(identity_secret, static_public, out)
 }
@@ -34,7 +34,7 @@ pub fn encode_identity_payload_by<K: KeyOps>(identity_secret: &[u8; 32], static_
 }
 
 pub fn verify_identity_payload(payload: &[u8], remote_static: &[u8; 32]) -> Result<PeerId, Error>
-panics_only_if { ⊤ }
+panics_only_if { specs.Unmarked }
 {
     verify_identity_payload_by::<Native>(payload, remote_static)
 }

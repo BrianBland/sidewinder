@@ -6,6 +6,59 @@ pub mod Headers
 pub mod Requests
 
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.ethereum.crate.needs use
+    execute-foretell-ask_for-allowed-goal,
+    groups-impl-Stage-for-Bench-D-N-call-system_call-allowed-goal,
+    listed-run_listed-closure-1-Fn-call-work-allowed-goal,
+    listed-run_listed-closure-2-FnOnce-call_once-work-allowed-goal,
+    listed-run_served-closure-1-Fn-call-leave-allowed-goal,
+    listed-run_served-closure-1-Fn-call-work-allowed-goal,
+    listed-run_served-closure-3-FnOnce-call_once-serve-allowed-goal,
+    listed-run_served-plan-run-allowed-goal,
+    listed-run_served-settle-allowed-goal,
+    scheduled-run_crewed-execute_framed_crewed-done-allowed-goal,
+    scheduled-run_scheduled-execute_framed-done-allowed-goal
+from Rattle.ethereum.specs use relocked, unmarked
+from Rattle.evm.contracts use types-Bytecode-read-Hidden as Hidden
+from Rattle.std.contracts use
+    collections-hash_map-map-HashMap-read-Hidden as Maps,
+    collections-hash_set-HashSet-read-Hidden as Sets,
+    collections-vec_deque-VecDeque-read-Hidden as Deques,
+    sync-arc-object-ArcDyn-read-Hidden as ArcDyn
+from RattleGenerated.Prelude use inl, inr
 from std.List use append_assoc
 
 pub ruleset default_tactic = (auto, with_elements, with_lists, append_assoc)
+
+pub execute-foretell-ask_for-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ → execute-foretell-ask_for-allowed-goal {𝓁}
+execute-foretell-ask_for-allowed _ _ = λ _. inr relocked
+
+pub groups-impl-Stage-for-Bench-D-N-call-system_call-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → groups-impl-Stage-for-Bench-D-N-call-system_call-allowed-goal {𝓁}
+groups-impl-Stage-for-Bench-D-N-call-system_call-allowed _ _ = λ _. inr unmarked
+
+pub listed-run_listed-closure-1-Fn-call-work-allowed {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → listed-run_listed-closure-1-Fn-call-work-allowed-goal {𝓁}
+listed-run_listed-closure-1-Fn-call-work-allowed _ _ = λ _. unmarked
+
+pub listed-run_listed-closure-2-FnOnce-call_once-work-allowed {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → listed-run_listed-closure-2-FnOnce-call_once-work-allowed-goal {𝓁}
+listed-run_listed-closure-2-FnOnce-call_once-work-allowed _ _ = λ _. unmarked
+
+pub listed-run_served-closure-1-Fn-call-work-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → listed-run_served-closure-1-Fn-call-work-allowed-goal {𝓁}
+listed-run_served-closure-1-Fn-call-work-allowed _ _ = λ _. inl unmarked
+
+pub listed-run_served-closure-1-Fn-call-leave-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → listed-run_served-closure-1-Fn-call-leave-allowed-goal {𝓁}
+listed-run_served-closure-1-Fn-call-leave-allowed _ _ = λ _. inr relocked
+
+pub listed-run_served-closure-3-FnOnce-call_once-serve-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ → listed-run_served-closure-3-FnOnce-call_once-serve-allowed-goal {𝓁}
+listed-run_served-closure-3-FnOnce-call_once-serve-allowed _ _ = λ _. relocked
+
+pub listed-run_served-plan-run-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → listed-run_served-plan-run-allowed-goal {𝓁}
+listed-run_served-plan-run-allowed _ _ = λ _. inr (inr (inl relocked))
+
+pub listed-run_served-settle-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → listed-run_served-settle-allowed-goal {𝓁}
+listed-run_served-settle-allowed _ _ = λ _. inr (inr (inl relocked))
+
+pub scheduled-run_scheduled-execute_framed-done-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → scheduled-run_scheduled-execute_framed-done-allowed-goal {𝓁}
+scheduled-run_scheduled-execute_framed-done-allowed _ _ = λ _. inr (inl unmarked)
+
+pub scheduled-run_crewed-execute_framed_crewed-done-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃deques : Deques {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → scheduled-run_crewed-execute_framed_crewed-done-allowed-goal {𝓁}
+scheduled-run_crewed-execute_framed_crewed-done-allowed _ _ = λ _. inr (inl unmarked)

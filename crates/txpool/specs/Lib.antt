@@ -1,5 +1,6 @@
 from RattleGenerated.Prelude use
     Bool, None, Option, Some, cond, eqb, leb, ltb, min, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌||◌
+pub from Rattle.types.specs use Unmarked, unmarked
 from Rattle.u256.types use U256
 pub from Rattle.u256.specs use value
 

@@ -91,6 +91,7 @@ fn balance_out<D: Database>(
           → specs.Balanced (aside && specs.is_credit (specs.balance_seen journal.now.reads account.now) account.now.exists (specs.value before) (specs.value after))
               account.now.address before after credits.old credits.new result
     }
+    panics_only_if { length journal.now.world.accounts ≤ index }
 {
     if aside && (after.gt(before) || (after.lt(before) && account.exists && !journal.balance_observed(index))) {
         credits.push((account.address, after.sub(before)));
@@ -129,6 +130,7 @@ fn capture_account<D: Database>(
         (a : _) → get_elem? journal.now.world.accounts index ≡ Some a
           → specs.Taken_out aside (specs.balance_seen journal.now.reads a) a codes.old codes.new credits.old credits.new result
     }
+    panics_only_if { length journal.now.world.accounts ≤ index }
 {
     let account = journal.account(index);
     let before = info_then(account);

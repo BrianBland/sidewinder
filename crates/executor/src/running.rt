@@ -10,6 +10,7 @@ use evm::Message;
 use evm::NativeSet;
 use evm::RecoverAuthority;
 use evm::TxEnv;
+use precompiles::BasePrecompiles;
 use types::Transaction;
 use types::TxType;
 use u256::U256;
@@ -55,19 +56,25 @@ pub(crate) fn env_for(context: &BlockContext, origin: &Address, gas_price: U256)
     }
 }
 
-fn run_deposit<E: Engine, D: Database, N: NativeSet>(
+fn run_deposit<E: Engine<D, BasePrecompiles, N>, D: Database, N: NativeSet>(
     machine: &mut E,
     journal: &mut Journal<D>,
     context: &BlockContext,
     natives: &N,
     tx: &Transaction,
-) -> TxOutcome
-    ensures bounds { (result.gas_used ≤ tx.now.gas_limit) × (result.da_footprint ≡ 0) }
+) -> Result<TxOutcome, TxError>
+    ensures bounds { (out : _) → result ≡ Ok out → (out.gas_used ≤ tx.now.gas_limit) × (out.da_footprint ≡ 0) }
+    ensures refused {
+        (it : specs.Behind) (e : _) → E-Engine.obeys machine.old context.now.spec → D-Database.state journal.old.db ≡ Some it
+          → specs.Ready it.now context.now journal.old.world journal.old.empty_code
+          → result ≡ Err e → specs.Same it.now journal.old.world journal.new.world
+    }
+    ensures only_impossible { (e : _) → result ≡ Err e → e ≡ types.validity-TxError.ImpossibleState }
     ensures done {
-        (it : specs.Behind) (t : specs.Transaction) → E-Engine.obeys machine.old context.now.spec → D-Database.state journal.old.db ≡ Some it
+        (it : specs.Behind) (t : specs.Transaction) (out : _) → E-Engine.obeys machine.old context.now.spec → D-Database.state journal.old.db ≡ Some it
           → specs.Ready it.now context.now journal.old.world journal.old.empty_code → specs.Formed t → specs.Shows tx.now t
-          → t.kind ≡ specs.deposit → t.gas < 2 ^ 63
-          → specs.Deposited (E-Engine.does context.now.spec) it.now context.now t journal.old.world journal.new.world result
+          → t.kind ≡ specs.deposit → t.gas < 2 ^ 63 → result ≡ Ok out
+          → specs.Deposited (E-Engine.does context.now.spec) it.now context.now t journal.old.world journal.new.world out
     }
     ensures kept {
         (it : specs.Behind) → E-Engine.obeys machine.old context.now.spec → D-Database.state journal.old.db ≡ Some it
@@ -76,6 +83,10 @@ fn run_deposit<E: Engine, D: Database, N: NativeSet>(
             × specs.Fit journal.new.world × E-Engine.obeys machine.new context.now.spec
     }
 {
+    let before = journal.checkpoint();
+    if journal.account_count() >= u32::MAX as usize {
+        return Err(TxError::ImpossibleState);
+    }
     let sender = tx.from;
     let mint = U256::from_u128(tx.mint);
     let sender_account = journal.load_account(&sender);
@@ -85,12 +96,19 @@ fn run_deposit<E: Engine, D: Database, N: NativeSet>(
     let intrinsic = match deposit_terms(&context.spec, tx, input) {
         Some(intrinsic) => intrinsic,
         None => {
+            if journal.account_count() >= u32::MAX as usize {
+                journal.revert(before);
+                return Err(TxError::ImpossibleState);
+            }
             fail_deposit(journal, start, &sender, nonce, mint);
-            return failed_deposit(tx.gas_limit, nonce, receipt_version(context.fork));
+            return Ok(failed_deposit(tx.gas_limit, nonce, receipt_version(context.fork)));
         }
     };
     open_deposit(journal, sender_account, mint, if tx.is_create() { None } else { Some(nonce.saturating_add(1)) });
-    warm_access_list(journal, tx);
+    if !warm_access_list(journal, tx) {
+        journal.revert(before);
+        return Err(TxError::ImpossibleState);
+    }
     let env = env_for(context, &sender, U256::ZERO);
     let message = Message { caller: sender, to: tx.to, value: tx.value, input, gas_limit: tx.gas_limit - intrinsic.standard };
     let result = machine.run(journal, &env, &context.precompiles, natives, &message);
@@ -98,14 +116,18 @@ fn run_deposit<E: Engine, D: Database, N: NativeSet>(
         ExitStatus::Success => (true, result.gas_refund),
         ExitStatus::Revert => (false, 0),
         ExitStatus::Halt(_) => {
+            if journal.account_count() >= u32::MAX as usize {
+                journal.revert(before);
+                return Err(TxError::ImpossibleState);
+            }
             fail_deposit(journal, start, &sender, nonce, mint);
-            return failed_deposit(tx.gas_limit, nonce, receipt_version(context.fork));
+            return Ok(failed_deposit(tx.gas_limit, nonce, receipt_version(context.fork)));
         }
     };
     let gas_used = settle_gas(tx.gas_limit, result.gas_left, refund, intrinsic.floor);
     let logs = journal.take_logs();
     journal.end_tx();
-    TxOutcome {
+    Ok(TxOutcome {
         success,
         gas_used,
         da_footprint: 0,
@@ -114,10 +136,10 @@ fn run_deposit<E: Engine, D: Database, N: NativeSet>(
         deposit_receipt_version: receipt_version(context.fork),
         created_address: if success { result.created_address } else { None },
         output: result.output,
-    }
+    })
 }
 
-fn run_signed<E: Engine, D: Database, N: NativeSet>(
+fn run_signed<E: Engine<D, BasePrecompiles, N>, D: Database, N: NativeSet>(
     machine: &mut E,
     journal: &mut Journal<D>,
     context: &BlockContext,
@@ -127,9 +149,10 @@ fn run_signed<E: Engine, D: Database, N: NativeSet>(
     limits: Limits,
     defer: bool,
 ) -> Result<(TxOutcome, Option<FeeCredits>), TxError>
+    panics_only_if { bounds-panic ⊎ specs.Unmarked }
     ensures bounds { (out : _) (later : _) → result ≡ Ok (out, later) → (out.gas_used ≤ limits.gas) × (out.da_footprint ≤ limits.footprint) }
     ensures refused {
-        (it : specs.Behind) (e : _) → D-Database.state journal.old.db ≡ Some it
+        (it : specs.Behind) (e : _) → E-Engine.obeys machine.old context.now.spec → D-Database.state journal.old.db ≡ Some it
           → specs.Ready it.now context.now journal.old.world journal.old.empty_code
           → result ≡ Err e → specs.Same it.now journal.old.world journal.new.world
     }
@@ -138,6 +161,7 @@ fn run_signed<E: Engine, D: Database, N: NativeSet>(
           → specs.Ready it.now context.now journal.old.world journal.old.empty_code → specs.Formed t → specs.Shows tx.now t → limits.gas < 2 ^ 63
           → ((size : _) → limits.size ≡ Some size → size ≡ specs.flz_u32_spec tx.now.raw.now)
           → specs.Payable it.now context.now t tx.now.raw.now sender.now limits.gas limits.footprint journal.old.world
+          → e ≢ types.validity-TxError.ImpossibleState
           → result ≢ Err e
     }
     ensures done {
@@ -155,6 +179,10 @@ fn run_signed<E: Engine, D: Database, N: NativeSet>(
             × specs.Fit journal.new.world × E-Engine.obeys machine.new context.now.spec
     }
 {
+    let before = journal.checkpoint();
+    if journal.account_count() >= u32::MAX as usize {
+        return Err(TxError::ImpossibleState);
+    }
     let base_fee = context.block.basefee;
     let input = tx.input();
     let paid =
@@ -163,15 +191,28 @@ fn run_signed<E: Engine, D: Database, N: NativeSet>(
         Some(info) => info,
         None => return Err(TxError::MissingL1Info),
     };
-    warm_access_list(journal, tx);
+    if !warm_access_list(journal, tx) {
+        journal.revert(before);
+        return Err(TxError::ImpossibleState);
+    }
     let given_back = match tx.tx_type {
-        TxType::Eip7702 => apply_authorizations(journal, context.chain_id, tx),
+        TxType::Eip7702 => match apply_authorizations(journal, context.chain_id, tx) {
+            Some(amount) => amount,
+            None => {
+                journal.revert(before);
+                return Err(TxError::ImpossibleState);
+            }
+        },
         _ => 0,
     };
     let env = env_for(context, sender, paid.gas_price);
     let message =
         Message { caller: *sender, to: tx.to, value: tx.value, input, gas_limit: tx.gas_limit - paid.intrinsic.standard };
     let result = machine.run(journal, &env, &context.precompiles, natives, &message);
+    if journal.account_count() > (u32::MAX as usize) - 5 {
+        journal.revert(before);
+        return Err(TxError::ImpossibleState);
+    }
     let (success, refund) = match result.status {
         ExitStatus::Success => (true, (given_back as i64).saturating_add(result.gas_refund)),
         _ => (false, given_back as i64),
@@ -194,7 +235,7 @@ fn run_signed<E: Engine, D: Database, N: NativeSet>(
     ))
 }
 
-pub(crate) fn run_transaction<E: Engine, D: Database, N: NativeSet>(
+pub(crate) fn run_transaction<E: Engine<D, BasePrecompiles, N>, D: Database, N: NativeSet>(
     machine: &mut E,
     journal: &mut Journal<D>,
     context: &BlockContext,
@@ -204,9 +245,10 @@ pub(crate) fn run_transaction<E: Engine, D: Database, N: NativeSet>(
     limits: Limits,
     defer: bool,
 ) -> Result<(TxOutcome, Option<FeeCredits>), TxError>
+    panics_only_if { bounds-panic ⊎ specs.Unmarked }
     ensures bounds { (out : _) (later : _) → result ≡ Ok (out, later) → (out.gas_used ≤ limits.gas) × (out.da_footprint ≤ limits.footprint) }
     ensures refused {
-        (it : specs.Behind) (e : _) → D-Database.state journal.old.db ≡ Some it
+        (it : specs.Behind) (e : _) → E-Engine.obeys machine.old context.now.spec → D-Database.state journal.old.db ≡ Some it
           → specs.Ready it.now context.now journal.old.world journal.old.empty_code
           → result ≡ Err e → specs.Same it.now journal.old.world journal.new.world
     }
@@ -229,6 +271,7 @@ pub(crate) fn run_transaction<E: Engine, D: Database, N: NativeSet>(
           → specs.Ready it.now context.now journal.old.world journal.old.empty_code → specs.Formed t → specs.Shows tx.now t → limits.gas < 2 ^ 63
           → ((size : _) → limits.size ≡ Some size → size ≡ specs.flz_u32_spec tx.now.raw.now)
           → specs.Acceptable it.now context.now t tx.now.raw.now sender.now limits.gas limits.footprint journal.old.world
+          → e ≢ types.validity-TxError.ImpossibleState
           → result ≢ Err e
     }
 {
@@ -236,7 +279,8 @@ pub(crate) fn run_transaction<E: Engine, D: Database, N: NativeSet>(
         if tx.gas_limit > limits.gas {
             return Err(TxError::GasLimitAboveBlockRemainder);
         }
-        return Ok((run_deposit(machine, journal, context, natives, tx), None));
+        let outcome = run_deposit(machine, journal, context, natives, tx)?;
+        return Ok((outcome, None));
     }
     run_signed(machine, journal, context, natives, tx, sender, limits, defer)
 }
@@ -256,7 +300,7 @@ pub(crate) fn sender_of<R: RecoverAuthority>(tx: &Transaction, recoverer: &R) ->
     recoverer.recover(&digest, signature.recovery_id, &U256::from_be_bytes(&signature.r), &U256::from_be_bytes(&signature.s))
 }
 
-pub(crate) fn run_raw<E: Engine, R: RecoverAuthority, D: Database, N: NativeSet>(
+pub(crate) fn run_raw<E: Engine<D, BasePrecompiles, N>, R: RecoverAuthority, D: Database, N: NativeSet>(
     machine: &mut E,
     journal: &mut Journal<D>,
     context: &BlockContext,
@@ -268,9 +312,10 @@ pub(crate) fn run_raw<E: Engine, R: RecoverAuthority, D: Database, N: NativeSet>
     used: Used,
     defer: bool,
 ) -> Result<(u8, TxOutcome, Option<FeeCredits>), TxError>
+    panics_only_if { bounds-panic ⊎ specs.Unmarked }
     ensures bounds { (byte : _) (out : _) (later : _) → result ≡ Ok (byte, out, later) → (used.gas + out.gas_used < 2 ^ 64) × (used.footprint + out.da_footprint < 2 ^ 64) }
     ensures refused {
-        (it : specs.Behind) (e : _) → D-Database.state journal.old.db ≡ Some it
+        (it : specs.Behind) (e : _) → E-Engine.obeys machine.old context.now.spec → D-Database.state journal.old.db ≡ Some it
           → specs.Ready it.now context.now journal.old.world journal.old.empty_code
           → result ≡ Err e → specs.Same it.now journal.old.world journal.new.world
     }
