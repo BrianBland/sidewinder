@@ -1,0 +1,164 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.evm.specs.Instructions use lit
+from Rattle.evm.specs.Looking use Around, looked
+from Rattle.evm.specs.Walking use Ground, Held, Leapt, Opened
+from Rattle.evm.types use bare-safe-Board as Board, bare-safe-Scene as Scene, raw-Action as Action, raw-State as State, walk-Turn as Turn
+from Rattle.step.specs.Memory use Whole, read, write
+from Rattle.step.specs.Opcodes use adds, exists, takes
+from Rattle.step.specs.States use Machine, Stepped, items, memory_after, no_word, pc_after, plain, stack_after, stepped, surcharge, top
+from Rattle.u256.specs use number, of_big_endian, value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, length, ltb, take, true, ℕ, ⊤, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use drop, get_or, set
+
+-- The stack of the paper's machine while its top item is in a register: the others are in their places.
+abbrev pub held_stack : List U256 → ℕ → List ℕ → List ℕ
+held_stack slots zero _ = []
+held_stack slots (suc n) tos = number tos ∷ items slots n
+
+abbrev pub held_machine : Board → State → Machine
+held_machine board state = record {
+    gas = state.gas; pc = state.at.index; memory = drop board.base board.memory.old;
+    stack = held_stack board.stack.old state.top.height state.tos }
+
+-- What stays as it was while a body runs: all but the stack, and the one place under it.
+abbrev pub Framed : Board → Board → Type 0
+Framed old new = (new.stack.new ≡ old.stack.new) × (new.code ≡ old.code) × (new.memory ≡ old.memory) × (new.base ≡ old.base) × (new.blocks ≡ old.blocks)
+
+-- The same for an instruction that may write to the memory of its frame, which keeps its length.
+abbrev pub Kept : Board → Board → Type 0
+Kept old new = (new.stack.new ≡ old.stack.new) × (new.code ≡ old.code) × (new.memory.new ≡ old.memory.new) × (new.base ≡ old.base) × (new.blocks ≡ old.blocks)
+    × (length new.memory.old ≡ length old.memory.old) × (take old.base new.memory.old ≡ take old.base old.memory.old)
+
+-- A piece laid over the memory of the frame, and nothing else touched.
+abbrev pub Laid : (piece : List ℕ) (at : ℕ) → Board → Board → Type 0
+Laid piece at old new = (new.memory.old ≡ write (old.base + at) piece old.memory.old) × (new.memory.new ≡ old.memory.new)
+    × (new.under ≡ old.under) × (new.stack ≡ old.stack) × (new.code ≡ old.code) × (new.base ≡ old.base) × (new.blocks ≡ old.blocks)
+
+-- One step of the paper's machine for an instruction that neither jumps nor ends a block. `Step` leaves the instruction
+-- to the plain loop, with everything as it was.
+abbrev pub Advanced : ℕ → Board → Board → State → Action → Type 0
+Advanced op old new state (Action.Go next) =
+    (old.base ≤ length old.memory.old → Whole (drop old.base old.memory.old)
+        → stepped old.code.now op (held_machine old state) ≡ Some (held_machine new next))
+    × Kept old new × (next.top.height + takes op ≡ state.top.height + adds op) × (next.at.index ≤ state.at.index + 33)
+Advanced op old new state Action.Step = new ≡ old
+Advanced op old new state _ = ⊥
+
+-- What the paper asks of an instruction that works on the stack alone: the stack behind it, and how far it goes on.
+abbrev pub Asked : ℕ → Board → State → (width : ℕ) → (stack : List ℕ) → Type 0
+Asked op board state width stack =
+    let mu = held_machine board state in
+    (stack_after board.code.now op mu ≡ stack) × (memory_after op mu ≡ mu.memory) × (surcharge op mu ≡ 0) × (pc_after op mu.pc ≡ mu.pc + width)
+
+-- PC, MSIZE, PUSH0 to PUSH32 and DUP1 to DUP16 leave the stack as it is, and one word more on it. By then the word that
+-- was in the register is in its place.
+abbrev pub Raises : ℕ → Type 0
+Raises op = (op ≡ 0x58) ⊎ (op ≡ 0x59) ⊎ ((0x5f ≤ op) × (op ≤ 0x8f))
+
+abbrev pub raised : ℕ → Board → State → ℕ
+raised op board state =
+    cond (eqb op 0x58) state.at.index
+    (cond (eqb op 0x59) (length board.memory.old - board.base)
+    (cond (ltb op 0x80) (of_big_endian (read (state.at.index + 1) (op - 0x5f) board.code.now))
+    (number (get_or (board.under ∷ board.stack.old) (state.top.height - (op - 0x80)) no_word).field-0)))
+
+-- The instructions that make one word of two, and of one, by computing alone. BYTE takes a byte of the cell itself.
+abbrev pub Pairs : ℕ → Type 0
+Pairs op = ((0x01 ≤ op) × (op ≤ 0x03)) ⊎ ((0x10 ≤ op) × (op ≤ 0x14)) ⊎ ((0x16 ≤ op) × (op ≤ 0x18)) ⊎ ((0x1b ≤ op) × (op ≤ 0x1d))
+
+abbrev pub Singles : ℕ → Type 0
+Singles op = (op ≡ 0x15) ⊎ (op ≡ 0x19) ⊎ (op ≡ 0x1e)
+
+-- The instructions that tell one word of what the frame runs in, and have a body. What such a body sees is what the paper's I says.
+abbrev pub TOLD : List ℕ
+TOLD = [ 0x30, 0x32, 0x33, 0x34, 0x36, 0x3a, 0x3d, 0x46 ]
+
+pub record Shown (around : Around) (scene : Scene) : Type 0 where
+  pub address : around.address ≡ of_big_endian scene.address
+  pub caller : around.caller ≡ of_big_endian scene.caller
+  pub origin : around.origin ≡ of_big_endian scene.origin
+  pub price : around.price ≡ value scene.price
+  pub value : around.value ≡ value scene.value
+  pub chain_id : around.chain_id ≡ scene.chain_id
+  pub input : around.input ≡ scene.input.now
+  pub returned : around.returned ≡ scene.returned.now
+
+-- One step of the paper's machine for an instruction that looks at that. Its price is in the table.
+abbrev pub Looks : Around → ℕ → Board → Board → State → Action → Type 0
+Looks around op old new state (Action.Go next) =
+    (looked around op (held_machine old state) ≡ Some (held_machine new next)) × Framed old new × (next.top.height + takes op ≡ state.top.height + adds op)
+Looks around op old new state _ = ⊥
+
+-- What the plain dispatcher knows of an instruction that has a body.
+abbrev pub Listed : ℕ → Bool → ℕ × ℕ → Type 0
+Listed op clz (takes_, adds_) =
+    (op ≢ 0) × (takes op ≡ takes_) × (adds op ≡ adds_)
+      × ((op ≡ 0x5b) ⊎ ((op ≢ 0x5b) × (exists true true clz false op ≡ true) × ((op ≡ 0x56) ⊎ (op ≡ 0x57) ⊎ (op ≡ 0x5a) ⊎ (plain op ≡ true))))
+
+-- Where no block starts, compiled code is left alone: the interpreter goes on, and only the plain loop hands over.
+abbrev pub action_turn : (compiled : Bool) → Action → Turn
+action_turn compiled (Action.Go s) = Turn.On s.top.height s.at.index s.gas
+action_turn compiled (Action.Entered s) = Turn.On s.top.height s.at.index s.gas
+action_turn compiled (Action.Landed s) = Turn.On s.top.height s.at.index s.gas
+action_turn compiled (Action.Past s) = cond compiled (Turn.Open s.top.height s.at.index s.gas) (Turn.On s.top.height s.at.index s.gas)
+action_turn compiled (Action.Open s) = Turn.Open s.top.height s.at.index s.gas
+action_turn compiled (Action.Settle s) = Turn.Warm s.top.height s.at.index s.gas
+action_turn compiled (Action.Halt reason) = Turn.Halt reason
+action_turn compiled (Action.Hop _ _) = Turn.Astray
+action_turn compiled Action.Step = Turn.Astray
+
+abbrev pub steps : Action → Bool
+steps Action.Step = true
+steps _ = false
+
+abbrev pub carried : Action → Option State
+carried (Action.Go s) = Some s
+carried (Action.Entered s) = Some s
+carried (Action.Landed s) = Some s
+carried (Action.Past s) = Some s
+carried (Action.Open s) = Some s
+carried (Action.Settle s) = Some s
+carried (Action.Hop _ s) = Some s
+carried (Action.Halt _) = None
+carried Action.Step = None
+
+abbrev pub action_pc : Action → ℕ
+action_pc action = elim (carried action) [ Some s ↦ s.at.index | None ↦ 0 ]
+
+-- A jump leaves the stack alone. It hops into compiled code only where there is some.
+abbrev pub Carried : Type 0 → ℕ → List ℕ → Action → Type 0
+Carried flies height tos (Action.Go _) = ⊥
+Carried flies height tos Action.Step = ⊥
+Carried flies height tos (Action.Halt _) = ⊤
+Carried flies height tos (Action.Hop _ s) = flies × (s.top.height ≡ height) × (s.tos ≡ tos)
+Carried flies height tos (Action.Entered s) = (s.top.height ≡ height) × (s.tos ≡ tos)
+Carried flies height tos (Action.Landed s) = (s.top.height ≡ height) × (s.tos ≡ tos)
+Carried flies height tos (Action.Past s) = (s.top.height ≡ height) × (s.tos ≡ tos)
+Carried flies height tos (Action.Open s) = (s.top.height ≡ height) × (s.tos ≡ tos)
+Carried flies height tos (Action.Settle s) = (s.top.height ≡ height) × (s.tos ≡ tos)
+
+abbrev pub Quiet : Type 0 → Type 0 → Type 0
+Quiet flies settles = (flies → ⊥) × (settles → ⊥)
+
+-- What the plain loop learns from a body, in the words of walk.rt's own arms.
+abbrev pub Ran : (op : ℕ) (code starts blocks : List ℕ) (compiled : Bool) (base : ℕ) (memory after : List ℕ) (old new : List U256) (sp pc gas : ℕ) → Option Turn → Type 0
+Ran op code starts blocks compiled base memory after old new sp pc gas None = (new ≡ old) × (after ≡ memory)
+Ran op code starts blocks compiled base memory after old new sp pc gas (Some turn) =
+    ((op ≡ 0x56) × (new ≡ old) × (after ≡ memory)
+        × ((size : ℕ) (rules : _) (table : _) → Ground code size rules table starts blocks
+            → Leapt (take size code) table starts compiled (top 0 (items old sp)) (sp - 1) gas turn))
+    ⊎ ((op ≡ 0x57) × (new ≡ old) × (after ≡ memory)
+        × ((size : ℕ) (rules : _) (table : _) → Ground code size rules table starts blocks
+            → (top 1 (items old sp) ≡ 0 → Held (take size code) table starts (pc + 1) (sp - 2) []
+                → Opened (take size code) table starts compiled (pc + 1) (sp - 2) gas turn)
+              × (top 1 (items old sp) ≢ 0 → Leapt (take size code) table starts compiled (top 0 (items old sp)) (sp - 2) gas turn)))
+    ⊎ ((op ≡ 0x5b) × (new ≡ old) × (after ≡ memory)
+        × ((size : ℕ) (rules : _) (table : _) → Ground code size rules table starts blocks
+            → Held (take size code) table starts pc sp [] → Opened (take size code) table starts compiled pc sp gas turn))
+    ⊎ ((op ≡ 0x5a) × (after ≡ memory)
+        × elim turn [ Turn.Halt _ ↦ ⊤ | _ ↦ (word : U256) × (value word ≡ gas) × (new ≡ set old (sp - 0) word) ]
+        × ((size : ℕ) (rules : _) (table : _) → Ground code size rules table starts blocks
+            → Held (take size code) table starts (pc + 1) (sp + 1) [] → Opened (take size code) table starts compiled (pc + 1) (sp + 1) gas turn))
+    ⊎ ((op ≢ 0x56) × (op ≢ 0x57) × (op ≢ 0x5b) × (op ≢ 0x5a) × (h : ℕ) × (n : ℕ) × (left_ : ℕ) × (turn ≡ Turn.On h n left_)
+        × Stepped code op base gas (pc + 1) memory after old new sp (Some (h, n, left_)))

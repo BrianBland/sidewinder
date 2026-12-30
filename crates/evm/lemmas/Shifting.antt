@@ -1,0 +1,267 @@
+from Prim.Native.Nat use bit_or, bit_xor, suc, zero
+from Rattle.evm.specs.Lemmas.Lanes use Word, word-below
+from Rattle.evm.specs.Lemmas.Raw use get_four
+from Rattle.lanes.specs use arithmetic_right, double_left_word, double_right_word, lanes4, pick_word
+from Rattle.u256.specs use number, sar, slt
+from RattleGenerated.Prelude use List, [], cond, eqb, false, inl, inr, length, ltb, refl, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bits use bit_or_comm, bit_xor-div-two-pow, bit_xor-mod-two-pow, bit_xor-zero, mul-two-pow-bit_or, two-pow-le-two-pow, two-pow-pos
+from native.List use get_or
+from native.Nat use div-div-eq-div-mul, div-le_self, add-mul-div_left, div-eq_of_lt, div-lt_iff_lt-mul, add-mul-mod_self_left, mod-eq_of_lt, div-eq_of_lt-le, div-add-mod, mod-lt, mul-div-mul_right, mul-mod_left, mul_assoc, mul_comm, mul-add, pow-add
+from std.Path use ap, subst, sym, ◌∙◌
+
+split-power : (k n : ℕ) → k ≤ n → 2 ^ n ≡ 2 ^ (n - k) * 2 ^ k
+split-power k n low = ap (λ e. 2 ^ e) {x = n} {y = n - k + k} omega ∙ pow-add 2 (n - k) k
+
+scaled-mod : (a m p : ℕ) → 0 < m → 0 < p → a * p % (m * p) ≡ a % m * p
+scaled-mod a m p some_m some_p =
+    let parts : a * p ≡ a % m * p + m * p * (a / m) = ap (λ n. n * p) (sym (div-add-mod a m)) ∙ grind in
+    let low : a % m * p < m * p = grind only (mod-lt a some_m, some_p) in
+    ap (λ n. n % (m * p)) parts ∙ add-mul-mod_self_left (a % m * p) (m * p) (a / m) ∙ mod-eq_of_lt low
+
+below-power : (b j k : ℕ) → b < 2 ^ k * 2 ^ j → b / 2 ^ j < 2 ^ k
+below-power b j k small = (div-lt_iff_lt-mul {x = b} {y = 2 ^ k} (two-pow-pos j)).1 small
+
+-- One lane of a double shift, as a sum.
+pub left-word : (a b count : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → double_left_word a b count ≡ a * 2 ^ (count % 64) % 2 ^ 64 + b * 2 ^ (count % 64) / 2 ^ 64
+left-word a b count sa sb = go (count % 64) omega refl
+  where
+    go : (k : ℕ) → k < 64 → count % 64 ≡ k → double_left_word a b count ≡ a * 2 ^ (count % 64) % 2 ^ 64 + b * 2 ^ (count % 64) / 2 ^ 64
+    go zero _ is = grind only (is, sa, sb)
+    go (suc j) small is =
+        let k = suc j in
+        let some : eqb k 0 ≡ false = grind only in
+        let whole = split-power k 64 omega in
+        let down : b / 2 ^ (64 - k) ≡ b * 2 ^ k / 2 ^ 64 = sym (ap (λ n. b * 2 ^ k / n) whole ∙ mul-div-mul_right b (2 ^ (64 - k)) (two-pow-pos k)) in
+        let up : a * 2 ^ k % 2 ^ 64 ≡ a % 2 ^ (64 - k) * 2 ^ k = ap (λ n. a * 2 ^ k % n) whole ∙ scaled-mod a (2 ^ (64 - k)) (2 ^ k) (two-pow-pos (64 - k)) (two-pow-pos k) in
+        let low : b / 2 ^ (64 - k) < 2 ^ k = below-power b (64 - k) k (subst (λ n. b < n) (whole ∙ mul_comm (2 ^ (64 - k)) (2 ^ k)) sb) in
+        subst (λ c. cond (eqb c 0) a (bit_or (a * 2 ^ c % 2 ^ 64) (b / 2 ^ (64 - c))) ≡ a * 2 ^ c % 2 ^ 64 + b * 2 ^ c / 2 ^ 64) (sym is)
+          (ap (λ e. cond e a (bit_or (a * 2 ^ k % 2 ^ 64) (b / 2 ^ (64 - k)))) {y = false} some ∙ ap (λ x. bit_or x (b / 2 ^ (64 - k))) up ∙ mul-two-pow-bit_or k (a % 2 ^ (64 - k)) (b / 2 ^ (64 - k)) low ∙ ap (λ x. x + b / 2 ^ (64 - k)) (sym up) ∙ ap (λ x. a * 2 ^ k % 2 ^ 64 + x) down)
+
+pub right-word : (a b count : ℕ) → a < 2 ^ 64 → double_right_word a b count ≡ a / 2 ^ (count % 64) + b % 2 ^ (count % 64) * 2 ^ (64 - count % 64)
+right-word a b count sa = go (count % 64) omega refl
+  where
+    go : (k : ℕ) → k < 64 → count % 64 ≡ k → double_right_word a b count ≡ a / 2 ^ (count % 64) + b % 2 ^ (count % 64) * 2 ^ (64 - count % 64)
+    go zero _ is = grind only is
+    go (suc j) small is =
+        let k = suc j in
+        let some : eqb k 0 ≡ false = grind only in
+        let whole : 2 ^ 64 ≡ 2 ^ k * 2 ^ (64 - k) = split-power k 64 omega ∙ mul_comm (2 ^ (64 - k)) (2 ^ k) in
+        let up : b * 2 ^ (64 - k) % 2 ^ 64 ≡ b % 2 ^ k * 2 ^ (64 - k) = ap (λ n. b * 2 ^ (64 - k) % n) whole ∙ scaled-mod b (2 ^ k) (2 ^ (64 - k)) (two-pow-pos k) (two-pow-pos (64 - k)) in
+        let low : a / 2 ^ k < 2 ^ (64 - k) = below-power a k (64 - k) (subst (λ n. a < n) (split-power k 64 omega) sa) in
+        subst (λ c. cond (eqb c 0) a (bit_or (a / 2 ^ c) (b * 2 ^ (64 - c) % 2 ^ 64)) ≡ a / 2 ^ c + b % 2 ^ c * 2 ^ (64 - c)) (sym is)
+          (ap (λ e. cond e a (bit_or (a / 2 ^ k) (b * 2 ^ (64 - k) % 2 ^ 64))) {y = false} some ∙ ap (bit_or (a / 2 ^ k)) up ∙ bit_or_comm (a / 2 ^ k) (b % 2 ^ k * 2 ^ (64 - k)) ∙ mul-two-pow-bit_or (64 - k) (b % 2 ^ k) (a / 2 ^ k) low
+            ∙ (let turn : b % 2 ^ k * 2 ^ (64 - k) + a / 2 ^ k ≡ a / 2 ^ k + b % 2 ^ k * 2 ^ (64 - k) = omega in turn))
+
+-- Four limbs times p, below 2^256.
+pub upward : (x0 x1 x2 x3 p r0 r1 r2 r3 : ℕ) → r0 ≡ x0 * p % 2 ^ 64 + 0 → r1 ≡ x1 * p % 2 ^ 64 + x0 * p / 2 ^ 64
+    → r2 ≡ x2 * p % 2 ^ 64 + x1 * p / 2 ^ 64 → r3 ≡ x3 * p % 2 ^ 64 + x2 * p / 2 ^ 64 → r0 < 2 ^ 64 → r1 < 2 ^ 64 → r2 < 2 ^ 64 → r3 < 2 ^ 64
+    → r0 + 2 ^ 64 * r1 + 2 ^ 128 * r2 + 2 ^ 192 * r3 ≡ (x0 * p + 2 ^ 64 * (x1 * p) + 2 ^ 128 * (x2 * p) + 2 ^ 192 * (x3 * p)) % 2 ^ 256
+upward x0 x1 x2 x3 p r0 r1 r2 r3 e0 e1 e2 e3 s0 s1 s2 s3 = far (x0 * p) (x1 * p) (x2 * p) (x3 * p) e0 e1 e2 e3
+  where
+    far : (m0 m1 m2 m3 : ℕ) → r0 ≡ m0 % 2 ^ 64 + 0 → r1 ≡ m1 % 2 ^ 64 + m0 / 2 ^ 64 → r2 ≡ m2 % 2 ^ 64 + m1 / 2 ^ 64 → r3 ≡ m3 % 2 ^ 64 + m2 / 2 ^ 64
+        → r0 + 2 ^ 64 * r1 + 2 ^ 128 * r2 + 2 ^ 192 * r3 ≡ (m0 + 2 ^ 64 * m1 + 2 ^ 128 * m2 + 2 ^ 192 * m3) % 2 ^ 256
+    far m0 m1 m2 m3 a b c d = omega
+
+-- Limbs over p, where p * m = 2^64: the lowest four of the quotient.
+pub downward-by : (u0 u1 u2 u3 u4 high p m r0 r1 r2 r3 : ℕ) → 0 < p → 2 ^ 64 ≡ p * m
+    → r0 ≡ u0 / p + u1 % p * m → r1 ≡ u1 / p + u2 % p * m → r2 ≡ u2 / p + u3 % p * m → r3 ≡ u3 / p + u4 % p * m
+    → r0 < 2 ^ 64 → r1 < 2 ^ 64 → r2 < 2 ^ 64 → r3 < 2 ^ 64
+    → r0 + 2 ^ 64 * r1 + 2 ^ 128 * r2 + 2 ^ 192 * r3 ≡ (u0 + 2 ^ 64 * u1 + 2 ^ 128 * u2 + 2 ^ 192 * u3 + 2 ^ 256 * u4 + 2 ^ 320 * high) / p % 2 ^ 256
+downward-by u0 u1 u2 u3 u4 high p m r0 r1 r2 r3 some whole e0 e1 e2 e3 s0 s1 s2 s3 =
+    let rest = u1 + 2 ^ 64 * u2 + 2 ^ 128 * u3 + 2 ^ 192 * u4 + 2 ^ 256 * high in
+    let step : (u : ℕ) → m * u ≡ 2 ^ 64 * (u / p) + u % p * m = λ u. ap (λ n. m * n) (sym (div-add-mod u p)) ∙ parts u ∙ ap (λ n. n * (u / p) + u % p * m) (sym whole) in
+    let cut : (u0 + 2 ^ 64 * rest) / p ≡ u0 / p + m * rest
+          = ap (λ n. (u0 + n) / p) (ap (λ n. n * rest) whole ∙ mul_assoc p m rest) ∙ add-mul-div_left u0 (m * rest) some in
+    let wide : m * rest ≡ m * u1 + 2 ^ 64 * (m * u2) + 2 ^ 128 * (m * u3) + 2 ^ 192 * (m * u4) + 2 ^ 256 * (m * high) = grind in
+    let all : (u0 + 2 ^ 64 * u1 + 2 ^ 128 * u2 + 2 ^ 192 * u3 + 2 ^ 256 * u4 + 2 ^ 320 * high) / p ≡ (u0 + 2 ^ 64 * rest) / p = ap (λ n. n / p) omega in
+    far (u0 / p) (u1 / p) (u2 / p) (u3 / p) (u4 / p) (u1 % p * m) (u2 % p * m) (u3 % p * m) (u4 % p * m) (m * u1) (m * u2) (m * u3) (m * u4) (m * high) _
+      e0 e1 e2 e3 (step u1) (step u2) (step u3) (step u4) (all ∙ cut ∙ ap (λ n. u0 / p + n) wide)
+  where
+    parts : (u : ℕ) → m * (p * (u / p) + u % p) ≡ p * m * (u / p) + u % p * m
+    parts u = grind
+    far : (c0 c1 c2 c3 c4 e1 e2 e3 e4 m1 m2 m3 m4 mh q : ℕ) → r0 ≡ c0 + e1 → r1 ≡ c1 + e2 → r2 ≡ c2 + e3 → r3 ≡ c3 + e4
+        → m1 ≡ 2 ^ 64 * c1 + e1 → m2 ≡ 2 ^ 64 * c2 + e2 → m3 ≡ 2 ^ 64 * c3 + e3 → m4 ≡ 2 ^ 64 * c4 + e4
+        → q ≡ c0 + (m1 + 2 ^ 64 * m2 + 2 ^ 128 * m3 + 2 ^ 192 * m4 + 2 ^ 256 * mh) → r0 + 2 ^ 64 * r1 + 2 ^ 128 * r2 + 2 ^ 192 * r3 ≡ q % 2 ^ 256
+    far c0 c1 c2 c3 c4 e1 e2 e3 e4 m1 m2 m3 m4 mh q a b c d f g h i j = omega
+
+-- What the two selections of `shl256` and `shr256` hold for a shift by q whole limbs.
+abbrev pub near-left : List ℕ → ℕ → List ℕ
+near-left v q = lanes4 (λ i. pick_word v (0 ∷ 0 ∷ 0 ∷ 0 ∷ []) ((get_or (0 ∷ 1 ∷ 2 ∷ 3 ∷ []) i 0 + 2 ^ 64 - q) % 2 ^ 64))
+
+abbrev pub far-left : List ℕ → ℕ → List ℕ
+far-left v q = lanes4 (λ i. pick_word v (0 ∷ 0 ∷ 0 ∷ 0 ∷ []) ((get_or ((2 ^ 64 - 1) ∷ 0 ∷ 1 ∷ 2 ∷ []) i 0 + 2 ^ 64 - q) % 2 ^ 64))
+
+abbrev pub near-right : List ℕ → List ℕ → ℕ → List ℕ
+near-right v fill q = lanes4 (λ i. pick_word v fill ((get_or (0 ∷ 1 ∷ 2 ∷ 3 ∷ []) i 0 + q) % 2 ^ 64))
+
+abbrev pub far-right : List ℕ → List ℕ → ℕ → List ℕ
+far-right v fill q = lanes4 (λ i. pick_word v fill ((get_or (1 ∷ 2 ∷ 3 ∷ 4 ∷ []) i 0 + q) % 2 ^ 64))
+
+left-sum : (x0 x1 x2 x3 bits : ℕ) (r : List ℕ) → Word r → x0 < 2 ^ 64 → x1 < 2 ^ 64 → x2 < 2 ^ 64 → x3 < 2 ^ 64
+    → r ≡ lanes4 (λ i. double_left_word (get_or (x0 ∷ x1 ∷ x2 ∷ x3 ∷ []) i 0) (get_or (0 ∷ x0 ∷ x1 ∷ x2 ∷ []) i 0) bits)
+    → let p = 2 ^ (bits % 64) in number r ≡ (x0 * p + 2 ^ 64 * (x1 * p) + 2 ^ 128 * (x2 * p) + 2 ^ 192 * (x3 * p)) % 2 ^ 256
+left-sum x0 x1 x2 x3 bits r (long, small) s0 s1 s2 s3 is =
+    let at = λ (i : ℕ). ap (λ l. get_or l i 0) is in
+    get_four r long ∙ upward x0 x1 x2 x3 (2 ^ (bits % 64)) (get_or r 0 0) (get_or r 1 0) (get_or r 2 0) (get_or r 3 0)
+      (at 0 ∙ left-word x0 0 bits s0 omega ∙ omega) (at 1 ∙ left-word x1 x0 bits s1 s0) (at 2 ∙ left-word x2 x1 bits s2 s1) (at 3 ∙ left-word x3 x2 bits s3 s2)
+      (small 0 omega) (small 1 omega) (small 2 omega) (small 3 omega)
+
+right-sum : (u0 u1 u2 u3 u4 high bits : ℕ) (r : List ℕ) → Word r → u0 < 2 ^ 64 → u1 < 2 ^ 64 → u2 < 2 ^ 64 → u3 < 2 ^ 64
+    → r ≡ lanes4 (λ i. double_right_word (get_or (u0 ∷ u1 ∷ u2 ∷ u3 ∷ []) i 0) (get_or (u1 ∷ u2 ∷ u3 ∷ u4 ∷ []) i 0) bits)
+    → number r ≡ (u0 + 2 ^ 64 * u1 + 2 ^ 128 * u2 + 2 ^ 192 * u3 + 2 ^ 256 * u4 + 2 ^ 320 * high) / 2 ^ (bits % 64) % 2 ^ 256
+right-sum u0 u1 u2 u3 u4 high bits r (long, small) s0 s1 s2 s3 is =
+    let at = λ (i : ℕ). ap (λ l. get_or l i 0) is in let k = bits % 64 in
+    get_four r long ∙ downward-by u0 u1 u2 u3 u4 high (2 ^ k) (2 ^ (64 - k)) (get_or r 0 0) (get_or r 1 0) (get_or r 2 0) (get_or r 3 0)
+      (two-pow-pos k) (split-power k 64 omega ∙ mul_comm (2 ^ (64 - k)) (2 ^ k))
+      (at 0 ∙ right-word u0 u1 bits s0) (at 1 ∙ right-word u1 u2 bits s1) (at 2 ∙ right-word u2 u3 bits s2) (at 3 ∙ right-word u3 u4 bits s3)
+      (small 0 omega) (small 1 omega) (small 2 omega) (small 3 omega)
+
+power-parts : (bits q : ℕ) → bits / 64 ≡ q → 2 ^ bits ≡ 2 ^ (64 * q) * 2 ^ (bits % 64)
+power-parts bits q is = ap (λ e. 2 ^ e) {x = bits} {y = 64 * q + bits % 64} (omega is) ∙ pow-add 2 (64 * q) (bits % 64)
+
+spread-over : (a b c d s p : ℕ) → (a + 2 ^ 64 * b + 2 ^ 128 * c + 2 ^ 192 * d) * (s * p) ≡ s * (a * p + 2 ^ 64 * (b * p) + 2 ^ 128 * (c * p) + 2 ^ 192 * (d * p))
+spread-over a b c d s p = grind
+
+pub all-left : (v r : List ℕ) (bits q : ℕ) → Word v → Word r → bits / 64 ≡ q → q < 4
+    → r ≡ lanes4 (λ i. double_left_word (get_or (near-left v q) i 0) (get_or (far-left v q) i 0) bits) → number r ≡ number v * 2 ^ bits % 2 ^ 256
+all-left v r bits q (long, small) wide is few shape =
+    let a = get_or v 0 0 in let b = get_or v 1 0 in let c = get_or v 2 0 in let d = get_or v 3 0 in let p = 2 ^ (bits % 64) in
+    let whole : number v * 2 ^ bits ≡ 2 ^ (64 * q) * (a * p + 2 ^ 64 * (b * p) + 2 ^ 128 * (c * p) + 2 ^ 192 * (d * p))
+          = ap (λ n. n * 2 ^ bits) (get_four v long) ∙ ap (λ n. (a + 2 ^ 64 * b + 2 ^ 128 * c + 2 ^ 192 * d) * n) (power-parts bits q is) ∙ spread-over a b c d (2 ^ (64 * q)) p in
+    go q few shape whole
+  where
+    go : (q : ℕ) → q < 4 → r ≡ lanes4 (λ i. double_left_word (get_or (near-left v q) i 0) (get_or (far-left v q) i 0) bits)
+        → number v * 2 ^ bits ≡ 2 ^ (64 * q) * (get_or v 0 0 * 2 ^ (bits % 64) + 2 ^ 64 * (get_or v 1 0 * 2 ^ (bits % 64)) + 2 ^ 128 * (get_or v 2 0 * 2 ^ (bits % 64)) + 2 ^ 192 * (get_or v 3 0 * 2 ^ (bits % 64)))
+        → number r ≡ number v * 2 ^ bits % 2 ^ 256
+    go zero _ shape whole =
+        left-sum (get_or v 0 0) (get_or v 1 0) (get_or v 2 0) (get_or v 3 0) bits r wide (small 0 omega) (small 1 omega) (small 2 omega) (small 3 omega) shape ∙ omega whole
+    go (suc zero) _ shape whole =
+        left-sum 0 (get_or v 0 0) (get_or v 1 0) (get_or v 2 0) bits r wide omega (small 0 omega) (small 1 omega) (small 2 omega) shape ∙ omega whole
+    go (suc (suc zero)) _ shape whole =
+        left-sum 0 0 (get_or v 0 0) (get_or v 1 0) bits r wide omega omega (small 0 omega) (small 1 omega) shape ∙ omega whole
+    go (suc (suc (suc zero))) _ shape whole =
+        left-sum 0 0 0 (get_or v 0 0) bits r wide omega omega omega (small 0 omega) shape ∙ omega whole
+    go (suc (suc (suc (suc q)))) few _ _ = absurd (omega few)
+
+pub all-right : (v fill r : List ℕ) (bits q : ℕ) → Word v → Word fill → Word r → bits / 64 ≡ q → q < 4
+    → r ≡ lanes4 (λ i. double_right_word (get_or (near-right v fill q) i 0) (get_or (far-right v fill q) i 0) bits)
+    → number r ≡ (number v + 2 ^ 256 * number fill) / 2 ^ bits % 2 ^ 256
+all-right v fill r bits q (long, small) (long_, small_) wide is few shape =
+    let all = number v + 2 ^ 256 * number fill in
+    go q few shape ∙ ap (λ n. n % 2 ^ 256) (div-div-eq-div-mul all (2 ^ (64 * q)) (2 ^ (bits % 64)) ∙ ap (λ n. all / n) (sym (power-parts bits q is)))
+  where
+    whole : number v + 2 ^ 256 * number fill ≡ get_or v 0 0 + 2 ^ 64 * get_or v 1 0 + 2 ^ 128 * get_or v 2 0 + 2 ^ 192 * get_or v 3 0
+        + 2 ^ 256 * get_or fill 0 0 + 2 ^ 320 * get_or fill 1 0 + 2 ^ 384 * get_or fill 2 0 + 2 ^ 448 * get_or fill 3 0
+    whole = omega (get_four v long, get_four fill long_)
+    into : (s x : ℕ) → (number v + 2 ^ 256 * number fill) / s ≡ x → x / 2 ^ (bits % 64) % 2 ^ 256 ≡ (number v + 2 ^ 256 * number fill) / s / 2 ^ (bits % 64) % 2 ^ 256
+    into s x is = ap (λ n. n / 2 ^ (bits % 64) % 2 ^ 256) (sym is)
+    go : (q : ℕ) → q < 4 → r ≡ lanes4 (λ i. double_right_word (get_or (near-right v fill q) i 0) (get_or (far-right v fill q) i 0) bits)
+        → number r ≡ (number v + 2 ^ 256 * number fill) / 2 ^ (64 * q) / 2 ^ (bits % 64) % 2 ^ 256
+    go zero _ shape = right-sum (get_or v 0 0) (get_or v 1 0) (get_or v 2 0) (get_or v 3 0) (get_or fill 0 0) (get_or fill 1 0 + 2 ^ 64 * get_or fill 2 0 + 2 ^ 128 * get_or fill 3 0) bits r wide
+        (small 0 omega) (small 1 omega) (small 2 omega) (small 3 omega) shape ∙ into 1 _ (omega whole)
+    go (suc zero) _ shape = right-sum (get_or v 1 0) (get_or v 2 0) (get_or v 3 0) (get_or fill 0 0) (get_or fill 1 0) (get_or fill 2 0 + 2 ^ 64 * get_or fill 3 0) bits r wide
+        (small 1 omega) (small 2 omega) (small 3 omega) (small_ 0 omega) shape ∙ into (2 ^ 64) _ (omega (whole, small 0 omega))
+    go (suc (suc zero)) _ shape = right-sum (get_or v 2 0) (get_or v 3 0) (get_or fill 0 0) (get_or fill 1 0) (get_or fill 2 0) (get_or fill 3 0) bits r wide
+        (small 2 omega) (small 3 omega) (small_ 0 omega) (small_ 1 omega) shape ∙ into (2 ^ 128) _ (omega (whole, small 0 omega, small 1 omega))
+    go (suc (suc (suc zero))) _ shape = right-sum (get_or v 3 0) (get_or fill 0 0) (get_or fill 1 0) (get_or fill 2 0) (get_or fill 3 0) 0 bits r wide
+        (small 3 omega) (small_ 0 omega) (small_ 1 omega) (small_ 2 omega) shape ∙ into (2 ^ 192) _ (omega (whole, small 0 omega, small 1 omega, small 2 omega))
+    go (suc (suc (suc (suc q)))) few _ = absurd (omega few)
+
+pub past-left : (v count : ℕ) → 256 ≤ count → 0 ≡ v * 2 ^ count % 2 ^ 256
+past-left v count large =
+    sym (ap (λ p. v * p % 2 ^ 256) (split-power 256 count large) ∙ ap (λ p. p % 2 ^ 256) (sym (mul_assoc v (2 ^ (count - 256)) (2 ^ 256))) ∙ mul-mod_left (v * 2 ^ (count - 256)) (2 ^ 256))
+
+pub past-right : (v count : ℕ) → v < 2 ^ 256 → 256 ≤ count → 0 ≡ v / 2 ^ count
+past-right v count small large = sym (div-eq_of_lt (omega (small, two-pow-le-two-pow 256 count large)))
+
+gathered : (d c p : ℕ) → d * p + p * c + p ≡ (d + c + 1) * p
+gathered d c p = grind
+
+-- A word with ones above it, shifted down.
+pub signed-down : (v count : ℕ) → v < 2 ^ 256 → count < 256
+    → (v + 2 ^ 256 * (2 ^ 256 - 1)) / 2 ^ count % 2 ^ 256 ≡ 2 ^ 256 - 1 - (2 ^ 256 - 1 - v) / 2 ^ count
+signed-down v count small low =
+    let p = 2 ^ count in let m = 2 ^ (256 - count) in let u = 2 ^ 256 - 1 - v in
+    let whole : 2 ^ 256 ≡ m * p = split-power count 256 omega in
+    let some : 0 < p = two-pow-pos count in
+    let parts : p * (u / p) + u % p ≡ u = div-add-mod u p in
+    let rest : u % p < p = mod-lt u some in
+    let c : u / p < 2 ^ 256 = omega (div-le_self u p) in
+    let top_ : 2 ^ 256 * 2 ^ 256 ≡ 2 ^ 256 * m * p = ap (λ n. 2 ^ 256 * n) whole ∙ sym (mul_assoc (2 ^ 256) m p) in
+    let some_m : 0 < m = two-pow-pos (256 - count) in
+    let k = 2 ^ 256 * m - 1 - u / p in
+    let over : k * p + p * (u / p) + p ≡ 2 ^ 256 * m * p = back (2 ^ 256 * m) (u / p) p (omega (c, some_m)) in
+    let is : (v + 2 ^ 256 * (2 ^ 256 - 1)) / p ≡ k = div-eq_of_lt-le {k = k} p (omega (top_, over, parts, rest, small)) (next k p (v + 2 ^ 256 * (2 ^ 256 - 1)) (omega (top_, over, parts, rest, small))) in
+    ap (λ n. n % 2 ^ 256) is ∙ omega (c, some_m)
+  where
+    back : (n c p : ℕ) → c < n → (n - 1 - c) * p + p * c + p ≡ n * p
+    back n c p less = gathered (n - 1 - c) c p ∙ ap (λ n. n * p) {y = n} (omega less)
+    next : (k p x : ℕ) → x < k * p + p → x < (k + 1) * p
+    next k p x less = subst (λ n. x < n) grind less
+
+pub signed-shift : (b count : ℕ) → b < 2 ^ 256 → count < 256 → (b + 2 ^ 256 * cond (ltb b (2 ^ 255)) 0 (2 ^ 256 - 1)) / 2 ^ count % 2 ^ 256 ≡ sar count b
+signed-shift b count small low = grind only (signed-down b count small low, mod-eq_of_lt (kept b count small))
+  where
+    kept : (b count : ℕ) → b < 2 ^ 256 → b / 2 ^ count < 2 ^ 256
+    kept b count small = omega (small, div-le_self b (2 ^ count))
+
+pub signed-past : (b count : ℕ) → b < 2 ^ 256 → 256 ≤ count → cond (ltb b (2 ^ 255)) 0 (2 ^ 256 - 1) ≡ sar count b
+signed-past b count small large = grind only (past-right b count small large, past-right (2 ^ 256 - 1 - b) count omega large)
+
+-- The sign bit turned over, as a number; the order of the signed numbers is then the order of the words.
+turned-over : (n : ℕ) → n < 2 ^ 256 → bit_xor n (2 ^ 255) ≡ (n + 2 ^ 255) % 2 ^ 256
+turned-over n small =
+    let low : bit_xor n (2 ^ 255) % 2 ^ 255 ≡ n % 2 ^ 255 = bit_xor-mod-two-pow 255 n (2 ^ 255) ∙ bit_xor-zero (n % 2 ^ 255) in
+    let high : bit_xor n (2 ^ 255) / 2 ^ 255 ≡ bit_xor (n / 2 ^ 255) 1 = bit_xor-div-two-pow 255 n (2 ^ 255) in
+    let half : (n / 2 ^ 255 ≡ 0) ⊎ (n / 2 ^ 255 ≡ 1) = omega in
+    elim half [
+        inl none ↦ omega (low, high ∙ ap (λ h. bit_xor h 1) none, none)
+      | inr one ↦ omega (low, high ∙ ap (λ h. bit_xor h 1) one, one)
+      ]
+
+pub signed-order : (a b x y : ℕ) → a < 2 ^ 256 → b < 2 ^ 256 → x ≡ bit_xor a (2 ^ 255) → y ≡ bit_xor b (2 ^ 255) → ltb x y ≡ slt a b
+signed-order a b x y sa sb is_x is_y =
+    let p = is_x ∙ turned-over a sa in let q = is_y ∙ turned-over b sb in
+    grind only (p, q, sa, sb)
+
+within-limb : (low rest r : ℕ) → r < 8 → (low + 2 ^ 64 * rest) / 2 ^ (8 * r) % 256 ≡ low / 2 ^ (8 * r) % 256
+within-limb low rest zero _ = omega
+within-limb low rest (suc zero) _ = omega
+within-limb low rest (suc (suc zero)) _ = omega
+within-limb low rest (suc (suc (suc zero))) _ = omega
+within-limb low rest (suc (suc (suc (suc zero)))) _ = omega
+within-limb low rest (suc (suc (suc (suc (suc zero))))) _ = omega
+within-limb low rest (suc (suc (suc (suc (suc (suc zero)))))) _ = omega
+within-limb low rest (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = omega
+within-limb low rest (suc (suc (suc (suc (suc (suc (suc (suc r)))))))) few = absurd (omega few)
+
+-- Byte i of a word, counted from the lowest, stands in limb i / 8.
+pub byte-in : (l : List ℕ) (i q : ℕ) → Word l → i < 32 → i / 8 ≡ q → get_or l q 0 / 2 ^ (8 * (i % 8)) % 256 ≡ number l / 2 ^ (8 * i) % 256
+byte-in l i q (long, small) inside is =
+    let r = i % 8 in
+    let power : 2 ^ (8 * i) ≡ 2 ^ (64 * q) * 2 ^ (8 * r) = ap (λ e. 2 ^ e) {x = 8 * i} {y = 64 * q + 8 * r} (omega is) ∙ pow-add 2 (64 * q) (8 * r) in
+    let (rest, cut) = limb-of q (omega (inside, is)) in
+    sym (ap (λ n. number l / n % 256) power ∙ ap (λ n. n % 256) (sym (div-div-eq-div-mul (number l) (2 ^ (64 * q)) (2 ^ (8 * r)))) ∙ ap (λ n. n / 2 ^ (8 * r) % 256) cut
+      ∙ within-limb (get_or l q 0) rest r omega)
+  where
+    limb-of : (q : ℕ) → q < 4 → (rest : ℕ) × (number l / 2 ^ (64 * q) ≡ get_or l q 0 + 2 ^ 64 * rest)
+    limb-of zero _ = (get_or l 1 0 + 2 ^ 64 * get_or l 2 0 + 2 ^ 128 * get_or l 3 0, omega (get_four l long))
+    limb-of (suc zero) _ = (get_or l 2 0 + 2 ^ 64 * get_or l 3 0, omega (get_four l long, small 0 omega))
+    limb-of (suc (suc zero)) _ = (get_or l 3 0, omega (get_four l long, small 0 omega, small 1 omega))
+    limb-of (suc (suc (suc zero))) _ = (0, omega (get_four l long, small 0 omega, small 1 omega, small 2 omega))
+    limb-of (suc (suc (suc (suc q)))) few = absurd (omega few)
+
+pub low-word : (l : List ℕ) → Word l → number l < 2 ^ 64 → number l ≡ get_or l 0 0
+low-word l (long, _) few = omega (get_four l long, few)
+
+pub at-least : (l : List ℕ) → Word l → get_or l 0 0 ≤ number l
+at-least l (long, _) = omega (get_four l long)
+
+-- The sign of the highest limb in every limb.
+sign-lane : (x : ℕ) → x < 2 ^ 64 → arithmetic_right 63 x ≡ cond (ltb x (2 ^ 63)) 0 (2 ^ 64 - 1)
+sign-lane x small = grind only small
+
+pub sign-word : (l r : List ℕ) → Word l → (let f = arithmetic_right 63 (get_or l 3 0) in r ≡ f ∷ f ∷ f ∷ f ∷ []) → number r ≡ cond (ltb (number l) (2 ^ 255)) 0 (2 ^ 256 - 1)
+sign-word l r (long, small) is =
+    let f = λ (x : ℕ). number (x ∷ x ∷ x ∷ x ∷ []) in
+    ap number is ∙ ap f (sign-lane (get_or l 3 0) (small 3 omega)) ∙ grind only (get_four l long, small 0 omega, small 1 omega, small 2 omega, small 3 omega)

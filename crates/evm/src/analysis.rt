@@ -33,6 +33,13 @@ impl Analysis {
     }
 
     #[total]
+    pub(crate) fn parts(&self) -> (&[u64], &[u32], &[u64])
+        ensures { (result.0.now ≡ self.now.starts) × (result.1.now ≡ self.now.ranks) × (result.2.now ≡ self.now.blocks) }
+    {
+        (self.starts.as_slice(), self.ranks.as_slice(), self.blocks.as_slice())
+    }
+
+    #[total]
     pub fn count(&self) -> usize
         ensures { result ≡ length self.now.blocks }
     {

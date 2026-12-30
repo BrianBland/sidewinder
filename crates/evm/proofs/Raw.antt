@@ -1,0 +1,304 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Raw ⦃this_target : ThisTarget⦄ where
+
+from Rattle.evm.crate.needs use
+    bare-safe-block_entry-returns-goal, bare-safe-byte-returns-goal, bare-safe-cell-returns-goal, bare-safe-code_load32-returns-goal, bare-safe-code_word-returns-goal, bare-safe-mem_load32-returns-goal,
+    bare-safe-ranks_entry-returns-goal, bare-safe-starts_word-returns-goal, raw-add256-returns-goal, raw-charge-returns-goal,
+    raw-charge-returns-then-add-gt1024-goal, raw-charge-returns-then-gas-cost-goal, raw-charge-returns-then-sp-truncating_cast-goal,
+    raw-fits_u64-returns-goal, raw-is_zero-returns-goal, raw-reverse_bytes-returns-goal, raw-started-returns-goal, raw-rank_of-add-allowed-goal, raw-rank_of-ranks_entry-requires-goal, raw-rank_of-returns-goal,
+    raw-rank_of-sub-allowed-goal, raw-arrive-returns-goal, raw-leap-returns-else-started-goal, raw-leap-returns-goal,
+    raw-leap-returns-in-Open-goal, raw-leap-returns-in-Settle-goal, raw-leap-returns-then-byte-ne91-goal, raw-leap-returns-then-shr-truncating_cast-goal, raw-reverse_bytes-returns-clause-back-goal
+from Prim.Native.Nat use bit_and, bit_xor, suc, zero
+from Rattle.evm.specs.Instructions use below, lit
+from Rattle.evm.specs.Control use Entered
+from Rattle.evm.specs.Lemmas.Places use in-words, one-bit, shifted-lit, unlit
+from Rattle.evm.specs.Lemmas.Raw use aim, counted-down, destined, lands, leapt, four-times, get_four, opened, held-load, mirrored, nothing-at-all, nothing-high, some_lane, summed, word-be, byte-at
+from Rattle.evm.crate.proofs.Control use eleven, held-at, roomy
+from Rattle.evm.crate.proofs.Analysis use ranked
+from Rattle.evm.specs.Lemmas.Runs use in-list
+from Rattle.lanes.specs use lane_mask, lanes4, masked_lane
+from Rattle.core.specs.Numbers.Simd use HasBytes
+from Rattle.u256.specs use number, of_big_endian
+from Rattle.u256.types use U256
+from Rattle.step.specs.States use no_word
+from RattleGenerated.Prelude use
+    Bool, List, None, Some, [], cond, eqb, pos, take, false, inl, inr, length, ltb, not, refl, true, ℕ, ⊤, Option, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
+from native.Bits use bit_and-two-pow-sub-one, two-pow-pos
+from RattleLanguage.Target use Target, address_space
+from Rattle.core.specs.Numbers.Bits use count_ones
+from Rattle.evm.specs.Raw use action_turn
+from Rattle.evm.specs.Lemmas.Raw use entry_turn
+from Rattle.evm.specs.Walking use Opened, Leapt
+from Rattle.evm.specs.Lemmas.Walking use between-blocks
+from Rattle.evm.types use walk-Turn as Turn
+from native.Nat use mod-eq_of_lt
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, get_or-take, drop, drop-take
+from RattleIntegers.Integer use eqb_ℤ
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub seat : (list : List U256) (at : ℕ) {x : U256} → get_elem? list at ≡ Some x → get_or list at no_word ≡ x
+seat [] _ found = grind only found
+seat (_ ∷ _) zero found = grind only found
+seat (_ ∷ rest) (suc at) found = seat rest at found
+
+pub bare-safe-byte-returns {𝓁} : bare-safe-byte-returns-goal {𝓁}
+bare-safe-byte-returns known = sym (held-at known.args.board.now.code.now (known.args.at.index + known.args.n) known.element-board-code.is)
+
+pub bare-safe-starts_word-returns {𝓁} : bare-safe-starts_word-returns-goal {𝓁}
+bare-safe-starts_word-returns known =
+    sym (held-at known.parts.result.0.now known.args.word known.element-value-field-0.is) ∙ ap (λ l. get_or l known.args.word 0) known.parts.ensures.value.0
+
+pub bare-safe-ranks_entry-returns {𝓁} : bare-safe-ranks_entry-returns-goal {𝓁}
+bare-safe-ranks_entry-returns known =
+    sym (held-at known.parts.result.1.now known.args.word known.element-value-field-1.is) ∙ ap (λ l. get_or l known.args.word 0) known.parts.ensures.value.1
+
+pub bare-safe-block_entry-returns {𝓁} : bare-safe-block_entry-returns-goal {𝓁}
+bare-safe-block_entry-returns known =
+    sym (held-at known.parts.result.2.now known.args.rank known.element-value-field-2.is) ∙ ap (λ l. get_or l known.args.rank 0) known.parts.ensures.value.2
+
+pub bare-safe-cell-returns {𝓁} : bare-safe-cell-returns-goal {𝓁}
+bare-safe-cell-returns known =
+    let b = known.args.board.now in let n = known.args.top.height - known.args.n in
+    let cells = λ (i : ℕ). (get_or (b.under ∷ b.stack.old) i no_word).field-0 in
+    elim known.if-at-eq0.branch [
+      inl w ↦ w.value-is ∙ w.from_words.ensures.value ∙ ap cells {x = 0} {y = n} (omega w.if-at-eq0.is)
+    | inr w ↦ w.value-is ∙ w.from_words-else-at-eq0.ensures.value
+        ∙ ap (λ u. u.field-0) (sym (seat b.stack.old (known.at.result - 1) w.element-board-stack.is))
+        ∙ ap cells {x = suc (known.at.result - 1)} {y = n} (omega w.sub.passed)
+    ]
+
+pub bare-safe-mem_load32-returns {𝓁} : bare-safe-mem_load32-returns-goal {𝓁}
+bare-safe-mem_load32-returns known =
+    let b = known.args.board.now in
+    let same : known.borrow-copy_from_slice.new ≡ take 32 (drop (b.base + known.args.offset) b.memory.old)
+          = known.copy_from_slice.ensures.value ∙ known.checked_subslice.ensures.picks
+              ∙ drop-take known.start.result (known.start.result + 32) known.deref.result.now
+              ∙ ap (λ n. take n (drop known.start.result known.deref.result.now)) {y = 32} omega
+              ∙ ap (λ l. take 32 (drop known.start.result l)) known.deref.ensures.value ∙ ap (λ n. take 32 (drop n b.memory.old)) known.start.is in
+    subst (HasBytes 8 4 known.from_bytes.result) same known.from_bytes.ensures.value
+
+pub bare-safe-code_word-returns {𝓁} : bare-safe-code_word-returns-goal {𝓁}
+bare-safe-code_word-returns known =
+    known.from_be_bytes.ensures.value.0 ∙ ap of_big_endian (known.copy_from_slice.ensures.value ∙ known.checked_subslice.ensures.picks
+      ∙ drop-take known.start.result (known.start.result + 8) known.args.board.now.code.now
+      ∙ ap (λ n. take n (drop known.start.result known.args.board.now.code.now)) {y = 8} omega ∙ ap (λ n. take 8 (drop n known.args.board.now.code.now)) known.start.is)
+
+pub bare-safe-code_load32-returns {𝓁} : bare-safe-code_load32-returns-goal {𝓁}
+bare-safe-code_load32-returns known =
+    subst (HasBytes 8 4 known.from_bytes.result) (known.copy_from_slice.ensures.value ∙ known.checked_subslice.ensures.picks
+      ∙ drop-take known.start.result (known.start.result + 32) known.args.board.now.code.now
+      ∙ ap (λ n. take n (drop known.start.result known.args.board.now.code.now)) {y = 32} omega ∙ ap (λ n. take 32 (drop n known.args.board.now.code.now)) known.start.is)
+      known.from_bytes.ensures.value
+
+pub raw-fits_u64-returns {𝓁} : raw-fits_u64-returns-goal {𝓁}
+raw-fits_u64-returns known =
+    ap (λ m. eqb (bit_and m 14) 0) known.test_epi64_mask.ensures.value ∙ nothing-high known.args.v known.ranges.v-length known.ranges.v-lanes
+
+pub raw-is_zero-returns {𝓁} : raw-is_zero-returns-goal {𝓁}
+raw-is_zero-returns known =
+    ap (λ r. eqb_ℤ r (pos 1)) known.testz_si256.ensures.value ∙ told (eqb (lane_mask (some_lane known.args.v)) 0)
+      ∙ nothing-at-all known.args.v known.ranges.v-length
+  where
+    told : (b : Bool) → eqb_ℤ (pos (cond b 1 0)) (pos 1) ≡ b
+    told true = refl
+    told false = refl
+
+pub raw-reverse_bytes-returns {𝓁} : raw-reverse_bytes-returns-goal {𝓁}
+raw-reverse_bytes-returns known bytes full size =
+    word-be known.permutexvar_epi8.result bytes known.permutexvar_epi8.range-length size known.permutexvar_epi8.range-lanes
+      (mirrored _ known.from_bytes.result known.args.v known.permutexvar_epi8.result bytes (sym counted-down) known.from_bytes.ensures.value known.permutexvar_epi8.ensures.value full)
+
+pub raw-reverse_bytes-returns-clause-back {𝓁} : raw-reverse_bytes-returns-clause-back-goal {𝓁}
+raw-reverse_bytes-returns-clause-back known bytes full size =
+    let permuted = known.permutexvar_epi8.ensures.value in let (_, source, _, holds, _) = permuted in let v = known.args.v in let r = known.permutexvar_epi8.result in
+    word-be v bytes known.ranges.v-length size known.ranges.v-lanes (λ j low.
+      sym (byte-at r bytes (31 - j) full omega
+        ∙ mirrored _ known.from_bytes.result v r source (sym counted-down) known.from_bytes.ensures.value permuted holds (31 - j) omega
+        ∙ ap (λ i. get_or source i 0) {x = 31 - (31 - j)} {y = j} (omega low) ∙ byte-at v source j holds low))
+
+pub raw-add256-returns {𝓁} : raw-add256-returns-goal {𝓁}
+raw-add256-returns known =
+    let a = known.args.a in let b = known.args.b in
+    let m = 2 ^ 64 - 1 in let ones = m ∷ m ∷ m ∷ m ∷ [] in
+    let sums = lanes4 (λ i. (get_or a i 0 + get_or b i 0) % 2 ^ 64) in
+    let carry = λ (sum : List ℕ). lane_mask (λ i. ltb (get_or sum i 0) (get_or a i 0)) in
+    let full = λ (sum neg : List ℕ). lane_mask (λ i. eqb (get_or sum i 0) (get_or neg i 0)) in
+    let cin = λ (c p : ℕ). bit_and (bit_xor ((p + bit_and c 7 * 2 ^ 1 % 2 ^ 32) % 2 ^ 32) p) 14 % 2 ^ 8 in
+    let done = λ (k : ℕ) (sum neg : List ℕ). lanes4 (λ i. masked_lane k i (get_or sum i 0) ((get_or sum i 0 + 2 ^ 64 - get_or neg i 0) % 2 ^ 64)) in
+    let sum : known.add_epi64-sum.result ≡ sums = known.add_epi64-sum.ensures.value in
+    let neg : known.set1_epi64x-neg1.result ≡ ones = known.set1_epi64x-neg1.ensures.value ∙ four-times (2 ^ 64 - 1) in
+    let k : known.cin.result ≡ cin (carry known.add_epi64-sum.result) (full known.add_epi64-sum.result known.set1_epi64x-neg1.result)
+          = known.cin.is ∙ ap (λ w. bit_and (bit_xor w known.cmpeq_epu64_mask-p.result) 14 % 2 ^ 8) known.wrapping_add.ensures.value
+              ∙ ap (λ c. cin c known.cmpeq_epu64_mask-p.result) known.cmplt_epu64_mask-c.ensures.value
+              ∙ ap (cin (carry known.add_epi64-sum.result)) known.cmpeq_epu64_mask-p.ensures.value in
+    let is : number known.mask_sub_epi64.result ≡ number (done (cin (carry sums) (full sums ones)) sums ones)
+          = ap number known.mask_sub_epi64.ensures.value ∙ ap (λ k. number (done k known.add_epi64-sum.result known.set1_epi64x-neg1.result)) k
+              ∙ ap (λ s. number (done (cin (carry s) (full s known.set1_epi64x-neg1.result)) s known.set1_epi64x-neg1.result)) sum
+              ∙ ap (λ n. number (done (cin (carry sums) (full sums n)) sums n)) neg in
+    let law = summed (λ i. get_or a i 0) (λ i. get_or b i 0) known.ranges.a-lanes known.ranges.b-lanes in
+    let whole : number (done (cin (carry sums) (full sums ones)) sums ones) ≡ (number a + number b) % 2 ^ 256
+          = omega (law, get_four a known.ranges.a-length, get_four b known.ranges.b-length) in
+    is ∙ whole
+
+pub raw-charge-returns-then-gas-cost {𝓁} : raw-charge-returns-then-gas-cost-goal {𝓁}
+raw-charge-returns-then-gas-cost known code table start end block cheap =
+    omega (known.if-gas-cost.is, known.cost.is, bit_and-two-pow-sub-one 40 known.args.word, block.gas, cheap)
+
+pub raw-charge-returns-then-sp-truncating_cast {𝓁} : raw-charge-returns-then-sp-truncating_cast-goal {𝓁}
+raw-charge-returns-then-sp-truncating_cast known code table start end block cheap enough =
+    omega (known.if-sp-truncating_cast.is, eleven known.target (known.args.word / 2 ^ 40), (block.required known.args.sp known.requires).0 enough)
+
+pub raw-charge-returns-then-add-gt1024 {𝓁} : raw-charge-returns-then-add-gt1024-goal {𝓁}
+raw-charge-returns-then-add-gt1024 known code table start end block cheap =
+    let enough = (block.required known.args.sp known.requires).1 (omega (known.if-sp-truncating_cast.is, eleven known.target (known.args.word / 2 ^ 40))) in
+    let over : 1024 < known.args.sp + known.args.word / 2 ^ 51 % 2 ^ 11
+          = omega (known.if-add-gt1024.is, eleven known.target (known.args.word / 2 ^ 51)) in
+    (enough, grind only ((block.growth known.args.sp enough).0, over))
+
+pub raw-charge-returns {𝓁} : raw-charge-returns-goal {𝓁}
+raw-charge-returns known code table start end block cheap =
+    let enough = (block.required known.args.sp known.requires).1 (omega (known.if-sp-truncating_cast.is, eleven known.target (known.args.word / 2 ^ 40))) in
+    (omega (known.if-gas-cost.is, known.cost.is, bit_and-two-pow-sub-one 40 known.args.word, block.gas, cheap), enough,
+     (block.growth known.args.sp enough).1 (omega (known.if-add-gt1024.is, eleven known.target (known.args.word / 2 ^ 51))))
+
+pub raw-started-returns {𝓁} : raw-started-returns-goal {𝓁}
+raw-started-returns known =
+    let words = known.args.board.now.blocks.now.starts in let at = known.args.index in
+    let bit = shifted-lit (get_or words (at / 64) 0) (at % 64) omega in
+    let same : known.starts_word-window.result ≡ get_or words (at / 64) 0 = known.starts_word-window.ensures.value in
+    elim known.if-shr-eq0.branch [
+      inl w ↦ grind only (w.value-is, w.if-shr-eq0.is, bit, same)
+    | inr w ↦ grind only (w.value-is, w.if-shr-eq0.is, bit, same)
+    ]
+
+pub raw-rank_of-ranks_entry-requires {𝓁} : raw-rank_of-ranks_entry-requires-goal {𝓁}
+raw-rank_of-ranks_entry-requires known =
+    omega (in-words known.args.board.now.blocks.now.starts known.args.index known.requires.0, known.ranges.board-blocks-invariant.ranked.size)
+
+pub raw-rank_of-sub-allowed {𝓁} : raw-rank_of-sub-allowed-goal {𝓁}
+raw-rank_of-sub-allowed known none = absurd (omega (none, known.bit.is ∙ one-bit (known.args.index % 64) omega, two-pow-pos (known.args.index % 64)))
+
+-- The rank of a place that starts a block, as `rank_of` adds it up.
+rank-law : (words ranks blocks : List ℕ) (at window before bit ones : ℕ) → ((length ranks ≡ length words) × ((i : ℕ) → i < length words → get_elem? ranks i ≡ Some (below words (64 * i))) × (below words (64 * length words) < 2 ^ 32))
+    → length blocks ≡ below words (64 * length words) → lit words at ≡ true → window ≡ get_or words (at / 64) 0
+    → before ≡ get_or ranks (at / 64) 0 → bit ≡ (1 * 2 ^ (at % 64 % 2 ^ 32)) % 2 ^ 64 → ones ≡ count_ones 64 (bit_and window (bit - 1))
+    → (before + ones ≡ below words at) × (before + ones < 2 ^ 32) × (before + ones < length blocks)
+rank-law words ranks blocks at window before bit ones (_, each, few) sizes on is entry bit-is count =
+    let room = in-words words at on in
+    let power = bit-is ∙ one-bit (at % 64) omega in
+    let set : bit_and window bit ≢ 0 = λ none. grind only (on, unlit words at (ap (λ w. bit_and w (2 ^ (at % 64))) (sym is) ∙ ap (bit_and window) (sym power) ∙ none)) in
+    let found = each (at / 64) room in
+    let there : get_elem? ranks (at / 64) ≡ Some before = found ∙ ap Some (sym (entry ∙ held-at ranks (at / 64) found)) in
+    let (_, sum, small, less) = ranked words ranks blocks at window before bit ones (sym is) there each sizes few power set count room in
+    (sum, small, less)
+
+pub raw-rank_of-add-allowed {𝓁} : raw-rank_of-add-allowed-goal {𝓁}
+raw-rank_of-add-allowed known many =
+    let b = known.args.board.now.blocks.now in let own = known.ranges.board-blocks-invariant in
+    absurd (omega (many, (rank-law b.starts b.ranks b.blocks known.args.index known.args.window known.ranks_entry.result known.bit.result known.count_ones.result
+      (own.ranked.size, own.ranked.each, own.ranked.few) own.counted known.requires.0 known.requires.1 known.ranks_entry.ensures.value known.bit.is known.count_ones.ensures.value.0).1))
+
+pub raw-rank_of-returns {𝓁} : raw-rank_of-returns-goal {𝓁}
+raw-rank_of-returns known =
+    let b = known.args.board.now.blocks.now in let own = known.ranges.board-blocks-invariant in
+    let (sum, _, less) = rank-law b.starts b.ranks b.blocks known.args.index known.args.window known.ranks_entry.result known.bit.result known.count_ones.result
+          (own.ranked.size, own.ranked.each, own.ranked.few) own.counted known.requires.0 known.requires.1 known.ranks_entry.ensures.value known.bit.is known.count_ones.ensures.value.0 in
+    (sum, less)
+
+-- The top bit of a word fits every machine's `usize`.
+top-bit : (target : Target) (word : ℕ) → word < 2 ^ 64 → word / 2 ^ 63 % address_space target ≡ word / 2 ^ 63
+top-bit target word low = mod-eq_of_lt (omega (low, roomy target.pointer_size))
+
+lit-found : {starts : List ℕ} {at entry : ℕ} {found : Option ℕ} → found ≡ cond (lit starts at) (Some (get_or starts (at / 64) 0)) None
+    → found ≡ Some entry → lit starts at ≡ true
+lit-found is some = grind only (is, some)
+
+pub raw-arrive-returns {𝓁} : raw-arrive-returns-goal {𝓁}
+raw-arrive-returns generics known code size rules table so quiet held =
+    let st = known.args.state in let blocks = known.args.board.now.blocks.now in
+    let index : known.index_of-index.result ≡ st.at.index = known.index_of-index.ensures.value in
+    let on : lit blocks.starts st.at.index ≡ true = subst (λ i. lit blocks.starts i ≡ true) index (lit-found known.started-window.ensures.value known.in-Some.is) in
+    let word : known.block_entry-word.result ≡ get_or blocks.blocks (below blocks.starts st.at.index) 0
+          = known.block_entry-word.ensures.value ∙ ap (λ r. get_or blocks.blocks r 0) (known.rank_of-rank.ensures.value.0 ∙ ap (below blocks.starts) index) in
+    let cold : generics.H-Hops.compiled known.args.hops.old ≡ false = grind only (known.in-Stay.is, known.visit.ensures.value) in
+    let low = known.height_of.ensures.value in
+    let warm = generics.H-Hops.compiled known.args.hops.old in
+    let goes = Opened (take size code) table blocks.starts warm st.at.index st.top.height st.gas in
+    let is = opened so st.at.index st.top.height st.gas known.block_entry-word.result known.charge.result held on word
+          (λ c t s e b cheap. subst (λ h. Entered t b.ops h st.gas known.charge.result) low (known.charge.ensures.value c t s e b cheap))
+          (st.at.index + known.block_entry-word.result / 2 ^ 63) refl cold in
+    elim known.match-charge.branch [
+      inl w ↦
+        let next : w.ahead.result.index ≡ st.at.index + known.block_entry-word.result / 2 ^ 63
+              = w.ahead.ensures.value ∙ ap (λ n. st.at.index + n) (top-bit known.target known.block_entry-word.result known.block_entry-word.range) in
+        subst (λ a. goes (action_turn warm a)) (sym w.value-is) (subst (λ n. goes (Turn.On st.top.height n w.in-Ok.field-0)) (sym next)
+          (subst (λ r. goes (entry_turn st.top.height (st.at.index + known.block_entry-word.result / 2 ^ 63) r)) w.in-Ok.is is))
+    | inr w ↦ subst (λ a. goes (action_turn warm a)) (sym w.value-is)
+          (subst (λ r. goes (entry_turn st.top.height (st.at.index + known.block_entry-word.result / 2 ^ 63) r)) w.in-Err.is is)
+    ]
+
+pub raw-leap-returns-then-shr-truncating_cast {𝓁} : raw-leap-returns-then-shr-truncating_cast-goal {𝓁}
+raw-leap-returns-then-shr-truncating_cast generics known is64 size rules table so no_flight = inl λ there.
+    let (on, first, near) = destined so (number known.args.target) there in
+    elim known.after-if-not-fits_u64-2.branch [
+      inl w ↦ grind only (w.if-not-fits_u64.is, known.fits_u64.ensures.value, near, so.small)
+    | inr w ↦ absurd (omega (w.if-shr-truncating_cast.is, w.starts_len.ensures.value, known.to_low-low.ensures.value, get_four known.args.target known.ranges.target-length,
+          in-words known.args.board.now.blocks.now.starts (number known.args.target) on, near, so.small))
+    ]
+
+pub raw-leap-returns-else-started {𝓁} : raw-leap-returns-else-started-goal {𝓁}
+raw-leap-returns-else-started generics known is64 size rules table so no_flight = inl λ there.
+    let (on, first, near) = destined so (number known.args.target) there in
+    let same = aim known.args.target (address_space known.target) known.to_low-low.result known.index.result known.ranges.target-length
+          (sym known.fits_u64.ensures.value ∙ known.if-not-fits_u64.is) known.to_low-low.ensures.value (known.target-width ∙ ap (λ n. 2 ^ n) is64) known.index.is in
+    grind only (known.started-window.ensures.value, known.in-None.is, on, same)
+
+pub raw-leap-returns-then-byte-ne91 {𝓁} : raw-leap-returns-then-byte-ne91-goal {𝓁}
+raw-leap-returns-then-byte-ne91 generics known is64 size rules table so no_flight = inl λ there.
+    let (on, first, near) = destined so (number known.args.target) there in
+    let same = aim known.args.target (address_space known.target) known.to_low-low.result known.index.result known.ranges.target-length
+          (sym known.fits_u64.ensures.value ∙ known.if-not-fits_u64.is) known.to_low-low.ensures.value (known.target-width ∙ ap (λ n. 2 ^ n) is64) known.index.is in
+    absurd (known.if-byte-ne91.is (known.byte.ensures.value ∙ ap (λ i. get_or known.args.board.now.code.now i 0) {y = number known.args.target} (omega (known.at_of-at.ensures.value, same)) ∙ first))
+
+pub raw-leap-returns-in-Open {𝓁} : raw-leap-returns-in-Open-goal {𝓁}
+raw-leap-returns-in-Open generics known is64 size rules table so no_flight =
+    let same = aim known.args.target (address_space known.target) known.to_low-low.result known.index.result known.ranges.target-length
+          (sym known.fits_u64.ensures.value ∙ known.if-not-fits_u64.is) known.to_low-low.ensures.value (known.target-width ∙ ap (λ n. 2 ^ n) is64) known.index.is in
+    let on = subst (λ i. lit known.args.board.now.blocks.now.starts i ≡ true) same (lit-found known.started-window.ensures.value known.in-Some.is) in
+    let first = sym (known.byte.ensures.value ∙ ap (λ i. get_or known.args.board.now.code.now i 0) {y = number known.args.target} (omega (known.at_of-at.ensures.value, same))) ∙ known.if-byte-ne91.is in
+    (lands so (number known.args.target) on first, refl, known.at_of-at.ensures.value ∙ same, refl)
+
+pub raw-leap-returns-in-Settle {𝓁} : raw-leap-returns-in-Settle-goal {𝓁}
+raw-leap-returns-in-Settle generics known is64 size rules table so no_flight =
+    let same = aim known.args.target (address_space known.target) known.to_low-low.result known.index.result known.ranges.target-length
+          (sym known.fits_u64.ensures.value ∙ known.if-not-fits_u64.is) known.to_low-low.ensures.value (known.target-width ∙ ap (λ n. 2 ^ n) is64) known.index.is in
+    let on = subst (λ i. lit known.args.board.now.blocks.now.starts i ≡ true) same (lit-found known.started-window.ensures.value known.in-Some.is) in
+    let first = sym (known.byte.ensures.value ∙ ap (λ i. get_or known.args.board.now.code.now i 0) {y = number known.args.target} (omega (known.at_of-at.ensures.value, same))) ∙ known.if-byte-ne91.is in
+    (lands so (number known.args.target) on first, refl, known.at_of-at.ensures.value ∙ same, refl)
+
+pub raw-leap-returns {𝓁} : raw-leap-returns-goal {𝓁}
+raw-leap-returns generics known is64 size rules table so no_flight =
+    let a = known.args in let blocks = a.board.now.blocks.now in let v = number a.target in
+    let same = aim a.target (address_space known.target) known.to_low-low.result known.index.result known.ranges.target-length
+          (sym known.fits_u64.ensures.value ∙ known.if-not-fits_u64.is) known.to_low-low.ensures.value (known.target-width ∙ ap (λ n. 2 ^ n) is64) known.index.is in
+    let on = subst (λ i. lit blocks.starts i ≡ true) same (lit-found known.started-window.ensures.value known.in-Some.is) in
+    let first = sym (known.byte.ensures.value ∙ ap (λ i. get_or a.board.now.code.now i 0) {y = v} (omega (known.at_of-at.ensures.value, same))) ∙ known.if-byte-ne91.is in
+    let there = lands so v on first in
+    let word : known.block_entry-word.result ≡ get_or blocks.blocks (below blocks.starts v) 0
+          = known.block_entry-word.ensures.value ∙ ap (λ r. get_or blocks.blocks r 0) (known.rank_of-rank.ensures.value.0 ∙ ap (below blocks.starts) same) in
+    let warm = generics.H-Hops.compiled a.hops.old in
+    let cold : warm ≡ false = grind only (known.in-Stay.is, known.visit.ensures.value) in
+    let flag : known.block_entry-word.result / 2 ^ 63 ≡ 1 =
+          let (_, block, _, _) = so.analysed.block v on in
+          ap (λ w. w / 2 ^ 63) word ∙ block.target ∙ grind only (destined so v there, get_or-take size a.board.now.code.now v 0, first) in
+    let goes = Leapt (take size a.board.now.code.now) table blocks.starts warm v a.top.height a.gas in
+    let is = leapt so v a.top.height a.gas known.block_entry-word.result known.charge.result (between-blocks so v a.top.height there known.requires.0) on word
+          (λ c t s e b cheap. subst (λ h. Entered t b.ops h a.gas known.charge.result) known.height_of.ensures.value (known.charge.ensures.value c t s e b cheap))
+          there (v + 1) (omega flag) cold in
+    elim known.match-charge.branch [
+      inl w ↦
+        let next : w.ahead.result.index ≡ v + 1 = omega (w.ahead.ensures.value, known.at_of-at.ensures.value, same) in
+        subst (λ x. goes (action_turn warm x)) (sym w.value-is) (subst (λ n. goes (Turn.On a.top.height n w.in-Ok.field-0)) (sym next)
+          (subst (λ r. goes (entry_turn a.top.height (v + 1) r)) w.in-Ok.is is))
+    | inr w ↦ subst (λ x. goes (action_turn warm x)) (sym w.value-is) (subst (λ r. goes (entry_turn a.top.height (v + 1) r)) w.in-Err.is is)
+    ]

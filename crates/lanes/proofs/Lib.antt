@@ -1,0 +1,6 @@
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.core.specs.Lemmas.Numbers.Simd use get_or-zip_with, get_or-zip_with3, lanes
+
+from native.List use get_or-map_of_lt
+
+pub ruleset default_tactic = (with_elements, lanes, get_or-map_of_lt, get_or-zip_with, get_or-zip_with3)

@@ -1,0 +1,776 @@
+from Rattle.evm.specs.Control use Entered
+from Rattle.gas.specs use memory
+from Rattle.step.specs.Lemmas.Expansion use inside, still
+from Rattle.evm.specs.Instructions use Block, Destination, below, gas_of, lit
+from Rattle.evm.specs.Lemmas.Walking use between-blocks, entering
+from Rattle.evm.specs.Walking use Broken, Entering, Ground, Held, Leapt, Opened
+from Rattle.evm.types use types-HaltReason as HaltReason, walk-Turn as Turn
+from Rattle.gas.types use spec-Spec as Spec
+from Rattle.step.types use opcode-OpInfo as OpInfo
+from Prim.Native.Nat use bit_and, bit_xor, suc, zero
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.core.specs.Numbers.Simd use HasBytes, low_bits, map, select_lanes, u8, zip_with
+from Rattle.evm.specs.Raw use Advanced, Asked, Carried, Framed, Kept, Ran, action_turn, carried, held_machine, held_stack, steps, Pairs, Singles, Laid
+from Rattle.evm.types use bare-safe-Board as Board, raw-Action as Action, raw-State as State
+from Rattle.step.specs.Lemmas.Reading use big-append, read-inside, zeros-big, length-write
+from Rattle.step.specs.Memory use Whole, read, touch_cost, touched, write
+from Rattle.step.specs.Opcodes use adds, takes
+from Rattle.lanes.specs use BytePermutation, lane_mask, lanes4, masked_lane
+from Rattle.step.specs.Lemmas.Slots use items-drop, items-put, items-set, items-top
+from Rattle.step.specs.Lemmas.Steps use paid, above
+from Rattle.step.specs.States use exchanged, items, no_word, stepped, top, Machine, compute, memory_after, pc_after, stack_after, surcharge
+from Rattle.u256.specs use number, of_big_endian, value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, inl, inr, length, ltb, not, refl, take, true, ℕ,
+    ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, ⊤
+from RattleTypes.Slice.Masks use get_or-low_bits, get_or-select_lanes, get_or-zip_with, length-low_bits
+from native.Bits use bit_and_self, bit_and-two-pow-sub-one, test_bit-div-two-pow, test_bit-two-pow-sub-one, test_bit_def
+from Rattle.evm.specs.Lemmas.Runs use in-list
+from native.List use drop-eq-get_or-cons, set-get_or, get_elem?, get_elem?-eq-get_or, length-drop, length-map, length-take, drop, get_or, get_or-drop, get_or-map_of_lt, get_or-append, get_or-append_right, get_or-replicate, get_or-take, length-append, length-replicate, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub ap2 : {A B C : Type 0} (f : A → B → C) {a a' : A} {b b' : B} → a ≡ a' → b ≡ b' → f a b ≡ f a' b'
+ap2 f p q = λ i. f (p i) (q i)
+
+-- The stack with its top item in a register: taking the item from its place, and putting it back.
+pub held-load : (under : U256) (slots : List U256) (height : ℕ)
+    → held_stack slots height (get_or (under ∷ slots) height no_word).field-0 ≡ items slots height
+held-load _ _ zero = refl
+held-load _ _ (suc _) = refl
+
+pub held-store : (under under' : U256) (slots slots' : List U256) (height : ℕ) (tos : List ℕ) → height ≤ length slots
+    → (under' ∷ slots') ≡ set (under ∷ slots) (height - 0) (record { field-0 = tos })
+    → items slots' height ≡ held_stack slots height tos
+held-store _ _ _ _ zero _ _ _ = refl
+held-store under under' slots slots' (suc m) tos room is =
+    ap (λ l. items l (suc m)) (ap (drop 1) (is ∙ ap (λ n. set (under ∷ slots) n (record { field-0 = tos })) {x = suc m - 0} {y = suc m} omega))
+      ∙ items-put slots m (record { field-0 = tos }) (omega room)
+
+pub held-below : (under : U256) (slots : List U256) (height : ℕ) (tos condition below : List ℕ) → 2 ≤ height
+    → condition ≡ (get_or (under ∷ slots) (height - 1) no_word).field-0 → below ≡ (get_or (under ∷ slots) (height - 2) no_word).field-0
+    → (top 0 (held_stack slots height tos) ≡ number tos) × (top 1 (held_stack slots height tos) ≡ number condition)
+        × (held_stack slots (height - 2) below ≡ drop 2 (held_stack slots height tos))
+held-below _ _ zero _ _ _ deep _ _ = absurd (omega deep)
+held-below _ _ (suc zero) _ _ _ deep _ _ = absurd (omega deep)
+held-below under slots (suc (suc k)) tos condition below _ c b =
+    ( refl
+    , sym (ap number (c ∙ ap (λ n. (get_or (under ∷ slots) n no_word).field-0) {x = suc (suc k) - 1} {y = suc k} omega))
+    , ap (held_stack slots (suc (suc k) - 2)) b
+        ∙ ap (λ n. held_stack slots n (get_or (under ∷ slots) n no_word).field-0) {x = suc (suc k) - 2} {y = k} omega
+        ∙ held-load under slots k )
+
+-- Bytes of lanes.
+abbrev pub lane_byte : List ℕ → ℕ → ℕ
+lane_byte w j = get_or w (j / 8) 0 / 2 ^ (8 * (j % 8)) % 256
+
+little-at : (x r : ℕ) → r < 8 → get_or (little_endian 8 x) r 0 ≡ x / 2 ^ (8 * r) % 256
+little-at x zero _ = omega
+little-at x (suc zero) _ = omega
+little-at x (suc (suc zero)) _ = omega
+little-at x (suc (suc (suc zero))) _ = omega
+little-at x (suc (suc (suc (suc zero)))) _ = omega
+little-at x (suc (suc (suc (suc (suc zero))))) _ = omega
+little-at x (suc (suc (suc (suc (suc (suc zero)))))) _ = omega
+little-at x (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = omega
+little-at x (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) low = absurd (omega low)
+
+pub byte-at : (lanes bytes : List ℕ) (j : ℕ) → HasBytes 8 4 lanes bytes → j < 32 → get_or bytes j 0 ≡ lane_byte lanes j
+byte-at lanes bytes j has low =
+    ap (λ i. get_or bytes i 0) {x = j} {y = 8 * (j / 8) + j % 8} omega
+      ∙ sym (get_or-drop (8 * (j / 8)) bytes (j % 8) 0)
+      ∙ sym (get_or-take 8 (drop (8 * (j / 8)) bytes) (j % 8) 0 omega)
+      ∙ ap (λ l. get_or l (j % 8) 0) (has (j / 8) (omega low))
+      ∙ little-at (get_or lanes (j / 8) 0) (j % 8) omega
+
+pub countdown : ℕ → List ℕ
+countdown zero = []
+countdown (suc n) = n ∷ countdown n
+
+sub-one : (n : ℕ) → suc n - 1 - 0 ≡ n
+sub-one n = omega
+
+countdown-at : (n j : ℕ) → j < n → get_or (countdown n) j 0 ≡ n - 1 - j
+unfolding countdown
+countdown-at zero _ low = absurd (omega low)
+countdown-at (suc n) zero _ = sym (sub-one n)
+countdown-at (suc n) (suc j) low = countdown-at n j (omega low) ∙ omega
+
+long : (lanes bytes : List ℕ) → HasBytes 8 4 lanes bytes → 32 ≤ length bytes
+long lanes bytes has = omega (ap length (has 3 omega), length-take 8 (drop 24 bytes), length-drop 24 bytes)
+
+zip-reaches : (f : ℕ → ℕ → ℕ) (a b : List ℕ) (j : ℕ) → j < length a → j < length b → j < length (zip_with f a b)
+unfolding std.List.zip_with
+zip-reaches f [] _ j low _ = absurd (omega low)
+zip-reaches f (_ ∷ _) [] j _ low = absurd (omega low)
+zip-reaches f (_ ∷ a) (_ ∷ b) zero _ _ = omega
+zip-reaches f (_ ∷ a) (_ ∷ b) (suc j) la lb = omega (zip-reaches f a b j (omega la) (omega lb))
+
+pub downward : (order idx : List ℕ) → order ≡ countdown 32 → HasBytes 8 4 idx order → (j : ℕ) → j < 32 → lane_byte idx j ≡ 31 - j
+downward order idx is has j low = sym (byte-at idx order j has low) ∙ ap (λ l. get_or l j 0) is ∙ countdown-at 32 j low ∙ omega
+
+-- Of the mask for 32 lanes, shifted to the right by `k`, the lowest 32 - k bits are set.
+masked : (k j : ℕ) → eqb (4294967295 / 2 ^ k / 2 ^ j % 2) 1 ≡ ltb (k + j) 32
+masked k j = sym (test_bit_def (4294967295 / 2 ^ k) j) ∙ test_bit-div-two-pow k 4294967295 j ∙ test_bit-two-pow-sub-one 32 (k + j)
+
+-- One byte of a permutation: the byte that its index names, or zero where the mask says so.
+pub shuffled : (mask : ℕ) (idx v result bytes : List ℕ) (from : ℕ) → BytePermutation mask idx v result → HasBytes 8 4 v bytes
+    → (j : ℕ) → j < 32 → lane_byte idx j % 32 ≡ from → lane_byte result j ≡ cond (eqb (mask / 2 ^ j % 2) 1) (get_or bytes from 0) 0
+shuffled mask idx v result bytes from (indices, source, picks, holds, gives) full j low is =
+    let places = zip_with u8.and indices (replicate 32 31) in
+    let picked = map (λ i. get_or source i 0) places in
+    let bits = low_bits 32 mask in
+    let wide = long idx indices picks in
+    let reach : j < length places = zip-reaches u8.and indices (replicate 32 31) j (omega (wide, low)) (omega (length-replicate {A = ℕ} 32 31, low)) in
+    let at : get_or places j 0 ≡ from
+          = get_or-zip_with u8.and indices (replicate 32 31) j 0 0 0 (omega (wide, low)) (omega (length-replicate {A = ℕ} 32 31, low))
+              ∙ ap (u8.and (get_or indices j 0)) (get_or-replicate 31 0 32 low) ∙ ap (λ i. bit_and i 31) (byte-at idx indices j picks low)
+              ∙ bit_and-two-pow-sub-one 5 (lane_byte idx j) ∙ is in
+    let long-map : j < length picked = omega (length-map places (λ i. get_or source i 0), reach) in
+    sym (byte-at result (select_lanes bits picked (replicate 32 0)) j gives low)
+      ∙ get_or-select_lanes bits picked (replicate 32 0) j 0 (omega (length-low_bits 32 mask, low)) long-map (omega (length-replicate {A = ℕ} 32 0, low))
+      ∙ ap (λ b. cond b (get_or picked j 0) (get_or (replicate 32 0) j 0)) (get_or-low_bits 32 mask j false low)
+      ∙ ap (cond (eqb (mask / 2 ^ j % 2) 1) (get_or picked j 0)) (get_or-replicate 0 0 32 low)
+      ∙ ap (λ b. cond (eqb (mask / 2 ^ j % 2) 1) b 0) (get_or-map_of_lt places 0 0 j (λ i. get_or source i 0) reach ∙ ap (λ i. get_or source i 0) at
+          ∙ byte-at v source from holds (omega is) ∙ sym (byte-at v bytes from full (omega is)))
+
+pub mirrored : (order idx v result bytes : List ℕ) → order ≡ countdown 32 → HasBytes 8 4 idx order → BytePermutation 4294967295 idx v result
+    → HasBytes 8 4 v bytes → (j : ℕ) → j < 32 → lane_byte result j ≡ get_or bytes (31 - j) 0
+mirrored order idx v result bytes is has permuted full j low =
+    shuffled 4294967295 idx v result bytes (31 - j) permuted full j low (ap (λ n. n % 32) (downward order idx is has j low) ∙ omega)
+      ∙ ap (λ b. cond b (get_or bytes (31 - j) 0) 0) (masked 0 j ∙ within j low)
+  where
+    within : (j : ℕ) → j < 32 → ltb (0 + j) 32 ≡ true
+    within j low = grind only low
+
+limb-be : (x : ℕ) (b0 b1 b2 b3 b4 b5 b6 b7 : ℕ) → x < 2 ^ 64
+    → b0 ≡ x / 2 ^ 56 % 256 → b1 ≡ x / 2 ^ 48 % 256 → b2 ≡ x / 2 ^ 40 % 256 → b3 ≡ x / 2 ^ 32 % 256
+    → b4 ≡ x / 2 ^ 24 % 256 → b5 ≡ x / 2 ^ 16 % 256 → b6 ≡ x / 2 ^ 8 % 256 → b7 ≡ x / 2 ^ 0 % 256
+    → x ≡ of_big_endian [ b0, b1, b2, b3, b4, b5, b6, b7 ]
+limb-be x b0 b1 b2 b3 b4 b5 b6 b7 small e0 e1 e2 e3 e4 e5 e6 e7 = omega (small, e0, e1, e2, e3, e4, e5, e6, e7)
+
+pub word-be : (w bs : List ℕ) → length w ≡ 4 → length bs ≡ 32
+    → ((i : ℕ) → i < 4 → get_or w i 0 < 2 ^ 64)
+    → ((j : ℕ) → j < 32 → lane_byte w j ≡ get_or bs (31 - j) 0)
+    → number w ≡ of_big_endian bs
+word-be (w0 ∷ w1 ∷ w2 ∷ w3 ∷ []) bs _ long small bytes =
+    let f : (j : ℕ) → j < 32 → get_or bs (31 - (31 - j)) 0 ≡ lane_byte (w0 ∷ w1 ∷ w2 ∷ w3 ∷ []) (31 - j) = λ j _. sym (bytes (31 - j) omega) in
+    let l3 = limb-be w3 (get_or bs 0 0) (get_or bs 1 0) (get_or bs 2 0) (get_or bs 3 0) (get_or bs 4 0) (get_or bs 5 0) (get_or bs 6 0) (get_or bs 7 0)
+          (small 3 omega) (f 0 omega) (f 1 omega) (f 2 omega) (f 3 omega) (f 4 omega) (f 5 omega) (f 6 omega) (f 7 omega) in
+    let l2 = limb-be w2 (get_or bs 8 0) (get_or bs 9 0) (get_or bs 10 0) (get_or bs 11 0) (get_or bs 12 0) (get_or bs 13 0) (get_or bs 14 0) (get_or bs 15 0)
+          (small 2 omega) (f 8 omega) (f 9 omega) (f 10 omega) (f 11 omega) (f 12 omega) (f 13 omega) (f 14 omega) (f 15 omega) in
+    let l1 = limb-be w1 (get_or bs 16 0) (get_or bs 17 0) (get_or bs 18 0) (get_or bs 19 0) (get_or bs 20 0) (get_or bs 21 0) (get_or bs 22 0) (get_or bs 23 0)
+          (small 1 omega) (f 16 omega) (f 17 omega) (f 18 omega) (f 19 omega) (f 20 omega) (f 21 omega) (f 22 omega) (f 23 omega) in
+    let l0 = limb-be w0 (get_or bs 24 0) (get_or bs 25 0) (get_or bs 26 0) (get_or bs 27 0) (get_or bs 28 0) (get_or bs 29 0) (get_or bs 30 0) (get_or bs 31 0)
+          (small 0 omega) (f 24 omega) (f 25 omega) (f 26 omega) (f 27 omega) (f 28 omega) (f 29 omega) (f 30 omega) (f 31 omega) in
+    sym (sym (join32 bs long) ∙ omega (l0, l1, l2, l3))
+  where
+    join32 : (l : List ℕ) → length l ≡ 32 →
+        number [ of_big_endian [ get_or l 24 0, get_or l 25 0, get_or l 26 0, get_or l 27 0, get_or l 28 0, get_or l 29 0, get_or l 30 0, get_or l 31 0 ],
+                 of_big_endian [ get_or l 16 0, get_or l 17 0, get_or l 18 0, get_or l 19 0, get_or l 20 0, get_or l 21 0, get_or l 22 0, get_or l 23 0 ],
+                 of_big_endian [ get_or l 8 0, get_or l 9 0, get_or l 10 0, get_or l 11 0, get_or l 12 0, get_or l 13 0, get_or l 14 0, get_or l 15 0 ],
+                 of_big_endian [ get_or l 0 0, get_or l 1 0, get_or l 2 0, get_or l 3 0, get_or l 4 0, get_or l 5 0, get_or l 6 0, get_or l 7 0 ] ]
+        ≡ of_big_endian l
+    join32 (b0 ∷ b1 ∷ b2 ∷ b3 ∷ b4 ∷ b5 ∷ b6 ∷ b7 ∷ b8 ∷ b9 ∷ b10 ∷ b11 ∷ b12 ∷ b13 ∷ b14 ∷ b15 ∷ b16 ∷ b17 ∷ b18 ∷ b19 ∷ b20 ∷ b21 ∷ b22 ∷ b23 ∷ b24 ∷ b25 ∷ b26 ∷ b27 ∷ b28 ∷ b29 ∷ b30 ∷ b31 ∷ []) _ = omega
+    join32 _ n32 = absurd (omega n32)
+word-be [] _ size _ _ _ = absurd (omega size)
+word-be (_ ∷ []) _ size _ _ _ = absurd (omega size)
+word-be (_ ∷ _ ∷ []) _ size _ _ _ = absurd (omega size)
+word-be (_ ∷ _ ∷ _ ∷ []) _ size _ _ _ = absurd (omega size)
+word-be (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) _ size _ _ _ = absurd (omega size)
+-- The sum of two words by lanes: which lanes carry, once the carries have run through the lanes that are all ones.
+pub get_four : (l : List ℕ) → length l ≡ 4
+    → number l ≡ get_or l 0 0 + 2 ^ 64 * get_or l 1 0 + 2 ^ 128 * get_or l 2 0 + 2 ^ 192 * get_or l 3 0
+get_four (a ∷ b ∷ c ∷ d ∷ []) _ = omega
+get_four [] n = absurd (omega n)
+get_four (_ ∷ []) n = absurd (omega n)
+get_four (_ ∷ _ ∷ []) n = absurd (omega n)
+get_four (_ ∷ _ ∷ _ ∷ []) n = absurd (omega n)
+get_four (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) n = absurd (omega n)
+
+both : (Bool → Bool) → Bool
+both f = f true && f false
+
+in-both : (f : Bool → Bool) → both f ≡ true → (b : Bool) → f b ≡ true
+unfolding both
+in-both f all true = grind only all
+in-both f all false = grind only all
+
+same : Bool → Bool → Bool
+same a b = cond a b (not b)
+
+is-same : (a b : Bool) → same a b ≡ true → a ≡ b
+unfolding same
+is-same true true _ = refl
+is-same true false n = grind only n
+is-same false true n = grind only n
+is-same false false _ = refl
+
+abbrev out : Bool → Bool → Bool → Bool
+out carry full into = carry || (full && into)
+
+abbrev ran : (c0 c1 c2 c3 p0 p1 p2 p3 : Bool) → ℕ
+ran c0 c1 c2 c3 p0 p1 p2 p3 =
+    let c = lane_mask (λ i. get_or (c0 ∷ c1 ∷ c2 ∷ c3 ∷ []) i false) in
+    let p = lane_mask (λ i. get_or (p0 ∷ p1 ∷ p2 ∷ p3 ∷ []) i false) in
+    bit_and (bit_xor ((p + bit_and c 7 * 2 ^ 1 % 2 ^ 32) % 2 ^ 32) p) 14 % 2 ^ 8
+
+law : (c0 c1 c2 c3 p0 p1 p2 p3 : Bool) → Bool
+law c0 c1 c2 c3 p0 p1 p2 p3 =
+    let cin = ran c0 c1 c2 c3 p0 p1 p2 p3 in
+    ((c0 && p0) || (c1 && p1) || (c2 && p2) || (c3 && p3))
+      || (eqb (bit_and cin (2 ^ 0)) 0 && same (eqb (bit_and cin (2 ^ 1)) 0) (not c0) && same (eqb (bit_and cin (2 ^ 2)) 0) (not (out c1 p1 c0))
+            && same (eqb (bit_and cin (2 ^ 3)) 0) (not (out c2 p2 (out c1 p1 c0))))
+
+laws : both (λ a. both (λ b. both (λ c. both (λ d. both (λ e. both (λ f. both (λ g. both (law a b c d e f g)))))))) ≡ true
+unfolding both law same
+laws = refl
+
+lawful : (a b c d e f g h : Bool) → law a b c d e f g h ≡ true
+lawful a b c d e f g h =
+    in-both (law a b c d e f g) (in-both _ (in-both _ (in-both _ (in-both _ (in-both _ (in-both _ (in-both _ laws a) b) c) d) e) f) g) h
+
+-- One lane: with the carry that comes in, and the one that goes out.
+lane : (a b : ℕ) (into : Bool) → a < 2 ^ 64 → b < 2 ^ 64
+    → cond (not into) ((a + b) % 2 ^ 64) (((a + b) % 2 ^ 64 + 2 ^ 64 - (2 ^ 64 - 1)) % 2 ^ 64)
+        + 2 ^ 64 * cond (out (ltb ((a + b) % 2 ^ 64) a) (eqb ((a + b) % 2 ^ 64) (2 ^ 64 - 1)) into) 1 0
+      ≡ a + b + cond into 1 0
+lane a b into la lb = grind only (la, lb)
+
+apart : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → (ltb ((a + b) % 2 ^ 64) a && eqb ((a + b) % 2 ^ 64) (2 ^ 64 - 1)) ≡ false
+apart a b la lb = grind only (la, lb)
+
+alone : (c p : Bool) → out c p false ≡ c
+alone c p = grind only
+
+fits : (e : Bool) (n : ℕ) → cond e (n % 2 ^ 64) ((n % 2 ^ 64 + 2 ^ 64 - (2 ^ 64 - 1)) % 2 ^ 64) < 2 ^ 64
+fits true n = omega
+fits false n = omega
+
+either : (x y : Bool) → (x || y) ≡ true → x ≡ false → y ≡ true
+either x y is not_x = grind only (is, not_x)
+
+each : (x y z w : Bool) → (x && y && z && w) ≡ true → (x ≡ true) × (y ≡ true) × (z ≡ true) × (w ≡ true)
+each x y z w all = grind only all
+
+none-of : (x y z w : Bool) → x ≡ false → y ≡ false → z ≡ false → w ≡ false → (x || y || z || w) ≡ false
+none-of x y z w a b c d = grind only (a, b, c, d)
+
+parted : (c0 c1 c2 c3 p0 p1 p2 p3 : Bool) → (c0 && p0) ≡ false → (c1 && p1) ≡ false → (c2 && p2) ≡ false → (c3 && p3) ≡ false
+    → let cin = ran c0 c1 c2 c3 p0 p1 p2 p3 in
+      (eqb (bit_and cin (2 ^ 0)) 0 ≡ true) × (eqb (bit_and cin (2 ^ 1)) 0 ≡ not c0) × (eqb (bit_and cin (2 ^ 2)) 0 ≡ not (out c1 p1 c0))
+        × (eqb (bit_and cin (2 ^ 3)) 0 ≡ not (out c2 p2 (out c1 p1 c0)))
+unfolding law
+parted c0 c1 c2 c3 p0 p1 p2 p3 n0 n1 n2 n3 =
+    let (b0, b1, b2, b3) = each _ _ _ _ (either _ _ (lawful c0 c1 c2 c3 p0 p1 p2 p3) (none-of _ _ _ _ n0 n1 n2 n3)) in
+    (b0, is-same _ _ b1, is-same _ _ b2, is-same _ _ b3)
+
+joined : (r0 r1 r2 r3 a0 a1 a2 a3 b0 b1 b2 b3 k1 k2 k3 k4 : ℕ) → r0 + 2 ^ 64 * k1 ≡ a0 + b0 → r1 + 2 ^ 64 * k2 ≡ a1 + b1 + k1
+    → r2 + 2 ^ 64 * k3 ≡ a2 + b2 + k2 → r3 + 2 ^ 64 * k4 ≡ a3 + b3 + k3 → r0 < 2 ^ 64 → r1 < 2 ^ 64 → r2 < 2 ^ 64 → r3 < 2 ^ 64
+    → r0 + 2 ^ 64 * r1 + 2 ^ 128 * r2 + 2 ^ 192 * r3
+      ≡ (a0 + 2 ^ 64 * a1 + 2 ^ 128 * a2 + 2 ^ 192 * a3 + (b0 + 2 ^ 64 * b1 + 2 ^ 128 * b2 + 2 ^ 192 * b3)) % 2 ^ 256
+joined r0 r1 r2 r3 a0 a1 a2 a3 b0 b1 b2 b3 k1 k2 k3 k4 e0 e1 e2 e3 s0 s1 s2 s3 = omega
+
+pub summed : (a b : ℕ → ℕ) → ((i : ℕ) → i < 4 → a i < 2 ^ 64) → ((i : ℕ) → i < 4 → b i < 2 ^ 64)
+    → let s = λ (i : ℕ). (a i + b i) % 2 ^ 64 in
+      let cin = ran (ltb (s 0) (a 0)) (ltb (s 1) (a 1)) (ltb (s 2) (a 2)) (ltb (s 3) (a 3))
+                  (eqb (s 0) (2 ^ 64 - 1)) (eqb (s 1) (2 ^ 64 - 1)) (eqb (s 2) (2 ^ 64 - 1)) (eqb (s 3) (2 ^ 64 - 1)) in
+      let r = λ (i : ℕ). masked_lane cin i (s i) ((s i + 2 ^ 64 - (2 ^ 64 - 1)) % 2 ^ 64) in
+      r 0 + 2 ^ 64 * r 1 + 2 ^ 128 * r 2 + 2 ^ 192 * r 3
+        ≡ (a 0 + 2 ^ 64 * a 1 + 2 ^ 128 * a 2 + 2 ^ 192 * a 3 + (b 0 + 2 ^ 64 * b 1 + 2 ^ 128 * b 2 + 2 ^ 192 * b 3)) % 2 ^ 256
+summed a b la lb =
+    let s = λ (i : ℕ). (a i + b i) % 2 ^ 64 in
+    let c = λ (i : ℕ). ltb (s i) (a i) in
+    let p = λ (i : ℕ). eqb (s i) (2 ^ 64 - 1) in
+    let (m0, m1, m2, m3) = parted (c 0) (c 1) (c 2) (c 3) (p 0) (p 1) (p 2) (p 3) (apart (a 0) (b 0) (la 0 omega) (lb 0 omega))
+          (apart (a 1) (b 1) (la 1 omega) (lb 1 omega)) (apart (a 2) (b 2) (la 2 omega) (lb 2 omega)) (apart (a 3) (b 3) (la 3 omega) (lb 3 omega)) in
+    let into2 = out (c 1) (p 1) (c 0) in
+    let into3 = out (c 2) (p 2) into2 in
+    let r = λ (i : ℕ) (e : Bool). cond e (s i) ((s i + 2 ^ 64 - (2 ^ 64 - 1)) % 2 ^ 64) in
+    let whole = λ (i : ℕ) (k : Bool) (e : Bool). r i e + 2 ^ 64 * cond k 1 0 in
+    let l0 = lane (a 0) (b 0) false (la 0 omega) (lb 0 omega) in
+    let l1 = lane (a 1) (b 1) (c 0) (la 1 omega) (lb 1 omega) in
+    let l2 = lane (a 2) (b 2) into2 (la 2 omega) (lb 2 omega) in
+    let l3 = lane (a 3) (b 3) into3 (la 3 omega) (lb 3 omega) in
+    joined _ _ _ _ (a 0) (a 1) (a 2) (a 3) (b 0) (b 1) (b 2) (b 3) (cond (c 0) 1 0) (cond into2 1 0) (cond into3 1 0) (cond (out (c 3) (p 3) into3) 1 0)
+      (ap (whole 0 (c 0)) m0 ∙ ap (λ k. whole 0 k true) (sym (alone (c 0) (p 0))) ∙ l0 ∙ omega) (ap (whole 1 into2) m1 ∙ l1)
+      (ap (whole 2 into3) m2 ∙ l2) (ap (whole 3 (out (c 3) (p 3) into3)) m3 ∙ l3)
+      (fits _ (a 0 + b 0)) (fits _ (a 1 + b 1)) (fits _ (a 2 + b 2)) (fits _ (a 3 + b 3))
+
+-- One lane of a difference: with the borrow that comes in, and the one that goes out.
+lane-down : (a b : ℕ) (into : Bool) → a < 2 ^ 64 → b < 2 ^ 64
+    → cond (not into) ((a + 2 ^ 64 - b) % 2 ^ 64) (((a + 2 ^ 64 - b) % 2 ^ 64 + (2 ^ 64 - 1)) % 2 ^ 64) + b + cond into 1 0
+      ≡ a + 2 ^ 64 * cond (out (ltb a b) (eqb a b) into) 1 0
+lane-down a b into la lb = grind only (la, lb)
+
+fits-down : (e : Bool) (n : ℕ) → cond e (n % 2 ^ 64) ((n % 2 ^ 64 + (2 ^ 64 - 1)) % 2 ^ 64) < 2 ^ 64
+fits-down true n = omega
+fits-down false n = omega
+
+parted-down : (r0 r1 r2 r3 a0 a1 a2 a3 b0 b1 b2 b3 k1 k2 k3 k4 : ℕ) → r0 + b0 ≡ a0 + 2 ^ 64 * k1 → r1 + b1 + k1 ≡ a1 + 2 ^ 64 * k2
+    → r2 + b2 + k2 ≡ a2 + 2 ^ 64 * k3 → r3 + b3 + k3 ≡ a3 + 2 ^ 64 * k4 → r0 < 2 ^ 64 → r1 < 2 ^ 64 → r2 < 2 ^ 64 → r3 < 2 ^ 64
+    → b0 < 2 ^ 64 → b1 < 2 ^ 64 → b2 < 2 ^ 64 → b3 < 2 ^ 64
+    → r0 + 2 ^ 64 * r1 + 2 ^ 128 * r2 + 2 ^ 192 * r3
+      ≡ (a0 + 2 ^ 64 * a1 + 2 ^ 128 * a2 + 2 ^ 192 * a3 + 2 ^ 256 - (b0 + 2 ^ 64 * b1 + 2 ^ 128 * b2 + 2 ^ 192 * b3)) % 2 ^ 256
+parted-down r0 r1 r2 r3 a0 a1 a2 a3 b0 b1 b2 b3 k1 k2 k3 k4 e0 e1 e2 e3 s0 s1 s2 s3 t0 t1 t2 t3 = omega
+
+pub differed : (a b : ℕ → ℕ) → ((i : ℕ) → i < 4 → a i < 2 ^ 64) → ((i : ℕ) → i < 4 → b i < 2 ^ 64)
+    → let d = λ (i : ℕ). (a i + 2 ^ 64 - b i) % 2 ^ 64 in
+      let bin = ran (ltb (a 0) (b 0)) (ltb (a 1) (b 1)) (ltb (a 2) (b 2)) (ltb (a 3) (b 3)) (eqb (a 0) (b 0)) (eqb (a 1) (b 1)) (eqb (a 2) (b 2)) (eqb (a 3) (b 3)) in
+      let r = λ (i : ℕ). masked_lane bin i (d i) ((d i + (2 ^ 64 - 1)) % 2 ^ 64) in
+      r 0 + 2 ^ 64 * r 1 + 2 ^ 128 * r 2 + 2 ^ 192 * r 3
+        ≡ (a 0 + 2 ^ 64 * a 1 + 2 ^ 128 * a 2 + 2 ^ 192 * a 3 + 2 ^ 256 - (b 0 + 2 ^ 64 * b 1 + 2 ^ 128 * b 2 + 2 ^ 192 * b 3)) % 2 ^ 256
+differed a b la lb =
+    let d = λ (i : ℕ). (a i + 2 ^ 64 - b i) % 2 ^ 64 in
+    let c = λ (i : ℕ). ltb (a i) (b i) in
+    let p = λ (i : ℕ). eqb (a i) (b i) in
+    let never : (i : ℕ) → (c i && p i) ≡ false = λ i. grind only in
+    let (m0, m1, m2, m3) = parted (c 0) (c 1) (c 2) (c 3) (p 0) (p 1) (p 2) (p 3) (never 0) (never 1) (never 2) (never 3) in
+    let into2 = out (c 1) (p 1) (c 0) in
+    let into3 = out (c 2) (p 2) into2 in
+    let r = λ (i : ℕ) (e : Bool). cond e (d i) ((d i + (2 ^ 64 - 1)) % 2 ^ 64) in
+    let whole = λ (i : ℕ) (k : Bool) (e : Bool). r i e + b i + cond k 1 0 in
+    let bit = λ (k : Bool). (let n : ℕ = cond k 1 0 in n) in
+    let first : bit (out (c 0) (p 0) false) ≡ bit (c 0) = ap bit (alone (c 0) (p 0)) in
+    let l0 = lane-down (a 0) (b 0) false (la 0 omega) (lb 0 omega) in
+    let l1 = lane-down (a 1) (b 1) (c 0) (la 1 omega) (lb 1 omega) in
+    let l2 = lane-down (a 2) (b 2) into2 (la 2 omega) (lb 2 omega) in
+    let l3 = lane-down (a 3) (b 3) into3 (la 3 omega) (lb 3 omega) in
+    parted-down _ _ _ _ (a 0) (a 1) (a 2) (a 3) (b 0) (b 1) (b 2) (b 3) (cond (c 0) 1 0) (cond into2 1 0) (cond into3 1 0) (cond (out (c 3) (p 3) into3) 1 0)
+      (ap (λ e. r 0 e + b 0) m0 ∙ omega (l0, first)) (ap (whole 1 (c 0)) m1 ∙ l1) (ap (whole 2 into2) m2 ∙ l2) (ap (whole 3 into3) m3 ∙ l3)
+      (fits-down _ (a 0 + 2 ^ 64 - b 0)) (fits-down _ (a 1 + 2 ^ 64 - b 1)) (fits-down _ (a 2 + 2 ^ 64 - b 2)) (fits-down _ (a 3 + 2 ^ 64 - b 3))
+      (lb 0 omega) (lb 1 omega) (lb 2 omega) (lb 3 omega)
+
+-- Which lanes of a word are not zero, in a mask.
+abbrev mask4 : (t0 t1 t2 t3 : Bool) → ℕ
+mask4 t0 t1 t2 t3 = lane_mask (λ i. get_or (t0 ∷ t1 ∷ t2 ∷ t3 ∷ []) i false)
+
+high-law : Bool → Bool → Bool → Bool → Bool
+high-law t0 t1 t2 t3 = same (eqb (bit_and (mask4 t0 t1 t2 t3) 14) 0) (not (t1 || t2 || t3)) && same (eqb (mask4 t0 t1 t2 t3) 0) (not (t0 || t1 || t2 || t3))
+
+high-laws : both (λ a. both (λ b. both (λ c. both (high-law a b c)))) ≡ true
+unfolding both high-law same
+high-laws = refl
+
+mask-says : (t0 t1 t2 t3 : Bool) → (eqb (bit_and (mask4 t0 t1 t2 t3) 14) 0 ≡ not (t1 || t2 || t3)) × (eqb (mask4 t0 t1 t2 t3) 0 ≡ not (t0 || t1 || t2 || t3))
+unfolding high-law
+mask-says t0 t1 t2 t3 =
+    let all = in-both (high-law t0 t1 t2) (in-both _ (in-both _ (in-both _ high-laws t0) t1) t2) t3 in
+    let (a, b, _, _) = each _ _ true true (grind only all) in
+    (is-same _ _ a, is-same _ _ b)
+
+abbrev pub some_lane : List ℕ → ℕ → Bool
+some_lane v i = not (eqb (bit_and (get_or v i 0) (get_or v i 0)) 0)
+
+pub nothing-high : (v : List ℕ) → length v ≡ 4 → ((i : ℕ) → i < 4 → get_or v i 0 < 2 ^ 64)
+    → eqb (bit_and (lane_mask (some_lane v)) 14) 0 ≡ ltb (number v) (2 ^ 64)
+nothing-high v size small =
+    let a = get_or v 0 0 in let b = get_or v 1 0 in let c = get_or v 2 0 in let d = get_or v 3 0 in
+    (mask-says (some_lane v 0) (some_lane v 1) (some_lane v 2) (some_lane v 3)).0
+      ∙ grind only (bit_and_self b, bit_and_self c, bit_and_self d, get_four v size, small 0 omega)
+
+pub nothing-at-all : (v : List ℕ) → length v ≡ 4 → eqb (lane_mask (some_lane v)) 0 ≡ eqb (number v) 0
+nothing-at-all v size =
+    let a = get_or v 0 0 in let b = get_or v 1 0 in let c = get_or v 2 0 in let d = get_or v 3 0 in
+    (mask-says (some_lane v 0) (some_lane v 1) (some_lane v 2) (some_lane v 3)).1
+      ∙ grind only (bit_and_self a, bit_and_self b, bit_and_self c, bit_and_self d, get_four v size)
+
+pub counted-down : countdown 32 ≡ [ 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0 ]
+unfolding countdown
+counted-down = refl
+
+pub four-times : (n : ℕ) → replicate 4 n ≡ n ∷ n ∷ n ∷ n ∷ []
+unfolding std.List.replicate replicate
+four-times n = refl
+
+-- Entering the block that starts at `pc`, in the words of the bodies: its entry, and what `charge` makes of it.
+abbrev pub entry_turn : (height next : ℕ) → Result ℕ HaltReason → Turn
+entry_turn height next (Ok left) = Turn.On height next left
+entry_turn height next (Err reason) = Turn.Halt reason
+
+held-at : (list : List ℕ) (i : ℕ) {x : ℕ} → get_elem? list i ≡ Some x → get_or list i 0 ≡ x
+held-at list i found = grind only (get_elem?-eq-get_or list 0 (in-list list i found), found)
+
+mod _ {padded : List ℕ} {size : ℕ} {rules : Spec} {table : List OpInfo} {starts blocks : List ℕ} (so : Ground padded size rules table starts blocks)
+    (pc height gas word : ℕ) (result : Result ℕ HaltReason) (held : Held (take size padded) table starts pc height []) (on : lit starts pc ≡ true)
+    (is : word ≡ get_or blocks (below starts pc) 0)
+    (does : (code : List ℕ) (table : List OpInfo) (start end : ℕ) (block : Block code table start end word) → gas_of table block.ops < 2 ^ 40
+        → Entered table block.ops height gas result) where
+  pub entered : (next : ℕ) → next ≡ pc + word / 2 ^ 63
+      → elim result [ Ok left ↦ Entering (take size padded) table starts pc height gas next left | Err _ ↦ Broken (take size padded) table pc height gas ]
+  entered next there =
+      subst (λ n. elim result [ Ok left ↦ Entering (take size padded) table starts pc height gas n left | Err _ ↦ Broken (take size padded) table pc height gas ]) (sym there)
+        (entering so pc height gas word result held (is ∙ sym (ap (λ b. cond b (get_or blocks (below starts pc) 0) 0) on)) (λ c t s e b _. does c t s e b))
+
+  pub opened : (next : ℕ) → next ≡ pc + word / 2 ^ 63 → {compiled : Bool} → compiled ≡ false
+      → Opened (take size padded) table starts compiled pc height gas (entry_turn height next result)
+  opened next there {compiled = compiled} cold = go result (entered next there)
+    where
+      go : (r : Result ℕ HaltReason)
+          → elim r [ Ok left ↦ Entering (take size padded) table starts pc height gas next left | Err _ ↦ Broken (take size padded) table pc height gas ]
+          → Opened (take size padded) table starts compiled pc height gas (entry_turn height next r)
+      go (Ok _) in_ = (cold, refl, in_)
+      go (Err _) in_ = in_
+
+  pub leapt : (there : Destination (take size padded) pc) → (next : ℕ) → next ≡ pc + word / 2 ^ 63 → {compiled : Bool} → compiled ≡ false
+      → Leapt (take size padded) table starts compiled pc height gas (entry_turn height next result)
+  leapt there next onward {compiled = compiled} cold = go result (entered next onward)
+    where
+      go : (r : Result ℕ HaltReason)
+          → elim r [ Ok left ↦ Entering (take size padded) table starts pc height gas next left | Err _ ↦ Broken (take size padded) table pc height gas ]
+          → Leapt (take size padded) table starts compiled pc height gas (entry_turn height next r)
+      go (Ok _) in_ = (there, cold, refl, in_)
+      go (Err _) in_ = inr (there, in_)
+
+-- The operand of a jump as an index, and what a destination is.
+pub aim : (t : List ℕ) (space low index : ℕ) → length t ≡ 4 → ltb (number t) (2 ^ 64) ≡ true → low ≡ get_or t 0 0 → space ≡ 2 ^ 64
+    → index ≡ low % space → index ≡ number t
+aim t space low index size fits is wide at = grind only (get_four t size, fits, is, wide, at)
+
+mod _ {padded : List ℕ} {size : ℕ} {rules : Spec} {table : List OpInfo} {starts blocks : List ℕ} (so : Ground padded size rules table starts blocks) where
+  pub lands : (i : ℕ) → lit starts i ≡ true → get_or padded i 0 ≡ 0x5b → Destination (take size padded) i
+  lands i on first =
+      let near = so.analysed.inside i on in
+      (so.analysed.instruction i on, get_elem?-eq-get_or (take size padded) 0 near ∙ ap Some (get_or-take size padded i 0 (omega (near, length-take size padded)) ∙ first))
+
+  pub destined : (i : ℕ) → Destination (take size padded) i → (lit starts i ≡ true) × (get_or padded i 0 ≡ 0x5b) × (i < size)
+  destined i there =
+      let near = in-list (take size padded) i there.1 in
+      let small : i < size = omega (near, length-take size padded) in
+      (so.analysed.targets i there, sym (get_or-take size padded i 0 small) ∙ held-at (take size padded) i there.1, small)
+
+-- The bodies in the words of `step`.
+pub one-byte : (at : ℕ) (m : List ℕ) → at < length m → get_or m at 0 ≡ of_big_endian (read at 1 m)
+one-byte at m near = sym (ap of_big_endian (read-inside at 1 m omega ∙ ap (take 1) (drop-eq-get_or-cons m at 0 near)) ∙ omega)
+
+pub held-top : (slots : List U256) (height : ℕ) (tos tos' : List ℕ) → 1 ≤ height
+    → (top 0 (held_stack slots height tos) ≡ number tos) × (held_stack slots height tos' ≡ number tos' ∷ drop 1 (held_stack slots height tos))
+held-top _ zero _ _ some = absurd (omega some)
+held-top _ (suc _) _ _ _ = (refl, refl)
+
+pub settled : (under under' : U256) (slots after : List U256) (at : ℕ) (tos : List ℕ) → tos ≡ (get_or (under ∷ slots) at no_word).field-0
+    → (under' ∷ after) ≡ set (under ∷ slots) (at - 0) (record { field-0 = tos }) → after ≡ slots
+settled under under' slots after at tos is put =
+    ap (drop 1) (put ∙ ap (λ i. set (under ∷ slots) i (record { field-0 = tos })) {y = at} omega
+      ∙ ap (λ t. set (under ∷ slots) at (record { field-0 = t })) is ∙ set-get_or (under ∷ slots) at no_word)
+
+pub resized : (a b : List ℕ) → length a ≡ length b → Whole b → Whole a
+resized a b long whole = omega (long, whole)
+
+mod _ (old new last : Board) (state : State) (action : Action) (compiled : Bool) (starts blocks : List ℕ) (sp pc : ℕ) (result : Option Turn)
+    (high : state.top.height ≡ sp) (place : state.at.index ≡ pc) (loaded : state.tos ≡ (get_or (old.under ∷ old.stack.old) sp no_word).field-0)
+    (told : result ≡ cond (steps action) None (Some (action_turn compiled action)))
+    (flushed : (s : State) → carried action ≡ Some s → (last.under ∷ last.stack.old) ≡ set (new.under ∷ new.stack.old) (s.top.height - 0) (record { field-0 = s.tos }))
+    (same : carried action ≡ None → last ≡ new) (remembered : last.memory ≡ new.memory) where
+  pub advanced : (op : ℕ) → op ≢ 0x56 → op ≢ 0x57 → op ≢ 0x5b → op ≢ 0x5a → sp + adds op ≤ 1024 + takes op → length new.stack.old ≡ 1024 → Advanced op old new state action
+      → Ran op old.code.now starts blocks compiled old.base old.memory.old last.memory.old old.stack.old last.stack.old sp pc state.gas result
+  advanced op no_jump no_branch no_mark no_gas room size does = go action refl
+    where
+      go : (a : Action) → action ≡ a → Ran op old.code.now starts blocks compiled old.base old.memory.old last.memory.old old.stack.old last.stack.old sp pc state.gas result
+      go (Action.Go next) is =
+          let (works, (_, _, _, base_, _, long_, below_), rises, _) = subst (Advanced op old new state) is does in
+          let put = flushed next (ap carried is) in
+          let low : next.top.height ≤ length new.stack.old = omega (rises, high, room, size) in
+          let after : held_stack new.stack.old next.top.height next.tos ≡ items last.stack.old next.top.height
+                = sym (held-store new.under last.under new.stack.old last.stack.old next.top.height next.tos low put) in
+          let before : held_stack old.stack.old state.top.height state.tos ≡ items old.stack.old sp
+                = ap (λ h. held_stack old.stack.old h state.tos) high ∙ ap (held_stack old.stack.old sp) loaded ∙ held-load old.under old.stack.old sp in
+          subst (Ran op old.code.now starts blocks compiled old.base old.memory.old last.memory.old old.stack.old last.stack.old sp pc state.gas)
+            (sym (told ∙ ap (λ a. cond (steps a) None (Some (action_turn compiled a))) is))
+            (inr (inr (inr (inr (no_jump, no_branch, no_mark, no_gas, next.top.height, next.at.index, next.gas, refl, λ _ _ _ deep whole _.
+              ( ap (stepped old.code.now op) (ap2 (λ p s. record { gas = state.gas; pc = p; memory = drop old.base old.memory.old; stack = s }) (sym (place ∙ omega)) (sym before))
+                  ∙ works deep whole
+                  ∙ ap2 (λ m s. Some (record { gas = next.gas; pc = next.at.index; memory = m; stack = s })) (ap2 (λ b (v : List ℕ). drop b v) base_ (sym (ap (λ m. m.old) remembered))) after
+              , ap (λ m. take old.base m.old) remembered ∙ below_
+              , resized (drop old.base last.memory.old) (drop old.base old.memory.old)
+                  (length-drop old.base last.memory.old ∙ ap (λ m. length m.old - old.base) remembered ∙ ap (λ n. n - old.base) long_ ∙ sym (length-drop old.base old.memory.old)) whole ))))))
+      go Action.Step is =
+          let kept = subst (Advanced op old new state) is does in
+          subst (Ran op old.code.now starts blocks compiled old.base old.memory.old last.memory.old old.stack.old last.stack.old sp pc state.gas)
+            (sym (told ∙ ap (λ a. cond (steps a) None (Some (action_turn compiled a))) is))
+            (let whole = same (ap carried is) ∙ kept in (ap (λ b. b.stack.old) whole, ap (λ b. b.memory.old) whole))
+      go (Action.Entered _) is = absurd (subst (Advanced op old new state) is does)
+      go (Action.Landed _) is = absurd (subst (Advanced op old new state) is does)
+      go (Action.Past _) is = absurd (subst (Advanced op old new state) is does)
+      go (Action.Open _) is = absurd (subst (Advanced op old new state) is does)
+      go (Action.Hop _ _) is = absurd (subst (Advanced op old new state) is does)
+      go (Action.Settle _) is = absurd (subst (Advanced op old new state) is does)
+      go (Action.Halt _) is = absurd (subst (Advanced op old new state) is does)
+
+  -- A jump: what its operands leave on top is where it already was, so nothing of the stack is written anew.
+  pub jumped : (deep : ℕ) → new ≡ old
+      → Carried ⊥ (state.top.height - deep) (get_or (old.under ∷ old.stack.old) (state.top.height - deep) no_word).field-0 action
+      → ((last.stack.old ≡ old.stack.old) × (last.memory.old ≡ old.memory.old)) × (result ≡ Some (action_turn compiled action))
+  jumped deep kept keeps = go action refl
+    where
+      back : (s : State) → carried action ≡ Some s
+          → (s.top.height ≡ state.top.height - deep) × (s.tos ≡ (get_or (old.under ∷ old.stack.old) (state.top.height - deep) no_word).field-0)
+          → last.stack.old ≡ old.stack.old
+      back s has (there, tos-is) = settled new.under last.under new.stack.old last.stack.old s.top.height s.tos
+            (tos-is ∙ ap2 (λ (b : Board) (n : ℕ). (get_or (b.under ∷ b.stack.old) n no_word).field-0) (sym kept) (sym there)) (flushed s has) ∙ ap (λ b. b.stack.old) kept
+      Goal : Type 0
+      Goal = ((last.stack.old ≡ old.stack.old) × (last.memory.old ≡ old.memory.old)) × (result ≡ Some (action_turn compiled action))
+      ends : last.stack.old ≡ old.stack.old → steps action ≡ false → Goal
+      ends stays no_step = ((stays, ap (λ m. m.old) (remembered ∙ ap (λ b. b.memory) kept)), told ∙ ap (λ b. cond b None (Some (action_turn compiled action))) no_step)
+      go : (a : Action) → action ≡ a → Goal
+      go (Action.Entered s) is = ends (back s (ap carried is) (subst (Carried ⊥ _ _) is keeps)) (ap steps is)
+      go (Action.Landed s) is = ends (back s (ap carried is) (subst (Carried ⊥ _ _) is keeps)) (ap steps is)
+      go (Action.Past s) is = ends (back s (ap carried is) (subst (Carried ⊥ _ _) is keeps)) (ap steps is)
+      go (Action.Open s) is = ends (back s (ap carried is) (subst (Carried ⊥ _ _) is keeps)) (ap steps is)
+      go (Action.Settle s) is = ends (back s (ap carried is) (subst (Carried ⊥ _ _) is keeps)) (ap steps is)
+      go (Action.Halt _) is = ends (ap (λ b. b.stack.old) (same (ap carried is) ∙ kept)) (ap steps is)
+      go (Action.Hop _ _) is = absurd (subst (Carried ⊥ _ _) is keeps).0
+      go (Action.Go _) is = absurd (subst (Carried ⊥ _ _) is keeps)
+      go Action.Step is = absurd (subst (Carried ⊥ _ _) is keeps)
+
+-- GAS: one word more on the stack than before, unless the block that it opens cannot be paid.
+  pub lifted : (word : List ℕ) (gas : ℕ) → number word ≡ gas → new.stack.old ≡ old.stack.old → new.memory ≡ old.memory → Carried ⊥ (sp + 1) word action
+      → (last.memory.old ≡ old.memory.old) × (result ≡ Some (action_turn compiled action))
+        × elim (action_turn compiled action) [ Turn.Halt _ ↦ ⊤ | _ ↦ (word : U256) × (value word ≡ gas) × (last.stack.old ≡ set old.stack.old (sp - 0) word) ]
+  lifted word gas is kept same_ keeps = let (turn, some) = go action refl in (ap (λ m. m.old) (remembered ∙ same_), turn, some)
+    where
+      w : U256
+      w = record { field-0 = word }
+      Lifts : Turn → Type 0
+      Lifts turn = elim turn [ Turn.Halt _ ↦ ⊤ | _ ↦ (word : U256) × (value word ≡ gas) × (last.stack.old ≡ set old.stack.old (sp - 0) word) ]
+      Goal : Action → Type 0
+      Goal a = (result ≡ Some (action_turn compiled a)) × Lifts (action_turn compiled a)
+      raised_ : (s : State) → carried action ≡ Some s → (s.top.height ≡ sp + 1) × (s.tos ≡ word) → (word : U256) × (value word ≡ gas) × (last.stack.old ≡ set old.stack.old (sp - 0) word)
+      raised_ s has (there, tos-is) = (w, is,
+          ap (drop 1) (flushed s has ∙ ap2 (λ i t. set (new.under ∷ new.stack.old) i (record { field-0 = t })) {a = s.top.height - 0} {a' = suc sp} (omega there) tos-is)
+            ∙ ap2 (λ l i. set l i w) {b = sp} {b' = sp - 0} kept omega)
+      told_ : (a : Action) → action ≡ a → steps a ≡ false → result ≡ Some (action_turn compiled a)
+      told_ a is no_step = told ∙ ap (λ a. cond (steps a) None (Some (action_turn compiled a))) is ∙ ap (λ b. cond b None (Some (action_turn compiled a))) no_step
+      both_ : (b : Bool) (s : State) → (word : U256) × (value word ≡ gas) × (last.stack.old ≡ set old.stack.old (sp - 0) word)
+          → Lifts (cond b (Turn.Open s.top.height s.at.index s.gas) (Turn.On s.top.height s.at.index s.gas))
+      both_ true _ some = some
+      both_ false _ some = some
+      go : (a : Action) → action ≡ a → Goal action
+      go (Action.Entered s) is = subst Goal (sym is) (told_ _ is refl, raised_ s (ap carried is) (subst (Carried ⊥ _ _) is keeps))
+      go (Action.Landed s) is = subst Goal (sym is) (told_ _ is refl, raised_ s (ap carried is) (subst (Carried ⊥ _ _) is keeps))
+      go (Action.Past s) is = subst Goal (sym is) (told_ _ is refl, both_ compiled s (raised_ s (ap carried is) (subst (Carried ⊥ _ _) is keeps)))
+      go (Action.Open s) is = subst Goal (sym is) (told_ _ is refl, raised_ s (ap carried is) (subst (Carried ⊥ _ _) is keeps))
+      go (Action.Settle s) is = subst Goal (sym is) (told_ _ is refl, raised_ s (ap carried is) (subst (Carried ⊥ _ _) is keeps))
+      go (Action.Halt _) is = subst Goal (sym is) (told_ _ is refl, tt)
+      go (Action.Hop _ _) is = absurd (subst (Carried ⊥ _ _) is keeps).0
+      go (Action.Go _) is = absurd (subst (Carried ⊥ _ _) is keeps)
+      go Action.Step is = absurd (subst (Carried ⊥ _ _) is keeps)
+
+pub still-long : (op : ℕ) (old new : Board) (state : State) (action : Action) → Advanced op old new state action
+    → (new.memory.new ≡ old.memory.new) × (length new.memory.old ≡ length old.memory.old)
+still-long op old new state (Action.Go _) (_, (_, _, resolved, _, _, long_, _), _, _) = (resolved, long_)
+still-long op old new state Action.Step kept = (ap (λ b. b.memory.new) kept, ap (λ b. length b.memory.old) kept)
+still-long op old new state (Action.Entered _) never = absurd never
+still-long op old new state (Action.Landed _) never = absurd never
+still-long op old new state (Action.Past _) never = absurd never
+still-long op old new state (Action.Open _) never = absurd never
+still-long op old new state (Action.Hop _ _) never = absurd never
+still-long op old new state (Action.Settle _) never = absurd never
+still-long op old new state (Action.Halt _) never = absurd never
+
+pub still-framed : (op : ℕ) (old new : Board) (state : State) (action : Action) → Advanced op old new state action → new.stack.new ≡ old.stack.new
+still-framed op old new state (Action.Go _) (_, frame, _, _) = frame.0
+still-framed op old new state Action.Step kept = ap (λ b. b.stack.new) kept
+still-framed op old new state (Action.Entered _) never = absurd never
+still-framed op old new state (Action.Landed _) never = absurd never
+still-framed op old new state (Action.Past _) never = absurd never
+still-framed op old new state (Action.Open _) never = absurd never
+still-framed op old new state (Action.Hop _ _) never = absurd never
+still-framed op old new state (Action.Settle _) never = absurd never
+still-framed op old new state (Action.Halt _) never = absurd never
+
+pub quiet-frame : (old new : Board) → Framed old new → Kept old new
+quiet-frame old new (stack_, code_, memory_, base_, blocks_) =
+    (stack_, code_, ap (λ m. m.new) memory_, base_, blocks_, ap (λ m. length m.old) memory_, ap (λ m. take old.base m.old) memory_)
+
+-- An instruction that works on the stack alone, once the stack behind it is known.
+pub gone : (op width : ℕ) (old new : Board) (state next : State) (stack : List ℕ)
+    → (Whole (drop old.base old.memory.old) → Asked op old state width stack) → Framed old new
+    → held_stack new.stack.old next.top.height next.tos ≡ stack → next.gas ≡ state.gas → next.at.index ≡ state.at.index + width → width ≤ 33
+    → next.top.height + takes op ≡ state.top.height + adds op → Advanced op old new state (Action.Go next)
+gone op width old new state next stack asked frame held paid_ place short rises =
+    ( (λ _ whole.
+        let (stack_, memory_, free_, pc_) = asked whole in
+        paid old.code.now op (held_machine old state) next.gas next.at.index (drop new.base new.memory.old) _ (omega (paid_, free_)) (place ∙ sym pc_)
+          (ap (λ b. drop b new.memory.old) frame.3 ∙ ap (λ m. drop old.base m.old) frame.2 ∙ sym memory_) (held ∙ sym stack_))
+    , quiet-frame old new frame, rises, omega (place, short) )
+
+pub held-drop : (slots : List U256) (height deep : ℕ) (tos word : List ℕ) → 0 < deep → deep ≤ height
+    → held_stack slots (height - (deep - 1)) word ≡ number word ∷ drop deep (held_stack slots height tos)
+held-drop _ _ zero _ _ some _ = absurd (omega some)
+held-drop _ zero (suc _) _ _ _ room = absurd (omega room)
+held-drop slots (suc h) (suc d) tos word _ room =
+    ap (λ n. held_stack slots n word) {x = suc h - (suc d - 1)} {y = suc (h - d)} (omega room) ∙ ap (λ l. number word ∷ l) (sym (items-drop slots d h))
+
+pub held-swap : (under under' : U256) (slots slots' : List U256) (height n : ℕ) (tos word : List ℕ) → 0 < n → n < height → height ≤ length slots
+    → word ≡ (get_or (under ∷ slots) (height - n) no_word).field-0
+    → (under' ∷ slots') ≡ set (under ∷ slots) (height - n) (record { field-0 = tos })
+    → held_stack slots' height word ≡ exchanged n (held_stack slots height tos)
+held-swap _ _ _ _ _ zero _ _ some _ _ _ _ = absurd (omega some)
+held-swap _ _ _ _ zero (suc _) _ _ _ low _ _ _ = absurd (omega low)
+held-swap under under' slots slots' (suc h) (suc k) tos word _ low room word_ put =
+    let at : suc h - suc k ≡ suc (h - 1 - k) = omega low in
+    let first : number word ≡ top k (items slots h)
+          = ap number (word_ ∙ ap (λ n. (get_or (under ∷ slots) n no_word).field-0) at) ∙ sym (items-top slots k (h - 1 - k) h (omega low)) in
+    let after : slots' ≡ set slots (h - 1 - k) (record { field-0 = tos }) = ap (drop 1) (put ∙ ap (λ n. set (under ∷ slots) n (record { field-0 = tos })) at) in
+    ap (λ n. n ∷ items slots' h) first
+      ∙ ap (λ l. top k (items slots h) ∷ l) (ap (λ l. items l h) after ∙ items-set slots k h (record { field-0 = tos }) (omega low) (omega room))
+
+pub held-two : (under : U256) (slots : List U256) (height : ℕ) (tos second : List ℕ) → 2 ≤ height
+    → second ≡ (get_or (under ∷ slots) (height - 1) no_word).field-0
+    → (top 0 (held_stack slots height tos) ≡ number tos) × (top 1 (held_stack slots height tos) ≡ number second)
+held-two under slots height tos second deep has =
+    let (a, b, _) = held-below under slots height tos second _ deep has refl in (a, b)
+
+pub held-pop : (under : U256) (slots : List U256) (height : ℕ) (tos : List ℕ) (low : ℕ) (word : List ℕ) → 1 ≤ height → low ≡ height - 1
+    → word ≡ (get_or (under ∷ slots) (height - 1) no_word).field-0 → held_stack slots low word ≡ drop 1 (held_stack slots height tos)
+held-pop _ _ zero _ _ _ some _ _ = absurd (omega some)
+held-pop under slots (suc h) tos low word _ is word_ =
+    ap2 (held_stack slots) {b = word} (is ∙ omega) (word_ ∙ ap (λ n. (get_or (under ∷ slots) n no_word).field-0) {x = suc h - 1} {y = h} omega) ∙ held-load under slots h
+
+-- The same amount added to each of eight bytes at once: nothing runs over from one byte into the next.
+pub bumped : (x s : ℕ) → x < 2 ^ 64 → s ≤ 32 → ((r : ℕ) → r < 8 → x / 2 ^ (8 * r) % 256 < 32) → (r : ℕ) → r < 8
+    → (x + s * 72340172838076673) % 2 ^ 64 / 2 ^ (8 * r) % 256 ≡ x / 2 ^ (8 * r) % 256 + s
+bumped x s low few each r inside = go r inside
+  where
+    b0 : x / 2 ^ 0 % 256 < 32
+    b0 = each 0 omega
+    b1 : x / 2 ^ 8 % 256 < 32
+    b1 = each 1 omega
+    b2 : x / 2 ^ 16 % 256 < 32
+    b2 = each 2 omega
+    b3 : x / 2 ^ 24 % 256 < 32
+    b3 = each 3 omega
+    b4 : x / 2 ^ 32 % 256 < 32
+    b4 = each 4 omega
+    b5 : x / 2 ^ 40 % 256 < 32
+    b5 = each 5 omega
+    b6 : x / 2 ^ 48 % 256 < 32
+    b6 = each 6 omega
+    b7 : x / 2 ^ 56 % 256 < 32
+    b7 = each 7 omega
+    go : (r : ℕ) → r < 8 → (x + s * 72340172838076673) % 2 ^ 64 / 2 ^ (8 * r) % 256 ≡ x / 2 ^ (8 * r) % 256 + s
+    go zero _ = omega only (low, few, b0, b1, b2, b3, b4, b5, b6, b7)
+    go (suc zero) _ = omega only (low, few, b0, b1, b2, b3, b4, b5, b6, b7)
+    go (suc (suc zero)) _ = omega only (low, few, b0, b1, b2, b3, b4, b5, b6, b7)
+    go (suc (suc (suc zero))) _ = omega only (low, few, b0, b1, b2, b3, b4, b5, b6, b7)
+    go (suc (suc (suc (suc zero)))) _ = omega only (low, few, b0, b1, b2, b3, b4, b5, b6, b7)
+    go (suc (suc (suc (suc (suc zero))))) _ = omega only (low, few, b0, b1, b2, b3, b4, b5, b6, b7)
+    go (suc (suc (suc (suc (suc (suc zero)))))) _ = omega only (low, few, b0, b1, b2, b3, b4, b5, b6, b7)
+    go (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = omega only (low, few, b0, b1, b2, b3, b4, b5, b6, b7)
+    go (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) far = absurd (omega far)
+
+-- PUSH: of the 32 bytes behind the instruction the first `size` are the word, the first of them the highest.
+pub pushed : (order idx v result bytes : List ℕ) (size free_ : ℕ) → size + free_ ≡ 32 → length bytes ≡ 32
+    → ((j : ℕ) → j < 32 → lane_byte order j ≡ 31 - j) → ((i : ℕ) → i < 4 → get_or order i 0 < 2 ^ 64)
+    → length result ≡ 4 → ((i : ℕ) → i < 4 → get_or result i 0 < 2 ^ 64)
+    → idx ≡ lanes4 (λ i. (get_or order i 0 + size * 72340172838076673) % 2 ^ 64)
+    → BytePermutation (4294967295 / 2 ^ free_) idx v result → HasBytes 8 4 v bytes → number result ≡ of_big_endian (take size bytes)
+pushed order idx v result bytes size free_ all long downs small size4 low idx-is permuted full =
+    word-be result (replicate free_ 0 ++ take size bytes) size4
+        (length-append (replicate free_ 0) (take size bytes) ∙ omega (length-replicate {A = ℕ} free_ 0, length-take size bytes, long, all)) low placed
+      ∙ big-append (replicate free_ 0) (take size bytes) ∙ ap (λ n. n * 256 ^ length (take size bytes) + of_big_endian (take size bytes)) (zeros-big free_) ∙ omega
+  where
+    lane-at : (i : ℕ) → i < 4 → get_or idx i 0 ≡ (get_or order i 0 + size * 72340172838076673) % 2 ^ 64
+    lane-at zero _ = ap (λ l. get_or l 0 0) idx-is
+    lane-at (suc zero) _ = ap (λ l. get_or l 1 0) idx-is
+    lane-at (suc (suc zero)) _ = ap (λ l. get_or l 2 0) idx-is
+    lane-at (suc (suc (suc zero))) _ = ap (λ l. get_or l 3 0) idx-is
+    lane-at (suc (suc (suc (suc _)))) far = absurd (omega far)
+    down-at : (i r : ℕ) → i < 4 → r < 8 → get_or order i 0 / 2 ^ (8 * r) % 256 ≡ 31 - (8 * i + r)
+    down-at i r inside within = ap2 (λ a b. get_or order a 0 / 2 ^ (8 * b) % 256) {a = i} {a' = (8 * i + r) / 8} {b = r} {b' = (8 * i + r) % 8} (omega within) (omega within) ∙ downs (8 * i + r) (omega (inside, within))
+    index : (j : ℕ) → j < 32 → lane_byte idx j ≡ 31 - j + size
+    index j inside =
+        ap (λ x. x / 2 ^ (8 * (j % 8)) % 256) (lane-at (j / 8) (omega inside))
+          ∙ bumped (get_or order (j / 8) 0) size (small (j / 8) (omega inside)) (omega all) (λ r within. omega (down-at (j / 8) r (omega inside) within)) (j % 8) omega
+          ∙ ap (λ n. n + size) (downs j inside)
+    placed : (j : ℕ) → j < 32 → lane_byte result j ≡ get_or (replicate free_ 0 ++ take size bytes) (31 - j) 0
+    placed j inside =
+        shuffled (4294967295 / 2 ^ free_) idx v result bytes ((31 - j + size) % 32) permuted full j inside (ap (λ n. n % 32) (index j inside))
+          ∙ ap (λ b. cond b (get_or bytes ((31 - j + size) % 32) 0) 0) (masked free_ j) ∙ part (ltb (free_ + j) 32) refl
+      where
+        part : (b : Bool) → ltb (free_ + j) 32 ≡ b → cond b (get_or bytes ((31 - j + size) % 32) 0) 0 ≡ get_or (replicate free_ 0 ++ take size bytes) (31 - j) 0
+        part true is =
+            let near : free_ + j < 32 = grind only is in
+            ap (λ n. get_or bytes n 0) {y = 31 - j - free_} (omega (near, all)) ∙ sym (get_or-take size bytes (31 - j - free_) 0 (omega (near, all)))
+              ∙ ap (λ n. get_or (take size bytes) (31 - j - n) 0) (sym (length-replicate {A = ℕ} free_ 0))
+              ∙ sym (get_or-append_right (replicate free_ 0) (take size bytes) 0 (31 - j) (omega (length-replicate {A = ℕ} free_ 0, near)))
+        part false is =
+            let far : 32 ≤ free_ + j = grind only is in
+            sym (get_or-append (replicate free_ 0) (take size bytes) 0 (31 - j) (omega (length-replicate {A = ℕ} free_ 0, far, inside)) ∙ get_or-replicate 0 0 free_ (omega (far, inside)))
+
+-- What an instruction that only computes asks for, in the words of its operands.
+abbrev Asks : (takes_ : ℕ) → (Machine → List ℕ) → ℕ → Type 0
+Asks n ends op = (board : Board) (state : State) → (takes op ≡ n) × (adds op ≡ 1) × Asked op board state 1 (compute op (ends (held_machine board state)) ∷ drop n (held_machine board state).stack)
+
+pub asked-pair : (op : ℕ) → Pairs op → Asks 2 (λ mu. top 0 mu.stack ∷ top 1 mu.stack ∷ []) op
+asked-pair op which = elim which [
+    inl (low, high) ↦ elim (three op 0x01 low high) [ inl x ↦ at 0x01 x (λ _ _. (refl, refl, (refl, refl, refl, refl))) | inr (inl x) ↦ at 0x02 x (λ _ _. (refl, refl, (refl, refl, refl, refl))) | inr (inr x) ↦ at 0x03 x (λ _ _. (refl, refl, (refl, refl, refl, refl))) ]
+  | inr (inl (low, high)) ↦ elim (five op low high) [
+        inl x ↦ at 0x10 x (λ _ _. (refl, refl, (refl, refl, refl, refl))) | inr (inl x) ↦ at 0x11 x (λ _ _. (refl, refl, (refl, refl, refl, refl))) | inr (inr (inl x)) ↦ at 0x12 x (λ _ _. (refl, refl, (refl, refl, refl, refl)))
+      | inr (inr (inr (inl x))) ↦ at 0x13 x (λ _ _. (refl, refl, (refl, refl, refl, refl))) | inr (inr (inr (inr x))) ↦ at 0x14 x (λ _ _. (refl, refl, (refl, refl, refl, refl))) ]
+  | inr (inr (inl (low, high))) ↦ elim (three op 0x16 low high) [ inl x ↦ at 0x16 x (λ _ _. (refl, refl, (refl, refl, refl, refl))) | inr (inl x) ↦ at 0x17 x (λ _ _. (refl, refl, (refl, refl, refl, refl))) | inr (inr x) ↦ at 0x18 x (λ _ _. (refl, refl, (refl, refl, refl, refl))) ]
+  | inr (inr (inr (low, high))) ↦ elim (three op 0x1b low high) [ inl x ↦ at 0x1b x (λ _ _. (refl, refl, (refl, refl, refl, refl))) | inr (inl x) ↦ at 0x1c x (λ _ _. (refl, refl, (refl, refl, refl, refl))) | inr (inr x) ↦ at 0x1d x (λ _ _. (refl, refl, (refl, refl, refl, refl))) ]
+  ]
+  where
+    at : (o : ℕ) → op ≡ o → Asks 2 (λ mu. top 0 mu.stack ∷ top 1 mu.stack ∷ []) o → Asks 2 (λ mu. top 0 mu.stack ∷ top 1 mu.stack ∷ []) op
+    at o is = subst (Asks 2 (λ mu. top 0 mu.stack ∷ top 1 mu.stack ∷ [])) (sym is)
+    three : (op from : ℕ) → from ≤ op → op ≤ from + 2 → (op ≡ from) ⊎ (op ≡ from + 1) ⊎ (op ≡ from + 2)
+    three op from low high = omega (low, high)
+    five : (op : ℕ) → 0x10 ≤ op → op ≤ 0x14 → (op ≡ 0x10) ⊎ (op ≡ 0x11) ⊎ (op ≡ 0x12) ⊎ (op ≡ 0x13) ⊎ (op ≡ 0x14)
+    five op low high = omega (low, high)
+
+pub asked-single : (op : ℕ) → Singles op → Asks 1 (λ mu. top 0 mu.stack ∷ []) op
+asked-single op which = elim which [
+    inl x ↦ at 0x15 x (λ _ _. (refl, refl, (refl, refl, refl, refl)))
+  | inr (inl x) ↦ at 0x19 x (λ _ _. (refl, refl, (refl, refl, refl, refl)))
+  | inr (inr x) ↦ at 0x1e x (λ _ _. (refl, refl, (refl, refl, refl, refl)))
+  ]
+  where
+    at : (o : ℕ) → op ≡ o → Asks 1 (λ mu. top 0 mu.stack ∷ []) o → Asks 1 (λ mu. top 0 mu.stack ∷ []) op
+    at o is = subst (Asks 1 (λ mu. top 0 mu.stack ∷ [])) (sym is)
+
+-- The stack without its two top items, when the third is in the register again.
+pub held-under : (under : U256) (slots : List U256) (height : ℕ) (tos : List ℕ) → 2 ≤ height
+    → held_stack slots (height - 2) (get_or (under ∷ slots) (height - 2) no_word).field-0 ≡ drop 2 (held_stack slots height tos)
+held-under _ _ zero _ deep = absurd (omega deep)
+held-under _ _ (suc zero) _ deep = absurd (omega deep)
+held-under under slots (suc (suc h)) _ _ = ap (λ n. held_stack slots n (get_or (under ∷ slots) n no_word).field-0) {x = suc (suc h) - 2} {y = h} omega ∙ held-load under slots h
+
+pub kept-by : (old mid new : Board) → new ≡ mid → (op : ℕ) (st : State) (x : Action) → Advanced op old mid st x → Advanced op old new st x
+kept-by old _ _ same op st x does = subst (λ b. Advanced op old b st x) (sym same) does
+
+-- A piece written to the memory of the frame, where it needs no more room: what MSTORE and MSTORE8 do.
+pub stored : (op size : ℕ) (old new : Board) (st : State) (piece : List ℕ) (off : ℕ) → 2 ≤ st.top.height → off ≡ number st.tos
+    → old.base + off + size ≤ length old.memory.old → length piece ≡ size → Laid piece off old new
+    → (let s = held_stack old.stack.old st.top.height st.tos in let m = drop old.base old.memory.old in let mu = held_machine old st in
+        pc_after op st.at.index ≡ st.at.index + 1 → surcharge op mu ≡ touch_cost (top 0 s) size m → stack_after old.code.now op mu ≡ drop 2 s
+        → takes op ≡ adds op + 2 → write (top 0 s) piece (touched (top 0 s) size m) ≡ memory_after op mu
+        → (x : Action) → elim x [
+              Action.Go next ↦ (held_stack new.stack.old next.top.height next.tos ≡ drop 2 (held_stack new.stack.old st.top.height st.tos))
+                × (next.top.height ≡ st.top.height - 2) × (next.at.index ≡ st.at.index + 1) × (next.gas ≡ st.gas)
+            | _ ↦ ⊥ ]
+        → Advanced op old new st x)
+stored op size old new st piece off deep at near long (laid_, more, _, stack_, code_, base_, blocks_) on costs leaves two_ writes (Action.Go next) (stack-is, height_, index_, gas_) =
+    let m = drop old.base old.memory.old in let s = held_stack old.stack.old st.top.height st.tos in
+    let place : top 0 s ≡ off = (held-top old.stack.old st.top.height st.tos st.tos (omega deep)).0 ∙ sym at in
+    let fits : off + size ≤ length m = omega (near, length-drop old.base old.memory.old) in
+    let (below_, above_) = above old.base off piece old.memory.old (omega near) in
+    ( (λ low whole.
+        let same : touched off size m ≡ m = still off size m whole (inr fits) in
+        let free = inside off size m whole (inr fits) in
+        paid old.code.now op (held_machine old st) next.gas next.at.index _ _
+          (omega (gas_, costs, ap (λ o. touch_cost o size m) place, ap memory free)) (index_ ∙ sym on)
+          (ap2 (λ b l. drop b l) base_ laid_ ∙ above_ ∙ ap (write off piece) (sym same) ∙ ap (λ o. write o piece (touched o size m)) (sym place) ∙ writes)
+          (stack-is ∙ ap (λ k. drop 2 (held_stack k.old st.top.height st.tos)) stack_ ∙ sym leaves))
+    , ( ap (λ k. k.new) stack_, code_, more, base_, blocks_, ap length laid_ ∙ length-write (old.base + off) piece old.memory.old (omega (near, long))
+      , ap (take old.base) laid_ ∙ below_ )
+    , omega (height_, two_, deep), omega index_ )
+stored _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ Action.Step never = absurd never
+stored _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ (Action.Entered _) never = absurd never
+stored _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ (Action.Landed _) never = absurd never
+stored _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ (Action.Past _) never = absurd never
+stored _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ (Action.Open _) never = absurd never
+stored _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ (Action.Hop _ _) never = absurd never
+stored _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ (Action.Settle _) never = absurd never
+stored _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ (Action.Halt _) never = absurd never

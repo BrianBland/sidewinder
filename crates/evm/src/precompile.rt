@@ -3,7 +3,7 @@
 use u256::U256;
 
 use crate::desk::Desk;
-use crate::flight::{Flight, Landing, Script};
+use crate::flight::{Flight, Gate, Landing, Script};
 use crate::journal::Journal;
 use crate::types::{Address, Database, Env, Spec};
 
@@ -76,6 +76,14 @@ pub trait NativeSet {
     ) -> NativeResult {
         let result = self.run(journal, env, spec, call, input);
         NativeResult { status: result.status, gas_used: result.gas_used, gas_refund: 0, output: result.output }
+    }
+    #[never_panics]
+    fn board<D: Database>(&self, _script: &Script, _gate: &mut Gate) -> bool {
+        false
+    }
+    #[never_panics]
+    fn settle(&self, _script: &Script, _cell: u32, _gate: &mut Gate) -> u64 {
+        0
     }
 }
 

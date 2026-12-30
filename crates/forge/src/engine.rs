@@ -5,13 +5,18 @@ use std::time::{Duration, Instant};
 
 use std::mem::{offset_of, MaybeUninit};
 
-use evm::{Analysis, Database, Desk, Env, Flight, Frame, Landing, Script, Touch};
+use evm::{Analysis, Database, Desk, Env, Flight, Frame, Gate, Landing, Script, Touch};
 use jit::frame::{Facts, ARGUMENT_COUNT, DOOR_SIZE, KIND_BAD_JUMP, KIND_BLOCK, KIND_MISS, KIND_OP, SPILL_COUNT};
 use jit::{compile, stubs, Joints, Plan, Scratch, Stubs};
 use u256::U256;
 
 use crate::arena::Arena;
-use crate::helpers::{table, Helper};
+use crate::helpers::table;
+
+#[cfg(not(feature = "rattle"))]
+pub type Context = evm::Context;
+#[cfg(feature = "rattle")]
+pub type Context = evm::Context<crate::helpers::Serve>;
 
 const CONTRACTS: usize = 1 << 16;
 const MOST_BLOCKS: usize = 60_000;
@@ -33,33 +38,6 @@ const RECLAIM_EVERY: Duration = Duration::from_millis(100);
 
 static GENERATIONS: AtomicU32 = AtomicU32::new(1);
 
-#[repr(C)]
-pub struct Context {
-    stack_top: u64,
-    stack_start: u64,
-    pub gas: u64,
-    memory: u64,
-    memory_limit: u64,
-    memory_len: u64,
-    input: u64,
-    input_limit: u64,
-    input_len: u64,
-    return_len: u64,
-    frame: *const Frame,
-    env: *const Env,
-    pub desk: *mut core::ffi::c_void,
-    helpers: *const Helper,
-    env_reads: u64,
-    exit_pc: u64,
-    exit_next: u64,
-    exit_kind: u64,
-    pub arguments: [U256; ARGUMENT_COUNT],
-    pub result: U256,
-    spills: [u64; SPILL_COUNT],
-    #[cfg(feature = "rattle")]
-    pub serve: crate::helpers::Serve,
-}
-
 pub(crate) const FACTS: Facts = Facts {
     address: offset_of!(Frame, address) as i32,
     caller: offset_of!(Frame, caller) as i32,
@@ -76,18 +54,6 @@ pub(crate) const FACTS: Facts = Facts {
     blob_base_fee: offset_of!(Env, block.blob_basefee) as i32,
     slot_number: offset_of!(Env, block.slot_number) as i32,
 };
-
-impl Context {
-    #[inline(always)]
-    pub fn look<D>(&mut self, desk: &mut Desk<D>) {
-        let whole = desk.memory.as_mut_ptr() as u64;
-        let len = (desk.memory.len() - desk.frame.memory_base) as u64;
-        self.memory = whole + desk.frame.memory_base as u64;
-        self.memory_limit = len.saturating_sub(31);
-        self.memory_len = len;
-        self.input = whole + desk.frame.input_offset as u64;
-    }
-}
 
 type Kind = (u64, bool, bool);
 
@@ -756,6 +722,39 @@ impl Engine {
         }
     }
 
+    pub fn board<D: Database>(&self, script: &Script, gate: &mut Gate) {
+        gate.miss = self.stubs.miss;
+        gate.hop = self.stubs.hop;
+        gate.run = self.stubs.run;
+        gate.limit = self.threshold as u64;
+        gate.helpers = table::<D>().cast();
+        self.point(script, gate);
+    }
+
+    #[inline]
+    fn point(&self, script: &Script, gate: &mut Gate) -> Option<&Contract> {
+        let mark = script.handle.load(Ordering::Relaxed);
+        if (mark >> 32) as u32 != self.generation {
+            return None;
+        }
+        let contract = self.contract(mark as u32)?;
+        gate.heat = contract.heat.as_ptr();
+        let cells = contract.cells.load(Ordering::Acquire);
+        if cells != 0 {
+            gate.cells = self.arena.cell(cells);
+        }
+        Some(contract)
+    }
+
+    pub fn settle(&self, script: &Script, cell: u32, gate: &mut Gate) -> u64 {
+        let ready = self.ready(script, cell);
+        if self.point(script, gate).is_none() || ready == 0 || gate.cells.is_null() {
+            return 0;
+        }
+        let entry = unsafe { (*gate.cells.add(cell as usize)).load(Ordering::Acquire) };
+        if entry == self.stubs.miss || entry % LINE as u64 != 0 { 0 } else { entry }
+    }
+
     pub fn fly<D: Database>(&self, flight: Flight, desk: &mut Desk<D>) -> Option<Landing> {
         let contract = self.contract(flight.handle)?;
         let cells = contract.cells.load(Ordering::Acquire);
@@ -771,24 +770,23 @@ impl Engine {
         let mut context = MaybeUninit::<Context>::uninit();
         let place = context.as_mut_ptr();
         unsafe {
-            (*place).look(desk);
-            (*place).stack_top = stack_start + flight.sp as u64 * 32;
+            (*place).look(desk.memory, desk.frame);
+            (*place).landings = self.stubs.backs;
             (*place).stack_start = stack_start;
-            (*place).gas = desk.gas;
             (*place).input_limit = input_len.saturating_sub(31);
             (*place).input_len = input_len;
             (*place).return_len = desk.return_data.len() as u64;
             (*place).frame = &raw const *desk.frame;
             (*place).env = desk.env;
             (*place).desk = (&raw mut *desk).cast();
-            (*place).helpers = table::<D>();
+            (*place).helpers = table::<D>().cast();
             #[cfg(feature = "rattle")]
             {
                 (*place).serve = crate::helpers::serve::<D>;
             }
             (*place).env_reads = 0;
-            let enter: extern "C" fn(*mut Context, u64) = core::mem::transmute(self.stubs.enter as usize);
-            enter(place, entry);
+            let enter: extern "C" fn(*mut Context, u64, u64, u64) = core::mem::transmute(self.stubs.enter as usize);
+            enter(place, entry, stack_start + flight.sp as u64 * 32, desk.gas);
             let touch = match (*place).exit_kind {
                 KIND_OP => Touch::Op,
                 KIND_BLOCK => Touch::Block,

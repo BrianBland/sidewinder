@@ -110,6 +110,7 @@ pub record Analysed (code : List ℕ) (table : List OpInfo) (starts blocks : Lis
       → (end : ℕ) × Block code table at end (get_or blocks (below starts at) 0) × (end < length code → lit starts end ≡ true)
           × ((q : ℕ) → at < q → q < end → lit starts q ≡ false)
   pub targets : (at : ℕ) → Destination code at → lit starts at ≡ true
+  pub sized : length starts ≡ length code / 64 + 1
 
 -- The code under older rules. An instruction that the table does not know has INVALID in its place, which is one byte
 -- wide as well; every other byte, and every byte that only follows a PUSH, stays.

@@ -38,6 +38,7 @@ pub mod Control
 pub mod Instructions
 pub mod Lemmas
 pub mod Paper
+pub mod Raw
 pub mod Walking
 pub mod Looking
 pub mod Storing

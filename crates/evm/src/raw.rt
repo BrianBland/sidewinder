@@ -1,0 +1,753 @@
+#![dialect(Rust)]
+
+ghost { from native.List use drop, get_or, set };
+ghost { from Rattle.evm.specs.Control use Entered };
+ghost { from Rattle.evm.specs.Instructions use Block, below, gas_of, lit };
+ghost { from Rattle.evm.specs.Walking use Ground, Held, Leapt, Opened };
+ghost { from Rattle.evm.specs.Raw use Advanced, Asked, Carried, Framed, Listed, Looks, Pairs, Quiet, Raises, Shown, Singles, TOLD, action_pc, action_turn, held_stack, raised };
+ghost { from Rattle.evm.specs.Looking use Around };
+ghost { from Rattle.step.specs.States use compute, no_word, top };
+ghost { from Rattle.step.specs.Memory use read };
+ghost { from Rattle.step.specs.Opcodes use adds, among, takes };
+ghost { from Rattle.u256.specs use byte, number, of_big_endian, sar, slt };
+ghost { from Rattle.core.specs.Numbers.Simd use HasBytes };
+
+use crate::analysis::{GAS_MASK, GROWTH_SHIFT, HEIGHT_MASK, REQUIRED_SHIFT};
+use crate::bare::{self, At, Board, Scene, Top};
+use crate::types::HaltReason;
+use lanes::{self, W};
+use u256::U256;
+
+#[derive(Clone, Copy)]
+pub struct State {
+    pub at: At,
+    pub top: Top,
+    pub gas: u64,
+    pub tos: W,
+}
+
+pub enum Action {
+    Go(State),
+    Entered(State),
+    Landed(State),
+    Past(State),
+    Open(State),
+    Hop(u64, State),
+    Settle(State),
+    Halt(HaltReason),
+    Step,
+}
+
+pub enum Visit {
+    Stay,
+    Open,
+    Hop(u64),
+    Settle,
+}
+
+pub trait Hops {
+    ghost compiled: { Self → Bool } = { λ _. false };
+    ghost flies: { Self → Type 0 } = { λ _. ⊤ };
+    ghost settles: { Self → ℕ → Type 0 } = { λ _ _. ⊤ };
+
+    fn visit(&mut self, cell: u64, state: State) -> Visit
+        ensures {
+            elim result [
+              types.raw-Visit.Stay ↦ compiled self.old ≡ false
+            | types.raw-Visit.Open ↦ compiled self.old ≡ true
+            | types.raw-Visit.Hop _ ↦ flies self.old
+            | types.raw-Visit.Settle ↦ settles self.old state.at.index
+            ]
+        };
+}
+
+const REVERSE_ORDER: [u8; 32] = [
+    31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16,
+    15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0,
+];
+
+const EACH_BYTE: i64 = 0x0101_0101_0101_0101;
+
+#[inline(always)]
+#[total]
+pub fn fits_u64(v: W) -> bool
+    ensures { result ≡ ltb (number v) (2 ^ 64) }
+{
+    (lanes::test_epi64_mask(v, v) & 0b1110) == 0
+}
+
+#[inline(always)]
+#[total]
+pub fn is_zero(v: W) -> bool
+    ensures { result ≡ eqb (number v) 0 }
+{
+    lanes::testz_si256(v, v) == 1
+}
+
+#[inline(always)]
+#[total]
+pub fn reverse_bytes(v: W) -> W
+    ensures { (bytes : List ℕ) → HasBytes 8 4 v bytes → length bytes ≡ 32 → number result ≡ of_big_endian bytes }
+    ensures back { (bytes : List ℕ) → HasBytes 8 4 result bytes → length bytes ≡ 32 → number v ≡ of_big_endian bytes }
+{
+    lanes::permutexvar_epi8(lanes::from_bytes(REVERSE_ORDER), v)
+}
+
+#[inline(always)]
+#[total]
+pub fn add256(a: W, b: W) -> W
+    ensures { number result ≡ (number a + number b) % 2 ^ 256 }
+{
+    let sum = lanes::add_epi64(a, b);
+    let c = lanes::cmplt_epu64_mask(sum, a);
+    let neg1 = lanes::set1_epi64x(-1);
+    let p = lanes::cmpeq_epu64_mask(sum, neg1);
+    let cin = (((p as u32).wrapping_add(((c as u32) & 7) << 1) ^ (p as u32)) & 0xe) as u8;
+    lanes::mask_sub_epi64(sum, cin, sum, neg1)
+}
+
+#[inline(always)]
+#[total]
+pub fn sub256(a: W, b: W) -> W
+    ensures { number result ≡ (number a + 2 ^ 256 - number b) % 2 ^ 256 }
+{
+    let diff = lanes::sub_epi64(a, b);
+    let borrow = lanes::cmplt_epu64_mask(a, b);
+    let p = lanes::cmpeq_epu64_mask(a, b);
+    let bin = (((p as u32).wrapping_add(((borrow as u32) & 7) << 1) ^ (p as u32)) & 0xe) as u8;
+    lanes::mask_add_epi64(diff, bin, diff, lanes::set1_epi64x(-1))
+}
+
+#[inline(always)]
+#[total]
+pub fn mul256(a: W, b: W) -> W
+    ensures { number result ≡ number a * number b % 2 ^ 256 }
+{
+    lanes::from_words(U256(lanes::to_words(a)).mul(U256(lanes::to_words(b))).0)
+}
+
+#[inline(always)]
+#[total]
+pub fn lt256(a: W, b: W) -> bool
+    ensures { result ≡ ltb (number a) (number b) }
+{
+    lanes::cmpgt_epu64_mask(b, a) > lanes::cmpgt_epu64_mask(a, b)
+}
+
+#[inline(always)]
+#[total]
+pub fn slt256(a: W, b: W) -> bool
+    ensures { result ≡ slt (number a) (number b) }
+{
+    let sign = lanes::setr_epi64x(0, 0, 0, i64::MIN);
+    lt256(lanes::xor_si256(a, sign), lanes::xor_si256(b, sign))
+}
+
+#[inline(always)]
+#[total]
+pub fn shl256(v: W, bits: u8) -> W
+    ensures { number result ≡ number v * 2 ^ bits % 2 ^ 256 }
+{
+    let limbs = lanes::set1_epi64x((bits >> 6) as i64);
+    let near = lanes::sub_epi64(lanes::setr_epi64x(0, 1, 2, 3), limbs);
+    let far = lanes::sub_epi64(lanes::setr_epi64x(-1, 0, 1, 2), limbs);
+    let zero = lanes::setzero_si256();
+    let high = lanes::permutex2var_epi64(v, near, zero);
+    let low = lanes::permutex2var_epi64(v, far, zero);
+    lanes::shldv_epi64(high, low, lanes::set1_epi64x(bits as i64))
+}
+
+#[inline(always)]
+#[total]
+pub fn shr256(v: W, fill: W, bits: u8) -> W
+    ensures { number result ≡ (number v + 2 ^ 256 * number fill) / 2 ^ bits % 2 ^ 256 }
+{
+    let limbs = lanes::set1_epi64x((bits >> 6) as i64);
+    let near = lanes::add_epi64(lanes::setr_epi64x(0, 1, 2, 3), limbs);
+    let far = lanes::add_epi64(lanes::setr_epi64x(1, 2, 3, 4), limbs);
+    let low = lanes::permutex2var_epi64(v, near, fill);
+    let high = lanes::permutex2var_epi64(v, far, fill);
+    lanes::shrdv_epi64(low, high, lanes::set1_epi64x(bits as i64))
+}
+
+#[inline(always)]
+#[total]
+fn shifted_left(a: W, b: W) -> W
+    ensures { number result ≡ number b * 2 ^ number a % 2 ^ 256 }
+{
+    if fits_u64(a) && lanes::to_low(a) < 256 { shl256(b, lanes::to_low(a) as u8) } else { lanes::setzero_si256() }
+}
+
+#[inline(always)]
+#[total]
+fn shifted_right(a: W, b: W) -> W
+    ensures { number result ≡ number b / 2 ^ number a }
+{
+    if fits_u64(a) && lanes::to_low(a) < 256 {
+        shr256(b, lanes::setzero_si256(), lanes::to_low(a) as u8)
+    } else {
+        lanes::setzero_si256()
+    }
+}
+
+#[inline(always)]
+#[total]
+fn shifted_signed(a: W, b: W) -> W
+    ensures { number result ≡ sar (number a) (number b) }
+{
+    let sign = lanes::permute4x64_epi64::<0xff>(lanes::srai_epi64::<63>(b));
+    if fits_u64(a) && lanes::to_low(a) < 256 { shr256(b, sign, lanes::to_low(a) as u8) } else { sign }
+}
+
+#[inline(always)]
+#[total]
+fn paired(op: u8, a: W, b: W) -> W
+    requires { Pairs op }
+    ensures { number result ≡ compute op (number a ∷ number b ∷ []) }
+{
+    match op {
+        0x01 => add256(a, b),
+        0x02 => mul256(a, b),
+        0x03 => sub256(a, b),
+        0x10 => lanes::from_low(lt256(a, b) as u64),
+        0x11 => lanes::from_low(lt256(b, a) as u64),
+        0x12 => lanes::from_low(slt256(a, b) as u64),
+        0x13 => lanes::from_low(slt256(b, a) as u64),
+        0x14 => lanes::from_low(is_zero(lanes::xor_si256(a, b)) as u64),
+        0x16 => lanes::and_si256(a, b),
+        0x17 => lanes::or_si256(a, b),
+        0x18 => lanes::xor_si256(a, b),
+        0x1b => shifted_left(a, b),
+        0x1c => shifted_right(a, b),
+        _ => shifted_signed(a, b),
+    }
+}
+
+#[inline(always)]
+#[total]
+fn single(op: u8, a: W) -> W
+    requires { Singles op }
+    ensures { number result ≡ compute op (number a ∷ []) }
+{
+    match op {
+        0x15 => lanes::from_low(is_zero(a) as u64),
+        0x19 => lanes::xor_si256(a, lanes::set1_epi64x(-1)),
+        _ => lanes::from_low(U256(lanes::to_words(a)).leading_zeros() as u64),
+    }
+}
+
+#[inline(always)]
+#[total]
+fn charge(word: u64, sp: usize, gas: u64) -> Result<u64, HaltReason>
+    requires { sp ≤ 1024 }
+    ensures {
+        (code : List ℕ) → (table : _) → (start end : ℕ) → (block : Block code table start end word)
+            → gas_of table block.ops < 2 ^ 40 → Entered table block.ops sp gas result
+    }
+{
+    let cost = word & GAS_MASK;
+    if gas < cost {
+        return Err(HaltReason::OutOfGas);
+    }
+    if sp < (((word >> REQUIRED_SHIFT) & HEIGHT_MASK) as usize) {
+        return Err(HaltReason::StackUnderflow);
+    }
+    if sp + (((word >> GROWTH_SHIFT) & HEIGHT_MASK) as usize) > 1024 {
+        return Err(HaltReason::StackOverflow);
+    }
+    Ok(gas - cost)
+}
+
+#[inline(always)]
+#[total]
+fn started(board: &Board, index: usize) -> Option<u64>
+    requires { index / 64 < length board.now.blocks.now.starts }
+    ensures {
+        result ≡ cond (lit board.now.blocks.now.starts index) (Some (get_or board.now.blocks.now.starts (index / 64) 0)) None
+    }
+{
+    let window = bare::starts_word(board, index / 64);
+    if (window >> ((index % 64) as u32)) & 1 == 0 { None } else { Some(window) }
+}
+
+#[inline(always)]
+#[total]
+fn rank_of(board: &Board, index: usize, window: u64) -> u32
+    requires {
+        (lit board.now.blocks.now.starts index ≡ true) × (window ≡ get_or board.now.blocks.now.starts (index / 64) 0)
+    }
+    ensures {
+        (result ≡ below board.now.blocks.now.starts index) × (result < length board.now.blocks.now.blocks)
+    }
+{
+    let bit = 1u64 << ((index % 64) as u32);
+    bare::ranks_entry(board, index / 64) + (window & (bit - 1)).count_ones()
+}
+
+#[inline(always)]
+fn arrive<H: Hops>(board: &Board, hops: &mut H, state: State) -> Action
+    requires { (state.at.index / 64 < length board.now.blocks.now.starts) × (state.top.height ≤ 1024) }
+    ensures value {
+        (code : List ℕ) → (size : ℕ) → (rules : _) → (table : _)
+          → Ground code size rules table board.now.blocks.now.starts board.now.blocks.now.blocks
+          → Quiet (H-Hops.flies hops.old) (H-Hops.settles hops.old state.at.index)
+          → Held (take size code) table board.now.blocks.now.starts state.at.index state.top.height []
+          → Opened (take size code) table board.now.blocks.now.starts (H-Hops.compiled hops.old) state.at.index state.top.height state.gas (action_turn (H-Hops.compiled hops.old) result)
+    }
+    ensures carried { Carried (H-Hops.flies hops.old) state.top.height state.tos result }
+    ensures next_bound {
+        (action_pc result ≤ state.at.index) ⊎ (action_pc result ≤ board.now.blocks.now.span)
+    }
+{
+    let index = bare::index_of(board, state.at);
+    let Some(window) = started(board, index) else {
+        return Action::Past(state);
+    };
+    let rank = rank_of(board, index, window);
+    match hops.visit(rank as u64 + 1, state) {
+        Visit::Stay => {}
+        Visit::Open => return Action::Open(state),
+        Visit::Hop(entry) => return Action::Hop(entry, state),
+        Visit::Settle => return Action::Settle(state),
+    }
+    let word = bare::block_entry(board, rank as usize);
+    match charge(word, bare::height_of(board, state.top), state.gas) {
+        Ok(gas) => Action::Entered(State { at: state.at.ahead((word >> 63) as usize), top: state.top, gas, tos: state.tos }),
+        Err(reason) => Action::Halt(reason),
+    }
+}
+
+#[inline(always)]
+fn leap<H: Hops>(board: &Board, hops: &mut H, target: W, top: Top, gas: u64, tos: W) -> Action
+    requires { (top.height ≤ 1024) × (board.now.blocks.now.span + 33 ≤ length board.now.code.now) }
+    ensures value {
+        usize_bits ≡ 64 → (size : ℕ) → (rules : _) → (table : _)
+          → Ground board.now.code.now size rules table board.now.blocks.now.starts board.now.blocks.now.blocks
+          → (H-Hops.flies hops.old → ⊥)
+          → Leapt (take size board.now.code.now) table board.now.blocks.now.starts (H-Hops.compiled hops.old) (number target) top.height gas (action_turn (H-Hops.compiled hops.old) result)
+    }
+    ensures carried { Carried (H-Hops.flies hops.old) top.height tos result }
+    ensures next_bound { action_pc result ≤ board.now.blocks.now.span }
+{
+    let low = lanes::to_low(target);
+    if !fits_u64(target) || low >> 6 >= bare::starts_len(board) as u64 {
+        return Action::Halt(HaltReason::InvalidJump);
+    }
+    let index = low as usize;
+    let Some(window) = started(board, index) else {
+        return Action::Halt(HaltReason::InvalidJump);
+    };
+    let at = bare::at_of(board, index);
+    if bare::byte(board, at, 0) != 0x5b {
+        return Action::Halt(HaltReason::InvalidJump);
+    }
+    let rank = rank_of(board, index, window);
+    let state = State { at, top, gas, tos };
+    match hops.visit(rank as u64 + 1, state) {
+        Visit::Stay => {}
+        Visit::Open => return Action::Open(state),
+        Visit::Hop(entry) => return Action::Hop(entry, state),
+        Visit::Settle => return Action::Settle(state),
+    }
+    let word = bare::block_entry(board, rank as usize);
+    match charge(word, bare::height_of(board, top), gas) {
+        Ok(gas) => Action::Landed(State { at: at.ahead(1), top, gas, tos }),
+        Err(reason) => Action::Halt(reason),
+    }
+}
+
+#[inline(always)]
+#[total]
+pub fn listed(op: u8, clz: bool) -> Option<(usize, usize)>
+    ensures { elim result [ None ↦ ⊤ | Some moves ↦ Listed op clz moves ] }
+{
+    match op {
+        0x01..=0x03 | 0x10..=0x14 | 0x16..=0x18 | 0x1a..=0x1d => Some((2, 1)),
+        0x15 | 0x19 | 0x51 => Some((1, 1)),
+        0x1e => if clz { Some((1, 1)) } else { None },
+        0x50 | 0x56 => Some((1, 0)),
+        0x52 | 0x53 | 0x57 => Some((2, 0)),
+        0x58..=0x5a | 0x5f..=0x7f => Some((0, 1)),
+        0x5b => Some((0, 0)),
+        0x80..=0x8f => Some(((op - 0x7f) as usize, (op - 0x7e) as usize)),
+        0x90..=0x9f => Some(((op - 0x8e) as usize, (op - 0x8e) as usize)),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+#[total]
+fn merged(state: State, word: W) -> Action
+    requires { (2 ≤ state.top.height) × (state.at.index + 1 < 2 ^ usize_bits) }
+    ensures {
+        (op : ℕ) → (board : _) → takes op ≡ 2 → adds op ≡ 1
+            → Asked op board state 1 (number word ∷ drop 2 (held_stack board.stack.old state.top.height state.tos))
+            → Advanced op board board state result
+    }
+{
+    Action::Go(State { at: state.at.ahead(1), top: state.top.down(1), gas: state.gas, tos: word })
+}
+
+#[inline(always)]
+#[total]
+fn turned(state: State, word: W) -> Action
+    requires { (1 ≤ state.top.height) × (state.at.index + 1 < 2 ^ usize_bits) }
+    ensures {
+        (op : ℕ) → (board : _) → takes op ≡ 1 → adds op ≡ 1
+            → Asked op board state 1 (number word ∷ drop 1 (held_stack board.stack.old state.top.height state.tos))
+            → Advanced op board board state result
+    }
+{
+    Action::Go(State { at: state.at.ahead(1), top: state.top, gas: state.gas, tos: word })
+}
+
+#[inline(always)]
+#[total]
+fn popped(board: &Board, state: State) -> Action
+    requires { (1 ≤ state.top.height) × (state.top.height ≤ 1024) × (state.at.index + 1 < 2 ^ usize_bits) }
+    ensures { Advanced 0x50 board.now board.now state result }
+{
+    let tos = bare::cell(board, state.top, 1);
+    Action::Go(State { at: state.at.ahead(1), top: state.top.down(1), gas: state.gas, tos })
+}
+
+#[inline(always)]
+#[total]
+fn dropped(board: &Board, state: State) -> Action
+    requires { (2 ≤ state.top.height) × (state.top.height ≤ 1024) × (state.at.index + 1 < 2 ^ usize_bits) }
+    ensures {
+        elim result [
+          types.raw-Action.Go next ↦
+            (held_stack board.now.stack.old next.top.height next.tos ≡ drop 2 (held_stack board.now.stack.old state.top.height state.tos))
+              × (next.top.height ≡ state.top.height - 2) × (next.at.index ≡ state.at.index + 1) × (next.gas ≡ state.gas)
+        | _ ↦ ⊥
+        ]
+    }
+{
+    let tos = bare::cell(board, state.top, 2);
+    Action::Go(State { at: state.at.ahead(1), top: state.top.down(2), gas: state.gas, tos })
+}
+
+#[inline(always)]
+#[total]
+fn swapped(board: &mut Board, state: State, n: usize) -> Action
+    requires { (0 < n) × (n < state.top.height) × (state.top.height ≤ 1024) × (state.at.index + 1 < 2 ^ usize_bits) }
+    ensures { n ≤ 16 → Advanced (0x8f + n) board.old board.new state result }
+{
+    let word = bare::cell(board, state.top, n);
+    bare::put(board, state.top, n, state.tos);
+    Action::Go(State { at: state.at.ahead(1), top: state.top, gas: state.gas, tos: word })
+}
+
+#[inline(always)]
+#[total]
+fn small_push(board: &Board, at: At, size: usize) -> u64
+    requires { (0 < size) × (size ≤ 8) × (at.index + 9 ≤ length board.now.code.now) }
+    ensures { result ≡ of_big_endian (read (at.index + 1) size board.now.code.now) }
+{
+    let word = bare::code_word(board, at, 1) >> ((64 - 8 * size) as u32);
+    if size == 2 {
+        bare::soon(board, word as usize);
+    }
+    word
+}
+
+#[inline(always)]
+#[total]
+fn from_be(v: W, size: usize) -> W
+    requires { (0 < size) × (size ≤ 32) }
+    ensures { (bytes : List ℕ) → HasBytes 8 4 v bytes → length bytes ≡ 32 → number result ≡ of_big_endian (take size bytes) }
+{
+    let order = lanes::add_epi64(lanes::from_bytes(REVERSE_ORDER), lanes::set1_epi64x(size as i64 * EACH_BYTE));
+    lanes::maskz_permutexvar_epi8(u32::MAX >> ((32 - size) as u32), order, v)
+}
+
+#[inline(always)]
+#[total]
+fn wide_push(board: &Board, at: At, size: usize) -> W
+    requires { (0 < size) × (size ≤ 32) × (at.index + 33 ≤ length board.now.code.now) }
+    ensures { number result ≡ of_big_endian (read (at.index + 1) size board.now.code.now) }
+{
+    from_be(bare::code_load32(board, at, 1), size)
+}
+
+#[inline(always)]
+#[total]
+fn raised_word(op: u8, board: &Board, state: State) -> W
+    requires {
+        (state.top.height ≤ 1024) × (state.at.index + 33 ≤ length board.now.code.now) × (board.now.base ≤ length board.now.memory.old)
+            × (Raises op) × (0x80 ≤ op → op - 0x80 < state.top.height)
+    }
+    ensures { number result ≡ raised op board.now state }
+{
+    match op {
+        0x58 => lanes::from_low(bare::index_of(board, state.at) as u64),
+        0x59 => lanes::from_low(bare::mem_len(board)),
+        0x5f => lanes::setzero_si256(),
+        0x60 => lanes::from_low(bare::byte(board, state.at, 1) as u64),
+        0x61..=0x67 => lanes::from_low(small_push(board, state.at, (op - 0x5f) as usize)),
+        0x68..=0x7f => wide_push(board, state.at, (op - 0x5f) as usize),
+        _ => bare::cell(board, state.top, (op - 0x80) as usize),
+    }
+}
+
+#[inline(always)]
+#[total]
+fn body_raise(op: u8, board: &mut Board, state: State) -> Action
+    requires {
+        (state.top.height < 1024) × (state.at.index + 33 ≤ length board.old.code.now) × (board.old.base ≤ length board.old.memory.old)
+            × (Raises op) × (takes op ≤ state.top.height)
+    }
+    ensures { Advanced op board.old board.new state result }
+{
+    bare::put(board, state.top, 0, state.tos);
+    let word = raised_word(op, board, state);
+    let width = if op >= 0x60 && op < 0x80 { (op - 0x5e) as usize } else { 1 };
+    Action::Go(State { at: state.at.ahead(width), top: state.top.up(1), gas: state.gas, tos: word })
+}
+
+#[inline(always)]
+#[total]
+fn body_mload(board: &Board, state: State) -> Action
+    requires {
+        (1 ≤ state.top.height) × (state.top.height ≤ 1024) × (state.at.index + 1 < 2 ^ usize_bits)
+            × (board.now.base ≤ length board.now.memory.old)
+    }
+    ensures { Advanced 0x51 board.now board.now state result }
+{
+    let offset = lanes::to_low(state.tos);
+    if fits_u64(state.tos) && offset < bare::mem_limit(board) {
+        let word = bare::mem_load32(board, offset as usize);
+        return Action::Go(State { at: state.at.ahead(1), top: state.top, gas: state.gas, tos: reverse_bytes(word) });
+    }
+    Action::Step
+}
+
+#[inline(always)]
+#[total]
+fn body_mstore(board: &mut Board, state: State) -> Action
+    requires {
+        (2 ≤ state.top.height) × (state.top.height ≤ 1024) × (state.at.index + 1 < 2 ^ usize_bits)
+            × (board.old.base ≤ length board.old.memory.old)
+    }
+    ensures { Advanced 0x52 board.old board.new state result }
+{
+    let offset = lanes::to_low(state.tos);
+    if fits_u64(state.tos) && offset < bare::mem_limit(board) {
+        let word = reverse_bytes(bare::cell(board, state.top, 1));
+        bare::mem_store32(board, offset as usize, word);
+        return dropped(board, state);
+    }
+    Action::Step
+}
+
+#[inline(always)]
+#[total]
+fn body_mstore8(board: &mut Board, state: State) -> Action
+    requires {
+        (2 ≤ state.top.height) × (state.top.height ≤ 1024) × (state.at.index + 1 < 2 ^ usize_bits)
+            × (board.old.base ≤ length board.old.memory.old)
+    }
+    ensures { Advanced 0x53 board.old board.new state result }
+{
+    let offset = lanes::to_low(state.tos);
+    if fits_u64(state.tos) && offset < bare::mem_len(board) {
+        let byte = bare::cell_byte(board, state.top, 1, 0);
+        bare::mem_store8(board, offset as usize, byte);
+        return dropped(board, state);
+    }
+    Action::Step
+}
+
+#[inline(always)]
+#[total]
+fn body_byte(board: &Board, state: State) -> Action
+    requires { (2 ≤ state.top.height) × (state.top.height ≤ 1024) × (state.at.index + 1 < 2 ^ usize_bits) }
+    ensures { Advanced 0x1a board.now board.now state result }
+{
+    let index = lanes::to_low(state.tos);
+    if index < 32 && fits_u64(state.tos) {
+        return merged(state, lanes::from_low(bare::cell_byte(board, state.top, 1, 31 - index as usize) as u64));
+    }
+    merged(state, lanes::setzero_si256())
+}
+
+#[inline(always)]
+#[total]
+pub fn straight(op: u8, board: &mut Board, state: State) -> Action
+    requires {
+        (takes op ≤ state.top.height) × (state.top.height ≤ 1024) × (state.top.height + adds op ≤ 1024 + takes op)
+            × (state.at.index + 33 ≤ length board.old.code.now) × (board.old.base ≤ length board.old.memory.old)
+    }
+    ensures { Advanced op board.old board.new state result }
+{
+    match op {
+        0x01..=0x03 | 0x10..=0x14 | 0x16..=0x18 | 0x1b..=0x1d => merged(state, paired(op, state.tos, bare::cell(board, state.top, 1))),
+        0x15 | 0x19 | 0x1e => turned(state, single(op, state.tos)),
+        0x1a => body_byte(board, state),
+        0x50 => popped(board, state),
+        0x51 => body_mload(board, state),
+        0x52 => body_mstore(board, state),
+        0x53 => body_mstore8(board, state),
+        0x58 | 0x59 | 0x5f..=0x8f => body_raise(op, board, state),
+        0x90..=0x9f => swapped(board, state, (op - 0x8f) as usize),
+        _ => Action::Step,
+    }
+}
+
+#[inline(always)]
+pub fn body_jump<H: Hops>(board: &mut Board, hops: &mut H, state: State) -> Action
+    requires {
+        (1 ≤ state.top.height) × (state.top.height ≤ 1024) × (board.old.blocks.now.span + 33 ≤ length board.old.code.now)
+    }
+    ensures value {
+        usize_bits ≡ 64 → (size : ℕ) → (rules : _) → (table : _)
+          → Ground board.old.code.now size rules table board.old.blocks.now.starts board.old.blocks.now.blocks
+          → (H-Hops.flies hops.old → ⊥)
+          → Leapt (take size board.old.code.now) table board.old.blocks.now.starts (H-Hops.compiled hops.old) (number state.tos) (state.top.height - 1) state.gas (action_turn (H-Hops.compiled hops.old) result)
+    }
+    ensures same { board.new ≡ board.old }
+    ensures carried {
+        Carried (H-Hops.flies hops.old) (state.top.height - 1)
+          (get_or (board.old.under ∷ board.old.stack.old) (state.top.height - 1) no_word).field-0 result
+    }
+    ensures next_bound { action_pc result ≤ board.old.blocks.now.span }
+{
+    leap(board, hops, state.tos, state.top.down(1), state.gas, bare::cell(board, state.top, 1))
+}
+
+#[inline(always)]
+pub fn body_jumpi<H: Hops>(board: &mut Board, hops: &mut H, state: State) -> Action
+    requires {
+        (2 ≤ state.top.height) × (state.top.height ≤ 1024) × (state.at.index + 1 < 2 ^ usize_bits)
+            × ((state.at.index + 1) / 64 < length board.old.blocks.now.starts)
+            × (board.old.blocks.now.span + 33 ≤ length board.old.code.now)
+    }
+    ensures value {
+        usize_bits ≡ 64 → (size : ℕ) → (rules : _) → (table : _)
+          → Ground board.old.code.now size rules table board.old.blocks.now.starts board.old.blocks.now.blocks
+          → Quiet (H-Hops.flies hops.old) (H-Hops.settles hops.old (state.at.index + 1))
+          → (top 1 (held_stack board.old.stack.old state.top.height state.tos) ≡ 0
+              → Held (take size board.old.code.now) table board.old.blocks.now.starts (state.at.index + 1) (state.top.height - 2) []
+              → Opened (take size board.old.code.now) table board.old.blocks.now.starts (H-Hops.compiled hops.old) (state.at.index + 1) (state.top.height - 2) state.gas (action_turn (H-Hops.compiled hops.old) result))
+            × (top 1 (held_stack board.old.stack.old state.top.height state.tos) ≢ 0
+              → Leapt (take size board.old.code.now) table board.old.blocks.now.starts (H-Hops.compiled hops.old) (number state.tos) (state.top.height - 2) state.gas (action_turn (H-Hops.compiled hops.old) result))
+    }
+    ensures same { board.new ≡ board.old }
+    ensures carried {
+        Carried (H-Hops.flies hops.old) (state.top.height - 2)
+          (get_or (board.old.under ∷ board.old.stack.old) (state.top.height - 2) no_word).field-0 result
+    }
+    ensures next_bound {
+        (action_pc result ≤ state.at.index + 1) ⊎ (action_pc result ≤ board.old.blocks.now.span)
+    }
+{
+    let below = bare::cell(board, state.top, 2);
+    let cond = bare::cell(board, state.top, 1);
+    let top = state.top.down(2);
+    if is_zero(cond) {
+        arrive(board, hops, State { at: state.at.ahead(1), top, gas: state.gas, tos: below })
+    } else {
+        leap(board, hops, state.tos, top, state.gas, below)
+    }
+}
+
+#[inline(always)]
+pub fn body_jumpdest<H: Hops>(board: &mut Board, hops: &mut H, state: State) -> Action
+    requires { (state.at.index / 64 < length board.old.blocks.now.starts) × (state.top.height ≤ 1024) }
+    ensures value {
+        (code : List ℕ) → (size : ℕ) → (rules : _) → (table : _)
+          → Ground code size rules table board.old.blocks.now.starts board.old.blocks.now.blocks
+          → Quiet (H-Hops.flies hops.old) (H-Hops.settles hops.old state.at.index)
+          → Held (take size code) table board.old.blocks.now.starts state.at.index state.top.height []
+          → Opened (take size code) table board.old.blocks.now.starts (H-Hops.compiled hops.old) state.at.index state.top.height state.gas (action_turn (H-Hops.compiled hops.old) result)
+    }
+    ensures same { board.new ≡ board.old }
+    ensures carried { Carried (H-Hops.flies hops.old) state.top.height state.tos result }
+    ensures next_bound {
+        (action_pc result ≤ state.at.index) ⊎ (action_pc result ≤ board.old.blocks.now.span)
+    }
+{
+    arrive(board, hops, state)
+}
+
+#[inline(always)]
+pub fn body_gas<H: Hops>(board: &mut Board, hops: &mut H, state: State) -> Action
+    requires { ((state.at.index + 1) / 64 < length board.old.blocks.now.starts) × (state.top.height < 1024) × (state.at.index + 1 < 2 ^ usize_bits) }
+    ensures value {
+        (code : List ℕ) → (size : ℕ) → (rules : _) → (table : _)
+          → Ground code size rules table board.old.blocks.now.starts board.old.blocks.now.blocks
+          → Quiet (H-Hops.flies hops.old) (H-Hops.settles hops.old (state.at.index + 1))
+          → Held (take size code) table board.old.blocks.now.starts (state.at.index + 1) (state.top.height + 1) []
+          → Opened (take size code) table board.old.blocks.now.starts (H-Hops.compiled hops.old) (state.at.index + 1) (state.top.height + 1) state.gas (action_turn (H-Hops.compiled hops.old) result)
+    }
+    ensures spilled {
+        (board.new.under ∷ board.new.stack.old) ≡ set (board.old.under ∷ board.old.stack.old) (state.top.height - 0) (record { field-0 = state.tos })
+    }
+    ensures framed { Framed board.old board.new }
+    ensures carried { (word : List ℕ) × (number word ≡ state.gas) × Carried (H-Hops.flies hops.old) (state.top.height + 1) word result }
+    ensures next_bound {
+        (action_pc result ≤ state.at.index + 1) ⊎ (action_pc result ≤ board.old.blocks.now.span)
+    }
+{
+    bare::put(board, state.top, 0, state.tos);
+    let tos = lanes::from_low(state.gas);
+    arrive(board, hops, State { at: state.at.ahead(1), top: state.top.up(1), gas: state.gas, tos })
+}
+
+#[inline(always)]
+#[total]
+fn told_word(op: u8, scene: &Scene) -> W
+    requires { among op TOLD ≡ true }
+    ensures { (around : Around) → Shown around scene.now → number result ≡ specs.told_word around op }
+{
+    match op {
+        0x30 => from_be(bare::address(scene), 20),
+        0x32 => from_be(bare::origin(scene), 20),
+        0x33 => from_be(bare::caller(scene), 20),
+        0x34 => bare::value(scene),
+        0x36 => lanes::from_low(bare::input_len(scene)),
+        0x3a => bare::price(scene),
+        0x3d => lanes::from_low(bare::returned_len(scene)),
+        _ => lanes::from_low(bare::chain_id(scene)),
+    }
+}
+
+#[inline(always)]
+#[total]
+pub fn body_tell(op: u8, board: &mut Board, scene: &Scene, state: State) -> Action
+    requires { (state.top.height < 1024) × (state.at.index + 1 < 2 ^ usize_bits) × (among op TOLD ≡ true) }
+    ensures { (around : Around) → Shown around scene.now → Looks around op board.old board.new state result }
+{
+    bare::put(board, state.top, 0, state.tos);
+    Action::Go(State { at: state.at.ahead(1), top: state.top.up(1), gas: state.gas, tos: told_word(op, scene) })
+}
+
+#[inline(always)]
+#[total]
+fn replaced(state: State, word: W) -> Action
+    requires { (1 ≤ state.top.height) × (state.at.index + 1 < 2 ^ usize_bits) }
+    ensures {
+        (around : Around) → (board : _) → number word ≡ of_big_endian (read (number state.tos) 32 around.input) → Looks around 0x35 board board state result
+    }
+{
+    Action::Go(State { at: state.at.ahead(1), top: state.top, gas: state.gas, tos: word })
+}
+
+#[inline(always)]
+#[total]
+pub fn body_calldataload(board: &Board, scene: &Scene, state: State) -> Action
+    requires { (1 ≤ state.top.height) × (state.top.height ≤ 1024) × (state.at.index + 1 < 2 ^ usize_bits) }
+    ensures { (around : Around) → Shown around scene.now → Looks around 0x35 board.now board.now state result }
+{
+    let offset = lanes::to_low(state.tos);
+    if fits_u64(state.tos) && offset < bare::input_limit(scene) {
+        return replaced(state, reverse_bytes(bare::input_load32(scene, offset as usize)));
+    }
+    if fits_u64(state.tos) && offset < bare::input_len(scene) {
+        return replaced(state, reverse_bytes(bare::input_tail(scene, offset as usize)));
+    }
+    replaced(state, lanes::setzero_si256())
+}
+
+pub mod dispatch;

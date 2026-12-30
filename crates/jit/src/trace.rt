@@ -2,10 +2,10 @@
 
 use core::sync::atomic::{AtomicU16, AtomicU8, Ordering};
 
-use evm::Analysis;
+use evm::{ends_block, Analysis};
 
 use crate::arith::opposite;
-use crate::asm::{
+use crate::asm::{R8, 
     link, At, Code, Goal, ABOVE, ABOVE_EQUAL, ADD, BELOW, BELOW_EQUAL, CMP, EQUAL, NOT_EQUAL, OR, R12, R13, R14, R15, RAX, RBP, RBX, RCX,
     RDI, RDX, RSI, SAR, SBB, SHR, SUB, XOR,
 };
@@ -23,6 +23,9 @@ const MOST_DEPTH: usize = 512;
 #[derive(Clone, Copy)]
 pub struct Stubs {
     pub enter: u64,
+    pub run: u64,
+    pub hop: u64,
+    pub backs: [u64; 5],
     pub op: u64,
     pub block: u64,
     pub miss: u64,
@@ -171,43 +174,65 @@ enum Next {
 
 pub fn stubs(origin: u64) -> (Vec<u8>, Stubs) {
     let mut code = Code::new();
-    let enter = origin;
-    for reg in [RBX, RBP, R12, R13, R14, R15] {
+    let saved = [RBX, RBP, R12, R13, R14, R15];
+    let run = origin;
+    for reg in saved {
         code.push(reg);
     }
     code.alu_set(SUB, 4, 8);
+    code.call_at(At::Base { base: RDI, disp: FIRST });
+    code.alu_set(ADD, 4, 8);
+    for reg in saved.into_iter().rev() {
+        code.pop(reg);
+    }
+    code.back();
+    code.align(16);
+    let hop_at = code.len();
+    let hop = origin.wrapping_add(hop_at as u64);
+    code.alu_set(SUB, 4, 8);
     code.mov(RBX, RDI);
-    code.load(RBP, At::Base { base: RBX, disp: STACK_TOP });
-    code.load(R12, At::Base { base: RBX, disp: GAS });
+    code.mov(RBP, RDX);
+    code.mov(R12, RCX);
     code.load(R13, At::Base { base: RBX, disp: MEMORY });
     code.load(R14, At::Base { base: RBX, disp: MEMORY_LIMIT });
     code.jump_reg(6);
     code.align(16);
+    let enter = origin.wrapping_add(code.len() as u64);
+    for reg in saved {
+        code.push(reg);
+    }
+    code.jump(Goal::Hot(hop_at));
     let mut entries = [0u64; 5];
-    let kinds = [KIND_OP, KIND_BLOCK, KIND_MISS, KIND_BAD_JUMP, KIND_BROKE];
+    let mut backs = [0u64; 5];
     let mut index: usize = 0;
     while index < 5 {
-        let kind = kinds[index];
+        code.align(16);
         entries[index] = origin.wrapping_add(code.len() as u64);
-        if kind == KIND_OP {
-            code.store(At::Base { base: RBX, disp: EXIT_NEXT }, RCX);
+        if index as u64 == KIND_OP {
+            code.mov(R8, RCX);
         }
-        code.store_set(At::Base { base: RBX, disp: EXIT_KIND }, kind as i32);
-        code.jump(Goal::Hot(0));
+        code.mov(RSI, RAX);
+        code.mov(RDX, RBP);
+        code.mov(RCX, R12);
+        code.mov(RDI, RBX);
+        code.alu_set(ADD, 4, 8);
+        code.jump_at(At::Base { base: RBX, disp: LANDINGS + index as i32 * 8 });
         index += 1;
     }
-    let common = code.len();
-    for fixup in code.fixups.iter_mut() {
-        fixup.goal = Goal::Hot(common);
+    index = 0;
+    while index < 5 {
+        backs[index] = origin.wrapping_add(code.len() as u64);
+        code.store_set(At::Base { base: RDI, disp: EXIT_KIND }, index as i32);
+        code.store(At::Base { base: RDI, disp: EXIT_PC }, RSI);
+        code.store(At::Base { base: RDI, disp: GAS }, RCX);
+        code.store(At::Base { base: RDI, disp: STACK_TOP }, RDX);
+        code.store(At::Base { base: RDI, disp: EXIT_NEXT }, R8);
+        for reg in saved.into_iter().rev() {
+            code.pop(reg);
+        }
+        code.back();
+        index += 1;
     }
-    code.store(At::Base { base: RBX, disp: EXIT_PC }, RAX);
-    code.store(At::Base { base: RBX, disp: GAS }, R12);
-    code.store(At::Base { base: RBX, disp: STACK_TOP }, RBP);
-    code.alu_set(ADD, 4, 8);
-    for reg in [R15, R14, R13, R12, RBP, RBX] {
-        code.pop(reg);
-    }
-    code.back();
     let grow_word = origin.wrapping_add(aside(&mut code, HELP_GROW, 32, Some(entries[4])) as u64);
     let grow_byte = origin.wrapping_add(aside(&mut code, HELP_GROW, 1, Some(entries[4])) as u64);
     let input_word = origin.wrapping_add(aside(&mut code, HELP_INPUT_WORD, 0, None) as u64);
@@ -218,6 +243,9 @@ pub fn stubs(origin: u64) -> (Vec<u8>, Stubs) {
         bytes,
         Stubs {
             enter,
+            run,
+            hop,
+            backs,
             op: entries[0],
             block: entries[1],
             miss: entries[2],
@@ -471,7 +499,8 @@ impl<'a, F: Fn(u32) -> bool> Builder<'a, F> {
         if self.starts_block {
             self.cold.jump(Goal::Fixed(self.plan.stubs.block));
         } else {
-            self.cold.set(RCX, 0);
+            let exit = self.exit_word(self.start, 0);
+            self.cold.set(RCX, exit);
             self.cold.jump(Goal::Fixed(self.plan.stubs.op));
         }
         let guards = self.pool.code.fixups.len();
@@ -619,13 +648,20 @@ impl<'a, F: Fn(u32) -> bool> Builder<'a, F> {
     }
 
     #[never_panics]
+    fn exit_word(&self, pc: usize, next: u32) -> u64 {
+        let op = self.plan.code.get(pc).map_or(0, |op| *op);
+        (op as u64) << 32 | if ends_block(op) { 0 } else { next as u64 }
+    }
+
+    #[never_panics]
     fn go(&mut self, cold: bool, pc: usize) {
         let target = match self.block_cell(pc) {
             Some(cell) => self.cell_at(cell),
             None => {
+                let exit = self.exit_word(pc, 0);
                 let code = if cold { &mut *self.cold } else { &mut self.pool.code };
                 code.set(RAX, pc as u64);
-                code.set(RCX, 0);
+                code.set(RCX, exit);
                 code.jump(Goal::Fixed(self.plan.stubs.op));
                 return;
             }
@@ -701,8 +737,9 @@ impl<'a, F: Fn(u32) -> bool> Builder<'a, F> {
             self.follow.push(next);
         }
         self.flush();
+        let exit = self.exit_word(pc, next);
         self.pool.code.set(RAX, pc as u64);
-        self.pool.code.set(RCX, next as u64);
+        self.pool.code.set(RCX, exit);
         self.pool.code.jump(Goal::Fixed(self.plan.stubs.op));
         Next::Done
     }
@@ -712,7 +749,8 @@ impl<'a, F: Fn(u32) -> bool> Builder<'a, F> {
         let _ = self.pool.peek(keep);
         self.flush_top(keep);
         self.pool.code.set(RAX, pc as u64);
-        self.pool.code.set(RCX, 0);
+        let exit = self.exit_word(pc, 0);
+        self.pool.code.set(RCX, exit);
         self.pool.code.jump(Goal::Fixed(self.plan.stubs.op));
         Next::Done
     }
@@ -1129,8 +1167,9 @@ impl<'a, F: Fn(u32) -> bool> Builder<'a, F> {
     fn give_up(&mut self, pc: usize) {
         let next = self.resume_cell(pc.wrapping_add(1));
         self.flush_cold();
+        let exit = self.exit_word(pc, next);
         self.cold.set(RAX, pc as u64);
-        self.cold.set(RCX, next as u64);
+        self.cold.set(RCX, exit);
         self.cold.jump(Goal::Fixed(self.plan.stubs.op));
     }
 
@@ -1306,8 +1345,9 @@ impl<'a, F: Fn(u32) -> bool> Builder<'a, F> {
             self.cold.alu_set(CMP, RAX, BROKE as i32);
             self.cold.branch(EQUAL, Goal::Fixed(self.plan.stubs.broke));
             self.flush_cold_top(if resumes { i32::MAX / 2 } else { inputs as i32 });
+            let exit = self.exit_word(pc, next);
             self.cold.set(RAX, pc as u64);
-            self.cold.set(RCX, next as u64);
+            self.cold.set(RCX, exit);
             self.cold.jump(Goal::Fixed(self.plan.stubs.op));
         }
         self.pool.code.load(R12, base(GAS));

@@ -121,7 +121,7 @@ pub fn traced_apart(case: &Case, reference: &Obs) -> Option<String> {
         told.push_str(wrong);
     }
     let mut frames = Recorder::<false>::default();
-    let whole = run_watched(case, Choice::Engine, 0, &mut frames);
+    let whole = run_watched(case, Choice::Natural, 0, &mut frames);
     if whole != *reference {
         told.push_str("frames alone: ");
         told.push_str(&crate::chosen::contest::first_diff(reference, &whole));

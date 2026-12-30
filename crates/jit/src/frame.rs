@@ -19,8 +19,9 @@ pub const EXIT_KIND: i32 = 136;
 pub const ARGUMENTS: i32 = 144;
 pub const RESULT: i32 = 336;
 pub const SPILLS: i32 = 368;
-pub const ARGUMENT_COUNT: usize = 6;
-pub const SPILL_COUNT: usize = 256;
+pub const LANDINGS: i32 = 2416;
+pub const FIRST: i32 = 2456;
+pub use evm::{ARGUMENT_COUNT, SPILL_COUNT};
 
 pub const DOOR_STARTS: i32 = 0;
 pub const DOOR_TARGETS: i32 = 8;

@@ -1,11 +1,11 @@
-from Rattle.evm.specs.Instructions use Destination, Instruction, ends, gas_of, lit, row, width
+from Rattle.evm.specs.Instructions use Destination, Instruction, Run, ends, gas_of, lit, row, width
 from Rattle.evm.specs.Paper use Frugal, Passes, Runs, Way, reaches_out, worth
 from Rattle.evm.specs.Paper.Passes use further, here
 from Rattle.evm.specs.Paper.Runs use onward
 from Rattle.evm.specs.Paper.Way use goes, halts, leaves
 from Rattle.evm.specs.Lemmas.Walking use
     branch-lands, branch-passes, branch-strays, gas-told, jump-lands, jump-strays, known-here, last-one, leapt-acts, opened-acts, out-goes, outgoing, not-going,
-    plained, refused-acts, standing, stop-acts, between-blocks, fine-here, rises
+    plained, refused-acts, standing, stop-acts, between-blocks, fine-here, rises, less_or
 from Rattle.evm.specs.Walking use
     Acted, At, Closed, Dark, Does, Fresh, Held, Leapt, Opened, Reaching, Setting, Settled, Stands, Told, Walked, answered, machine
 from Rattle.evm.types use host-Step as Ending, types-HaltReason as HaltReason, walk-Ended as Ended, walk-Reached as Reached, walk-Turn as Turn
@@ -22,8 +22,9 @@ from Rattle.u256.types use U256
 from Prim.Native.Nat use suc
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, length, refl, take, true, usize_bits, ℕ,
-    ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+    ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, ⊤
 from native.List use drop, get_elem?, get_or, length-take, set
+from Rattle.evm.specs.Lemmas.Runs use in-list
 from std.Path use ap, subst, sym, ◌∙◌
 
 -- What `act` finds: the next instruction `op`, at `pc`, with `rest` left of the block, it included.
@@ -160,6 +161,13 @@ mod _ {padded : List ℕ} {size : ℕ} {rules : Spec} {table : List OpInfo} {sta
   sp-low : sp ≤ 1024
   sp-low = omega (so.held.low, rises table sp rest)
 
+  -- A JUMPDEST stands in the code, on a stack that fits.
+  pub mark-fits : op ≡ 0x5b → (sp ≤ 1024) × (next / 64 < length starts)
+  mark-fits mark = (sp-low, elim (less_or pc size) [
+      inl inside ↦ omega (inside, so.there, so.setting.ground.analysed.sized, length-take size padded, so.setting.ground.room)
+    | inr past ↦ absurd (omega (sym mark ∙ so.is ∙ so.setting.ground.zeros pc past))
+    ])
+
   -- JUMPI that does not jump.
   pub passes-claim : {new : List ℕ} {after : List U256} {t : S} {new_end : Ended} {r v : Option (ℕ × ℕ × ℕ)} (turn : Turn) (condition : U256) (h : ℕ) → op ≡ 0x57
       → (2 ≤ sp → sp < 2 + 1024 → get_elem? slots (sp - 2) ≡ Some condition) → eqb (value condition) 0 ≡ true → (2 ≤ sp → h ≡ sp - 2)
@@ -197,6 +205,16 @@ mod _ {padded : List ℕ} {size : ℕ} {rules : Spec} {table : List OpInfo} {sta
           (branch-strays so.setting.ground base does way so.setting.frugal from s old slots s sp pc next gas op more at so.there is (value target) aim taken)
           (leaps (omega (jumps, sp-low))) settled))
 
+  -- What the instruction takes is there, and what it adds has room.
+  pub fits-claim : (o : ℕ) → op ≡ o → o ≢ 0 → o ≢ 0x5b → exists true true rules.eip7939_clz false o ≡ true
+      → (takes op ≤ sp) × (sp ≤ 1024) × (sp + adds op ≤ 1024 + takes op) × (next / 64 < length starts)
+  fits-claim o same not_stop not_mark known =
+      let (more, all) = within (λ e. not_stop (sym same ∙ e)) (λ e. not_mark (sym same ∙ e)) in
+      let valid = known-op more all (ap (exists true true rules.eip7939_clz false) same ∙ known) in
+      let fine = fine-here so.setting.ground base does way so.setting.frugal from s old slots s sp pc gas op more (first-at (op ∷ more) all) valid in
+      (omega (fine.items, length-items slots sp), sp-low, omega (fine.room, length-items slots sp),
+       omega (in-list (take size padded) pc (subst (λ l. Run (take size padded) pc l so.held.end) all so.held.run).0, so.setting.ground.analysed.sized, so.there))
+
   pub gas-claim : {new : List ℕ} {after : List U256} {t : S} {new_end : Ended} {r v : Option (ℕ × ℕ × ℕ)} (turn : Turn) (h : ℕ) → op ≡ 0x5a
       → (0 ≤ sp → sp < 0 + 1024 → (word : U256) × (value word ≡ gas) × (after ≡ set slots (sp - 0) word)) → (sp < 1024 → h ≡ sp + 1)
       → (Held (take size padded) table starts next h [] → Opened (take size padded) table starts compiled next h gas turn)
@@ -215,6 +233,25 @@ mod _ {padded : List ℕ} {size : ℕ} {rules : Spec} {table : List OpInfo} {sta
               (gas-told so.setting.ground base does way so.setting.frugal from s old slots s sp pc next gas op more first_ so.there is after stack) in
       quiet state memory_ value_
         (opened-acts so.setting.ground base does way so.setting.frugal from s compiled old after s h next gas old_end new_end turn r at (opens at.held) settled)
+
+  -- The same from a body, which leaves the stack as it is when the block behind GAS cannot be paid.
+  pub gas-told-claim : {new : List ℕ} {after : List U256} {t : S} {new_end : Ended} {r v : Option (ℕ × ℕ × ℕ)} (turn : Turn) → op ≡ 0x5a
+      → elim turn [ Turn.Halt _ ↦ ⊤ | _ ↦ (word : U256) × (value word ≡ gas) × (after ≡ set slots (sp - 0) word) ]
+      → (Held (take size padded) table starts next (sp + 1) [] → Opened (take size padded) table starts compiled next (sp + 1) gas turn)
+      → Settled old_end new_end turn r → t ≡ s → new ≡ old → v ≡ r → Claim new after t new_end v
+  gas-told-claim {new = new} {after = after} {t = t} {new_end = new_end} {r = r} {v = v} (Turn.Halt reason) is _ opens settled state memory_ value_ =
+      let word : U256 = record { field-0 = gas ∷ 0 ∷ 0 ∷ 0 ∷ [] } in
+      let (acted, stands_, led_, under_) = gas-claim {after = set slots (sp - 0) word} (Turn.Halt reason) (sp + 1) is (λ _ _. (word, omega, refl)) (λ _. refl) opens settled state memory_ value_ in
+      let halts_ = subst (λ v. Acted_ new (set slots (sp - 0) word) t (Ended.Halt reason) v) (value_ ∙ settled.1)
+            (subst (λ e. Acted_ new (set slots (sp - 0) word) t e v) settled.0 acted) in
+      (subst (λ e. Acted_ new after t e v) (sym settled.0) (subst (λ v. Acted_ new after t (Ended.Halt reason) v) (sym (value_ ∙ settled.1)) halts_), stands_, led_, under_)
+  gas-told-claim (Turn.On a b c) is some opens settled state memory_ value_ = gas-claim (Turn.On a b c) (sp + 1) is (λ _ _. some) (λ _. refl) opens settled state memory_ value_
+  gas-told-claim (Turn.Open a b c) is some opens settled state memory_ value_ = gas-claim (Turn.Open a b c) (sp + 1) is (λ _ _. some) (λ _. refl) opens settled state memory_ value_
+  gas-told-claim (Turn.Warm a b c) is some opens settled state memory_ value_ = gas-claim (Turn.Warm a b c) (sp + 1) is (λ _ _. some) (λ _. refl) opens settled state memory_ value_
+  gas-told-claim (Turn.Pause a b c) is some opens settled state memory_ value_ = gas-claim (Turn.Pause a b c) (sp + 1) is (λ _ _. some) (λ _. refl) opens settled state memory_ value_
+  gas-told-claim (Turn.Stop a b c) is some opens settled state memory_ value_ = gas-claim (Turn.Stop a b c) (sp + 1) is (λ _ _. some) (λ _. refl) opens settled state memory_ value_
+  gas-told-claim (Turn.Leave a b c) is some opens settled state memory_ value_ = gas-claim (Turn.Leave a b c) (sp + 1) is (λ _ _. some) (λ _. refl) opens settled state memory_ value_
+  gas-told-claim (Turn.Astray) is some opens settled state memory_ value_ = gas-claim (Turn.Astray) (sp + 1) is (λ _ _. some) (λ _. refl) opens settled state memory_ value_
 
   -- An instruction that reaches out: what `reach` promises, for the rest of the block.
   mod _ {new : List ℕ} {after : List U256} {t : S} {new_end : Ended} (reached : Reached) (h left_ : ℕ)
@@ -291,6 +328,7 @@ mod _ {code : List ℕ} {rules : Spec} {table : List OpInfo} {starts : List ℕ}
   walked-on (Ended.Halt _) before runs = runs-on before runs
   walked-on (Ended.Stop sp pc gas) before runs = runs-on before runs
   walked-on (Ended.Leave sp pc gas) before runs = runs-on before runs
+  walked-on Ended.Astray before never = never
 
   -- What the loop keeps.
   abbrev pub Going : (obeys : S → Type 0) (floor : S → ℕ) (led : S → S → Type 0) (from : Machine) (first : S) (origin : List ℕ)

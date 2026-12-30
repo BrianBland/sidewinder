@@ -1,0 +1,44 @@
+from Rattle.core.specs.Numbers.Simd use HasBytes, low_bits, map, replicate, select_lanes, u8, zip_with
+from Prim.Native.Nat use bit_and, bit_or, min, ℕ, ◌%◌, ◌*◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.core.specs.Numbers.Int use signed, unsigned
+from RattleIntegers.Integer use floor_div
+from native.Bool use eqb, ltb
+from native.List use get_or
+from std.Bool use Bool, cond
+from std.List use List, [], ◌∷◌
+
+abbrev pub arithmetic_right : ℕ → ℕ → ℕ
+arithmetic_right count x = unsigned 64 (floor_div (signed 64 x) (2 ^ min count 63))
+
+abbrev pub double_left_word : ℕ → ℕ → ℕ → ℕ
+double_left_word a b count =
+  let k = count % 64 in
+  cond (eqb k 0) a (bit_or ((a * 2 ^ k) % 2 ^ 64) (b / 2 ^ (64 - k)))
+
+abbrev pub double_right_word : ℕ → ℕ → ℕ → ℕ
+double_right_word a b count =
+  let k = count % 64 in
+  cond (eqb k 0) a (bit_or (a / 2 ^ k) ((b * 2 ^ (64 - k)) % 2 ^ 64))
+
+abbrev pub pick_word : List ℕ → List ℕ → ℕ → ℕ
+pick_word a b i = get_or (cond (ltb (i % 8) 4) a b) (i % 4) 0
+
+abbrev pub BytePermutation : ℕ → List ℕ → List ℕ → List ℕ → Type 0
+BytePermutation mask idx source result =
+  (indices : List ℕ) × (bytes : List ℕ) ×
+  HasBytes 8 4 idx indices × HasBytes 8 4 source bytes ×
+  HasBytes 8 4 result (select_lanes (low_bits 32 mask)
+    (map (λ i. get_or bytes i 0) (zip_with u8.and indices (replicate 32 31)))
+    (replicate 32 0))
+
+abbrev pub lanes4 : {A : Type 0} → (ℕ → A) → List A
+lanes4 f = f 0 ∷ f 1 ∷ f 2 ∷ f 3 ∷ []
+
+abbrev pub at : List ℕ → ℕ → ℕ
+at v i = get_or v i 0
+
+abbrev pub masked_lane : ℕ → ℕ → ℕ → ℕ → ℕ
+masked_lane k i src value = cond (eqb (bit_and k (2 ^ i)) 0) src value
+
+abbrev pub lane_mask : (ℕ → Bool) → ℕ
+lane_mask f = bit_or (bit_or (bit_or (cond (f 0) 1 0) (cond (f 1) 2 0)) (cond (f 2) 4 0)) (cond (f 3) 8 0)

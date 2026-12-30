@@ -1,0 +1,398 @@
+from RattleGenerated.Prelude use ThisTarget, pos, ◌*◌, ◌/◌, ◌++◌
+mod Bodies ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Numbers.Simd use HasBytes, set
+from Prim.Native.Nat use suc, zero
+from Rattle.evm.crate.needs use
+    raw-body_jumpi-returns-goal, raw-body_mload-returns-then-offset-mem_limit-goal,     raw-merged-returns-goal, raw-popped-returns-goal, raw-turned-returns-goal, raw-small_push-returns-goal, raw-swapped-returns-goal, raw-wide_push-returns-goal, raw-from_be-returns-goal, raw-dispatch-plain-run-returns-goal, raw-dispatch-plain-turn-returns-goal, bare-safe-mem_store32-returns-goal, bare-safe-mem_store8-returns-goal, raw-body_mstore-returns-then-offset-mem_limit-goal, raw-body_mstore8-returns-then-offset-mem_len-goal, raw-dropped-returns-goal, raw-from_be-returns-goal
+from Rattle.evm.specs.Lemmas.Acting use Next, branch-claim, fits-claim, gas-told-claim, jump-claim, mark-claim, mark-fits, passes-claim, plain-claim
+from Rattle.evm.specs.Lemmas.Raw use advanced, aim, ap2, get_four, gone, held-below, held-drop, held-pop, held-store, held-swap, held-top, held-two, held-under, lifted, settled, kept-by, stored, jumped, one-byte, still-framed, still-long, counted-down, downward, four-times, pushed, held-load
+from Rattle.evm.specs.Raw use Advanced, Carried, Framed, Laid, Ran, action_turn, carried, held_machine, held_stack, steps, Listed
+from Rattle.evm.specs.Walking use Acted, Ground, Held, Leapt, Opened, Settled, Stands, machine
+from Rattle.evm.specs.Instructions use gas_of
+from Rattle.evm.specs.Paper use worth
+from Rattle.evm.types use bare-safe-Board as Board, raw-Action as Action, raw-State as State, walk-Ended as Ended, walk-Turn as Turn
+from Rattle.step.specs.Lemmas.Expansion use inside, still
+from Rattle.step.specs.Lemmas.Reading use bytes-back, read-inside, first-bytes, length-read, read-less, written
+from Rattle.step.specs.Lemmas.Ranges use dupping, free, pushing, swapping
+from Rattle.step.specs.Lemmas.Slots use items-top
+from Rattle.step.specs.Lemmas.Steps use paid
+from Rattle.step.specs.Memory use Whole, priceless, read, touch_cost, touched, write
+from Rattle.gas.specs use memory
+from Rattle.step.specs.Opcodes use adds, exists, takes
+from Rattle.step.specs.States use Stepped, exchanged, items, no_word, plain, top
+from Rattle.u256.types use U256
+from Rattle.u256.specs use big_endian, number, of_big_endian, value
+from RattleLanguage.Target use address_space
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, cond, eqb, false, inl, inr, length, refl, take, true, usize_bits, ℕ, ⊤, [], ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.lanes.specs use BytePermutation, lanes4
+from native.List use replicate, drop, drop-drop, get_elem?-eq-get_or, get_or, length-drop, length-take, replicate, set-eq-take-append-cons-drop
+from native.Nat use mod-eq_of_lt
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub raw-merged-returns {𝓁} : raw-merged-returns-goal {𝓁}
+raw-merged-returns known op board takes_ adds_ asked =
+    let st = known.args.state in let word = known.args.word in
+    gone op 1 board board st _ _ (λ _. asked) (refl, refl, refl, refl, refl)
+      (ap (λ h. held_stack board.stack.old h word) (known.down.ensures.value ∙ omega) ∙ held-drop board.stack.old st.top.height 2 st.tos word omega known.requires.0)
+      refl known.ahead.ensures.value omega (omega (known.down.ensures.value, takes_, adds_, known.requires.0))
+
+pub raw-turned-returns {𝓁} : raw-turned-returns-goal {𝓁}
+raw-turned-returns known op board takes_ adds_ asked =
+    let st = known.args.state in let word = known.args.word in
+    gone op 1 board board st _ _ (λ _. asked) (refl, refl, refl, refl, refl)
+      (held-top board.stack.old st.top.height st.tos word known.requires.0).1
+      refl known.ahead.ensures.value omega (omega (takes_, adds_))
+
+pub raw-popped-returns {𝓁} : raw-popped-returns-goal {𝓁}
+raw-popped-returns known =
+    let st = known.args.state in let b = known.args.board.now in
+    gone 0x50 1 b b st _ _ (λ _. (refl, refl, refl, refl)) (refl, refl, refl, refl, refl)
+      (held-pop b.under b.stack.old st.top.height st.tos known.down.result.height known.cell-tos.result known.requires.0 known.down.ensures.value known.cell-tos.ensures.value)
+      refl known.ahead.ensures.value omega (omega (known.down.ensures.value, known.requires.0))
+
+pub raw-swapped-returns {𝓁} : raw-swapped-returns-goal {𝓁}
+raw-swapped-returns known few =
+    let st = known.args.state in let old = known.args.board.old in let new = known.args.board.new in let n = known.args.n in let op = 0x8f + n in
+    let (no_sum, no_push, no_dup, swaps_, takes_) = swapping op (grind only (few, known.requires.0)) (omega known.requires.0) in
+    let (free_, memory_) = free op (held_machine old st) (omega known.requires.0) omega omega omega omega in
+    gone op 1 old new st _ (exchanged n (held_stack old.stack.old st.top.height st.tos))
+      (λ _. ( grind only (no_sum, no_push, no_dup, swaps_) ∙ ap (λ k. exchanged k (held_stack old.stack.old st.top.height st.tos)) {x = op - 0x90 + 1} {y = n} (omega known.requires.0)
+            , memory_, free_, grind only no_push))
+      known.put.ensures.same
+      (held-swap old.under new.under old.stack.old new.stack.old st.top.height n st.tos known.cell-word.result known.requires.0 known.requires.1
+        (omega (known.requires.2, known.ranges.board-stack-length)) known.cell-word.ensures.value known.put.ensures.value)
+      refl known.ahead.ensures.value omega (grind only (few, known.requires.0))
+
+pub raw-small_push-returns {𝓁} : raw-small_push-returns-goal {𝓁}
+raw-small_push-returns known =
+    let code = known.args.board.now.code.now in let at = known.args.at.index + 1 in let size = known.args.size in
+    known.word.is ∙ ap (λ n. n / 2 ^ ((64 - 8 * size) % 2 ^ 32)) (known.code_word.ensures.value ∙ ap of_big_endian (sym (read-inside at 8 code (omega known.requires.2))))
+      ∙ ap (λ k. of_big_endian (read at 8 code) / 2 ^ k) {x = (64 - 8 * size) % 2 ^ 32} {y = 8 * (8 - size)} (omega known.requires.1)
+      ∙ first-bytes at size 8 code known.requires.1 known.ranges.board-code-items
+
+pub raw-from_be-returns {𝓁} : raw-from_be-returns-goal {𝓁}
+raw-from_be-returns known bytes full long =
+    let size = known.args.size in let (some, few) = known.requires in
+    pushed known.from_bytes.result known.add_epi64-order.result known.args.v known.maskz_permutexvar_epi8.result bytes size (32 - size)
+        (omega few) long (λ j low. downward _ known.from_bytes.result (sym counted-down) known.from_bytes.ensures.value j low)
+        known.from_bytes.range-lanes known.maskz_permutexvar_epi8.range-length known.maskz_permutexvar_epi8.range-lanes
+        (known.add_epi64-order.ensures.value ∙ ap (λ v. lanes4 (λ i. (get_or known.from_bytes.result i 0 + get_or v i 0) % 2 ^ 64)) (splat ∙ four-times (size * 72340172838076673)))
+        (subst (λ k. BytePermutation (4294967295 / 2 ^ k) known.add_epi64-order.result known.args.v known.maskz_permutexvar_epi8.result) {x = (32 - size) % 2 ^ 32} omega known.maskz_permutexvar_epi8.ensures.value)
+        full
+  where
+    splat : known.set1_epi64x.result ≡ replicate 4 (known.args.size * 72340172838076673)
+    splat = known.set1_epi64x.ensures.value ∙ ap (replicate 4) (grind only (known.requires.1))
+
+pub raw-wide_push-returns {𝓁} : raw-wide_push-returns-goal {𝓁}
+raw-wide_push-returns known =
+    let code = known.args.board.now.code.now in let at = known.args.at.index + 1 in
+    let (some, few, fits) = known.requires in
+    known.from_be.ensures.value (read at 32 code) (subst (HasBytes 8 4 known.code_load32.result) (sym (read-inside at 32 code (omega fits))) known.code_load32.ensures.value)
+        (length-read at 32 code) ∙ ap of_big_endian (read-less at known.args.size 32 code few)
+
+pub raw-body_mload-returns-then-offset-mem_limit {𝓁} : raw-body_mload-returns-then-offset-mem_limit-goal {𝓁}
+raw-body_mload-returns-then-offset-mem_limit known =
+    let old = known.args.board.now in let st = known.args.state in let off = known.to_low-offset.result in
+    let m = drop old.base old.memory.old in
+    let at : off ≡ number st.tos = grind only (get_four st.tos known.ranges.state-tos-length, known.to_low-offset.ensures.value, known.fits_u64.ensures.value, known.if-fits_u64.is) in
+    let near : old.base + off + 32 ≤ length old.memory.old = omega (known.if-offset-mem_limit.is, known.mem_limit.ensures.value) in
+    let fits : off + 32 ≤ length m = omega (near, length-drop old.base old.memory.old) in
+    let cast : off % address_space known.target ≡ off = mod-eq_of_lt (omega (near, known.ranges.board-memory-facts)) in
+    let (first, over) = held-top old.stack.old st.top.height st.tos known.reverse_bytes.result known.requires.0 in
+    let place : top 0 (held_stack old.stack.old st.top.height st.tos) ≡ off = first ∙ sym at in
+    let word : number known.reverse_bytes.result ≡ of_big_endian (read off 32 m)
+          = known.reverse_bytes.ensures.value (take 32 (drop (old.base + off % address_space known.target) old.memory.old)) known.mem_load32-word.ensures.value
+              (length-take 32 (drop (old.base + off % address_space known.target) old.memory.old) ∙ omega (length-drop (old.base + off % address_space known.target) old.memory.old, near, cast))
+            ∙ ap (λ o. of_big_endian (take 32 (drop (old.base + o) old.memory.old))) cast
+            ∙ ap (λ l. of_big_endian (take 32 l)) (sym (drop-drop off old.base old.memory.old)) ∙ ap of_big_endian (sym (read-inside off 32 m fits)) in
+      ( (λ deep whole.
+          let same : touched off 32 m ≡ m = still off 32 m whole (inr fits) in
+          let free = inside off 32 m whole (inr fits) in
+          paid old.code.now 0x51 (held_machine old st) st.gas known.ahead.result.index m _
+            (omega (ap (λ o. touch_cost o 32 m) place, ap memory free)) known.ahead.ensures.value (sym (ap (λ o. touched o 32 m) place ∙ same))
+            (over ∙ ap (λ n. n ∷ drop 1 (held_stack old.stack.old st.top.height st.tos)) (word ∙ ap (λ l. of_big_endian (read off 32 l)) (sym same)
+              ∙ ap (λ o. of_big_endian (read o 32 (touched o 32 m))) (sym place))))
+      , (refl, refl, refl, refl, refl, refl, refl), refl, omega known.ahead.ensures.value )
+
+pub raw-body_jumpi-returns {𝓁} : raw-body_jumpi-returns-goal {𝓁}
+raw-body_jumpi-returns generics known is64 size rules table so quiet =
+    let b = known.args.board.old in let st = known.args.state in let blocks = b.blocks.now in let c = take size b.code.now in
+    let warm = generics.H-Hops.compiled known.args.hops.old in
+    let (_, second, _) = held-below b.under b.stack.old st.top.height st.tos known.cell-cond.result known.cell-below.result known.requires.0 known.cell-cond.ensures.value known.cell-below.ensures.value in
+    let down = known.down-top.ensures.value in
+    elim known.if-is_zero.branch [
+      inl w ↦
+        let none : number known.cell-cond.result ≡ 0 = grind only (known.is_zero.ensures.value, w.if-is_zero.is) in
+        let there = w.ahead.ensures.value in
+        ( (λ _ held. subst (λ a. Opened c table blocks.starts warm (st.at.index + 1) (st.top.height - 2) st.gas (action_turn warm a)) (sym w.value-is)
+            (subst (λ i. Opened c table blocks.starts warm i (st.top.height - 2) st.gas (action_turn warm w.arrive.result)) there
+              (subst (λ h. Opened c table blocks.starts warm w.ahead.result.index h st.gas (action_turn warm w.arrive.result)) down
+                (w.arrive.ensures.value b.code.now size rules table so (quiet.0, subst (λ i. generics.H-Hops.settles known.args.hops.old i → ⊥) (sym there) quiet.1)
+                  (subst (λ i. Held c table blocks.starts i known.down-top.result.height []) (sym there) (subst (λ h. Held c table blocks.starts (st.at.index + 1) h []) (sym down) held))))))
+        , λ some. absurd (some (second ∙ none)) )
+    | inr w ↦
+        ( (λ none. absurd (grind only (known.is_zero.ensures.value, w.if-is_zero.is, second, none)))
+        , λ _. subst (λ a. Leapt c table blocks.starts warm (number st.tos) (st.top.height - 2) st.gas (action_turn warm a)) (sym w.value-is)
+            (subst (λ h. Leapt c table blocks.starts warm (number st.tos) h st.gas (action_turn warm w.leap.result)) down
+              (w.leap.ensures.value is64 size rules table so quiet.0)) )
+    ]
+
+pub raw-dispatch-plain-run-returns {𝓁} : raw-dispatch-plain-run-returns-goal {𝓁}
+raw-dispatch-plain-run-returns known is64 =
+    elim known.match-op.branch [
+      inl w ↦
+        let (stays, turn) = still 1 (w.board-is ∙ w.body_jump-action.ensures.same) (subst (Carried ⊥ _ _) (sym w.action-is) w.body_jump-action.ensures.carried) in
+        tell turn (w.board-is ∙ w.body_jump-action.ensures.same) (inl (w.in_86.is, stays.0, stays.1, λ size rules table so.
+          let leaps = subst (λ x. Leapt (take size known.args.code.now) table starts known.args.compiled (number st.tos) (st.top.height - 1) known.args.gas (action_turn known.args.compiled x)) (sym w.action-is)
+                (w.body_jump-action.ensures.value is64 size rules table so (λ never. never)) in
+          subst (λ t. Leapt (take size known.args.code.now) table starts known.args.compiled t (known.args.sp - 1) known.args.gas (action_turn known.args.compiled known.match-op.action)) (first (omega (known.requires.0, ap takes w.in_86.is)))
+            (subst (λ s. Leapt (take size known.args.code.now) table starts known.args.compiled (number s.tos) (s.top.height - 1) known.args.gas (action_turn known.args.compiled known.match-op.action)) there leaps)))
+    | inr (inl w) ↦
+        let (stays, turn) = still 2 (w.board-is ∙ w.body_jumpi-action.ensures.same) (subst (Carried ⊥ _ _) (sym w.action-is) w.body_jumpi-action.ensures.carried) in
+        tell turn (w.board-is ∙ w.body_jumpi-action.ensures.same) (inr (inl (w.in_87.is, stays.0, stays.1, λ size rules table so.
+          let c = take size known.args.code.now in
+          let Does = λ (x : Action) (s : State). (top 1 (held_stack old.stack.old s.top.height s.tos) ≡ 0 → Held c table starts (s.at.index + 1) (s.top.height - 2) []
+                    → Opened c table starts known.args.compiled (s.at.index + 1) (s.top.height - 2) known.args.gas (action_turn known.args.compiled x))
+                × (top 1 (held_stack old.stack.old s.top.height s.tos) ≢ 0 → Leapt c table starts known.args.compiled (number s.tos) (s.top.height - 2) known.args.gas (action_turn known.args.compiled x)) in
+          let (passes, leaps) = subst (Does known.match-op.action) there (subst (λ x. Does x st) (sym w.action-is)
+                (w.body_jumpi-action.ensures.value is64 size rules table so ((λ never. never), λ back. omega (back, place)))) in
+          ( (λ none. passes (ap (top 1) whole ∙ none))
+          , λ some. subst (λ t. Leapt c table starts known.args.compiled t (known.args.sp - 2) known.args.gas (action_turn known.args.compiled known.match-op.action)) (first (omega (known.requires.0, ap takes w.in_87.is)))
+              (leaps (λ none. some (sym (ap (top 1) whole) ∙ none))) ))))
+    | inr (inr (inl w)) ↦
+        let keeps = subst (Carried ⊥ st.top.height st.tos) (sym w.action-is) w.body_jumpdest-action.ensures.carried in
+        let (stays, turn) = still 0 (w.board-is ∙ w.body_jumpdest-action.ensures.same)
+              (subst (λ t. Carried ⊥ (st.top.height - 0) t known.match-op.action) (loaded ∙ ap (λ n. (get_or (old.under ∷ old.stack.old) n no_word).field-0) (omega high))
+                (subst (λ h. Carried ⊥ h st.tos known.match-op.action) {y = st.top.height - 0} omega keeps)) in
+        tell turn (w.board-is ∙ w.body_jumpdest-action.ensures.same) (inr (inr (inl (w.in_91.is, stays.0, stays.1, λ size rules table so.
+          let c = take size known.args.code.now in
+          subst (λ (s : State). Held c table starts s.at.index s.top.height [] → Opened c table starts known.args.compiled s.at.index s.top.height known.args.gas (action_turn known.args.compiled known.match-op.action)) there
+            (subst (λ x. Held c table starts st.at.index st.top.height [] → Opened c table starts known.args.compiled st.at.index st.top.height known.args.gas (action_turn known.args.compiled x)) (sym w.action-is)
+              (w.body_jumpdest-action.ensures.value known.args.code.now size rules table so ((λ never. never), λ back. omega (back, place))))))))
+    | inr (inr (inr (inl w))) ↦
+        let gives = w.body_gas-action.ensures in let (word, number_, keeps_) = gives.carried in let warm = known.args.compiled in
+        let framed_ : Framed old new = subst (Framed old) (sym w.board-is) gives.framed in
+        let keeps = subst (λ h. Carried ⊥ h word known.match-op.action) {x = st.top.height + 1} {y = known.args.sp + 1} (omega high) (subst (Carried ⊥ (st.top.height + 1) word) (sym w.action-is) keeps_) in
+        let flat : new.stack.old ≡ old.stack.old = settled old.under new.under old.stack.old new.stack.old st.top.height st.tos (loaded ∙ ap (λ n. (get_or (old.under ∷ old.stack.old) n no_word).field-0) (sym high))
+              (subst (λ (b : Board). (b.under ∷ b.stack.old) ≡ set (old.under ∷ old.stack.old) (st.top.height - 0) (record { field-0 = st.tos })) (sym w.board-is) gives.spilled) in
+        let (filled, turn, some) = lifted old new last st known.match-op.action warm starts known.args.blocks.now.blocks known.args.sp known.args.pc known.told.result high place loaded
+              known.told.ensures.value known.told.ensures.flushed known.told.ensures.same known.told.ensures.kept.1 word known.args.gas number_ flat framed_.2 keeps in
+        after framed_.0 (ap (λ m. m.new) framed_.2) (subst (Goal last.memory.old last.stack.old) (sym turn) (inr (inr (inr (inl (w.in_90.is, filled, some, λ size rules table so.
+          let c = take size known.args.code.now in
+          subst (λ (s : State). Held c table starts (s.at.index + 1) (s.top.height + 1) [] → Opened c table starts warm (s.at.index + 1) (s.top.height + 1) known.args.gas (action_turn warm known.match-op.action)) there
+            (subst (λ x. Held c table starts (st.at.index + 1) (st.top.height + 1) [] → Opened c table starts warm (st.at.index + 1) (st.top.height + 1) known.args.gas (action_turn warm x)) (sym w.action-is)
+              (gives.value known.args.code.now size rules table so ((λ never. never), λ back. omega (back, place))))))))))
+    | inr (inr (inr (inr w))) ↦
+        let does : Advanced known.args.op old new st known.match-op.action
+              = subst (Advanced known.args.op old new st) (sym w.action-is) (subst (λ b. Advanced known.args.op old b st w.straight-action.result) (sym w.board-is) w.straight-action.ensures.value) in
+        after (still-framed known.args.op old new st known.match-op.action does) (still-long known.args.op old new st known.match-op.action does).0
+          (advanced old new last st known.match-op.action known.args.compiled starts known.args.blocks.now.blocks known.args.sp known.args.pc known.told.result high place loaded
+            known.told.ensures.value known.told.ensures.flushed known.told.ensures.same known.told.ensures.kept.1 known.args.op w.in_default.is.0 w.in_default.is.1.0 w.in_default.is.1.1.0 w.in_default.is.1.1.1.0
+            known.requires.2 known.ranges-match-op.board-stack-length does)
+    ]
+  where
+    new : Board
+    new = known.match-op.board
+    last : Board
+    last = known.borrow-told.new
+    starts : List ℕ
+    starts = known.args.blocks.now.starts
+    old : Board
+    old = record { under = no_word; stack = known.args.stack; code = known.args.code; memory = known.args.memory; base = known.args.base; blocks = known.args.blocks }
+    st : State
+    st = record { at = known.at_of.result; top = known.top_of-top.result; gas = known.args.gas; tos = known.cell-tos.result }
+    high : st.top.height ≡ known.args.sp
+    high = known.top_of-top.ensures.value
+    place : st.at.index ≡ known.args.pc
+    place = known.at_of.ensures.value
+    loaded : st.tos ≡ (get_or (old.under ∷ known.args.stack.old) known.args.sp no_word).field-0
+    loaded = known.cell-tos.ensures.value ∙ ap (λ n. (get_or (old.under ∷ known.args.stack.old) n no_word).field-0) (omega high)
+    ideal : State
+    ideal = record { at = record { index = known.args.pc }; top = record { height = known.args.sp }; gas = known.args.gas; tos = (get_or (old.under ∷ known.args.stack.old) known.args.sp no_word).field-0 }
+    there : st ≡ ideal
+    there = λ i. record { at = record { index = place i }; top = record { height = high i }; gas = known.args.gas; tos = loaded i }
+    whole : held_stack known.args.stack.old known.args.sp ideal.tos ≡ items known.args.stack.old known.args.sp
+    whole = held-load old.under known.args.stack.old known.args.sp
+    first : 1 ≤ known.args.sp → number ideal.tos ≡ top 0 (items known.args.stack.old known.args.sp)
+    first some = sym (held-top known.args.stack.old known.args.sp ideal.tos ideal.tos some).0 ∙ ap (top 0) whole
+    Goal : List ℕ → List U256 → Option Turn → Type 0
+    Goal filled after r = Ran known.args.op known.args.code.now starts known.args.blocks.now.blocks known.args.compiled known.args.base known.args.memory.old filled known.args.stack.old after known.args.sp known.args.pc known.args.gas r
+    after : new.stack.new ≡ known.args.stack.new → new.memory.new ≡ known.args.memory.new → Goal last.memory.old last.stack.old known.told.result
+        → Goal known.args.memory.new known.args.stack.new known.told.result
+    after kept filled does = subst (λ s. Goal known.args.memory.new s known.told.result) (sym known.end-board.1.0 ∙ known.told.ensures.kept.0 ∙ kept)
+        (subst (λ m. Goal m last.stack.old known.told.result) (sym known.end-board.1.1.1.0 ∙ ap (λ m. m.new) known.told.ensures.kept.1 ∙ filled) does)
+    still : (deep : ℕ) → new ≡ old → Carried ⊥ (st.top.height - deep) (get_or (old.under ∷ old.stack.old) (st.top.height - deep) no_word).field-0 known.match-op.action
+        → ((last.stack.old ≡ old.stack.old) × (last.memory.old ≡ old.memory.old)) × (known.told.result ≡ Some (action_turn known.args.compiled known.match-op.action))
+    still = jumped old new last st known.match-op.action known.args.compiled starts known.args.blocks.now.blocks known.args.sp known.args.pc known.told.result high place loaded
+        known.told.ensures.value known.told.ensures.flushed known.told.ensures.same known.told.ensures.kept.1
+    tell : known.told.result ≡ Some (action_turn known.args.compiled known.match-op.action) → new ≡ old → Goal last.memory.old last.stack.old (Some (action_turn known.args.compiled known.match-op.action))
+        → Goal known.args.memory.new known.args.stack.new known.told.result
+    tell turn kept does = after (ap (λ b. b.stack.new) kept) (ap (λ b. b.memory.new) kept) (subst (Goal last.memory.old last.stack.old) (sym turn) does)
+
+nothing-listed : {A B : Type 0} {found : Option A} {x : A} → found ≡ None → found ≡ Some x → B
+nothing-listed none some = absurd (subst (λ o. elim o [ Some _ ↦ ⊥ | None ↦ ⊤ ]) (sym none ∙ some) tt)
+
+pub raw-dispatch-plain-turn-returns {𝓁} : raw-dispatch-plain-turn-returns-goal {𝓁}
+raw-dispatch-plain-turn-returns generics known is64 size rules table rest setting early stands pc there is held fresh low out =
+  let a = known.args in let code = known.args.code.now in let ground = setting.ground in let slots = a.stack.old in
+  let compiled = known.args.compiled in
+  let so : Next code size rules table a.blocks.now.starts a.blocks.now.blocks a.clz a.base _ _ _ _ a.memory.old a.stack.old a.outside.old a.sp pc a.next a.gas a.op rest a.end.old = record {
+      setting = setting; stands = stands; there = there; is = is; held = held; fresh = fresh; low = low; out = out; long = known.ranges.stack-length } in
+  let there-is : exists true true a.clz false a.op ≡ true → exists true true rules.eip7939_clz false a.op ≡ true = subst (λ clz. exists true true clz false a.op ≡ true) setting.leading in
+  let run-is : a.next - 1 + 1 ≡ a.next = omega there in
+  let row_ : (f : ℕ × ℕ) → known.listed.result ≡ Some f → Listed a.op a.clz f = λ f found.
+        subst (λ r. elim r [ None ↦ ⊤ | Some moves ↦ Listed a.op a.clz moves ]) found known.listed.ensures.value in
+  let did = λ (filled : List ℕ) (after : List U256) (r : Option Turn). Ran a.op code a.blocks.now.starts a.blocks.now.blocks compiled a.base a.memory.old filled slots after a.sp (a.next - 1) a.gas r in
+  elim known.match-ran.branch [
+    inl w ↦
+      let turn = w.in-Some-ran.field-0 in
+      elim known.match-listed.branch [
+        inl m ↦
+          let (not_stop, takes-is, adds-is, kind) = row_ m.in-Some.field-0 m.in-Some.is in
+          let (deep, high, room, inside_) : (takes a.op ≤ a.sp) × (a.sp ≤ 1024) × (a.sp + adds a.op ≤ 1024 + takes a.op) × (a.next / 64 < length a.blocks.now.starts) = elim kind [
+                inl mark ↦ let (high, inside_) = mark-fits {way = generics.O-Outside.way} so compiled mark in
+                    (omega (ap takes mark), high, omega (high, ap takes mark, ap adds mark), inside_)
+              | inr (not_mark, known_, _) ↦ fits-claim {way = generics.O-Outside.way} so compiled a.op refl not_stop not_mark (there-is known_)
+              ] in
+          elim m.after-if-div-len.branch [
+            inl bad ↦ absurd (elim bad.after-if-div-len-in-Some.branch [
+                inl b ↦ elim b.after-if-div-len-in-Some-2.branch [
+                    inl c ↦ elim c.after-if-div-len-in-Some-3.branch [ inl x ↦ omega (x.if-div-len.is, m.len.ensures.value ∙ ap length m.parts.ensures.value.0, inside_) | inr x ↦ omega (x.if-sp-takes.is, deep, takes-is) ]
+                  | inr x ↦ omega (x.if-sp-gt1024.is, high)
+                  ]
+              | inr b ↦ omega (b.if-add-gt1024.is, b.if-sp-takes.is, room, takes-is, adds-is)
+              ])
+          | inr go ↦
+              let stack-is : a.stack.new ≡ go.borrow-run-else-add-gt1024.new = w.end-stack ∙ m.stack-is ∙ go.stack-is in
+              let ran : go.run-ran.result ≡ Some turn = sym (m.ran-is ∙ go.ran-is) ∙ w.in-Some-ran.is in
+              let filled-is : a.memory.new ≡ go.borrow-run-else-add-gt1024-2.new = w.end-memory ∙ m.memory-is ∙ go.memory-is in
+              let done : did a.memory.new a.stack.new (Some turn) = subst (λ s. did a.memory.new s (Some turn)) (sym stack-is) (subst (λ m. did m go.borrow-run-else-add-gt1024.new (Some turn)) (sym filled-is)
+                    (subst (did go.borrow-run-else-add-gt1024-2.new go.borrow-run-else-add-gt1024.new) ran (go.run-ran.ensures.value is64))) in
+              let settled_ = w.settle.ensures.value in
+              let first : (some : 1 ≤ a.sp) → top 0 (items slots a.sp) ≡ value (get_or slots (a.sp - 1) no_word) = λ some. items-top slots 0 (a.sp - 1) a.sp (omega some) in
+              let there_ : (k : ℕ) → a.sp - (k + 1) < length slots = λ k. omega (high, known.ranges.stack-length) in
+              elim done [
+                inl (jumps, kept, filled, says) ↦
+                  jump-claim so compiled turn (get_or slots (a.sp - 1) no_word) (a.sp - 1) jumps (λ _ _. get_elem?-eq-get_or slots no_word (there_ 0)) (λ _. refl)
+                    (λ _. subst (λ t. Leapt (take size code) table a.blocks.now.starts compiled t (a.sp - 1) a.gas turn) (first (omega (deep, ap takes jumps))) (says size rules table ground))
+                    settled_ w.end-outside kept filled w.value-is
+              | inr (inr (inl (mark, kept, filled, says))) ↦
+                  mark-claim so compiled turn (a.next - 1) mark refl (says size rules table ground) settled_ w.end-outside kept filled w.value-is
+              | inr (inl (jumps, kept, filled, says)) ↦
+                  let two : 2 ≤ a.sp = omega (deep, ap takes jumps) in
+                  let target = get_or slots (a.sp - 1) no_word in let condition = get_or slots (a.sp - 2) no_word in
+                  let aimed : top 0 (items slots a.sp) ≡ value target = first (omega two) in
+                  let asked : top 1 (items slots a.sp) ≡ value condition = items-top slots 1 (a.sp - 2) a.sp (omega two) in
+                  let (passes, leaps) = says size rules table ground in
+                  elim (settled-zero (value condition)) [
+                    inl none ↦ passes-claim so compiled turn condition (a.sp - 2) jumps (λ _ _. get_elem?-eq-get_or slots no_word (omega (two, high, known.ranges.stack-length))) none (λ _. refl)
+                        (λ held_. subst (λ p. Opened (take size code) table a.blocks.now.starts compiled p (a.sp - 2) a.gas turn) run-is
+                          (passes (asked ∙ grind only none) (subst (λ p. Held (take size code) table a.blocks.now.starts p (a.sp - 2) []) (sym run-is) held_)))
+                        settled_ w.end-outside kept filled w.value-is
+                  | inr some ↦ branch-claim so compiled turn target condition (a.sp - 2) jumps (λ _ _. get_elem?-eq-get_or slots no_word (omega (two, high, known.ranges.stack-length)))
+                        (λ _ _. get_elem?-eq-get_or slots no_word (omega (two, high, known.ranges.stack-length))) some (λ _. refl)
+                        (λ _. subst (λ t. Leapt (take size code) table a.blocks.now.starts compiled t (a.sp - 2) a.gas turn) aimed (leaps (λ none. grind only (some, asked, none))))
+                        settled_ w.end-outside kept filled w.value-is
+                  ]
+              | inr (inr (inr (inl (reads, filled, some, says)))) ↦
+                  gas-told-claim so compiled turn reads some
+                    (subst (λ p. Held (take size code) table a.blocks.now.starts p (a.sp + 1) [] → Opened (take size code) table a.blocks.now.starts compiled p (a.sp + 1) a.gas turn) run-is (says size rules table ground))
+                    settled_ w.end-outside filled w.value-is
+              | inr (inr (inr (inr (no_jump, no_branch, no_mark, no_gas, h, n, left, on, step)))) ↦
+                  let (end_, r-is) = subst (λ t. Settled a.end.old a.end.new t w.settle.result) on settled_ in
+                  let is_plain : plain a.op ≡ true = elim kind [
+                          inl mark ↦ absurd (no_mark mark)
+                        | inr (_, _, inl jumps) ↦ absurd (no_jump jumps)
+                        | inr (_, _, inr (inl jumps)) ↦ absurd (no_branch jumps)
+                        | inr (_, _, inr (inr (inl reads))) ↦ absurd (no_gas reads)
+                        | inr (_, _, inr (inr (inr able))) ↦ able
+                        ] in
+                  let known_ : exists true true a.clz false a.op ≡ true = elim kind [ inl mark ↦ absurd (no_mark mark) | inr (_, all, _) ↦ all ] in
+                  plain-claim so compiled a.op refl is_plain not_stop no_mark (there-is known_)
+                    (subst (λ p. Stepped code a.op a.base a.gas p a.memory.old a.memory.new slots a.stack.new a.sp (Some (h, n, left))) run-is step)
+                    end_ w.end-outside (w.value-is ∙ r-is)
+              ]
+          ]
+      | inr n ↦ nothing-listed n.ran-is w.in-Some-ran.is
+      ]
+  | inr w ↦
+      let (kept, filled) : (known.match-listed.stack ≡ slots) × (known.match-listed.memory ≡ a.memory.old) = elim known.match-listed.branch [
+            inl m ↦ elim m.after-if-div-len.branch [
+                inl bad ↦ (m.stack-is ∙ bad.stack-is, m.memory-is ∙ bad.memory-is)
+              | inr go ↦
+                  let (stack_, memory_) = subst (did go.borrow-run-else-add-gt1024-2.new go.borrow-run-else-add-gt1024.new) (sym (m.ran-is ∙ go.ran-is) ∙ w.in-None-ran.is) (go.run-ran.ensures.value is64) in
+                  (m.stack-is ∙ go.stack-is ∙ stack_, m.memory-is ∙ go.memory-is ∙ memory_)
+              ]
+          | inr n ↦ (n.stack-is, n.memory-is)
+          ] in
+      let from = λ (stack : List U256) (filled : List ℕ). machine a.base filled stack a.sp pc (a.gas + gas_of table rest) in
+      let Goal = λ (stack : List U256) (filled : List ℕ) (r : _). Acted (take size code) rules table a.blocks.now.starts a.base generics.O-Outside.does generics.O-Outside.way (from stack filled) a.outside.old compiled
+              a.memory.new a.stack.new a.outside.new a.end.old a.end.new r
+            × Stands generics.O-Outside.obeys generics.O-Outside.floor a.base a.outside.new a.memory.new
+            × generics.O-Outside.led a.outside.old a.outside.new × (take a.base a.memory.new ≡ take a.base filled) in
+      let answers = w.act.ensures.value is64 size rules table rest setting early (subst (λ m. Stands generics.O-Outside.obeys generics.O-Outside.floor a.base a.outside.old m) (sym filled) stands) pc there is held fresh
+            (subst (λ m. worth (from known.match-listed.stack m) < priceless) (sym filled) (subst (λ stack. worth (from stack a.memory.old) < priceless) (sym kept) low)) out in
+      subst (Goal slots a.memory.old) (sym w.value-is) (subst (λ m. Goal slots m w.act.result) filled (subst (λ stack. Goal stack known.match-listed.memory w.act.result) kept answers))
+  ]
+  where
+    settled-zero : (n : ℕ) → (eqb n 0 ≡ true) ⊎ (eqb n 0 ≡ false)
+    settled-zero zero = inl refl
+    settled-zero (suc n) = inr (grind only)
+
+pub raw-dropped-returns {𝓁} : raw-dropped-returns-goal {𝓁}
+raw-dropped-returns known =
+    let b = known.args.board.now in let st = known.args.state in
+    ( ap2 (held_stack b.stack.old) known.down.ensures.value known.cell-tos.ensures.value ∙ held-under b.under b.stack.old st.top.height st.tos known.requires.0
+    , known.down.ensures.value, known.ahead.ensures.value, refl )
+
+pub raw-body_mstore-returns-then-offset-mem_limit {𝓁} : raw-body_mstore-returns-then-offset-mem_limit-goal {𝓁}
+raw-body_mstore-returns-then-offset-mem_limit known =
+    let old = known.args.board.old in let new = known.args.board.new in let st = known.args.state in let off = known.to_low-offset.result in
+    let at : off ≡ number st.tos = grind only (get_four st.tos known.ranges.state-tos-length, known.to_low-offset.ensures.value, known.fits_u64.ensures.value, known.if-fits_u64.is) in
+    let near : old.base + off + 32 ≤ length old.memory.old = omega (known.if-offset-mem_limit.is, known.mem_limit.ensures.value) in
+    let cast : off % address_space known.target ≡ off = mod-eq_of_lt (omega (near, known.ranges.board-memory-facts)) in
+    let (piece, has, long, each, laid_) = known.mem_store32.ensures.value in
+    let (_, second) = held-two old.under old.stack.old st.top.height st.tos known.cell.result known.requires.0 known.cell.ensures.value in
+    let is : piece ≡ big_endian 32 (top 1 (held_stack old.stack.old st.top.height st.tos))
+          = sym (bytes-back piece each) ∙ ap2 big_endian long (sym (known.reverse_bytes-word.ensures.back piece has long) ∙ sym second) in
+    kept-by known.args.board.old known.borrow-mem_store32.new new known.end-board 0x52 st known.dropped.result
+      (stored 0x52 32 old known.borrow-mem_store32.new st piece off known.requires.0 at near long (subst (λ o. Laid piece o old known.borrow-mem_store32.new) cast laid_)
+        refl refl refl refl (ap (λ p. write (top 0 (held_stack old.stack.old st.top.height st.tos)) p (touched (top 0 (held_stack old.stack.old st.top.height st.tos)) 32 (drop old.base old.memory.old))) is)
+        known.dropped.result known.dropped.ensures.value)
+
+pub raw-body_mstore8-returns-then-offset-mem_len {𝓁} : raw-body_mstore8-returns-then-offset-mem_len-goal {𝓁}
+raw-body_mstore8-returns-then-offset-mem_len known =
+    let old = known.args.board.old in let new = known.args.board.new in let st = known.args.state in let off = known.to_low-offset.result in
+    let at : off ≡ number st.tos = grind only (get_four st.tos known.ranges.state-tos-length, known.to_low-offset.ensures.value, known.fits_u64.ensures.value, known.if-fits_u64.is) in
+    let near : old.base + off + 1 ≤ length old.memory.old = omega (known.if-offset-mem_len.is, known.mem_len.ensures.value) in
+    let cast : off % address_space known.target ≡ off = mod-eq_of_lt (omega (near, known.ranges.board-memory-facts)) in
+    let piece = known.cell_byte-byte.result ∷ [] in
+    let (_, second) = held-two old.under old.stack.old st.top.height st.tos _ known.requires.0 refl in
+    let is : piece ≡ [ top 1 (held_stack old.stack.old st.top.height st.tos) % 256 ]
+          = ap (λ n. n ∷ []) (known.cell_byte-byte.ensures.value ∙ omega ∙ ap (λ n. n % 256) (sym second)) in
+    kept-by known.args.board.old known.borrow-mem_store8.new new known.end-board 0x53 st known.dropped.result
+      (stored 0x53 1 old known.borrow-mem_store8.new st piece off known.requires.0 at near refl (subst (λ o. Laid piece o old known.borrow-mem_store8.new) cast known.mem_store8.ensures.value)
+        refl refl refl refl (ap (λ p. write (top 0 (held_stack old.stack.old st.top.height st.tos)) p (touched (top 0 (held_stack old.stack.old st.top.height st.tos)) 1 (drop old.base old.memory.old))) is)
+        known.dropped.result known.dropped.ensures.value)
+
+pub bare-safe-mem_store32-returns {𝓁} : bare-safe-mem_store32-returns-goal {𝓁}
+bare-safe-mem_store32-returns known =
+    let old = known.args.board.old.memory.old in let p = known.to_bytes-bytes.result in let s = known.start.result in let long = known.to_bytes-bytes.range-length in
+    let laid_ : known.borrow-deref_mut.new ≡ write (known.args.board.old.base + known.args.offset) p old =
+          sym known.deref_mut.ensures.after ∙ known.checked_subslice.ensures.picks.1
+            ∙ ap (λ x. (take s (take (s + 32) x) ++ known.checked_subslice.result.new) ++ drop (s + 32) x) known.deref_mut.ensures.before
+            ∙ ap (λ x. (take s (take (s + 32) old) ++ x) ++ drop (s + 32) old) known.copy_from_slice.ensures.value
+            ∙ written s (s + 32) p old (omega long) ∙ ap (λ i. write i p old) known.start.is in
+    (p, known.to_bytes-bytes.ensures.value, long, (λ i x at. omega (known.to_bytes-bytes.range-items i x at)), subst (λ b. Laid p known.args.offset known.args.board.old b) (sym known.end-board)
+      (laid_, refl, refl, refl, refl, refl, refl))
+
+pub bare-safe-mem_store8-returns {𝓁} : bare-safe-mem_store8-returns-goal {𝓁}
+bare-safe-mem_store8-returns known =
+    let old = known.args.board.old.memory.old in let near = known.requires in
+    let laid_ : known.borrow-deref_mut.new ≡ write (known.args.board.old.base + known.args.offset) (known.args.byte ∷ []) old =
+          sym known.deref_mut.ensures.after ∙ known.end-value ∙ ap2 (λ l i. set l i known.args.byte) known.deref_mut.ensures.before known.at.is
+            ∙ set-eq-take-append-cons-drop old _ known.args.byte near
+            ∙ ap (λ n. take (known.args.board.old.base + known.args.offset) old ++ (known.args.byte ∷ drop n old)) {x = suc (known.args.board.old.base + known.args.offset)} {y = known.args.board.old.base + known.args.offset + 1} omega in
+    subst (λ b. Laid (known.args.byte ∷ []) known.args.offset known.args.board.old b) (sym known.end-board) (laid_, refl, refl, refl, refl, refl, refl)

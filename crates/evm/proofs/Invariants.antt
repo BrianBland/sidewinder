@@ -12,7 +12,7 @@ from Rattle.evm.crate.given use
     journal-world-impl-World-revert-given, journal-world-seek_account-given, journal-world-seek_fleeting-given,
     journal-world-unstamp-given
 from Rattle.evm.crate.given use
-    amsterdam-rendered-given, chosen-exec-run_program-given, interpreter-walk_loop-given, machine-impl-Machine-drive-given, runahead-run_ahead-given, runahead-send_scouts-given,
+    amsterdam-rendered-given, interpreter-walk_loop-given, machine-impl-Machine-drive-given, runahead-run_ahead-given, runahead-send_scouts-given,
     touches-impl-Journal-D-bury-given, traced-run_traced-given, walk-walk-given
 from Rattle.evm.contracts use journal-Journal-invariant-as-written
 from Rattle.evm.types use journal-Slot as Slot, types-HaltReason as HaltReason, walk-Ended as Ended
@@ -265,13 +265,7 @@ traced-run_traced generics = record {
         × journal-Journal-invariant-as-written {𝓁} generics.D.Value now.around.journal.old
 }
 
--- The interpreters hand the journal on from one step to the next as they got it.
-abbrev pub chosen-exec-run_program {𝓁} : ⦃the-collections-hash_set-HashSet-read : Sets {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → (generics : _) → chosen-exec-run_program-given {𝓁, _} generics
-chosen-exec-run_program generics = record {
-    loop-at = λ _. ⊤;
-    loop-insts = λ now. journal-Journal-invariant-as-written {𝓁} generics.D.Value now.journal.old
-}
-
+-- The interpreter hands the journal on from one step to the next as it got it.
 abbrev pub machine-impl-Machine-drive {𝓁} : ⦃the-collections-hash_set-HashSet-read : Sets {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → (generics : _) → machine-impl-Machine-drive-given {𝓁, _} generics
 machine-impl-Machine-drive generics = record {
     loop-self = λ now. journal-Journal-invariant-as-written {𝓁} generics.D.Value now.journal.old

@@ -80,14 +80,14 @@ flowchart TD
 ## Correctness
 What stands behind the claim that blocks are executed correctly, strongest first:
 1. Every block followed or synced must reproduce its header: state root, receipts root, bloom and gas. A difference stops the node.
-2. The Ethereum execution spec tests (state tests for Paris, Shanghai, Cancun, Prague, Osaka and Amsterdam) pass in full on the plain interpreter, on both engines for warm code and compiled, and run in the gate when the fixtures are present (`tools/fixtures/eest.sh`).
+2. The Ethereum execution spec tests (state tests for Paris, Shanghai, Cancun, Prague, Osaka and Amsterdam) pass in full on both loops of the interpreter and compiled, and run in the gate when the fixtures are present (`tools/fixtures/eest.sh`).
 3. The speculative and runahead paths are compared with plain serial execution on captured mainnet blocks (`tools/replay`), with random read delays.
 4. The engine paths are compared with a second node's answers over captured payloads, including reorgs (`tools/engine`).
 5. Following with `--l1`, every block the sequencer signed is compared with what L1 says it must be, and drills force the node to unwind and rebuild blocks from L1 and to find its way back from blocks of its own making (docs/NODE.md).
 6. Compiled code is compared with the interpreter over invented programs, the state tests and captured mainnet blocks, with every block of code compiled at its first visit (docs/JIT.md).
 7. Coverage-guided fuzzing of everything that parses bytes from a peer or a client, of the EVM and native contracts, and of serial against parallel execution of invented blocks (`tools/fuzz`, docs/FUZZING.md). The store has its own model-based fuzzer (`tools/coilfuzz`).
 8. Unit tests with vectors generated from reference implementations.
-9. Memory-safety proofs for 110 of the 118 crates (docs/PROOFS.md).
+9. Memory-safety proofs for 111 of the 119 crates (docs/PROOFS.md).
 `tools/gate.sh` runs proofs, unit tests in both toolchains, and the scripts in `tools/fixtures/`. Each commit passed the gate as it stood then. The proofs run only where the Rattle toolchain is installed and the state tests only where the fixtures are; without them the gate says so and runs the rest.
 
 ## Not there yet

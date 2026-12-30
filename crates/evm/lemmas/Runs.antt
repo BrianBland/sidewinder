@@ -386,8 +386,9 @@ covered-more code table starts starts' blocks word at end so block room marks =
     }
 
 pub analysed : (code : List ℕ) (table : List OpInfo) (starts blocks : List ℕ) (at : ℕ) → Covered code table starts blocks at → length code ≤ at
-    → Analysed code table starts blocks
-analysed code table starts blocks at so whole = record {
+    → length starts ≡ length code / 64 + 1 → Analysed code table starts blocks
+analysed code table starts blocks at so whole sized = record {
+  sized = sized;
   begins = λ some. so.begins (omega (some, whole));
   inside = λ q on. (so.inside q on).1;
   instruction = so.instruction;

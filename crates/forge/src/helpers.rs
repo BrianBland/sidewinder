@@ -9,6 +9,7 @@ use u256::{slot::whole, Divisor, Modulus, U256};
 
 use crate::engine::Context;
 
+
 pub type Helper = unsafe extern "C" fn(*mut Context, u64, u64) -> u64;
 
 #[inline(always)]
@@ -93,7 +94,7 @@ macro_rules! served {
                     (*context).gas = $desk.gas;
                     answer(context, &$desk.out);
                     if $moves {
-                        (*context).look($desk);
+                        (*context).look($desk.memory, $desk.frame);
                     }
                     match outcome {
                         Served::Done => DONE,
@@ -113,7 +114,7 @@ macro_rules! served {
 
             #[cfg(feature = "rattle")]
             pub unsafe extern "C" fn door(context: *mut Context, first: u64, second: u64) -> u64 {
-                unsafe { ((*context).serve)(WHICH, context, first, second) }
+                unsafe { ((*context).serve)(WHICH, context.cast(), first, second) }
             }
         }
     };
@@ -219,10 +220,11 @@ pub fn table<D: Database>() -> *const Helper {
 }
 
 #[cfg(feature = "rattle")]
-pub type Serve = unsafe fn(u32, *mut Context, u64, u64) -> u64;
+pub type Serve = unsafe fn(u32, *mut core::ffi::c_void, u64, u64) -> u64;
 
 #[cfg(feature = "rattle")]
-pub unsafe fn serve<D: Database>(which: u32, context: *mut Context, first: u64, second: u64) -> u64 {
+pub unsafe fn serve<D: Database>(which: u32, context: *mut core::ffi::c_void, first: u64, second: u64) -> u64 {
+    let context = context.cast::<Context>();
     unsafe {
         match which {
             power::WHICH => power::run::<D>(context, first, second),

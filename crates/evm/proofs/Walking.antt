@@ -2,9 +2,9 @@ from RattleGenerated.Prelude use ThisTarget
 mod Walking ⦃this_target : ThisTarget⦄ where
 
 from Rattle.evm.crate.needs use
-    walk-walk-act-allowed-goal, walk-walk-loop-op-init-goal, walk-walk-loop-op-preserved-goal, walk-walk-returns-in-None-2-clause-next_bound-goal, walk-walk-returns-in-None-2-goal, walk-walk-returns-in-None-goal,
+    walk-walk-turn-requires-goal, walk-walk-loop-op-init-goal, walk-walk-loop-op-preserved-goal, walk-walk-returns-in-None-2-clause-next_bound-goal, walk-walk-returns-in-None-2-goal, walk-walk-returns-in-None-goal,
     walk-walk-returns-then-once-clause-next_bound-goal, walk-walk-returns-then-once-goal,
-    walk-act-returns-goal, walk-leap-returns-2-goal, walk-open-returns-goal
+    walk-act-returns-goal, walk-leap-returns-2-goal, walk-leap-returns-then-compiled-goal, walk-leap-returns-then-warm-goal, walk-open-returns-goal
 from Rattle.evm.specs.Lemmas.Walking use between-blocks, entering, less_or, nothing-taken
 from Rattle.evm.specs.Lemmas.Runs use in-list
 from Rattle.evm.specs.Lemmas.Acting use
@@ -90,6 +90,18 @@ walk-open-returns known is64 code size rules table so =
             (subst (λ (r : Result_). elim r [ Ok left_ ↦ Entering (take size code) table starts a.pc a.sp a.gas (a.pc + word / 2 ^ 63) left_
                 | Err _ ↦ Broken (take size code) table a.pc a.sp a.gas ]) way.in-Err.is found)
       ])
+
+pub walk-leap-returns-then-warm {𝓁} : walk-leap-returns-then-warm-goal {𝓁}
+walk-leap-returns-then-warm known is64 code size rules table so _ =
+    let (same, there, _) = subst (Landed (take size code) table (value known.args.target)) known.in-Some.is
+          (known.land.ensures.value is64 (take size code) table (omega (length-take size code, so.small)) so.analysed) in
+    (there, refl, same, refl)
+
+pub walk-leap-returns-then-compiled {𝓁} : walk-leap-returns-then-compiled-goal {𝓁}
+walk-leap-returns-then-compiled known is64 code size rules table so _ =
+    let (same, there, _) = subst (Landed (take size code) table (value known.args.target)) known.in-Some.is
+          (known.land.ensures.value is64 (take size code) table (omega (length-take size code, so.small)) so.analysed) in
+    (there, refl, same, refl)
 
 pub walk-leap-returns-2 {𝓁} : walk-leap-returns-2-goal {𝓁}
 walk-leap-returns-2 known is64 code size rules table so low = 
@@ -338,6 +350,7 @@ settled-on old new (Turn.Pause _ _ _) r h n g (_, is) some = absurd (grind only 
 settled-on old new (Turn.Halt _) r h n g (_, is) some = absurd (grind only (is, some))
 settled-on old new (Turn.Stop _ _ _) r h n g (_, is) some = absurd (grind only (is, some))
 settled-on old new (Turn.Leave _ _ _) r h n g (_, is) some = absurd (grind only (is, some))
+settled-on old new Turn.Astray r h n g (_, is) some = absurd (grind only (is, some))
 
 pub walk-walk-loop-op-init {𝓁} : walk-walk-loop-op-init-goal {𝓁}
 walk-walk-loop-op-init generics known =
@@ -378,104 +391,90 @@ walk-walk-loop-op-init generics known =
           (rest, record { held = held; passes = here; worth = low }, fresh way.if-opening.is, stands, setting.closed.none a.outside.old, refl, refl)
     ], end-is)
 
-pub walk-walk-act-allowed {𝓁} : walk-walk-act-allowed-goal {𝓁}
-walk-walk-act-allowed generics known bad =
+pub walk-walk-turn-requires {𝓁} : walk-walk-turn-requires-goal {𝓁}
+walk-walk-turn-requires generics known =
   let a = known.args in let l = known.loop-op in let req = known.requires in
   let next : known.wrapping_add.result ≡ l.pc + 1 = known.wrapping_add.ensures.value ∙ mod-eq_of_lt (omega (in-list a.code.now l.pc known.element-code.is, known.ranges.code-length, known.target-width)) in
-  elim bad [
-    inl b ↦ b
-  | inr b ↦ elim b [
-      inl fl ↦ absurd (fl l.invariant.1)
-    | inr b ↦ elim b [
-        inl lo ↦ absurd (omega (lo, l.invariant.2))
-      | inr b ↦ elim b [
-          inl rem ↦ absurd (rem l.invariant.3)
-        | inr (nz, far) ↦ elim (less_or l.pc (length a.code.now - 33)) [
-            inl lt ↦ absurd (omega (far, next, req.4.room, lt))
-          | inr ge ↦ absurd (nz (sym (held-at a.code.now l.pc known.element-code.is) ∙ req.4.zeros l.pc ge))
-          ]
-        ]
-      ]
-    ]
-  ]
+  let far : known.element-code.value ≢ 0 → l.pc < length a.code.now - 33 = λ nz. elim (less_or l.pc (length a.code.now - 33)) [
+          inl lt ↦ lt
+        | inr ge ↦ absurd (nz (sym (held-at a.code.now l.pc known.element-code.is) ∙ req.4.zeros l.pc ge))
+        ] in
+  (l.invariant.0, l.invariant.1, l.invariant.2, l.invariant.3, omega next, λ nz. omega (next, req.4.room, far nz), req.6)
 
 pub walk-walk-returns-in-None-2 {𝓁} : walk-walk-returns-in-None-2-goal {𝓁}
 walk-walk-returns-in-None-2 generics known is64 size rules table rest setting early stands held fresh dark once low =
   let a = known.args in let code = take size known.args.code.now in let l = known.loop-op in let o = generics.O-Outside in
   let from : Machine = machine a.base a.memory.old a.stack.old a.height a.start (a.given + gas_of table rest) in
   let next : known.wrapping_add.result ≡ l.pc + 1 = known.wrapping_add.ensures.value ∙ mod-eq_of_lt (omega (in-list a.code.now l.pc known.element-code.is, known.ranges.code-length, known.target-width)) in
-  let (acted, stands_, led_, below, out) = turned setting.closed from a.outside.old a.memory.old a.compiled known.act.result
+  let (acted, stands_, led_, below, out) = turned setting.closed from a.outside.old a.memory.old a.compiled known.turn.result
         (l.invariant.5 is64 size rules table rest setting early stands held fresh dark low)
-        (λ more stands held fresh low out. known.act.ensures.value is64 size rules table more setting early stands l.pc next (sym (held-at a.code.now l.pc known.element-code.is)) held fresh low out) in
-  let led-to : (r : Triple) → known.act.result ≡ r
-        → Acted code rules table a.blocks.now.starts a.base o.does o.way from a.outside.old a.compiled known.borrow-act-5.new known.borrow-act-4.new known.borrow-act-2.new l.end known.borrow-act.new r
-        = λ r is. subst (Acted code rules table a.blocks.now.starts a.base o.does o.way from a.outside.old a.compiled known.borrow-act-5.new known.borrow-act-4.new known.borrow-act-2.new l.end known.borrow-act.new) is acted in
-  well-at o.does o.way o.obeys o.floor o.led from a.outside.old a.memory.old known.borrow-act.new known.end-memory known.end-stack known.end-outside
-    (led-to None known.in-None-act.is, stands_, led_, below)
+        (λ more stands held fresh low out. known.turn.ensures.value is64 size rules table more setting early stands l.pc next (sym (held-at a.code.now l.pc known.element-code.is)) held fresh low out) in
+  let led-to : (r : Triple) → known.turn.result ≡ r
+        → Acted code rules table a.blocks.now.starts a.base o.does o.way from a.outside.old a.compiled known.borrow-turn-5.new known.borrow-turn-4.new known.borrow-turn-2.new l.end known.borrow-turn.new r
+        = λ r is. subst (Acted code rules table a.blocks.now.starts a.base o.does o.way from a.outside.old a.compiled known.borrow-turn-5.new known.borrow-turn-4.new known.borrow-turn-2.new l.end known.borrow-turn.new) is acted in
+  well-at o.does o.way o.obeys o.floor o.led from a.outside.old a.memory.old known.borrow-turn.new known.end-memory known.end-stack known.end-outside
+    (led-to None known.in-None-turn.is, stands_, led_, below)
 
 pub walk-walk-returns-then-once {𝓁} : walk-walk-returns-then-once-goal {𝓁}
 walk-walk-returns-then-once generics known is64 size rules table rest setting early stands held fresh dark once low =
   let a = known.args in let code = take size known.args.code.now in let l = known.loop-op in let o = generics.O-Outside in
   let from : Machine = machine a.base a.memory.old a.stack.old a.height a.start (a.given + gas_of table rest) in
   let next : known.wrapping_add.result ≡ l.pc + 1 = known.wrapping_add.ensures.value ∙ mod-eq_of_lt (omega (in-list a.code.now l.pc known.element-code.is, known.ranges.code-length, known.target-width)) in
-  let (acted, stands_, led_, below, out) = turned setting.closed from a.outside.old a.memory.old a.compiled known.act.result
+  let (acted, stands_, led_, below, out) = turned setting.closed from a.outside.old a.memory.old a.compiled known.turn.result
         (l.invariant.5 is64 size rules table rest setting early stands held fresh dark low)
-        (λ more stands held fresh low out. known.act.ensures.value is64 size rules table more setting early stands l.pc next (sym (held-at a.code.now l.pc known.element-code.is)) held fresh low out) in
-  let led-to : (r : Triple) → known.act.result ≡ r
-        → Acted code rules table a.blocks.now.starts a.base o.does o.way from a.outside.old a.compiled known.borrow-act-5.new known.borrow-act-4.new known.borrow-act-2.new l.end known.borrow-act.new r
-        = λ r is. subst (Acted code rules table a.blocks.now.starts a.base o.does o.way from a.outside.old a.compiled known.borrow-act-5.new known.borrow-act-4.new known.borrow-act-2.new l.end known.borrow-act.new) is acted in
-  let on = known.in-Some-act.field-0 in
-  let (_, (more, at, fresh_, dark_)) = led-to (Some on) known.in-Some-act.is in
+        (λ more stands held fresh low out. known.turn.ensures.value is64 size rules table more setting early stands l.pc next (sym (held-at a.code.now l.pc known.element-code.is)) held fresh low out) in
+  let led-to : (r : Triple) → known.turn.result ≡ r
+        → Acted code rules table a.blocks.now.starts a.base o.does o.way from a.outside.old a.compiled known.borrow-turn-5.new known.borrow-turn-4.new known.borrow-turn-2.new l.end known.borrow-turn.new r
+        = λ r is. subst (Acted code rules table a.blocks.now.starts a.base o.does o.way from a.outside.old a.compiled known.borrow-turn-5.new known.borrow-turn-4.new known.borrow-turn-2.new l.end known.borrow-turn.new) is acted in
+  let on = known.in-Some-turn.field-0 in
+  let (_, (more, at, fresh_, dark_)) = led-to (Some on) known.in-Some-turn.is in
   well-at o.does o.way o.obeys o.floor o.led from a.outside.old a.memory.old (Ended.Once on.0 on.1 on.2) known.end-memory known.end-stack known.end-outside
     ((more, at, fresh_, dark_ (once known.if-once.is)), stands_, led_, below)
 
 pub walk-walk-loop-op-preserved {𝓁} : walk-walk-loop-op-preserved-goal {𝓁}
 walk-walk-loop-op-preserved generics known =
   let a = known.args in let l = known.loop-op in let req = known.requires in
-  let on = known.in-Some-act.field-0 in
+  let on = known.in-Some-turn.field-0 in
   let next : known.wrapping_add.result ≡ l.pc + 1 = known.wrapping_add.ensures.value ∙ mod-eq_of_lt (omega (in-list a.code.now l.pc known.element-code.is, known.ranges.code-length, known.target-width)) in
-  let nb = known.act.ensures.next_bound (omega next)
-        (λ nz. elim (less_or l.pc (length a.code.now - 33)) [
+  let nb = known.turn.ensures.next_bound (λ nz. elim (less_or l.pc (length a.code.now - 33)) [
           inl lt ↦ omega (next, req.4.room, lt)
         | inr ge ↦ absurd (nz (sym (held-at a.code.now l.pc known.element-code.is) ∙ req.4.zeros l.pc ge))
-        ]) req.6 l.invariant.6 in
+        ]) l.invariant.6 in
   let pc-bound : on.1 < length a.code.now =
-    omega (ap (λ r. settled_pc r known.borrow-act.new) (sym known.in-Some-act.is), nb.0) in
-  let end-is : known.borrow-act.new ≡ Ended.Halt OutOfGas =
-    subst (λ r. elim r [ Some _ ↦ known.borrow-act.new ≡ l.end | None ↦ ended_pc known.borrow-act.new ≡ settled_pc None known.borrow-act.new ]) known.in-Some-act.is nb.1 ∙ l.invariant.6 in
-  (known.act.ensures.aligned.0, known.act.ensures.aligned.1, known.act.ensures.aligned.2, known.act.ensures.aligned.3, pc-bound, λ is64 size rules table rest setting early stands held fresh dark low.
+    omega (ap (λ r. settled_pc r known.borrow-turn.new) (sym known.in-Some-turn.is), nb.0) in
+  let end-is : known.borrow-turn.new ≡ Ended.Halt OutOfGas =
+    subst (λ r. elim r [ Some _ ↦ known.borrow-turn.new ≡ l.end | None ↦ ended_pc known.borrow-turn.new ≡ settled_pc None known.borrow-turn.new ]) known.in-Some-turn.is nb.1 ∙ l.invariant.6 in
+  (known.turn.ensures.aligned.0, known.turn.ensures.aligned.1, known.turn.ensures.aligned.2, known.turn.ensures.aligned.3, pc-bound, λ is64 size rules table rest setting early stands held fresh dark low.
     let code = take size known.args.code.now in let o = generics.O-Outside in
     let from : Machine = machine a.base a.memory.old a.stack.old a.height a.start (a.given + gas_of table rest) in
-    let (acted, stands_, led_, below, out) = turned setting.closed from a.outside.old a.memory.old a.compiled known.act.result
+    let (acted, stands_, led_, below, out) = turned setting.closed from a.outside.old a.memory.old a.compiled known.turn.result
           (l.invariant.5 is64 size rules table rest setting early stands held fresh dark low)
-          (λ more stands held fresh low out. known.act.ensures.value is64 size rules table more setting early stands l.pc next (sym (held-at a.code.now l.pc known.element-code.is)) held fresh low out) in
-    let led-to : (r : Triple) → known.act.result ≡ r
-          → Acted code rules table a.blocks.now.starts a.base o.does o.way from a.outside.old a.compiled known.borrow-act-5.new known.borrow-act-4.new known.borrow-act-2.new l.end known.borrow-act.new r
-          = λ r is. subst (Acted code rules table a.blocks.now.starts a.base o.does o.way from a.outside.old a.compiled known.borrow-act-5.new known.borrow-act-4.new known.borrow-act-2.new l.end known.borrow-act.new) is acted in
-    let (kept, (more, at, fresh_, _)) = led-to (Some known.in-Some-act.field-0) known.in-Some-act.is in
+          (λ more stands held fresh low out. known.turn.ensures.value is64 size rules table more setting early stands l.pc next (sym (held-at a.code.now l.pc known.element-code.is)) held fresh low out) in
+    let led-to : (r : Triple) → known.turn.result ≡ r
+          → Acted code rules table a.blocks.now.starts a.base o.does o.way from a.outside.old a.compiled known.borrow-turn-5.new known.borrow-turn-4.new known.borrow-turn-2.new l.end known.borrow-turn.new r
+          = λ r is. subst (Acted code rules table a.blocks.now.starts a.base o.does o.way from a.outside.old a.compiled known.borrow-turn-5.new known.borrow-turn-4.new known.borrow-turn-2.new l.end known.borrow-turn.new) is acted in
+    let (kept, (more, at, fresh_, _)) = led-to (Some known.in-Some-turn.field-0) known.in-Some-turn.is in
     (more, at, fresh_, stands_, led_, below, kept ∙ out), end-is)
 
 pub walk-walk-returns-in-None-2-clause-next_bound {𝓁} : walk-walk-returns-in-None-2-clause-next_bound-goal {𝓁}
 walk-walk-returns-in-None-2-clause-next_bound generics known =
   let a = known.args in let l = known.loop-op in let req = known.requires in
   let next : known.wrapping_add.result ≡ l.pc + 1 = known.wrapping_add.ensures.value ∙ mod-eq_of_lt (omega (in-list a.code.now l.pc known.element-code.is, known.ranges.code-length, known.target-width)) in
-  let nb = known.act.ensures.next_bound (omega next)
-        (λ nz. elim (less_or l.pc (length a.code.now - 33)) [
+  let nb = known.turn.ensures.next_bound (λ nz. elim (less_or l.pc (length a.code.now - 33)) [
           inl lt ↦ omega (next, req.4.room, lt)
         | inr ge ↦ absurd (nz (sym (held-at a.code.now l.pc known.element-code.is) ∙ req.4.zeros l.pc ge))
-        ]) req.6 l.invariant.6 in
-  let same : ended_pc known.borrow-act.new ≡ settled_pc known.act.result known.borrow-act.new =
-    subst (λ r. elim r [ Some _ ↦ known.borrow-act.new ≡ l.end | None ↦ ended_pc known.borrow-act.new ≡ settled_pc None known.borrow-act.new ]) known.in-None-act.is nb.1 ∙ ap (λ r. settled_pc r known.borrow-act.new) (sym known.in-None-act.is) in
+        ]) l.invariant.6 in
+  let same : ended_pc known.borrow-turn.new ≡ settled_pc known.turn.result known.borrow-turn.new =
+    subst (λ r. elim r [ Some _ ↦ known.borrow-turn.new ≡ l.end | None ↦ ended_pc known.borrow-turn.new ≡ settled_pc None known.borrow-turn.new ]) known.in-None-turn.is nb.1 ∙ ap (λ r. settled_pc r known.borrow-turn.new) (sym known.in-None-turn.is) in
   omega (same, nb.0)
 
 pub walk-walk-returns-then-once-clause-next_bound {𝓁} : walk-walk-returns-then-once-clause-next_bound-goal {𝓁}
 walk-walk-returns-then-once-clause-next_bound generics known =
   let a = known.args in let l = known.loop-op in let req = known.requires in
   let next : known.wrapping_add.result ≡ l.pc + 1 = known.wrapping_add.ensures.value ∙ mod-eq_of_lt (omega (in-list a.code.now l.pc known.element-code.is, known.ranges.code-length, known.target-width)) in
-  let nb = known.act.ensures.next_bound (omega next)
-        (λ nz. elim (less_or l.pc (length a.code.now - 33)) [
+  let nb = known.turn.ensures.next_bound (λ nz. elim (less_or l.pc (length a.code.now - 33)) [
           inl lt ↦ omega (next, req.4.room, lt)
         | inr ge ↦ absurd (nz (sym (held-at a.code.now l.pc known.element-code.is) ∙ req.4.zeros l.pc ge))
-        ]) req.6 l.invariant.6 in
-  omega (ap (λ r. settled_pc r known.borrow-act.new) (sym known.in-Some-act.is), nb.0)
+        ]) l.invariant.6 in
+  omega (ap (λ r. settled_pc r known.borrow-turn.new) (sym known.in-Some-turn.is), nb.0)
 

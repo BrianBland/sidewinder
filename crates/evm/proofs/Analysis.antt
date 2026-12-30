@@ -99,7 +99,7 @@ placed (x ∷ rest) last (suc i) less = elim (placed rest last i (omega less)) [
   ]
 
 -- What the sum in `rank` comes to, once the bit is known to be set.
-ranked : (words ranks blocks : List ℕ) (pc word before bit ones : ℕ) → get_or words (pc / 64) 0 ≡ word
+pub ranked : (words ranks blocks : List ℕ) (pc word before bit ones : ℕ) → get_or words (pc / 64) 0 ≡ word
     → get_elem? ranks (pc / 64) ≡ Some before → ((i : ℕ) → i < length words → get_elem? ranks i ≡ Some (below words (64 * i)))
     → length blocks ≡ below words (64 * length words) → below words (64 * length words) < 2 ^ 32
     → bit ≡ 2 ^ (pc % 64) → bit_and word bit ≢ 0 → ones ≡ count_ones 64 (bit_and word (bit - 1)) → pc / 64 < length words
@@ -238,13 +238,18 @@ analysis-analyze-loop-pc-preserved known =
 pub analysis-analyze-returns {𝓁} : analysis-analyze-returns-goal {𝓁}
 analysis-analyze-returns known =
     let code = take known.if-len-size.end known.args.padded.now in
+    let short = length-take known.if-len-size.end known.args.padded.now in
+    let full : length code ≡ known.if-len-size.end = elim known.if-len-size.branch [
+          inl way ↦ omega (short, way.end-is, way.if-len-size.is, known.len-size.ensures.value)
+        | inr way ↦ omega (short, way.end-is, way.if-len-size.is, known.len-size.ensures.value)
+        ] in
     subst (λ l. Analysed l known.args.table.now known.loop-pc.starts known.loop-pc.blocks)
       (same-code known.args.len known.if-len-size.end known.args.padded.now (elim known.if-len-size.branch [
           inl way ↦ omega (way.end-is, way.if-len-size.is, known.len-size.ensures.value)
         | inr way ↦ omega (way.end-is, way.if-len-size.is, known.len-size.ensures.value)
         ]))
       (analysed code known.args.table.now known.loop-pc.starts known.loop-pc.blocks known.loop-pc.pc known.loop-pc.invariant.1
-        (omega (length-take known.if-len-size.end known.args.padded.now, known.loop-pc-test.is)))
+        (omega (short, known.loop-pc-test.is)) (known.loop-pc.invariant.0 ∙ ap (λ n. n / 64 + 1) (sym full)))
 
 pub analysis-analyze-invariant_of-result {𝓁} : analysis-analyze-invariant_of-result-goal {𝓁}
 analysis-analyze-invariant_of-result known =

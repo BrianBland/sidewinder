@@ -1,0 +1,144 @@
+from RattleGenerated.Prelude use ThisTarget, ◌++◌, ◌^◌, ◌≢◌
+mod Telling ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Numbers.Simd use HasBytes
+from Rattle.evm.crate.needs use
+    bare-safe-input_load32-returns-goal, bare-safe-input_tail-returns-goal, bare-safe-padded-returns-goal, raw-body_calldataload-returns-goal,
+    raw-body_calldataload-returns-then-offset-input_len-goal, raw-body_calldataload-returns-then-offset-input_limit-goal, raw-body_tell-returns-goal, raw-replaced-returns-goal,
+    raw-told_word-returns-goal
+from Rattle.evm.specs.Lemmas.Raw use ap2, get_four, held-store, held-top
+from Rattle.evm.specs.Looking use Around, TELLS, looked, paid_for, told_word
+from Rattle.evm.specs.Raw use Looks, Shown, TOLD, held_machine, held_stack
+from Rattle.evm.types use bare-safe-Board as Board, raw-State as State
+from Rattle.step.specs.Lemmas.Reading use read-beyond, read-inside, zeros-big, length-read
+from Prim.Native.Nat use suc
+from RattleLanguage.Target use address_space
+from Rattle.step.specs.Memory use read
+from Rattle.step.specs.Opcodes use adds, among, takes
+from Rattle.step.specs.States use Machine, items, top
+from Rattle.u256.specs use number, of_big_endian
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, inl, inr, leb, length, refl, take, true, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use drop, drop-replicate, drop-take, length-append, length-drop, length-replicate, replicate, take-append_of_le, take_of_length-le
+from native.Nat use mod-eq_of_lt
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub bare-safe-padded-returns {𝓁} : bare-safe-padded-returns-goal {𝓁}
+bare-safe-padded-returns known =
+    subst (HasBytes 8 4 known.from_bytes.result)
+      (known.checked_subslice.ensures.picks.1 ∙ ap2 (λ p n. p ++ drop n (replicate 32 0)) known.copy_from_slice.ensures.value known.len.ensures.value
+        ∙ ap (λ z. known.args.bytes.now ++ z) (drop-replicate (length known.args.bytes.now) 32 0))
+      known.from_bytes.ensures.value
+
+pub bare-safe-input_load32-returns {𝓁} : bare-safe-input_load32-returns-goal {𝓁}
+bare-safe-input_load32-returns known =
+    let input = known.args.scene.now.input.now in let at = known.args.offset in
+    subst (HasBytes 8 4 known.from_bytes.result) (known.copy_from_slice.ensures.value ∙ known.checked_subslice.ensures.picks
+      ∙ drop-take at (at + 32) input ∙ ap (λ n. take n (drop at input)) {y = 32} omega) known.from_bytes.ensures.value
+
+pub bare-safe-input_tail-returns {𝓁} : bare-safe-input_tail-returns-goal {𝓁}
+bare-safe-input_tail-returns known =
+    let input = known.args.scene.now.input.now in let at = known.args.offset in
+    let part : known.checked_subslice.result.now ≡ drop at input = known.checked_subslice.ensures.picks in
+    let short : length (drop at input) ≤ 32 = omega (length-drop at input, known.requires.1) in
+    subst (HasBytes 8 4 known.padded.result)
+      (ap (λ l. l ++ replicate (32 - length l) 0) (part ∙ sym (take_of_length-le (drop at input) {i = 32} short)))
+      known.padded.ensures.value
+
+-- Their price is in the table, so nothing is left to pay.
+at-no-cost : (g p : ℕ) (m s : List ℕ) → cond {A = Option Machine} (leb 0 g) (Some (record { gas = g - 0; pc = p; memory = m; stack = s })) None ≡ Some (record { gas = g; pc = p; memory = m; stack = s })
+at-no-cost g p m s =
+    ap (λ b. cond {A = Option Machine} b (Some (record { gas = g - 0; pc = p; memory = m; stack = s })) None) (free g)
+      ∙ ap (λ g. Some (record { gas = g; pc = p; memory = m; stack = s })) {x = g - 0} {y = g} omega
+  where
+    free : (g : ℕ) → leb 0 g ≡ true
+    free g = grind only
+
+chosen : {A : Type 0} {b : Bool} {x y : A} → b ≡ true → cond b x y ≡ x
+chosen {x = x} {y = y} is = ap (λ b. cond b x y) is
+
+-- What the paper's tables say of these instructions.
+told-moves : (op : ℕ) → among op TOLD ≡ true → (among op TELLS ≡ true) × (takes op ≡ 0) × (adds op ≡ 1)
+told-moves op told = grind only told
+
+pub raw-told_word-returns {𝓁} : raw-told_word-returns-goal {𝓁}
+raw-told_word-returns known around shown =
+    let scene = known.args.scene.now in
+    elim known.match-op.branch [
+      inl w ↦ here 48 w.in_48.is w.value-is (w.from_be.ensures.value _ w.address.ensures.value (whole scene.address known.ranges.scene-address-length) ∙ front scene.address known.ranges.scene-address-length ∙ sym shown.address)
+    | inr (inl w) ↦ here 50 w.in_50.is w.value-is (w.from_be-in_50.ensures.value _ w.origin.ensures.value (whole scene.origin known.ranges.scene-origin-length) ∙ front scene.origin known.ranges.scene-origin-length ∙ sym shown.origin)
+    | inr (inr (inl w)) ↦ here 51 w.in_51.is w.value-is (w.from_be-in_51.ensures.value _ w.caller.ensures.value (whole scene.caller known.ranges.scene-caller-length) ∙ front scene.caller known.ranges.scene-caller-length ∙ sym shown.caller)
+    | inr (inr (inr (inl w))) ↦ here 52 w.in_52.is w.value-is (ap number w.value.ensures.value ∙ sym shown.value)
+    | inr (inr (inr (inr (inl w)))) ↦ here 54 w.in_54.is w.value-is (ap number w.from_low.ensures.value ∙ omega w.input_len.ensures.value ∙ sym (ap length shown.input))
+    | inr (inr (inr (inr (inr (inl w))))) ↦ here 58 w.in_58.is w.value-is (ap number w.price.ensures.value ∙ sym shown.price)
+    | inr (inr (inr (inr (inr (inr (inl w)))))) ↦ here 61 w.in_61.is w.value-is (ap number w.from_low-in_61.ensures.value ∙ omega w.returned_len.ensures.value ∙ sym (ap length shown.returned))
+    | inr (inr (inr (inr (inr (inr (inr w)))))) ↦ here 70 (last known.args.op known.requires (w.in_default.is.0, w.in_default.is.1.0, w.in_default.is.1.1.0, w.in_default.is.1.1.1.0, w.in_default.is.1.1.1.1.0, w.in_default.is.1.1.1.1.1.0, w.in_default.is.1.1.1.1.1.1.0)) w.value-is (ap number w.from_low-in_default.ensures.value ∙ omega w.chain_id.ensures.value ∙ sym shown.chain_id)
+    ]
+  where
+    here : (o : ℕ) → known.args.op ≡ o → {x : List ℕ} → known.match-op.value ≡ x → number x ≡ told_word around o → number known.match-op.value ≡ told_word around known.args.op
+    here o is same does = ap number same ∙ does ∙ ap (told_word around) (sym is)
+    whole : (a : List ℕ) → length a ≡ 20 → length (a ++ replicate 12 0) ≡ 32
+    whole a long = length-append a (replicate 12 0) ∙ omega (long, length-replicate {A = ℕ} 12 0)
+    front : (a : List ℕ) → length a ≡ 20 → of_big_endian (take 20 (a ++ replicate 12 0)) ≡ of_big_endian a
+    front a long = ap of_big_endian (take-append_of_le 20 a (replicate 12 0) (omega long) ∙ take_of_length-le a {i = 20} (omega long))
+    last : (o : ℕ) → among o TOLD ≡ true → (o ≢ 48) × (o ≢ 50) × (o ≢ 51) × (o ≢ 52) × (o ≢ 54) × (o ≢ 58) × (o ≢ 61) → o ≡ 70
+    last o told others = grind only (told, others)
+
+pub raw-body_tell-returns {𝓁} : raw-body_tell-returns-goal {𝓁}
+raw-body_tell-returns known around shown =
+    let old = known.args.board.old in let new = known.args.board.new in let st = known.args.state in let op = known.args.op in
+    let (tells, takes_, adds_) = told-moves op known.requires.2 in let (stack_, code_, memory_, base_, blocks_) = known.put.ensures.same in
+    let mu = held_machine old st in
+    let below : items new.stack.old st.top.height ≡ mu.stack
+          = held-store old.under new.under old.stack.old new.stack.old st.top.height st.tos (omega (known.requires.0, known.ranges.board-stack-length)) known.put.ensures.value in
+    let stacked : held_stack new.stack.old known.up.result.height known.told_word.result ≡ told_word around op ∷ mu.stack
+          = ap (λ h. held_stack new.stack.old h known.told_word.result) {y = suc st.top.height} (known.up.ensures.value ∙ omega)
+            ∙ ap2 (λ n s. n ∷ s) (known.told_word.ensures.value around shown) below in
+    let filled : drop new.base new.memory.old ≡ mu.memory = ap2 (λ b (m : List ℕ). drop b m) base_ (ap (λ m. m.old) memory_) in
+    let looks : looked around op mu ≡ paid_for 0 mu (record mu { stack = told_word around op ∷ mu.stack }) = chosen tells in
+    ( looks
+        ∙ at-no-cost st.gas (st.at.index + 1) mu.memory (told_word around op ∷ mu.stack)
+        ∙ ap2 (λ p (r : List ℕ × List ℕ). Some (record { gas = st.gas; pc = p; memory = r.0; stack = r.1 })) (sym known.ahead.ensures.value) (λ i. (sym filled i, sym stacked i))
+    , known.put.ensures.same, omega (known.up.ensures.value, takes_, adds_) )
+
+pub raw-replaced-returns {𝓁} : raw-replaced-returns-goal {𝓁}
+raw-replaced-returns known around board is =
+    let st = known.args.state in
+    let (first, over) = held-top board.stack.old st.top.height st.tos known.args.word known.requires.0 in
+    let m = drop board.base board.memory.old in let below = drop 1 (held_stack board.stack.old st.top.height st.tos) in
+    let stacked : of_big_endian (read (top 0 (held_stack board.stack.old st.top.height st.tos)) 32 around.input) ∷ below ≡ held_stack board.stack.old st.top.height known.args.word
+          = ap (λ a. of_big_endian (read a 32 around.input) ∷ below) first ∙ ap (λ n. n ∷ below) (sym is) ∙ sym over in
+    ( at-no-cost st.gas (st.at.index + 1) m _ ∙ ap2 (λ p s. Some (record { gas = st.gas; pc = p; memory = m; stack = s })) (sym known.ahead.ensures.value) stacked
+    , (refl, refl, refl, refl, refl), refl )
+
+pub raw-body_calldataload-returns-then-offset-input_limit {𝓁} : raw-body_calldataload-returns-then-offset-input_limit-goal {𝓁}
+raw-body_calldataload-returns-then-offset-input_limit known around shown =
+    let st = known.args.state in let off = known.to_low-offset.result in let input = known.args.scene.now.input.now in
+    let at : off ≡ number st.tos = grind only (get_four st.tos known.ranges.state-tos-length, known.to_low-offset.ensures.value, known.fits_u64.ensures.value, known.if-fits_u64.is) in
+    let near : off + 32 ≤ length input = omega (known.if-offset-input_limit.is, known.input_limit.ensures.value) in
+    let cast : off % address_space known.target ≡ off = mod-eq_of_lt (omega (near, known.ranges.scene-input-length)) in
+    let part : take 32 (drop (off % address_space known.target) input) ≡ read off 32 input = ap (λ o. take 32 (drop o input)) cast ∙ sym (read-inside off 32 input near) in
+    known.replaced.ensures.value around known.args.board.now
+      (known.reverse_bytes.ensures.value (read off 32 input) (subst (HasBytes 8 4 known.input_load32.result) part known.input_load32.ensures.value) (length-read off 32 input)
+        ∙ ap2 (λ o l. of_big_endian (read o 32 l)) at (sym shown.input))
+
+pub raw-body_calldataload-returns-then-offset-input_len {𝓁} : raw-body_calldataload-returns-then-offset-input_len-goal {𝓁}
+raw-body_calldataload-returns-then-offset-input_len known around shown =
+    let st = known.args.state in let off = known.to_low-offset.result in let input = known.args.scene.now.input.now in
+    let at : off ≡ number st.tos = grind only (get_four st.tos known.ranges.state-tos-length, known.to_low-offset.ensures.value, known.fits_u64-2.ensures.value, known.if-fits_u64-2.is) in
+    let cast : off % address_space known.target ≡ off = mod-eq_of_lt (omega (known.if-offset-input_len.is, known.input_len.ensures.value, known.ranges.scene-input-length)) in
+    known.replaced-then-offset-input_len.ensures.value around known.args.board.now
+      (known.reverse_bytes-then-offset-input_len.ensures.value (read off 32 input)
+          (subst (λ o. HasBytes 8 4 known.input_tail.result (read o 32 input)) cast known.input_tail.ensures.value) (length-read off 32 input)
+        ∙ ap2 (λ o l. of_big_endian (read o 32 l)) at (sym shown.input))
+
+pub raw-body_calldataload-returns {𝓁} : raw-body_calldataload-returns-goal {𝓁}
+unfolding replicate
+raw-body_calldataload-returns known around shown =
+    let st = known.args.state in let off = known.to_low-offset.result in let input = known.args.scene.now.input.now in
+    let far : length input ≤ number st.tos = elim known.not-then-fits_u64-2.branch [
+          inl w ↦ (let wide : 2 ^ 64 ≤ number st.tos = grind only (known.fits_u64-2.ensures.value, w.if-fits_u64-2.is) in omega (wide, known.ranges.scene-input-length, known.wide_words.address_space))
+        | inr w ↦ (let at : off ≡ number st.tos = grind only (get_four st.tos known.ranges.state-tos-length, known.to_low-offset.ensures.value, known.fits_u64-2.ensures.value, w.if-fits_u64-2.is) in
+              omega (at, w.if-offset-input_len.is, w.input_len.ensures.value))
+        ] in
+    known.replaced-2.ensures.value around known.args.board.now
+      (ap number known.setzero_si256.ensures.value ∙ sym (ap of_big_endian (read-beyond (number st.tos) 32 input far) ∙ zeros-big 32) ∙ ap (λ l. of_big_endian (read (number st.tos) 32 l)) (sym shown.input))

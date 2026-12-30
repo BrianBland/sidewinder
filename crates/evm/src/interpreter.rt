@@ -7,7 +7,6 @@ use u256::{slot, U256};
 use crate::amsterdam::{act, is_outer, shuffle, Scene, OPERAND};
 use crate::answering::{give, note};
 use crate::branch::observe;
-use crate::chosen::WARM_CALLS;
 use crate::desk::Desk;
 use crate::flight::{Flight, Script, Touch};
 use crate::gas::{
@@ -22,7 +21,7 @@ use crate::kcache::keccak_cached;
 use crate::looking::{look, Digest};
 use crate::opcode::OpInfo;
 use crate::precompile::{NativeSet, PrecompileSet};
-use crate::engine::run_program;
+use crate::chosen::{HAS_RAW, run_raw};
 use crate::runahead::{run_ahead, Backdrop, Rules, Stall};
 use step::memory::memory_region;
 use step::stack::{peek, poke, poke_low};
@@ -115,14 +114,6 @@ macro_rules! reach {
 }
 
 pub(crate) use crate::chosen::Choice;
-
-fn warm(code: &Bytecode) -> bool {
-    if matches!(crate::chosen::choice::get(), Choice::Engine) {
-        return true;
-    }
-    code.touch() >= WARM_CALLS
-}
-
 pub fn run<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool>(
     frame: &mut Frame,
     room: &mut [U256; STACK_ROOM],
@@ -630,54 +621,6 @@ fn try_fly<'a, D: Database, N: NativeSet>(
 
 static SPARE: AtomicU64 = AtomicU64::new(0);
 
-#[cold]
-#[inline(never)]
-#[never_panics]
-fn enter_warm<D: Database, P: PrecompileSet, N: NativeSet>(
-    frame: &mut Frame,
-    room: &mut [U256; STACK_ROOM],
-    memory: &mut Vec<u8>,
-    return_data: &[u8],
-    journal: &mut Journal<D>,
-    env: &Env,
-    spec: &Spec,
-    table: &[OpInfo; 256],
-    precompiles: &P,
-    natives: &N,
-    backdrop: &mut Backdrop,
-    code_handle: &Bytecode,
-    blocks: &crate::analysis::Analysis,
-    next: usize,
-) -> Option<Step>
-    ensures untouched {
-        result ≡ None → (frame.new ≡ frame.old) × (memory.new ≡ memory.old) × (journal.new ≡ journal.old)
-    }
-{
-    let rank = blocks.rank(next)?;
-    let (_, prog_blocks, prog) = code_handle.program(table, spec.fork)?;
-    let &target_ip = prog.block_ips.get(rank as usize)?;
-    if target_ip == 0 {
-        return None;
-    }
-    Some(run_program(
-        frame,
-        room,
-        memory,
-        return_data,
-        journal,
-        env,
-        spec,
-        table,
-        precompiles,
-        natives,
-        backdrop,
-        prog,
-        prog_blocks,
-        code_handle.bytes(),
-        (target_ip as usize) - 1,
-    ))
-}
-
 #[inline(never)]
 fn walk_loop<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool, const FAST: bool>(
     frame: &mut Frame,
@@ -785,44 +728,32 @@ fn walk_loop<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool, con
                 }
             }
             let once = N::COMPILES && resuming != 0;
-            walk::<_, LEARN, FAST>(
+            walk::<_, LEARN, false>(
                 &mut around, code, blocks, spec.eip7939_clz, spec.amsterdam, compiled, opening, once, &mut jumps, stack, memory, memory_base, sp, pc, gas,
             )
         };
-        let (leaving, height, next, left) = match ended {
+        let (height, next, left) = match ended {
             Ended::Once(height, next, left) => {
                 (opening, sp, pc, gas) = (false, height, next, left);
                 continue;
             }
-            Ended::Open(height, next, left) => {
+            Ended::Open(height, next, left) | Ended::Warm(height, next, left) => {
                 (opening, sp, pc, gas) = (true, height, next, left);
                 continue;
             }
             Ended::Halt(reason) => return Step::Halt(reason),
-            Ended::Stop(height, next, left) => (true, height, next, left),
-            Ended::Leave(height, next, left) => (true, height, next, left),
+            Ended::Astray => return Step::Astray,
+            Ended::Stop(height, next, left) | Ended::Leave(height, next, left) => (height, next, left),
             Ended::Pause(height, next, left) => {
                 around.way = Step::Resume;
-                (true, height, next, left)
+                (height, next, left)
             }
-            Ended::Warm(height, next, left) => (false, height, next, left),
         };
         let frame = &mut *around.frame;
         frame.pc = next;
         frame.sp = height;
         frame.gas = left;
-        if leaving {
-            return around.way;
-        }
-        if let Some(step) = enter_warm(
-            frame, room, memory, return_data, around.journal, env, spec, table, precompiles, natives, around.backdrop, code_handle, blocks, next,
-        ) {
-            return step;
-        }
-        opening = true;
-        pc = next;
-        sp = height;
-        gas = left;
+        return around.way;
     }
 }
 
@@ -840,45 +771,6 @@ fn run_inner<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool, con
     backdrop: &mut Backdrop,
 ) -> Step {
     let code_handle = Rc::clone(&frame.code);
-    let native = if N::COMPILES && !LEARN { code_handle.native(spec.fork) } else { None };
-    if FAST && native.is_none() && !LEARN {
-        if frame.pc >= code_handle.len() {
-            return Step::Stop;
-        }
-        let ready = match code_handle.program_if_ready(spec.fork) {
-            Some(found) => Some(found),
-            None if warm(&code_handle) => match code_handle.program(table, spec.fork) {
-                Some((_, prog_blocks, prog)) => Some((prog_blocks, prog)),
-                None => None,
-            },
-            None => None,
-        };
-        if let Some((prog_blocks, prog)) = ready {
-            if let Some(rank) = prog_blocks.rank(frame.pc) {
-                if let Some(&target_ip) = prog.block_ips.get(rank as usize) {
-                    if target_ip > 0 {
-                        return run_program(
-                            frame,
-                            room,
-                            memory,
-                            return_data,
-                            journal,
-                            env,
-                            spec,
-                            table,
-                            precompiles,
-                            natives,
-                            backdrop,
-                            prog,
-                            prog_blocks,
-                            code_handle.bytes(),
-                            (target_ip as usize) - 1,
-                        );
-                    }
-                }
-            }
-        }
-    }
     let Some((code, blocks)) = code_handle.script(table, spec.fork) else {
         return Step::Astray;
     };
@@ -895,6 +787,10 @@ fn run_inner<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool, con
     if frame.pc >= code.len() {
         return Step::Stop;
     }
+    if FAST && !LEARN && HAS_RAW {
+        return run_raw(frame, room, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop, &code_handle, code, blocks);
+    }
+    let native = if N::COMPILES && !LEARN { code_handle.native(spec.fork) } else { None };
     walk_loop::<D, P, N, LEARN, FAST>(
         frame, room, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop, &code_handle, code, blocks, native,
     )

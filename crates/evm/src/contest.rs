@@ -273,10 +273,10 @@ pub fn first_diff(a: &Obs, b: &Obs) -> String {
 pub fn check_case(case: &Case, with_stalls: bool) -> Vec<String> {
     let reference = run_case(case, Choice::Plain, 0);
     let mut bad = Vec::new();
-    let mut configs: Vec<(&str, Choice, u64)> = vec![("engine", Choice::Engine, 0), ("natural", Choice::Natural, 0)];
+    let mut configs: Vec<(&str, Choice, u64)> = vec![("natural", Choice::Natural, 0)];
     if with_stalls {
         configs.push(("plain+stall", Choice::Plain, 60));
-        configs.push(("engine+stall", Choice::Engine, 60));
+        configs.push(("natural+stall", Choice::Natural, 60));
         configs.push(("natural+stall", Choice::Natural, 100));
     }
     for (name, mode, pct) in configs {
@@ -1854,7 +1854,7 @@ fn a_machine_reused_across_transactions_matches() {
         }
         let count = 36 * case.codes.len();
         let reference = tx_sequence(&case, Choice::Plain, 0, count);
-        for (name, mode, pct) in [("natural", Choice::Natural, 0u64), ("engine", Choice::Engine, 0), ("natural+stall", Choice::Natural, 30)] {
+        for (name, mode, pct) in [("natural", Choice::Natural, 0u64), ("natural+stall", Choice::Natural, 30)] {
             let got = tx_sequence(&case, mode, pct, count);
             if got != reference {
                 failures += 1;

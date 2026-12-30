@@ -9,6 +9,7 @@ use u256::U256;
 use crate::analysis::Analysis;
 use crate::control::{enter, land};
 use crate::host::Step;
+use crate::raw::dispatch::turn;
 use crate::types::HaltReason;
 
 const WARM_BACK_JUMPS: u32 = 512;
@@ -72,9 +73,10 @@ pub enum Ended {
     Halt(HaltReason),
     Stop(usize, usize, u64),
     Leave(usize, usize, u64),
+    Astray,
 }
 
-enum Turn {
+pub(crate) enum Turn {
     On(usize, usize, u64),
     Open(usize, usize, u64),
     Warm(usize, usize, u64),
@@ -82,6 +84,7 @@ enum Turn {
     Halt(HaltReason),
     Stop(usize, usize, u64),
     Leave(usize, usize, u64),
+    Astray,
 }
 
 #[inline(always)]
@@ -171,7 +174,7 @@ fn told(reached: Reached, sp: usize, next: usize, gas: u64) -> Turn
 }
 
 #[inline(always)]
-fn settle(end: &mut Ended, turn: Turn) -> Option<(usize, usize, u64)>
+pub(crate) fn settle(end: &mut Ended, turn: Turn) -> Option<(usize, usize, u64)>
     ensures {
         specs.Settled end.old end.new turn result
     }
@@ -188,6 +191,7 @@ fn settle(end: &mut Ended, turn: Turn) -> Option<(usize, usize, u64)>
         Turn::Halt(reason) => *end = Ended::Halt(reason),
         Turn::Stop(sp, pc, gas) => *end = Ended::Stop(sp, pc, gas),
         Turn::Leave(sp, pc, gas) => *end = Ended::Leave(sp, pc, gas),
+        Turn::Astray => *end = Ended::Astray,
     }
     None
 }
@@ -236,7 +240,7 @@ fn later<O: Outside>(
 }
 
 #[inline(always)]
-fn act<O: Outside, const LEARN: bool, const FAST: bool>(
+pub(crate) fn act<O: Outside, const LEARN: bool, const FAST: bool>(
     op: u8,
     end: &mut Ended,
     outside: &mut O,
@@ -418,7 +422,7 @@ pub fn walk<O: Outside, const LEARN: bool, const FAST: bool>(
     }
     loop {
         let op = code[pc];
-        match act::<O, LEARN, FAST>(
+        match turn::<O, LEARN, FAST>(
             op, &mut end, outside, code, blocks, clz, amsterdam, compiled, jumps, stack, memory, base, sp, pc.wrapping_add(1), gas,
         ) {
             Some((height, next, left)) => {

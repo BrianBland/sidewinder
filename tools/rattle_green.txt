@@ -65,6 +65,7 @@ keyops
 kzg
 l1fee
 l1rpc
+lanes
 ledger
 lightclient
 mdbx

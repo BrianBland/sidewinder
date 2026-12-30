@@ -1,0 +1,202 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Words ⦃this_target : ThisTarget⦄ where
+
+from Rattle.evm.crate.needs use
+    bare-safe-cell_byte-returns-goal, raw-paired-returns-goal, raw-shifted_left-returns-goal, raw-shifted_right-returns-goal, raw-shifted_signed-returns-goal,
+    raw-shl256-returns-goal, raw-shr256-returns-goal, raw-single-returns-goal, raw-slt256-returns-goal, raw-sub256-returns-goal
+from Prim.Native.Nat use suc
+from Rattle.evm.crate.proofs.Control use held-at
+from Rattle.evm.crate.proofs.Raw use seat
+from Rattle.evm.specs.Lemmas.Lanes use Word, anded, equal-xor, flipped, ored, word-below, xored
+from Rattle.evm.specs.Lemmas.Raw use differed, four-times, get_four
+from Rattle.evm.specs.Lemmas.Shifting use all-left, all-right, far-left, far-right, near-left, near-right, past-left, past-right, signed-down, signed-order, byte-in, low-word, at-least, sign-word, signed-shift, signed-past
+from Rattle.lanes.specs use double_left_word, double_right_word, lane_mask, lanes4, masked_lane, pick_word
+from Rattle.step.specs.States use compute, no_word, truth
+from Rattle.evm.specs.Raw use Singles
+from Rattle.u256.specs use clz, number, sar
+from RattleGenerated.Prelude use Bool, List, ⊤, ◌≢◌, [], bit_and, bit_xor, cond, eqb, inl, inr, length, ltb, pos, refl, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?-eq-get_or, get_or, replicate
+from RattleIntegers.Integer use modulo
+from native.Nat use div-le_self, mod-eq_of_lt
+from std.Path use ap, subst, sym, ◌∙◌
+
+low-only : (r : List ℕ) (n : ℕ) → r ≡ n ∷ 0 ∷ 0 ∷ 0 ∷ [] → number r ≡ n
+low-only r n is = ap number is ∙ omega
+
+same-lanes : (n : ℕ) (r : List ℕ) → r ≡ replicate 4 (modulo (pos n) (2 ^ 64)) → n < 2 ^ 64 → r ≡ n ∷ n ∷ n ∷ n ∷ []
+same-lanes n r is small = is ∙ four-times (n % 2 ^ 64) ∙ ap (λ m. m ∷ m ∷ m ∷ m ∷ []) (mod-eq_of_lt small)
+
+pub raw-sub256-returns {𝓁} : raw-sub256-returns-goal {𝓁}
+raw-sub256-returns known =
+    let a = known.args.a in let b = known.args.b in
+    let m = 2 ^ 64 - 1 in let ones = m ∷ m ∷ m ∷ m ∷ [] in
+    let parts = lanes4 (λ i. (get_or a i 0 + 2 ^ 64 - get_or b i 0) % 2 ^ 64) in
+    let borrow = lane_mask (λ i. ltb (get_or a i 0) (get_or b i 0)) in
+    let even = lane_mask (λ i. eqb (get_or a i 0) (get_or b i 0)) in
+    let bin = λ (c p : ℕ). bit_and (bit_xor ((p + bit_and c 7 * 2 ^ 1 % 2 ^ 32) % 2 ^ 32) p) 14 % 2 ^ 8 in
+    let done = λ (k : ℕ) (d neg : List ℕ). lanes4 (λ i. masked_lane k i (get_or d i 0) ((get_or d i 0 + get_or neg i 0) % 2 ^ 64)) in
+    let neg : known.set1_epi64x.result ≡ ones = known.set1_epi64x.ensures.value ∙ four-times (2 ^ 64 - 1) in
+    let k : known.bin.result ≡ bin borrow even
+          = known.bin.is ∙ ap (λ w. bit_and (bit_xor w known.cmpeq_epu64_mask-p.result) 14 % 2 ^ 8) known.wrapping_add.ensures.value
+              ∙ ap (λ c. bin c known.cmpeq_epu64_mask-p.result) known.cmplt_epu64_mask-borrow.ensures.value ∙ ap (bin borrow) known.cmpeq_epu64_mask-p.ensures.value in
+    let is : number known.mask_add_epi64.result ≡ number (done (bin borrow even) parts ones)
+          = ap number known.mask_add_epi64.ensures.value ∙ ap (λ k. number (done k known.sub_epi64-diff.result known.set1_epi64x.result)) k
+              ∙ ap (λ d. number (done (bin borrow even) d known.set1_epi64x.result)) known.sub_epi64-diff.ensures.value ∙ ap (λ n. number (done (bin borrow even) parts n)) neg in
+    let law = differed (λ i. get_or a i 0) (λ i. get_or b i 0) known.ranges.a-lanes known.ranges.b-lanes in
+    let whole : number (done (bin borrow even) parts ones) ≡ (number a + 2 ^ 256 - number b) % 2 ^ 256
+          = omega (law, get_four a known.ranges.a-length, get_four b known.ranges.b-length) in
+    is ∙ whole
+
+pub raw-slt256-returns {𝓁} : raw-slt256-returns-goal {𝓁}
+raw-slt256-returns known =
+    let a = known.args.a in let b = known.args.b in
+    let wa : Word known.args.a = (known.ranges.a-length, known.ranges.a-lanes) in let wb : Word known.args.b = (known.ranges.b-length, known.ranges.b-lanes) in
+    let sign = known.setr_epi64x-sign.result in
+    let high : number sign ≡ 2 ^ 255 = ap number known.setr_epi64x-sign.ensures.value ∙ omega in
+    let ws : Word sign = (known.setr_epi64x-sign.range-length, known.setr_epi64x-sign.range-lanes) in
+    known.lt256.ensures.value ∙ signed-order (number a) (number b) (number known.xor_si256.result) (number known.xor_si256-2.result) (word-below a wa) (word-below b wb)
+      (xored a sign known.xor_si256.result wa ws known.xor_si256.ensures.value ∙ ap (bit_xor (number a)) high)
+      (xored b sign known.xor_si256-2.result wb ws known.xor_si256-2.ensures.value ∙ ap (bit_xor (number b)) high)
+
+pub raw-shl256-returns {𝓁} : raw-shl256-returns-goal {𝓁}
+raw-shl256-returns known =
+    let v = known.args.v in let bits = known.args.bits in let q = bits / 64 in let zeros = 0 ∷ 0 ∷ 0 ∷ 0 ∷ [] in
+    let limbs : known.set1_epi64x-limbs.result ≡ q ∷ q ∷ q ∷ q ∷ [] = same-lanes q _ known.set1_epi64x-limbs.ensures.value (omega known.ranges.bits) in
+    let count : known.set1_epi64x.result ≡ bits ∷ bits ∷ bits ∷ bits ∷ [] = same-lanes bits _ known.set1_epi64x.ensures.value (omega known.ranges.bits) in
+    let zero_ : known.setzero_si256-zero.result ≡ zeros = known.setzero_si256-zero.ensures.value ∙ four-times 0 in
+    let order = λ (from by : List ℕ). lanes4 (λ i. (get_or from i 0 + 2 ^ 64 - get_or by i 0) % 2 ^ 64) in
+    let chosen = λ (by none : List ℕ). lanes4 (λ i. pick_word v none (get_or by i 0)) in
+    let near : known.permutex2var_epi64-high.result ≡ near-left v q
+          = known.permutex2var_epi64-high.ensures.value ∙ ap (λ by. chosen by known.setzero_si256-zero.result) (known.sub_epi64-near.ensures.value
+              ∙ ap (λ l. order l known.set1_epi64x-limbs.result) known.setr_epi64x.ensures.value ∙ ap (order (0 ∷ 1 ∷ 2 ∷ 3 ∷ [])) limbs) ∙ ap (chosen (order (0 ∷ 1 ∷ 2 ∷ 3 ∷ []) (q ∷ q ∷ q ∷ q ∷ []))) zero_ in
+    let far : known.permutex2var_epi64-low.result ≡ far-left v q
+          = known.permutex2var_epi64-low.ensures.value ∙ ap (λ by. chosen by known.setzero_si256-zero.result) (known.sub_epi64-far.ensures.value
+              ∙ ap (λ l. order l known.set1_epi64x-limbs.result) known.setr_epi64x-2.ensures.value ∙ ap (order ((2 ^ 64 - 1) ∷ 0 ∷ 1 ∷ 2 ∷ [])) limbs) ∙ ap (chosen (order ((2 ^ 64 - 1) ∷ 0 ∷ 1 ∷ 2 ∷ []) (q ∷ q ∷ q ∷ q ∷ []))) zero_ in
+    let both = λ (x y c : List ℕ). lanes4 (λ i. double_left_word (get_or x i 0) (get_or y i 0) (get_or c i 0)) in
+    all-left v known.shldv_epi64.result bits q (known.ranges.v-length, known.ranges.v-lanes) (known.shldv_epi64.range-length, known.shldv_epi64.range-lanes) refl (omega known.ranges.bits)
+      (known.shldv_epi64.ensures.value ∙ ap (λ x. both x known.permutex2var_epi64-low.result known.set1_epi64x.result) near ∙ ap (λ y. both (near-left v q) y known.set1_epi64x.result) far
+        ∙ ap (both (near-left v q) (far-left v q)) count)
+
+pub raw-shr256-returns {𝓁} : raw-shr256-returns-goal {𝓁}
+raw-shr256-returns known =
+    let v = known.args.v in let fill = known.args.fill in let bits = known.args.bits in let q = bits / 64 in
+    let limbs : known.set1_epi64x-limbs.result ≡ q ∷ q ∷ q ∷ q ∷ [] = same-lanes q _ known.set1_epi64x-limbs.ensures.value (omega known.ranges.bits) in
+    let count : known.set1_epi64x.result ≡ bits ∷ bits ∷ bits ∷ bits ∷ [] = same-lanes bits _ known.set1_epi64x.ensures.value (omega known.ranges.bits) in
+    let order = λ (from by : List ℕ). lanes4 (λ i. (get_or from i 0 + get_or by i 0) % 2 ^ 64) in
+    let chosen = λ (by : List ℕ). lanes4 (λ i. pick_word v fill (get_or by i 0)) in
+    let near : known.permutex2var_epi64-low.result ≡ near-right v fill q
+          = known.permutex2var_epi64-low.ensures.value ∙ ap chosen (known.add_epi64-near.ensures.value
+              ∙ ap (λ l. order l known.set1_epi64x-limbs.result) known.setr_epi64x.ensures.value ∙ ap (order (0 ∷ 1 ∷ 2 ∷ 3 ∷ [])) limbs) in
+    let far : known.permutex2var_epi64-high.result ≡ far-right v fill q
+          = known.permutex2var_epi64-high.ensures.value ∙ ap chosen (known.add_epi64-far.ensures.value
+              ∙ ap (λ l. order l known.set1_epi64x-limbs.result) known.setr_epi64x-2.ensures.value ∙ ap (order (1 ∷ 2 ∷ 3 ∷ 4 ∷ [])) limbs) in
+    let both = λ (x y c : List ℕ). lanes4 (λ i. double_right_word (get_or x i 0) (get_or y i 0) (get_or c i 0)) in
+    all-right v fill known.shrdv_epi64.result bits q (known.ranges.v-length, known.ranges.v-lanes) (known.ranges.fill-length, known.ranges.fill-lanes)
+      (known.shrdv_epi64.range-length, known.shrdv_epi64.range-lanes) refl (omega known.ranges.bits)
+      (known.shrdv_epi64.ensures.value ∙ ap (λ x. both x known.permutex2var_epi64-high.result known.set1_epi64x.result) near ∙ ap (λ y. both (near-right v fill q) y known.set1_epi64x.result) far
+        ∙ ap (both (near-right v fill q) (far-right v fill q)) count)
+
+pub bare-safe-cell_byte-returns {𝓁} : bare-safe-cell_byte-returns-goal {𝓁}
+bare-safe-cell_byte-returns known =
+    let i = known.args.i in let cell = known.element-board-stack.value.field-0 in
+    let found : get_or known.args.board.now.stack.old (known.args.top.height - known.args.n - 1) no_word ≡ known.element-board-stack.value = seat known.args.board.now.stack.old (known.args.top.height - known.args.n - 1) known.element-board-stack.is in
+    let here : (get_or (known.args.board.now.under ∷ known.args.board.now.stack.old) (known.args.top.height - known.args.n) no_word).field-0 ≡ cell
+          = ap (λ n. (get_or (known.args.board.now.under ∷ known.args.board.now.stack.old) n no_word).field-0) {y = suc (known.args.top.height - known.args.n - 1)} (omega known.requires.0) ∙ ap (λ w. w.field-0) found in
+    let limb = held-at cell (i / 8) known.element-board-stack-field-0.is in
+    ap (λ s. known.element-board-stack-field-0.value / 2 ^ s % 256) (mod-eq_of_lt (let small : 8 * (i % 8) < 2 ^ 32 = omega in small)) ∙ ap (λ x. x / 2 ^ (8 * (i % 8)) % 256) (sym limb)
+      ∙ byte-in cell i (i / 8) (known.ranges.board-stack-items-field-0-length _ _ known.element-board-stack.is, λ i low. known.ranges.board-stack-items-field-0-items _ _ known.element-board-stack.is i (get_or cell i 0) (get_elem?-eq-get_or cell 0 (omega (low, known.ranges.board-stack-items-field-0-length _ _ known.element-board-stack.is)))) known.requires.2 refl ∙ ap (λ l. number l / 2 ^ (8 * i) % 256) (sym here)
+
+pub raw-shifted_left-returns {𝓁} : raw-shifted_left-returns-goal {𝓁}
+raw-shifted_left-returns known =
+    let a = known.args.a in let b = known.args.b in let wa : Word known.args.a = (known.ranges.a-length, known.ranges.a-lanes) in
+    elim known.after-if-fits_u64.branch [
+        inl w ↦
+          let few : number a < 2 ^ 64 = grind only (w.if-fits_u64.is, known.fits_u64.ensures.value) in
+          let count : w.to_low-then-to_low-lt256.result % 2 ^ 8 ≡ number a = omega (w.to_low-then-to_low-lt256.ensures.value, w.to_low.ensures.value, w.if-to_low-lt256.is, low-word a wa few) in
+          ap number w.value-is ∙ w.shl256.ensures.value ∙ ap (λ n. number b * 2 ^ n % 2 ^ 256) count
+      | inr w ↦ ap number (w.value-is ∙ w.setzero_si256.ensures.value ∙ four-times 0) ∙ past-left (number b) (number a)
+            (elim w.not-then-fits_u64.branch [
+                inl x ↦ (let many : 2 ^ 64 ≤ number a = grind only (x.if-fits_u64.is, known.fits_u64.ensures.value) in omega many)
+              | inr x ↦ omega (x.if-to_low-lt256.is, x.to_low.ensures.value, at-least a wa) ])
+      ]
+
+pub raw-shifted_right-returns {𝓁} : raw-shifted_right-returns-goal {𝓁}
+raw-shifted_right-returns known =
+    let a = known.args.a in let b = known.args.b in let wa : Word known.args.a = (known.ranges.a-length, known.ranges.a-lanes) in
+    let small = word-below b (known.ranges.b-length, known.ranges.b-lanes) in
+    elim known.after-if-fits_u64.branch [
+        inl w ↦
+          let few : number a < 2 ^ 64 = grind only (w.if-fits_u64.is, known.fits_u64.ensures.value) in
+          let count : w.to_low-then-to_low-lt256.result % 2 ^ 8 ≡ number a = omega (w.to_low-then-to_low-lt256.ensures.value, w.to_low.ensures.value, w.if-to_low-lt256.is, low-word a wa few) in
+          let none : number w.setzero_si256.result ≡ 0 = ap number (w.setzero_si256.ensures.value ∙ four-times 0) in
+          ap number w.value-is ∙ w.shr256.ensures.value ∙ ap (λ n. (number b + 2 ^ 256 * n) / 2 ^ (w.to_low-then-to_low-lt256.result % 2 ^ 8) % 2 ^ 256) none
+            ∙ ap (λ n. n / 2 ^ (w.to_low-then-to_low-lt256.result % 2 ^ 8) % 2 ^ 256) {y = number b} omega
+            ∙ ap (λ n. number b / 2 ^ n % 2 ^ 256) count ∙ mod-eq_of_lt (omega (small, div-le_self (number b) (2 ^ number a)))
+      | inr w ↦ ap number (w.value-is ∙ w.setzero_si256-else-fits_u64.ensures.value ∙ four-times 0) ∙ past-right (number b) (number a) small
+            (elim w.not-then-fits_u64.branch [
+                inl x ↦ (let many : 2 ^ 64 ≤ number a = grind only (x.if-fits_u64.is, known.fits_u64.ensures.value) in omega many)
+              | inr x ↦ omega (x.if-to_low-lt256.is, x.to_low.ensures.value, at-least a wa) ])
+      ]
+
+pub raw-shifted_signed-returns {𝓁} : raw-shifted_signed-returns-goal {𝓁}
+raw-shifted_signed-returns known =
+    let a = known.args.a in let b = known.args.b in let wa : Word known.args.a = (known.ranges.a-length, known.ranges.a-lanes) in
+    let wb : Word known.args.b = (known.ranges.b-length, known.ranges.b-lanes) in let small = word-below b wb in
+    let lanes = λ (l : List ℕ). (let x = get_or l 3 0 in x ∷ x ∷ x ∷ x ∷ []) in
+    let fill : number known.permute4x64_epi64-sign.result ≡ cond (ltb (number b) (2 ^ 255)) 0 (2 ^ 256 - 1)
+          = sign-word b _ wb (known.permute4x64_epi64-sign.ensures.value ∙ ap lanes known.srai_epi64.ensures.value) in
+    elim known.after-if-fits_u64.branch [
+        inl w ↦
+          let few : number a < 2 ^ 64 = grind only (w.if-fits_u64.is, known.fits_u64.ensures.value) in
+          let count : w.to_low-then-to_low-lt256.result % 2 ^ 8 ≡ number a = omega (w.to_low-then-to_low-lt256.ensures.value, w.to_low.ensures.value, w.if-to_low-lt256.is, low-word a wa few) in
+          ap number w.value-is ∙ w.shr256.ensures.value ∙ ap (λ n. (number b + 2 ^ 256 * n) / 2 ^ (w.to_low-then-to_low-lt256.result % 2 ^ 8) % 2 ^ 256) fill
+            ∙ ap (λ n. (number b + 2 ^ 256 * cond (ltb (number b) (2 ^ 255)) 0 (2 ^ 256 - 1)) / 2 ^ n % 2 ^ 256) count
+            ∙ signed-shift (number b) (number a) small (omega (w.if-to_low-lt256.is, w.to_low.ensures.value, low-word a wa few))
+      | inr w ↦ ap number w.value-is ∙ fill ∙ signed-past (number b) (number a) small
+            (elim w.not-then-fits_u64.branch [
+                inl x ↦ (let many : 2 ^ 64 ≤ number a = grind only (x.if-fits_u64.is, known.fits_u64.ensures.value) in omega many)
+              | inr x ↦ omega (x.if-to_low-lt256.is, x.to_low.ensures.value, at-least a wa) ])
+      ]
+
+told : (b : Bool) (r : List ℕ) → r ≡ truth b ∷ 0 ∷ 0 ∷ 0 ∷ [] → number r ≡ truth b
+told b r is = low-only r (truth b) is
+
+pub raw-paired-returns {𝓁} : raw-paired-returns-goal {𝓁}
+raw-paired-returns known =
+    let a = known.args.a in let b = known.args.b in
+    let wa : Word known.args.a = (known.ranges.a-length, known.ranges.a-lanes) in let wb : Word known.args.b = (known.ranges.b-length, known.ranges.b-lanes) in
+    elim known.match-op.branch [
+        inl w ↦ works 0x01 w.in_1.is w.value-is (w.add256.ensures.value)
+      | inr (inl w) ↦ works 0x02 w.in_2.is w.value-is (w.mul256.ensures.value)
+      | inr (inr (inl w)) ↦ works 0x03 w.in_3.is w.value-is (w.sub256.ensures.value)
+      | inr (inr (inr (inl w))) ↦ works 0x10 w.in_16.is w.value-is (told w.lt256.result _ w.from_low.ensures.value ∙ ap truth w.lt256.ensures.value)
+      | inr (inr (inr (inr (inl w)))) ↦ works 0x11 w.in_17.is w.value-is (told w.lt256-in_17.result _ w.from_low-in_17.ensures.value ∙ ap truth w.lt256-in_17.ensures.value)
+      | inr (inr (inr (inr (inr (inl w))))) ↦ works 0x12 w.in_18.is w.value-is (told w.slt256.result _ w.from_low-in_18.ensures.value ∙ ap truth w.slt256.ensures.value)
+      | inr (inr (inr (inr (inr (inr (inl w)))))) ↦ works 0x13 w.in_19.is w.value-is (told w.slt256-in_19.result _ w.from_low-in_19.ensures.value ∙ ap truth w.slt256-in_19.ensures.value)
+      | inr (inr (inr (inr (inr (inr (inr (inl w))))))) ↦ works 0x14 w.in_20.is w.value-is (told w.is_zero.result _ w.from_low-in_20.ensures.value ∙ ap truth (w.is_zero.ensures.value ∙ ap (λ n. eqb n 0) (xored a b w.xor_si256.result wa wb w.xor_si256.ensures.value) ∙ equal-xor (number a) (number b)))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inl w)))))))) ↦ works 0x16 w.in_22.is w.value-is (anded a b w.and_si256.result wa wb w.and_si256.ensures.value)
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w))))))))) ↦ works 0x17 w.in_23.is w.value-is (ored a b w.or_si256.result wa wb w.or_si256.ensures.value)
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w)))))))))) ↦ works 0x18 w.in_24.is w.value-is (xored a b w.xor_si256-in_24.result wa wb w.xor_si256-in_24.ensures.value)
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w))))))))))) ↦ works 0x1b w.in_27.is w.value-is (w.shifted_left.ensures.value)
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w)))))))))))) ↦ works 0x1c w.in_28.is w.value-is (w.shifted_right.ensures.value)
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (w))))))))))))) ↦ works 0x1d (omega (known.requires, w.in_default.is)) w.value-is (w.shifted_signed.ensures.value)
+      ]
+  where
+    works : (o : ℕ) → known.args.op ≡ o → {x : List ℕ} → known.match-op.value ≡ x → number x ≡ compute o (number known.args.a ∷ number known.args.b ∷ [])
+        → number known.match-op.value ≡ compute known.args.op (number known.args.a ∷ number known.args.b ∷ [])
+    works o is same does = ap number same ∙ does ∙ ap (λ o. compute o (number known.args.a ∷ number known.args.b ∷ [])) (sym is)
+
+pub raw-single-returns {𝓁} : raw-single-returns-goal {𝓁}
+raw-single-returns known =
+    let a = known.args.a in let wa : Word known.args.a = (known.ranges.a-length, known.ranges.a-lanes) in
+    elim known.match-op.branch [
+        inl w ↦ works 0x15 w.in_21.is w.value-is (told w.is_zero.result _ w.from_low.ensures.value ∙ ap truth w.is_zero.ensures.value)
+      | inr (inl w) ↦ works 0x19 w.in_25.is w.value-is (flipped a w.set1_epi64x.result w.xor_si256.result wa (w.set1_epi64x.range-length, w.set1_epi64x.range-lanes) w.xor_si256.ensures.value
+            (ap number (w.set1_epi64x.ensures.value ∙ four-times (2 ^ 64 - 1)) ∙ omega))
+      | inr (inr w) ↦ works 0x1e (last known.requires w.in_default.is.0 w.in_default.is.1.0) w.value-is (low-only _ _ w.from_low-in_default.ensures.value ∙ w.leading_zeros.ensures.value ∙ ap (λ l. clz (number l)) w.to_words.ensures.value)
+      ]
+  where
+    works : (o : ℕ) → known.args.op ≡ o → {x : List ℕ} → known.match-op.value ≡ x → number x ≡ compute o (number known.args.a ∷ []) → number known.match-op.value ≡ compute known.args.op (number known.args.a ∷ [])
+    works o is same does = ap number same ∙ does ∙ ap (λ o. compute o (number known.args.a ∷ [])) (sym is)
+    last : Singles known.args.op → (known.args.op ≢ 21) → (known.args.op ≢ 25) → known.args.op ≡ 0x1e
+    last which a b = elim which [ inl x ↦ absurd (a x) | inr (inl x) ↦ absurd (b x) | inr (inr x) ↦ x ]

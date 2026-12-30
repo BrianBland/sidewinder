@@ -2,7 +2,7 @@
 
 ghost { from native.List use get_or };
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, OnceLock};
 use u256::U256;
 
@@ -10,7 +10,6 @@ pub use crate::database::Database;
 use crate::amsterdam::{reading_table, rendered};
 use crate::analysis::{analyze, without_unknown, Analysis};
 use crate::opcode::OpInfo;
-use crate::program::{compile, Program};
 
 mod text;
 
@@ -89,13 +88,10 @@ struct Image {
     len: usize,
     analysis: OnceLock<Analysis>,
     analysis_clz: OnceLock<Analysis>,
-    program: OnceLock<Program>,
-    program_clz: OnceLock<Program>,
     merge: OnceLock<Box<Elder>>,
     shanghai: OnceLock<Box<Elder>>,
     amsterdam: OnceLock<Box<Elder>>,
     identity: OnceLock<u64>,
-    heat: AtomicU32,
     native: AtomicU64,
     native_clz: AtomicU64,
     ghost fit: { len + 33 ≡ length padded },
@@ -113,30 +109,11 @@ impl Image {
         }
         total
     }
-
-    #[never_panics]
-    fn program_bytes(&self) -> usize {
-        let mut total: usize = 0;
-        for cell in [&self.program, &self.program_clz] {
-            if let Some(program) = cell.get() {
-                total = total.saturating_add(program.heap_bytes());
-            }
-        }
-        for cell in [&self.merge, &self.shanghai, &self.amsterdam] {
-            if let Some(elder) = cell.get() {
-                if let Some(program) = elder.program.get() {
-                    total = total.saturating_add(program.heap_bytes());
-                }
-            }
-        }
-        total
-    }
 }
 
 struct Elder {
     padded: Vec<u8>,
     analysis: Analysis,
-    program: OnceLock<Program>,
     native: AtomicU64,
     ghost fit: { 33 ≤ length padded },
     ghost zeros: { (i : ℕ) → length padded - 33 ≤ i → get_or padded i 0 ≡ 0 },
@@ -153,7 +130,7 @@ pub struct FrozenCode {
 impl FrozenCode {
     #[never_panics]
     pub fn bytes(&self) -> usize {
-        self.image.padded.len().saturating_mul(2).saturating_add(self.image.elder_bytes()).saturating_add(self.image.program_bytes())
+        self.image.padded.len().saturating_mul(2).saturating_add(self.image.elder_bytes())
     }
 
     #[never_panics]
@@ -178,11 +155,6 @@ impl Bytecode {
         let image = &self.image;
         let elders = [&image.merge, &image.shanghai, &image.amsterdam];
         image.analysis.get().is_some() || image.analysis_clz.get().is_some() || elders.into_iter().any(|elder| elder.get().is_some())
-    }
-
-    #[never_panics]
-    pub fn decoded(&self) -> bool {
-        self.image.program.get().is_some() || self.image.program_clz.get().is_some()
     }
 
     #[inline]
@@ -220,75 +192,6 @@ impl Bytecode {
 
     #[inline]
     #[never_panics]
-    pub(crate) fn touch(&self) -> u32 {
-        self.image.heat.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
-    }
-
-    #[inline]
-    #[never_panics]
-    pub(crate) fn program_if_ready(&self, fork: Fork) -> Option<(&Analysis, &Program)> {
-        match fork {
-            Fork::Osaka => Some((self.image.analysis_clz.get()?, self.image.program_clz.get()?)),
-            Fork::Prague | Fork::Cancun => Some((self.image.analysis.get()?, self.image.program.get()?)),
-            Fork::Shanghai => {
-                let elder = self.image.shanghai.get()?;
-                Some((&elder.analysis, elder.program.get()?))
-            }
-            Fork::Amsterdam => {
-                let elder = self.image.amsterdam.get()?;
-                Some((&elder.analysis, elder.program.get()?))
-            }
-            Fork::Merge => {
-                let elder = self.image.merge.get()?;
-                Some((&elder.analysis, elder.program.get()?))
-            }
-        }
-    }
-
-    #[never_panics]
-    pub(crate) fn program(&self, table: &[OpInfo; 256], fork: Fork) -> Option<(&[u8], &Analysis, &Program)> {
-        if self.image.len >= u32::MAX as usize - 64 {
-            return None;
-        }
-        match fork {
-            Fork::Osaka => {
-                let analysis = self.image.analysis_clz.get_or_init(|| {
-                    let len = self.image.len.min(u32::MAX as usize - 65);
-                    analyze(self.image.padded.as_slice(), len, table)
-                });
-                let prog = self.image.program_clz.get_or_init(|| {
-                    let len = self.image.len.min(u32::MAX as usize - 65);
-                    compile(self.image.padded.as_slice(), self.image.padded.as_slice(), len, table, analysis)
-                });
-                Some((self.image.padded.as_slice(), analysis, prog))
-            }
-            Fork::Prague | Fork::Cancun => {
-                let analysis = self.image.analysis.get_or_init(|| {
-                    let len = self.image.len.min(u32::MAX as usize - 65);
-                    analyze(self.image.padded.as_slice(), len, table)
-                });
-                let prog = self.image.program.get_or_init(|| {
-                    let len = self.image.len.min(u32::MAX as usize - 65);
-                    compile(self.image.padded.as_slice(), self.image.padded.as_slice(), len, table, analysis)
-                });
-                Some((self.image.padded.as_slice(), analysis, prog))
-            }
-            Fork::Amsterdam => {
-                let elder = self.renewed(table)?;
-                let prog = elder.program.get_or_init(|| {
-                    let len = self.image.len.min(u32::MAX as usize - 65);
-                    let bound = len.min(elder.padded.len().saturating_sub(33));
-                    compile(elder.padded.as_slice(), self.image.padded.as_slice(), bound, &reading_table(table), &elder.analysis)
-                });
-                Some((elder.padded.as_slice(), &elder.analysis, prog))
-            }
-            Fork::Shanghai => self.elder_program(&self.image.shanghai, table),
-            Fork::Merge => self.elder_program(&self.image.merge, table),
-        }
-    }
-
-    #[inline]
-    #[never_panics]
     pub(crate) fn native(&self, fork: Fork) -> Option<&AtomicU64> {
         match fork {
             Fork::Osaka => Some(&self.image.native_clz),
@@ -313,7 +216,7 @@ impl Bytecode {
             let len = self.image.len.min(u32::MAX as usize - 65);
             let padded = without_unknown(self.image.padded.as_slice(), len, table);
             let analysis = analyze(padded.as_slice(), len, table);
-            Box::new(Elder { padded, analysis, program: OnceLock::new(), native: AtomicU64::new(0) })
+            Box::new(Elder { padded, analysis, native: AtomicU64::new(0) })
         });
         Some((elder.padded.as_slice(), &elder.analysis))
     }
@@ -327,28 +230,8 @@ impl Bytecode {
             let len = self.image.len.min(u32::MAX as usize - 65);
             let padded = rendered(self.image.padded.as_slice(), len, table);
             let analysis = analyze(padded.as_slice(), len, &reading_table(table));
-            Box::new(Elder { padded, analysis, program: OnceLock::new(), native: AtomicU64::new(0) })
+            Box::new(Elder { padded, analysis, native: AtomicU64::new(0) })
         }))
-    }
-
-    #[cold]
-    #[never_panics]
-    fn elder_program<'a>(&'a self, cell: &'a OnceLock<Box<Elder>>, table: &[OpInfo; 256]) -> Option<(&'a [u8], &'a Analysis, &'a Program)> {
-        if self.image.len >= u32::MAX as usize - 64 {
-            return None;
-        }
-        let elder = cell.get_or_init(|| {
-            let len = self.image.len.min(u32::MAX as usize - 65);
-            let padded = without_unknown(self.image.padded.as_slice(), len, table);
-            let analysis = analyze(padded.as_slice(), len, table);
-            Box::new(Elder { padded, analysis, program: OnceLock::new(), native: AtomicU64::new(0) })
-        });
-        let prog = elder.program.get_or_init(|| {
-            let len = self.image.len.min(u32::MAX as usize - 65);
-            let bound = len.min(elder.padded.len().saturating_sub(33));
-            compile(elder.padded.as_slice(), self.image.padded.as_slice(), bound, table, &elder.analysis)
-        });
-        Some((elder.padded.as_slice(), &elder.analysis, prog))
     }
 
     #[never_panics]

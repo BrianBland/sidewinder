@@ -1,0 +1,387 @@
+#![dialect(Rust)]
+
+ghost { from native.List use drop, get_or, replicate, set };
+ghost { from Rattle.step.specs.Memory use read };
+ghost { from Rattle.core.specs.Numbers.Simd use HasBytes };
+ghost { from Rattle.step.specs.States use no_word };
+ghost { from Rattle.u256.specs use number, of_big_endian };
+ghost { from Rattle.evm.specs.Raw use Laid };
+ghost { from Rattle.step.specs.Lemmas.Reading use Bytes };
+
+use u256::U256;
+
+use crate::analysis::Analysis;
+use crate::host::STACK_LIMIT;
+use crate::types::Address;
+use lanes::{self, W};
+
+#[derive(Clone, Copy)]
+pub struct Top {
+    height: usize,
+}
+
+impl Top {
+    #[inline(always)]
+    #[total]
+    pub fn down(self, n: usize) -> Self
+        requires { n ≤ self.height }
+        ensures { result.height ≡ self.height - n }
+    {
+        Self { height: self.height - n }
+    }
+
+    #[inline(always)]
+    #[total]
+    pub fn up(self, n: usize) -> Self
+        requires { self.height + n ≤ 1024 }
+        ensures { result.height ≡ self.height + n }
+    {
+        Self { height: self.height + n }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct At {
+    index: usize,
+}
+
+impl At {
+    #[inline(always)]
+    #[total]
+    pub fn ahead(self, n: usize) -> Self
+        requires { self.index + n < 2 ^ usize_bits }
+        ensures { result.index ≡ self.index + n }
+    {
+        Self { index: self.index + n }
+    }
+
+    #[inline(always)]
+    #[total]
+    pub fn index(self) -> usize
+        ensures { result ≡ self.index }
+    {
+        self.index
+    }
+}
+
+pub struct Board<'a> {
+    pub under: U256,
+    pub stack: &'a mut [U256; STACK_LIMIT],
+    pub code: &'a [u8],
+    pub memory: &'a mut Vec<u8>,
+    pub base: usize,
+    pub blocks: &'a Analysis,
+}
+
+pub struct Scene<'a> {
+    pub address: Address,
+    pub caller: Address,
+    pub origin: Address,
+    pub value: U256,
+    pub price: U256,
+    pub chain_id: u64,
+    pub input: &'a [u8],
+    pub returned: &'a [u8],
+}
+
+#[inline(always)]
+#[total]
+pub fn top_of(height: usize) -> Top
+    ensures { result.height ≡ height }
+{
+    Top { height }
+}
+
+#[inline(always)]
+#[total]
+pub fn height_of(_board: &Board, top: Top) -> usize
+    ensures { result ≡ top.height }
+{
+    top.height
+}
+
+#[inline(always)]
+#[total]
+pub fn index_of(_board: &Board, at: At) -> usize
+    ensures { result ≡ at.index }
+{
+    at.index
+}
+
+#[inline(always)]
+#[total]
+pub fn at_of(_board: &Board, index: usize) -> At
+    ensures { result.index ≡ index }
+{
+    At { index }
+}
+
+#[inline(always)]
+#[total]
+pub fn cell(board: &Board, top: Top, n: usize) -> W
+    requires { (n ≤ top.height) × (top.height ≤ 1024) }
+    ensures { result ≡ (get_or (board.now.under ∷ board.now.stack.old) (top.height - n) no_word).field-0 }
+{
+    let at = top.height - n;
+    if at == 0 { lanes::from_words(board.under.0) } else { lanes::from_words(board.stack[at - 1].0) }
+}
+
+#[inline(always)]
+#[total]
+pub fn cell_byte(board: &Board, top: Top, n: usize, i: usize) -> u8
+    requires { (n < top.height) × (top.height ≤ 1024) × (i < 32) }
+    ensures {
+        result ≡ number (get_or (board.now.under ∷ board.now.stack.old) (top.height - n) no_word).field-0 / 2 ^ (8 * i) % 256
+    }
+{
+    (board.stack[top.height - n - 1].0[i / 8] >> ((8 * (i % 8)) as u32)) as u8
+}
+
+#[inline(always)]
+#[total]
+pub fn put(board: &mut Board, top: Top, n: usize, word: W)
+    requires { (n ≤ top.height) × (top.height ≤ 1024) }
+    ensures {
+        (board.new.under ∷ board.new.stack.old) ≡ set (board.old.under ∷ board.old.stack.old) (top.height - n) (record { field-0 = word })
+    }
+    ensures same {
+        (board.new.stack.new ≡ board.old.stack.new) × (board.new.code ≡ board.old.code) × (board.new.memory ≡ board.old.memory)
+            × (board.new.base ≡ board.old.base) × (board.new.blocks ≡ board.old.blocks)
+    }
+{
+    let at = top.height - n;
+    let word = U256(lanes::to_words(word));
+    if at == 0 {
+        board.under = word;
+    } else {
+        board.stack[at - 1] = word;
+    }
+}
+
+#[inline(always)]
+#[total]
+pub fn byte(board: &Board, at: At, n: usize) -> u8
+    requires { at.index + n < length board.now.code.now }
+    ensures { result ≡ get_or board.now.code.now (at.index + n) 0 }
+{
+    board.code[at.index + n]
+}
+
+#[inline(always)]
+#[total]
+pub fn code_word(board: &Board, at: At, n: usize) -> u64
+    requires { at.index + n + 8 ≤ length board.now.code.now }
+    ensures { result ≡ of_big_endian (take 8 (drop (at.index + n) board.now.code.now)) }
+{
+    let start = at.index + n;
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&board.code[start..start + 8]);
+    u64::from_be_bytes(bytes)
+}
+
+#[inline(always)]
+#[total]
+pub fn code_load32(board: &Board, at: At, n: usize) -> W
+    requires { at.index + n + 32 ≤ length board.now.code.now }
+    ensures { HasBytes 8 4 result (take 32 (drop (at.index + n) board.now.code.now)) }
+{
+    let start = at.index + n;
+    let mut bytes = [0u8; 32];
+    bytes.copy_from_slice(&board.code[start..start + 32]);
+    lanes::from_bytes(bytes)
+}
+
+#[inline(always)]
+#[total]
+pub fn soon(_board: &Board, _index: usize) {}
+
+#[inline(always)]
+#[total]
+pub fn mem_len(board: &Board) -> u64
+    requires { board.now.base ≤ length board.now.memory.old }
+    ensures { result ≡ length board.now.memory.old - board.now.base }
+{
+    (board.memory.len() - board.base) as u64
+}
+
+#[inline(always)]
+#[total]
+pub fn mem_limit(board: &Board) -> u64
+    requires { board.now.base ≤ length board.now.memory.old }
+    ensures { result ≡ length board.now.memory.old - board.now.base - 31 }
+{
+    ((board.memory.len() - board.base) as u64).saturating_sub(31)
+}
+
+#[inline(always)]
+#[total]
+pub fn mem_load32(board: &Board, offset: usize) -> W
+    requires { board.now.base + offset + 32 ≤ length board.now.memory.old }
+    ensures { HasBytes 8 4 result (take 32 (drop (board.now.base + offset) board.now.memory.old)) }
+{
+    let start = board.base + offset;
+    let mut bytes = [0u8; 32];
+    bytes.copy_from_slice(&board.memory[start..start + 32]);
+    lanes::from_bytes(bytes)
+}
+
+#[inline(always)]
+#[total]
+pub fn mem_store32(board: &mut Board, offset: usize, word: W)
+    requires { board.old.base + offset + 32 ≤ length board.old.memory.old }
+    ensures {
+        (bytes : List ℕ) × HasBytes 8 4 word bytes × (length bytes ≡ 32) × Bytes bytes × Laid bytes offset board.old board.new
+    }
+{
+    let start = board.base + offset;
+    let bytes = lanes::to_bytes(word);
+    board.memory[start..start + 32].copy_from_slice(&bytes);
+}
+
+#[inline(always)]
+#[total]
+pub fn mem_store8(board: &mut Board, offset: usize, byte: u8)
+    requires { board.old.base + offset < length board.old.memory.old }
+    ensures { Laid (byte ∷ []) offset board.old board.new }
+{
+    let at = board.base + offset;
+    board.memory[at] = byte;
+}
+
+#[inline(always)]
+#[total]
+pub fn starts_len(board: &Board) -> usize
+    ensures { result ≡ length board.now.blocks.now.starts }
+{
+    board.blocks.parts().0.len()
+}
+
+#[inline(always)]
+#[total]
+pub fn starts_word(board: &Board, word: usize) -> u64
+    requires { word < length board.now.blocks.now.starts }
+    ensures { result ≡ get_or board.now.blocks.now.starts word 0 }
+{
+    board.blocks.parts().0[word]
+}
+
+#[inline(always)]
+#[total]
+pub fn ranks_entry(board: &Board, word: usize) -> u32
+    requires { word < length board.now.blocks.now.ranks }
+    ensures { result ≡ get_or board.now.blocks.now.ranks word 0 }
+{
+    board.blocks.parts().1[word]
+}
+
+#[inline(always)]
+#[total]
+pub fn block_entry(board: &Board, rank: usize) -> u64
+    requires { rank < length board.now.blocks.now.blocks }
+    ensures { result ≡ get_or board.now.blocks.now.blocks rank 0 }
+{
+    board.blocks.parts().2[rank]
+}
+
+#[inline(always)]
+#[total]
+fn padded(bytes: &[u8]) -> W
+    requires { length bytes.now ≤ 32 }
+    ensures { HasBytes 8 4 result (bytes.now ++ replicate (32 - length bytes.now) 0) }
+{
+    let mut word = [0u8; 32];
+    word[..bytes.len()].copy_from_slice(bytes);
+    lanes::from_bytes(word)
+}
+
+#[inline(always)]
+#[total]
+pub fn address(scene: &Scene) -> W
+    ensures { HasBytes 8 4 result (scene.now.address ++ replicate 12 0) }
+{
+    padded(&scene.address)
+}
+
+#[inline(always)]
+#[total]
+pub fn origin(scene: &Scene) -> W
+    ensures { HasBytes 8 4 result (scene.now.origin ++ replicate 12 0) }
+{
+    padded(&scene.origin)
+}
+
+#[inline(always)]
+#[total]
+pub fn caller(scene: &Scene) -> W
+    ensures { HasBytes 8 4 result (scene.now.caller ++ replicate 12 0) }
+{
+    padded(&scene.caller)
+}
+
+#[inline(always)]
+#[total]
+pub fn value(scene: &Scene) -> W
+    ensures { result ≡ scene.now.value.field-0 }
+{
+    lanes::from_words(scene.value.0)
+}
+
+#[inline(always)]
+#[total]
+pub fn price(scene: &Scene) -> W
+    ensures { result ≡ scene.now.price.field-0 }
+{
+    lanes::from_words(scene.price.0)
+}
+
+#[inline(always)]
+#[total]
+pub fn chain_id(scene: &Scene) -> u64
+    ensures { result ≡ scene.now.chain_id }
+{
+    scene.chain_id
+}
+
+#[inline(always)]
+#[total]
+pub fn input_len(scene: &Scene) -> u64
+    ensures { result ≡ length scene.now.input.now }
+{
+    scene.input.len() as u64
+}
+
+#[inline(always)]
+#[total]
+pub fn returned_len(scene: &Scene) -> u64
+    ensures { result ≡ length scene.now.returned.now }
+{
+    scene.returned.len() as u64
+}
+
+#[inline(always)]
+#[total]
+pub fn input_limit(scene: &Scene) -> u64
+    ensures { result ≡ length scene.now.input.now - 31 }
+{
+    (scene.input.len() as u64).saturating_sub(31)
+}
+
+#[inline(always)]
+#[total]
+pub fn input_load32(scene: &Scene, offset: usize) -> W
+    requires { offset + 32 ≤ length scene.now.input.now }
+    ensures { HasBytes 8 4 result (take 32 (drop offset scene.now.input.now)) }
+{
+    let mut bytes = [0u8; 32];
+    bytes.copy_from_slice(&scene.input[offset..offset + 32]);
+    lanes::from_bytes(bytes)
+}
+
+#[inline(always)]
+#[total]
+pub fn input_tail(scene: &Scene, offset: usize) -> W
+    requires { (offset < length scene.now.input.now) × (length scene.now.input.now ≤ offset + 31) }
+    ensures { HasBytes 8 4 result (read offset 32 scene.now.input.now) }
+{
+    padded(&scene.input[offset..])
+}

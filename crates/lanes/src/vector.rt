@@ -1,0 +1,50 @@
+#![dialect(Rust)]
+
+use crate::W;
+use core::simd::{Mask, Select, Simd, ToBytes};
+
+ghost { from Rattle.core.specs.Numbers.Simd use HasBytes };
+ghost { from Rattle.lanes.specs use BytePermutation };
+
+#[inline(always)]
+#[total]
+pub fn from_words(words: [u64; 4]) -> W
+    ensures { result ≡ words }
+{
+    W::from_array(words)
+}
+
+#[inline(always)]
+#[total]
+pub fn to_words(word: W) -> [u64; 4]
+    ensures { result ≡ word }
+{
+    word.to_array()
+}
+
+#[inline(always)]
+#[total]
+pub fn from_bytes(bytes: [u8; 32]) -> W
+    ensures { HasBytes 8 4 result bytes }
+{
+    W::from_le_bytes(Simd::from_array(bytes))
+}
+
+#[inline(always)]
+#[total]
+pub fn to_bytes(word: W) -> [u8; 32]
+    ensures { HasBytes 8 4 word result }
+{
+    word.to_le_bytes().to_array()
+}
+
+#[inline(always)]
+#[total]
+pub fn maskz_permutexvar_epi8(k: u32, idx: W, a: W) -> W
+    ensures { BytePermutation k idx a result }
+{
+    let indices = idx.to_le_bytes() & Simd::splat(31);
+    let shuffled = a.to_le_bytes().swizzle_dyn(indices);
+    let selected = Mask::<i8, 32>::from_bitmask(k as u64).select(shuffled, Simd::splat(0));
+    W::from_le_bytes(selected)
+}

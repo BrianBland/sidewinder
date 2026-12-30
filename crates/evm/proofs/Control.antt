@@ -17,15 +17,15 @@ from native.List use get_elem?, get_elem?-eq-get_or, get_or
 from native.Nat use mod-eq_of_lt
 from std.Path use ap, subst, sym, ◌∙◌
 
-held-at : (list : List ℕ) (i : ℕ) {x : ℕ} → get_elem? list i ≡ Some x → get_or list i 0 ≡ x
+pub held-at : (list : List ℕ) (i : ℕ) {x : ℕ} → get_elem? list i ≡ Some x → get_or list i 0 ≡ x
 held-at list i found = grind only (get_elem?-eq-get_or list 0 (in-list list i found), found)
 
 -- Eleven bits of a word fit every machine's `usize`.
-roomy : (size : PointerSize) → 2 ^ 11 ≤ 256 ^ elim size [ bits32 ↦ 4 | bits64 ↦ 8 ]
+pub roomy : (size : PointerSize) → 2 ^ 11 ≤ 256 ^ elim size [ bits32 ↦ 4 | bits64 ↦ 8 ]
 roomy bits32 = omega
 roomy bits64 = omega
 
-eleven : (target : Target) (n : ℕ) → bit_and n 2047 % address_space target ≡ n % 2 ^ 11
+pub eleven : (target : Target) (n : ℕ) → bit_and n 2047 % address_space target ≡ n % 2 ^ 11
 eleven target n =
     let is = bit_and-two-pow-sub-one 11 n in
     mod-eq_of_lt (omega (is, roomy target.pointer_size)) ∙ is

@@ -4035,3 +4035,67 @@ fn unserved_hints_do_not_leave_a_waiting_cell_for_the_next_stride() {
         assert!(source.borrow().asked.contains(&account_key(&sender)));
     }
 }
+
+struct Compiling(std::sync::atomic::AtomicUsize);
+
+impl evm::NativeSet for Compiling {
+    const COMPILES: bool = true;
+
+    fn ready(&self, _script: &evm::Script, _cell: u32) -> u32 {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        0
+    }
+
+    fn board<D: evm::Database>(&self, _script: &evm::Script, _gate: &mut evm::Gate) -> bool {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        false
+    }
+
+    fn contains(&self, _address: &Address) -> bool {
+        false
+    }
+
+    fn run<D: evm::Database>(
+        &self,
+        journal: &mut evm::Journal<D>,
+        env: &evm::Env,
+        spec: &evm::Spec,
+        call: &evm::NativeCall,
+        input: &[u8],
+    ) -> evm::PrecompileResult {
+        evm::NoNatives.run(journal, env, spec, call, input)
+    }
+}
+
+#[test]
+fn every_lane_reaches_the_compiler_behind_it() {
+    let (caller, target) = ([0x11u8; 20], [0x22u8; 20]);
+    let env = evm::Env {
+        chain_id: 1,
+        block: evm::BlockEnv {
+            number: 1,
+            coinbase: [0; 20],
+            timestamp: 1,
+            gas_limit: 30_000_000,
+            basefee: U256::ZERO,
+            prevrandao: [0; 32],
+            blob_basefee: U256::ZERO,
+            slot_number: 0,
+        },
+        tx: evm::TxEnv { origin: caller, gas_price: U256::ZERO, blob_hashes: Vec::new() },
+    };
+    let run = |natives: &dyn Fn(&mut evm::Journal<evm::InMemoryDb>, &evm::Message)| {
+        let mut db = evm::InMemoryDb::new();
+        db.set_code(&target, &[0x5b, 0x5f, 0x50, 0x00]);
+        let message = evm::Message { caller, to: Some(target), value: U256::ZERO, input: &[], gas_limit: 100_000 };
+        natives(&mut evm::Journal::new(db), &message);
+    };
+    let spec = evm::Spec::osaka();
+    let shared = Compiling(Default::default());
+    let lane = crate::Lanes::open(&crate::SharedNatives { natives: &shared });
+    run(&|journal, message| drop(evm::transact_call(journal, &env, &spec, &evm::NoPrecompiles, &lane, message)));
+    assert!(shared.0.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    let owned = crate::OwnedNatives { natives: Compiling(Default::default()) };
+    run(&|journal, message| drop(evm::transact_call(journal, &env, &spec, &evm::NoPrecompiles, &owned, message)));
+    assert!(owned.natives.0.load(std::sync::atomic::Ordering::Relaxed) > 0);
+}

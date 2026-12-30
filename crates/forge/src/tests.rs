@@ -4,13 +4,13 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Barrier;
 
 use evm::{
-    Address, Bytecode, Database, Desk, Env, Flight, FrozenCode, InMemoryDb, Journal, Landing, NativeCall, NativeSet, NoNatives,
+    Address, Bytecode, Database, Desk, Env, Flight, FrozenCode, Gate, InMemoryDb, Journal, Landing, NativeCall, NativeSet, NoNatives,
     PrecompileResult, Script, Spec, B256,
 };
 
 use jit::{Joints, Plan, Scratch};
 
-use crate::engine::FACTS;
+use crate::engine::{Context, FACTS};
 use crate::weave::{agree, contest, contest_by, perform, scene, world, Dice, Scene};
 use crate::{Compiled, Engine, Forge, Lent, Tally};
 
@@ -250,6 +250,18 @@ impl NativeSet for Forgetful {
         self.0.fly(flight, desk)
     }
 
+    fn board<D: Database>(&self, script: &Script, gate: &mut Gate) -> bool {
+        let boards = self.0.board::<D>(script, gate);
+        script.handle.store(0, Ordering::Relaxed);
+        boards
+    }
+
+    fn settle(&self, script: &Script, cell: u32, gate: &mut Gate) -> u64 {
+        let entry = self.0.settle(script, cell, gate);
+        script.handle.store(0, Ordering::Relaxed);
+        entry
+    }
+
     fn contains(&self, address: &Address) -> bool {
         self.0.contains(address)
     }
@@ -369,6 +381,11 @@ impl NativeSet for Blueprint {
         0
     }
 
+    fn board<D: Database>(&self, script: &Script, _gate: &mut Gate) -> bool {
+        self.ready(script, 1);
+        false
+    }
+
     fn contains(&self, _address: &Address) -> bool {
         false
     }
@@ -425,4 +442,38 @@ fn a_cpu_lacking_any_instruction_the_compiler_emits_gets_no_engine() {
     assert!(!Cpu { enabled_state: 5, ..whole }.runs_compiled_code());
     assert!(!Cpu { leaves: 6, ..whole }.runs_compiled_code());
     assert!(Cpu { enabled_state: 0xe7, ..whole }.runs_compiled_code());
+}
+
+#[test]
+fn compiled_code_and_the_runtime_agree_on_the_context() {
+    use core::mem::offset_of;
+    use jit::frame;
+    let places = [
+        (offset_of!(Context, stack_top), frame::STACK_TOP),
+        (offset_of!(Context, stack_start), frame::STACK_START),
+        (offset_of!(Context, gas), frame::GAS),
+        (offset_of!(Context, memory), frame::MEMORY),
+        (offset_of!(Context, memory_limit), frame::MEMORY_LIMIT),
+        (offset_of!(Context, memory_len), frame::MEMORY_LEN),
+        (offset_of!(Context, input), frame::INPUT),
+        (offset_of!(Context, input_limit), frame::INPUT_LIMIT),
+        (offset_of!(Context, input_len), frame::INPUT_LEN),
+        (offset_of!(Context, return_len), frame::RETURN_LEN),
+        (offset_of!(Context, frame), frame::FRAME),
+        (offset_of!(Context, env), frame::ENV),
+        (offset_of!(Context, desk), frame::DESK),
+        (offset_of!(Context, helpers), frame::HELPERS),
+        (offset_of!(Context, env_reads), frame::ENV_READS),
+        (offset_of!(Context, exit_pc), frame::EXIT_PC),
+        (offset_of!(Context, exit_next), frame::EXIT_NEXT),
+        (offset_of!(Context, exit_kind), frame::EXIT_KIND),
+        (offset_of!(Context, arguments), frame::ARGUMENTS),
+        (offset_of!(Context, result), frame::RESULT),
+        (offset_of!(Context, spills), frame::SPILLS),
+        (offset_of!(Context, landings), frame::LANDINGS),
+        (offset_of!(Context, first), frame::FIRST),
+    ];
+    for (index, (held, emitted)) in places.into_iter().enumerate() {
+        assert_eq!(held, emitted as usize, "place {index}");
+    }
 }

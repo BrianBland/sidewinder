@@ -155,6 +155,7 @@ mod _ (code : List ℕ) (rules : Spec) (table : List OpInfo) (starts : List ℕ)
   Walked memory slots s (Ended.Halt _) = Runs code rules Stop does from first halts
   Walked memory slots s (Ended.Stop sp pc gas) = Runs code rules Stop does from first (leaves Stop (machine base memory slots sp pc gas) s)
   Walked memory slots s (Ended.Leave sp pc gas) = Runs code rules Stop does from first (leaves (way s) (machine base memory slots sp pc gas) s)
+  Walked memory slots s Ended.Astray = ⊥
 
   abbrev pub Acted : (compiled : Bool) (memory : List ℕ) (slots : List U256) (s : S) (old new : Ended) → Option (ℕ × ℕ × ℕ) → Type 0
   Acted compiled memory slots s old new None = Walked memory slots s new
@@ -177,6 +178,7 @@ Settled old new (Turn.Pause sp pc gas) result = (new ≡ Ended.Pause sp pc gas) 
 Settled old new (Turn.Halt reason) result = (new ≡ Ended.Halt reason) × (result ≡ None)
 Settled old new (Turn.Stop sp pc gas) result = (new ≡ Ended.Stop sp pc gas) × (result ≡ None)
 Settled old new (Turn.Leave sp pc gas) result = (new ≡ Ended.Leave sp pc gas) × (result ≡ None)
+Settled old new Turn.Astray result = (new ≡ Ended.Astray) × (result ≡ None)
 
 abbrev pub answered : (sp pc gas : ℕ) → Reached → Turn
 answered sp pc gas Reached.On = Turn.On sp pc gas

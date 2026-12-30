@@ -261,6 +261,10 @@ fn boundary_inputs_do_not_panic() {
             self.ran.store(true, core::sync::atomic::Ordering::Relaxed);
             0
         }
+        fn board<D: evm::Database>(&self, script: &evm::Script, _gate: &mut evm::Gate) -> bool {
+            self.ready(script, 1);
+            false
+        }
         fn contains(&self, _address: &evm::Address) -> bool {
             false
         }

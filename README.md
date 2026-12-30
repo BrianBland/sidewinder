@@ -30,7 +30,7 @@ Each row is a check that can fail, with the command that runs it. Sizes are as o
 |---|---|---|
 | Every followed block reproduces its header: state root, receipts root, bloom, gas | Base mainnet since 19 December 2026, more than 2.4 million blocks | a node started from a snapshot and left running ([docs/NODE.md](docs/NODE.md)); it stops at a difference |
 | Sync from genesis with every receipts root checked, and a state root for every block or, far behind the tip, for every group of up to 8,192 blocks | more than 24.2 million blocks of Base mainnet and 26.4 million of Base Sepolia | `./sidewinder run --datadir DIR`, with `--network base-sepolia` for Sepolia |
-| Ethereum execution spec tests v5.4.0, state tests for Paris to Osaka: on the plain interpreter, on both engines for warm code, and with every block of code compiled by the JIT at its first visit | 58,542 of 58,542 in each of six runs | `EEST_FIXTURES=DIR tools/fixtures/eest.sh` |
+| Ethereum execution spec tests v5.4.0, state tests for Paris to Osaka: on both loops of the interpreter, and on each with every block of code compiled by the JIT at its first visit | 58,542 of 58,542 in each of four runs | `EEST_FIXTURES=DIR tools/fixtures/eest.sh` |
 | The same for Amsterdam, from the test release v21.0.3 | 16,907 of 16,907 in each of six runs | `EEST_FIXTURES=DIR tools/fixtures/eest.sh` |
 | Ethereum: every engine test of the test release v21.0.3 for Prague, Osaka and Amsterdam, each through the Engine API into a store of its own, every block undone again and every 16th store closed and opened | 61,621 tests, 75,311 blocks | `python3 -I tools/node/engine_fixtures.py --fixtures DIR` |
 | Ethereum: every reorg test of that release over the real sockets | 255 tests, all to the end | `SW_ETHEREUM_FORKS=DIR python3 tools/node/ethereum_test.py` |
@@ -39,9 +39,9 @@ Each row is a check that can fail, with the command that runs it. Sizes are as o
 | Fuzzing of every parser of bytes from a peer or a client, of the EVM, and of serial against parallel execution | 61 targets | `python3 -I tools/fuzz/run.py --seconds 20`; `--compare` runs the corpus through the native and the portable build |
 | Ethereum: what the node answers to peers, every state answer proved by the node's verifier and a sample of them again by one in Python that shares no code; transactions between four nodes; a second node that snap syncs from the first while it is killed and started again | 11,022 state answers, 10,304 of blocks | `python3 -I tools/node/peers_test.py` |
 | Hostile peers, wrong blocks, invented chains, kills and power cuts at random moments, failing system calls, full disks, too little memory, against a whole node | 38 cases | `python3 -I tools/siege/run.py` |
-| Unit tests: official vectors and vectors made by generators kept beside each crate | 117 crates | `python3 -I tools/rustc_check.py` |
-| Memory-safety proofs | 110 of 118 crates | `RATTLE_DIR=DIR toolchain/setup.sh`, then `tools/gate.sh` |
-| Proofs that nothing makes the code panic | 90 of 118 crates, including the EVM, executors, transaction pool, tracers and parsers ([docs/PROOFS.md](docs/PROOFS.md)) | the same gate |
+| Unit tests: official vectors and vectors made by generators kept beside each crate | 118 crates | `python3 -I tools/rustc_check.py` |
+| Memory-safety proofs | 111 of 119 crates | `RATTLE_DIR=DIR toolchain/setup.sh`, then `tools/gate.sh` |
+| Proofs that nothing makes the code panic | 90 of 119 crates, including the EVM, executors, transaction pool, tracers and parsers ([docs/PROOFS.md](docs/PROOFS.md)) | the same gate |
 
 - `EEST_FIXTURES` is the `state_tests` directory of `fixtures_develop.tar.gz` from the [v5.4.0 release](https://github.com/ethereum/execution-spec-tests/releases/tag/v5.4.0), or `state_tests/for_amsterdam` of the test release v21.0.3.
 - Not reproducible from this repository: blocks built by the sequencer side were accepted by a base-reth-node validator in a simulated mainnet workload. The harness adapter is not here.
@@ -66,9 +66,9 @@ Against `base-reth-node`, Base's reference node, in Base's own [benchmark](https
 
 ## What "proved" means
 
-- Rattle's verifier proves memory safety for the portable build of 110 of the 118 crates: no undefined behaviour, whatever the input. The other eight hold the state store, the state-root engine, the heap and the code that runs what the JIT compiled.
+- Rattle's verifier proves memory safety for the portable build of 111 of the 119 crates: no undefined behaviour, whatever the input. The other eight hold the state store, the state-root engine, the heap and the code that runs what the JIT compiled.
 - Proofs about results have begun: Keccak-256, 256-bit arithmetic with its divisions, RLP, the root of a Merkle Patricia trie, the encodings of transactions, headers and receipts, which headers and which transactions are valid, which batches from L1 count, the pages of the state store, gas prices, base fee, L1 fee, what a transaction is charged and who gets it, where a jump may lead, the undoing of a reverted call, the change of state that a transaction leaves, the fork schedule, the header and the access list of an Ethereum block, the messages of snap sync and the check of the state they bring do what their specifications say. [docs/PROOFS.md](docs/PROOFS.md) lists exactly what. No theorem says yet that the EVM here is the EVM; that rests on the checks above.
-- The node that runs is built from the same sources by rustc, not by Rattle, and uses processor-specific code the verifier never reads, the fast interpreter among it. Rattle compiles the whole node too, without proofs for the program as a whole, and every change must replay mainnet blocks correctly under both compilers. [docs/PROOFS.md](docs/PROOFS.md) has the details.
+- The node that runs is built from the same sources by rustc, not by Rattle, and uses processor-specific code the verifier never reads, among it the part of the fast interpreter that leads from one opcode to the next. Rattle compiles the whole node too, without proofs for the program as a whole, and every change must replay mainnet blocks correctly under both compilers. [docs/PROOFS.md](docs/PROOFS.md) has the details.
 
 ## Quickstart
 

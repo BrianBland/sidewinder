@@ -180,4 +180,4 @@ python3 -I crates/node/vectors/gen.py
 1. rootd off the critical path: root pipelined during execution, trie-input prefetch at SSTORE, incremental updates inside bottom cells, level-batched wide keccak; target is under 1 ms added after the last tx even when it is a gas-cap tx of cold writes (bench: `tools/rootd/worst.py` key files with `tools/rootd/run.py bench`).
 2. Parallel startup verification of the rootd snapshot (chunk sums are independent).
 3. Inbound clnet reachability (CL mesh starves behind NAT; most op-nodes refuse at their connection limit).
-4. The Rattle build of the node as fast as the rustc build: it lacks the processor-specific kernels and the threaded interpreter.
+4. The Rattle build of the node as fast as the rustc build: it lacks the processor-specific kernels and the threaded loop of the interpreter.

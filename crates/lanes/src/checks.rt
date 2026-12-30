@@ -1,0 +1,12 @@
+use crate::{add_epi64, cmplt_epu64_mask, from_words, mask_sub_epi64, permute4x64_epi64, to_words};
+use crate::vectors::{A, ADDED, B, LESS, MASK, MASKED_SUBTRACTED, REVERSED};
+
+#[test]
+fn lane_order_and_wraparound() {
+    let a = from_words(A);
+    let b = from_words(B);
+    assert!(to_words(add_epi64(a, b)) == ADDED);
+    assert!(to_words(mask_sub_epi64(a, MASK, a, b)) == MASKED_SUBTRACTED);
+    assert!(cmplt_epu64_mask(a, b) == LESS);
+    assert!(to_words(permute4x64_epi64::<27>(a)) == REVERSED);
+}

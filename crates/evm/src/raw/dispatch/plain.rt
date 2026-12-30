@@ -1,0 +1,183 @@
+#![dialect(Rust)]
+
+ghost { from native.List use get_or, set };
+ghost { from Rattle.evm.specs.Instructions use gas_of };
+ghost { from Rattle.evm.specs.Paper use worth };
+ghost { from Rattle.evm.specs.Raw use Ran, action_turn, carried, steps };
+ghost { from Rattle.evm.specs.Walking use Acted, Fresh, Held, Setting, Stands, ended_pc, machine, settled_pc, turn_pc };
+ghost { from Rattle.step.specs.Memory use priceless };
+ghost { from Rattle.step.specs.Opcodes use adds, takes };
+
+use step::stack::peek;
+use u256::U256;
+
+use crate::analysis::Analysis;
+use crate::bare::{self, Board};
+use crate::host::STACK_LIMIT;
+use crate::raw::{body_gas, body_jump, body_jumpdest, body_jumpi, listed, straight, Action, Hops, State, Visit};
+use crate::walk::{act, settle, Ended, Outside, Turn};
+
+const WARM_BACK_JUMPS: u32 = 512;
+
+pub struct PlainHops<'a> {
+    pub compiled: bool,
+    pub warm: bool,
+    pub from: usize,
+    pub jumps: &'a mut u32,
+}
+
+impl Hops for PlainHops<'_> {
+    ghost compiled = { λ s. s.compiled };
+    ghost flies = { λ _. ⊥ };
+    ghost settles = { λ s index. index < s.from };
+
+    #[inline(always)]
+    fn visit(&mut self, _cell: u64, state: State) -> Visit {
+        if self.compiled {
+            return Visit::Open;
+        }
+        if self.warm && state.at.index() < self.from {
+            *self.jumps = self.jumps.wrapping_add(1);
+            if *self.jumps == WARM_BACK_JUMPS {
+                return Visit::Settle;
+            }
+        }
+        Visit::Stay
+    }
+}
+
+#[inline(always)]
+#[total]
+fn told(board: &mut Board, compiled: bool, action: Action) -> Option<Turn>
+    requires { (s : _) → carried action ≡ Some s → s.top.height ≤ 1024 }
+    ensures { result ≡ cond (steps action) None (Some (action_turn compiled action)) }
+    ensures flushed {
+        (s : _) → carried action ≡ Some s
+          → (board.new.under ∷ board.new.stack.old) ≡ set (board.old.under ∷ board.old.stack.old) (s.top.height - 0) (record { field-0 = s.tos })
+    }
+    ensures same { carried action ≡ None → board.new ≡ board.old }
+    ensures kept { (board.new.stack.new ≡ board.old.stack.new) × (board.new.memory ≡ board.old.memory) }
+{
+    let (state, turn) = match action {
+        Action::Go(s) | Action::Entered(s) | Action::Landed(s) => {
+            (s, Turn::On(bare::height_of(board, s.top), bare::index_of(board, s.at), s.gas))
+        }
+        Action::Past(s) if !compiled => (s, Turn::On(bare::height_of(board, s.top), bare::index_of(board, s.at), s.gas)),
+        Action::Open(s) | Action::Past(s) => (s, Turn::Open(bare::height_of(board, s.top), bare::index_of(board, s.at), s.gas)),
+        Action::Settle(s) => (s, Turn::Warm(bare::height_of(board, s.top), bare::index_of(board, s.at), s.gas)),
+        Action::Hop(_, s) => (s, Turn::Astray),
+        Action::Halt(reason) => return Some(Turn::Halt(reason)),
+        Action::Step => return None,
+    };
+    bare::put(board, state.top, 0, state.tos);
+    Some(turn)
+}
+
+#[inline(always)]
+fn run(
+    op: u8,
+    code: &[u8],
+    blocks: &Analysis,
+    compiled: bool,
+    warm: bool,
+    jumps: &mut u32,
+    stack: &mut [U256; STACK_LIMIT],
+    memory: &mut Vec<u8>,
+    base: usize,
+    sp: usize,
+    pc: usize,
+    gas: u64,
+) -> Option<Turn>
+    requires {
+        (takes op ≤ sp) × (sp ≤ 1024) × (sp + adds op ≤ 1024 + takes op) × (pc + 33 ≤ length code.now) × (base ≤ length memory.old)
+            × (blocks.now.span + 33 ≤ length code.now) × ((pc + 1) / 64 < length blocks.now.starts)
+    }
+    ensures value {
+        usize_bits ≡ 64 → Ran op code.now blocks.now.starts blocks.now.blocks compiled base memory.old memory.new stack.old stack.new sp pc gas result
+    }
+    ensures sized { length memory.new ≡ length memory.old }
+    ensures next_bound {
+        elim result [ None ↦ ⊤ | Some turn ↦ (turn_pc turn ≤ pc + 33) ⊎ (turn_pc turn ≤ blocks.now.span) ]
+    }
+{
+    let mut board = Board { under: U256::ZERO, stack, code, memory, base, blocks };
+    let top = bare::top_of(sp);
+    let tos = bare::cell(&board, top, 0);
+    let state = State { at: bare::at_of(&board, pc), top, gas, tos };
+    let mut hops = PlainHops { compiled, warm, from: pc, jumps };
+    let action = match op {
+        0x56 => body_jump(&mut board, &mut hops, state),
+        0x57 => body_jumpi(&mut board, &mut hops, state),
+        0x5b => body_jumpdest(&mut board, &mut hops, state),
+        0x5a => body_gas(&mut board, &mut hops, state),
+        _ => straight(op, &mut board, state),
+    };
+    told(&mut board, compiled, action)
+}
+
+#[inline(always)]
+pub(crate) fn turn<O: Outside, const LEARN: bool, const FAST: bool>(
+    op: u8,
+    end: &mut Ended,
+    outside: &mut O,
+    code: &[u8],
+    blocks: &Analysis,
+    clz: bool,
+    amsterdam: bool,
+    compiled: bool,
+    jumps: &mut u32,
+    stack: &mut [U256; 1024],
+    memory: &mut Vec<u8>,
+    base: usize,
+    sp: usize,
+    next: usize,
+    gas: u64,
+) -> Option<(usize, usize, u64)>
+    spec { λ run. partial (λ call _ _ _ _ _ _ _ _ _ _ _ _ _ _ _. panics_only_if (bounds-panic call)) requires run ensures }
+    requires {
+        O-Outside.input_fits outside.old × (O-Outside.floor outside.old ≡ base) × (base ≤ length memory.old) × ((length memory.old - base) % 32 ≡ 0)
+            × (0 < next) × (op ≢ 0 → next + 32 ≤ length code.now) × (blocks.now.span + 33 ≤ length code.now)
+    }
+    ensures value {
+        usize_bits ≡ 64 → (size : ℕ) → (rules : _) → (table : _) → (rest : List ℕ)
+          → Setting O-Outside.does O-Outside.led code.now size rules table blocks.now.starts blocks.now.blocks clz → amsterdam ≡ false
+          → Stands O-Outside.obeys O-Outside.floor base outside.old memory.old
+          → (pc : ℕ) → next ≡ pc + 1 → op ≡ get_or code.now pc 0
+          → Held (take size code.now) table blocks.now.starts pc sp rest → Fresh (take size code.now) pc rest
+          → worth (machine base memory.old stack.old sp pc (gas + gas_of table rest)) < priceless
+          → end.old ≡ types.walk-Ended.Halt types.types-HaltReason.OutOfGas
+          → Acted (take size code.now) rules table blocks.now.starts base O-Outside.does O-Outside.way
+                (machine base memory.old stack.old sp pc (gas + gas_of table rest)) outside.old
+                compiled memory.new stack.new outside.new end.old end.new result
+            × Stands O-Outside.obeys O-Outside.floor base outside.new memory.new
+            × O-Outside.led outside.old outside.new × (take base memory.new ≡ take base memory.old)
+    }
+    ensures aligned {
+        O-Outside.input_fits outside.new × (O-Outside.floor outside.new ≡ base) × (base ≤ length memory.new) × ((length memory.new - base) % 32 ≡ 0)
+    }
+    ensures next_bound {
+        (op ≢ 0 → next + 32 < length code.now) → end.old ≡ types.walk-Ended.Halt types.types-HaltReason.OutOfGas
+            → (settled_pc result end.new < length code.now)
+              × (elim result [ Some _ ↦ end.new ≡ end.old | None ↦ ended_pc end.new ≡ settled_pc None end.new ])
+    }
+{
+    let ran = match listed(op, clz) {
+        Some((takes, adds)) => {
+            if next / 64 >= blocks.parts().0.len() || sp < takes || sp > STACK_LIMIT || sp - takes + adds > STACK_LIMIT {
+                Some(Turn::Astray)
+            } else {
+                if LEARN && op == 0x57 {
+                    outside.learn(next - 1, !peek(stack, sp, 2).is_zero());
+                }
+                run(op, code, blocks, compiled, FAST && !LEARN, jumps, stack, memory, base, sp, next - 1, gas)
+            }
+        }
+        _ => None,
+    };
+    match ran {
+        Some(turn) => settle(end, turn),
+        None => act::<O, LEARN, FAST>(
+            op, end, outside, code, blocks, clz, amsterdam, compiled, jumps, stack, memory, base, sp, next, gas,
+        ),
+    }
+}

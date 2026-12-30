@@ -1,0 +1,177 @@
+from RattleGenerated.Prelude use ThisTarget, Bool, [], ◌/◌
+mod Straight ⦃this_target : ThisTarget⦄ where
+
+from Rattle.evm.crate.needs use raw-body_raise-returns-goal, raw-body_byte-returns-goal, raw-body_byte-returns-then-fits_u64-goal, raw-raised_word-returns-goal, raw-straight-returns-goal
+from Rattle.evm.specs.Lemmas.Lanes use Word
+from Rattle.evm.specs.Lemmas.Shifting use at-least, low-word
+from Rattle.evm.specs.Lemmas.Raw use asked-pair, asked-single, four-times, gone, held-store, held-top, held-two, one-byte
+from Rattle.evm.specs.Raw use Advanced, Pairs, Raises, Singles, held_machine, held_stack, raised, Asked
+from Rattle.evm.types use bare-safe-Board as Board, raw-Action as Action, raw-State as State
+from Rattle.step.specs.Lemmas.Ranges use dupping, free, pushing
+from Rattle.step.specs.Lemmas.Slots use items-top
+from Prim.Native.Nat use suc
+from Rattle.step.specs.Lemmas.Reading use no-read
+from Rattle.step.specs.Memory use Whole, active, read
+from Rattle.step.specs.Opcodes use adds, takes
+from Rattle.step.specs.States use compute, items, no_word, top, truth
+from Rattle.u256.specs use byte, number, of_big_endian, value
+from Rattle.u256.types use U256
+from RattleGenerated.Prelude use List, bit_and, bit_or, bit_xor, eqb, inl, inr, length, refl, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.Nat use mod-eq_of_lt
+from RattleLanguage.Target use address_space
+from native.List use drop, get_or, length-drop
+from std.Path use ap, subst, sym, ◌∙◌
+
+raised-far : (op : ℕ) (b : Board) (st : State) → 0x5f ≤ op → op < 0x80 → raised op b st ≡ of_big_endian (read (st.at.index + 1) (op - 0x5f) b.code.now)
+raised-far op b st low high = grind only (low, high)
+
+raised-again : (op : ℕ) (b : Board) (st : State) → 0x80 ≤ op
+    → raised op b st ≡ number (get_or (b.under ∷ b.stack.old) (st.top.height - (op - 0x80)) no_word).field-0
+raised-again op b st low = grind only low
+
+low-only : (r : List ℕ) (n : ℕ) → r ≡ n ∷ 0 ∷ 0 ∷ 0 ∷ [] → number r ≡ n
+low-only r n is = ap number is ∙ omega
+
+pub raw-raised_word-returns {𝓁} : raw-raised_word-returns-goal {𝓁}
+raw-raised_word-returns known =
+    let a = known.args in let b = a.board.now in let st = a.state in
+    let at = λ (o : ℕ) (is : a.op ≡ o) (same : number known.after-match-op.value ≡ raised o b st). subst (λ o. number known.after-match-op.value ≡ raised o b st) (sym is) same in
+    elim known.after-match-op.branch [
+        inl w ↦ at 0x58 w.in_88.is (ap number w.value-is ∙ low-only _ _ w.from_low.ensures.value ∙ w.index_of.ensures.value)
+      | inr (inl w) ↦ at 0x59 w.in_89.is (ap number w.value-is ∙ low-only _ _ w.from_low-in_89.ensures.value ∙ w.mem_len.ensures.value)
+      | inr (inr (inl w)) ↦ at 0x5f w.in_95.is (ap number (w.value-is ∙ w.setzero_si256.ensures.value ∙ four-times 0) ∙ sym (ap of_big_endian (no-read (st.at.index + 1) b.code.now)))
+      | inr (inr (inr (inl w))) ↦ at 0x60 w.in_96.is (ap number w.value-is ∙ low-only _ _ w.from_low-in_96.ensures.value ∙ w.byte.ensures.value
+            ∙ one-byte (st.at.index + 1) b.code.now (omega known.requires.1))
+      | inr (inr (inr (inr (inl w)))) ↦ ap number w.value-is ∙ low-only _ _ w.from_low-then-op-le103.ensures.value ∙ w.small_push.ensures.value
+            ∙ sym (raised-far a.op b st (omega w.if-op-ge97.is) (omega w.if-op-le103.is))
+      | inr (inr (inr (inr (inr (inl w))))) ↦ ap number w.value-is ∙ w.wide_push.ensures.value ∙ sym (raised-far a.op b st (omega w.if-op-ge104.is) (omega w.if-op-le127.is))
+      | inr (inr (inr (inr (inr (inr w))))) ↦ ap number (w.value-is ∙ w.cell.ensures.value) ∙ sym (raised-again a.op b st (omega w.sub-else-op-ge104.passed))
+      ]
+
+pub raw-body_raise-returns {𝓁} : raw-body_raise-returns-goal {𝓁}
+raw-body_raise-returns known =
+    let a = known.args in let old = a.board.old in let new = known.borrow-put.new in let st = a.state in
+    let (kept, code_, memory_, base_, blocks_) = known.put.ensures.same in
+    let mu = held_machine old st in let s = mu.stack in let word = known.raised_word-word in let width = known.after-if-op-ge96.width in
+    let under : items new.stack.old st.top.height ≡ s
+          = held-store old.under new.under old.stack.old new.stack.old st.top.height st.tos (omega (known.requires.0, known.ranges.board-stack-length)) known.put.ensures.value in
+    let up_ = known.up.ensures.value in
+    let held : held_stack new.stack.old known.up.result.height word.result ≡ raised a.op new st ∷ s
+          = ap (λ h. held_stack new.stack.old h word.result) {y = suc st.top.height} (up_ ∙ omega)
+              ∙ ap (λ n. n ∷ items new.stack.old st.top.height) word.ensures.value ∙ ap (λ l. raised a.op new st ∷ l) under in
+    let far : (0x60 ≤ a.op → a.op < 0x80 → width ≡ a.op - 0x5e) × ((a.op < 0x60) ⊎ (0x80 ≤ a.op) → width ≡ 1)
+          = elim known.after-if-op-ge96.branch [
+              inl w ↦ ((λ _ _. w.width-is ∙ w.width.is), λ out. absurd (elim out [ inl x ↦ omega (x, w.if-op-ge96.is) | inr x ↦ omega (x, w.if-op-lt128.is) ]))
+            | inr w ↦ ((λ x y. absurd (elim w.not-then-op-ge96.branch [ inl v ↦ omega (v.if-op-ge96.is, x) | inr v ↦ omega (v.if-op-lt128.is, y) ])), λ _. w.width-is)
+            ] in
+    let done : (stack : List ℕ) → stack ≡ raised a.op new st ∷ s → takes a.op + 1 ≡ adds a.op → (Whole (drop old.base old.memory.old) → Asked a.op old st width stack)
+            → width ≤ 33 → Advanced a.op old a.board.new st (Action.Go (record { at = known.ahead.result; top = known.up.result; gas = st.gas; tos = word.result }))
+          = λ stack is one asked short. subst (λ b. Advanced a.op old b st (Action.Go (record { at = known.ahead.result; top = known.up.result; gas = st.gas; tos = word.result }))) (sym known.end-board)
+              (gone a.op width old new st _ stack asked known.put.ensures.same (held ∙ sym is) refl known.ahead.ensures.value short (omega (up_, one))) in
+    elim known.requires.3 [
+        inl is ↦ done (st.at.index ∷ s) (ap (λ n. n ∷ s) (sym (ap (λ o. raised o new st) is))) (ap (λ o. takes o + 1) is ∙ sym (ap adds is))
+            (λ _. subst (λ o. Asked o old st width (st.at.index ∷ s)) (sym is) (refl, refl, refl, ap (λ w. st.at.index + w) (sym (far.1 (inl (omega is)))))) (omega (far.1 (inl (omega is))))
+      | inr (inl is) ↦
+          let size : raised a.op new st ≡ length old.memory.old - old.base
+                = ap (λ o. raised o new st) is ∙ ap (λ m. length m.old - new.base) memory_ ∙ ap (λ b. length old.memory.old - b) base_ in
+          done ((length old.memory.old - old.base) ∷ s) (ap (λ n. n ∷ s) (sym size)) (ap (λ o. takes o + 1) is ∙ sym (ap adds is))
+            (λ whole. subst (λ o. Asked o old st width ((length old.memory.old - old.base) ∷ s)) (sym is)
+              (ap (λ n. n ∷ s) (sym whole ∙ length-drop old.base old.memory.old), refl, refl, ap (λ w. st.at.index + w) (sym (far.1 (inl (omega is))))))
+            (omega (far.1 (inl (omega is))))
+      | inr (inr (low, high)) ↦
+          let still = free a.op mu (omega low) (omega low) (omega low) (omega low) (omega low) in
+          elim (either_ a.op) [
+            inl push ↦
+              let (no_sum, pushes, one, none) = pushing a.op low (omega push) in
+              let w_ : width ≡ a.op - 0x5e = elim (first a.op low) [ inl zero_ ↦ far.1 (inl (omega zero_)) ∙ omega zero_ | inr some ↦ far.0 some push ] in
+              done (of_big_endian (read (st.at.index + 1) (a.op - 0x5f) old.code.now) ∷ s)
+                (ap (λ n. n ∷ s) (ap (λ c. of_big_endian (read (st.at.index + 1) (a.op - 0x5f) c.now)) (sym code_) ∙ sym (raised-far a.op new st low push))) (omega (one, none))
+                (λ _. (grind only (no_sum, pushes), still.1, still.0, grind only (pushes, w_, low))) (omega (w_, push))
+          | inr dup ↦
+              let (no_sum, no_push, dups_, many, more) = dupping a.op dup high in
+              let k = a.op - 0x80 in
+              let deep : k < st.top.height = omega (known.requires.4, many, dup) in
+              let again : raised a.op new st ≡ top k s
+                    = raised-again a.op new st dup ∙ ap (λ n. number (get_or (new.under ∷ new.stack.old) n no_word).field-0) {y = suc (st.top.height - 1 - k)} (omega deep)
+                        ∙ sym (items-top new.stack.old k (st.top.height - 1 - k) st.top.height (omega deep)) ∙ ap (top k) under in
+              done (top k s ∷ s) (ap (λ n. n ∷ s) (sym again)) (sym more) (λ _. (grind only (no_sum, no_push, dups_), still.1, still.0, grind only (no_push, far.1 (inr dup)))) (omega (far.1 (inr dup)))
+          ]
+      ]
+  where
+    either_ : (op : ℕ) → (op < 0x80) ⊎ (0x80 ≤ op)
+    either_ op = omega
+    first : (op : ℕ) → 0x5f ≤ op → (op ≡ 0x5f) ⊎ (0x60 ≤ op)
+    first op low = omega low
+
+-- BYTE: the operands of a machine whose stack is given by its parts.
+byte-done : (old : Board) (st : State) (index : ℕ) (word : List ℕ) → 2 ≤ st.top.height
+    → number word ≡ byte (number st.tos) (number (get_or (old.under ∷ old.stack.old) (st.top.height - 1) no_word).field-0)
+    → Asked 0x1a old st 1 (number word ∷ drop 2 (held_stack old.stack.old st.top.height st.tos))
+byte-done old st index word deep is =
+    let s = held_stack old.stack.old st.top.height st.tos in
+    let (first, second) = held-two old.under old.stack.old st.top.height st.tos _ deep refl in
+    (ap (λ n. n ∷ drop 2 s) (ap (λ x. byte x (top 1 s)) first ∙ ap (byte (number st.tos)) second ∙ sym is), refl, refl, refl)
+
+pub raw-body_byte-returns-then-fits_u64 {𝓁} : raw-body_byte-returns-then-fits_u64-goal {𝓁}
+raw-body_byte-returns-then-fits_u64 known =
+    let st = known.args.state in let wa : Word st.tos = (known.ranges.state-tos-length, known.ranges.state-tos-lanes) in
+    let few : number st.tos < 2 ^ 64 = grind only (known.if-fits_u64.is, known.fits_u64.ensures.value) in
+    let index : known.to_low-index.result ≡ number st.tos = known.to_low-index.ensures.value ∙ sym (low-word st.tos wa few) in
+    let cell = number (get_or (known.args.board.now.under ∷ known.args.board.now.stack.old) (st.top.height - 1) no_word).field-0 in
+    let small : number st.tos < 32 = omega (index, known.if-index-lt32.is) in
+    known.merged.ensures.value 0x1a known.args.board.now refl refl (byte-done known.args.board.now st 0 known.from_low.result known.requires.0
+      (low-only _ _ known.from_low.ensures.value ∙ known.cell_byte.ensures.value ∙ ap (λ i. cell / 2 ^ (8 * i) % 256) (ap (λ i. 31 - i) (mod-eq_of_lt (let fits_ : known.to_low-index.result < address_space known.target = omega (known.if-index-lt32.is, known.wide_words.address_space) in fits_) ∙ index))
+        ∙ (let is : cell / 2 ^ (8 * (31 - number st.tos)) % 256 ≡ byte (number st.tos) cell = grind only small in is)))
+
+pub raw-body_byte-returns {𝓁} : raw-body_byte-returns-goal {𝓁}
+raw-body_byte-returns known =
+    let st = known.args.state in let wa : Word st.tos = (known.ranges.state-tos-length, known.ranges.state-tos-lanes) in
+    let large : 32 ≤ number st.tos = elim known.not-then-index-lt32.branch [
+            inl w ↦ omega (w.if-index-lt32.is, known.to_low-index.ensures.value, at-least st.tos wa)
+          | inr w ↦ (let many : 2 ^ 64 ≤ number st.tos = grind only (w.if-fits_u64.is, w.fits_u64.ensures.value) in omega many) ] in
+    let cell = number (get_or (known.args.board.now.under ∷ known.args.board.now.stack.old) (st.top.height - 1) no_word).field-0 in
+    known.merged-2.ensures.value 0x1a known.args.board.now refl refl (byte-done known.args.board.now st 0 known.setzero_si256.result known.requires.0
+      (ap number (known.setzero_si256.ensures.value ∙ four-times 0) ∙ (let is : 0 ≡ byte (number st.tos) cell = grind only large in is)))
+
+pub raw-straight-returns {𝓁} : raw-straight-returns-goal {𝓁}
+raw-straight-returns known =
+    let a = known.args in
+    elim known.after-if-op-ge1.branch [
+        inl w ↦ 
+          let which : Pairs a.op = elim w.after-if-op-ge1-2.branch [
+                inl x ↦ inl (x.if-op-ge1.is, x.if-op-le3.is) | inr (inl x) ↦ inr (inl (x.if-op-ge16.is, x.if-op-le20.is))
+              | inr (inr (inl x)) ↦ inr (inr (inl (x.if-op-ge22.is, x.if-op-le24.is))) | inr (inr (inr x)) ↦ inr (inr (inr (x.if-op-ge27.is, x.if-op-le29.is))) ] in
+          let (two_, one_, asked) = asked-pair a.op which old st in
+          let deep : 2 ≤ st.top.height = omega (known.requires.0, two_) in
+          let (first, second) = held-two old.under old.stack.old st.top.height st.tos w.cell.result deep w.cell.ensures.value in
+          let is : number w.paired.result ≡ compute a.op (top 0 s ∷ top 1 s ∷ [])
+                = w.paired.ensures.value ∙ ap (λ x. compute a.op (x ∷ number w.cell.result ∷ [])) (sym first) ∙ ap (λ x. compute a.op (top 0 s ∷ x ∷ [])) (sym second) in
+          works a.op refl w.value-is (same a.op w.merged.result w.end-board (w.merged.ensures.value a.op old two_ one_ (subst (Asked a.op old st 1) (ap (λ n. n ∷ drop 2 s) (sym is)) asked)))
+      | inr (inl w) ↦ 
+          let which : Singles a.op = w.in_21.is in
+          let (one_, more, asked) = asked-single a.op which old st in
+          let first = (held-top old.stack.old st.top.height st.tos st.tos (omega (known.requires.0, one_))).0 in
+          let is : number w.single.result ≡ compute a.op (top 0 s ∷ []) = w.single.ensures.value ∙ ap (λ x. compute a.op (x ∷ [])) (sym first) in
+          works a.op refl w.value-is (same a.op w.turned.result w.end-board (w.turned.ensures.value a.op old one_ more (subst (Asked a.op old st 1) (ap (λ n. n ∷ drop 1 s) (sym is)) asked)))
+      | inr (inr (inl w)) ↦ works 0x1a w.in_26.is w.value-is (same 0x1a w.body_byte.result w.end-board w.body_byte.ensures.value)
+      | inr (inr (inr (inl w))) ↦ works 0x50 w.in_80.is w.value-is (same 0x50 w.popped.result w.end-board w.popped.ensures.value)
+      | inr (inr (inr (inr (inl w)))) ↦ works 0x51 w.in_81.is w.value-is (same 0x51 w.body_mload.result w.end-board w.body_mload.ensures.value)
+      | inr (inr (inr (inr (inr (inl w))))) ↦ works 0x52 w.in_82.is w.value-is w.body_mstore.ensures.value
+      | inr (inr (inr (inr (inr (inr (inl w)))))) ↦ works 0x53 w.in_83.is w.value-is w.body_mstore8.ensures.value
+      | inr (inr (inr (inr (inr (inr (inr (inl w))))))) ↦ works a.op refl w.value-is w.body_raise.ensures.value
+      | inr (inr (inr (inr (inr (inr (inr (inr (inl w)))))))) ↦ works (0x8f + (a.op - 143)) (omega w.if-op-ge144.is) w.value-is (w.swapped.ensures.value (omega w.if-op-le159.is))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr w)))))))) ↦ works a.op refl w.value-is w.end-board
+      ]
+  where
+    old : Board
+    old = known.args.board.old
+    new : Board
+    new = known.args.board.new
+    st : State
+    st = known.args.state
+    s : List ℕ
+    s = held_stack old.stack.old st.top.height st.tos
+    works : (o : ℕ) → known.args.op ≡ o → {x : Action} → known.after-if-op-ge1.value ≡ x → Advanced o old new st x → Advanced known.args.op old new st known.after-if-op-ge1.value
+    works o is same does = subst (λ o. Advanced o old new st known.after-if-op-ge1.value) (sym is) (subst (Advanced o old new st) (sym same) does)
+    same : (o : ℕ) (x : Action) → new ≡ old → Advanced o old old st x → Advanced o old new st x
+    same o x kept = subst (λ b. Advanced o old b st x) (sym kept)

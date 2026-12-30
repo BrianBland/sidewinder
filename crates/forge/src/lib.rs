@@ -16,7 +16,7 @@ pub use swap::Forge;
 use std::ops::Deref;
 
 use evm::{
-    Address, Database, Desk, Env, Flight, Journal, Landing, NativeCall, NativeResult, NativeSet, PrecompileResult, Script, Spec,
+    Address, Database, Desk, Env, Flight, Gate, Journal, Landing, NativeCall, NativeResult, NativeSet, PrecompileResult, Script, Spec,
 };
 
 #[derive(Clone, Copy)]
@@ -51,6 +51,24 @@ impl<N: NativeSet, E: Deref<Target = Engine>> NativeSet for Compiled<N, E> {
     #[inline]
     fn fly<D: Database>(&self, flight: Flight, desk: &mut Desk<D>) -> Option<Landing> {
         self.engine.as_ref()?.fly(flight, desk)
+    }
+
+    #[inline]
+    fn board<D: Database>(&self, script: &Script, gate: &mut Gate) -> bool {
+        match &self.engine {
+            Some(engine) => {
+                engine.board::<D>(script, gate);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn settle(&self, script: &Script, cell: u32, gate: &mut Gate) -> u64 {
+        match &self.engine {
+            Some(engine) => engine.settle(script, cell, gate),
+            None => 0,
+        }
     }
 
     fn contains(&self, address: &Address) -> bool {

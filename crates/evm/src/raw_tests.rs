@@ -1,16 +1,15 @@
-use super::{handler_for, load_address, op_invalid, to_u256};
+use super::{op_invalid, table_for};
 use crate::opcode::build_table;
-use crate::program::{RawInst, OP_HALT_INVALID_JUMP};
 use crate::chosen::contest::{contract, run_case, single};
 use crate::interpreter::Choice;
-use crate::types::{address_to_word, Bytecode, HaltReason, Spec};
-use crate::ExitStatus;
+use crate::types::{Bytecode, HaltReason, Spec};
+use crate::{ExitStatus, InMemoryDb, NoNatives, NoPrecompiles};
 use u256::U256;
 
 const CALLER: u8 = 0x33;
 const POP: u8 = 0x50;
-const LEAVES: [u8; 18] =
-    [0x00, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xcb, 0xcc, 0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xfa, 0xfd, 0xff, OP_HALT_INVALID_JUMP];
+const LEAVES: [u8; 17] =
+    [0x00, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xcb, 0xcc, 0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xfa, 0xfd, 0xff];
 
 #[test]
 fn calldataload_matches_plain_at_every_word_boundary() {
@@ -21,18 +20,9 @@ fn calldataload_matches_plain_at_every_word_boundary() {
             code.extend_from_slice(&[0x35, 0x5f, 0x52, 0x60, 32, 0x5f, 0xf3]);
             let mut case = single(Spec::osaka(), code, 100_000);
             case.input = (1..=size as u8).collect();
-            assert_eq!(run_case(&case, Choice::Engine, 0), run_case(&case, Choice::Plain, 0), "{size} {offset:?}");
+            assert_eq!(run_case(&case, Choice::Natural, 0), run_case(&case, Choice::Plain, 0), "{size} {offset:?}");
         }
     }
-}
-
-#[test]
-fn address_load_matches_the_portable_word_conversion() {
-    let mut address = [0; 20];
-    for (i, byte) in address.iter_mut().enumerate() {
-        *byte = (3 * i + 7) as u8;
-    }
-    assert_eq!(unsafe { to_u256(load_address(&address)) }, address_to_word(&address));
 }
 
 #[test]
@@ -44,7 +34,7 @@ fn nested_call_address_words_match_plain() {
     case.codes.push(vec![0x30, 0x5f, 0x52, 0x32, 0x60, 32, 0x52, 0x33, 0x60, 64, 0x52, 0x60, 96, 0x5f, 0xf3]);
     let plain = run_case(&case, Choice::Plain, 0);
     assert_eq!(plain.output.len(), 96);
-    assert_eq!(run_case(&case, Choice::Engine, 0), plain);
+    assert_eq!(run_case(&case, Choice::Natural, 0), plain);
 }
 
 struct Loop {
@@ -110,7 +100,16 @@ fn shuffle_loops(filler: u8, out: &mut Vec<Vec<u8>>) {
     out.push(Loop::new(filler).put(&[0xe8, 143 ^ 0x12, CALLER, POP]).close());
 }
 
-fn fused_loops(filler: u8, out: &mut Vec<Vec<u8>>) {
+fn push_loops(filler: u8, out: &mut Vec<Vec<u8>>) {
+    for size in 1..=32u8 {
+        let mut body = vec![0x5f + size];
+        body.extend(std::iter::repeat_n(filler, size as usize));
+        body.extend_from_slice(&[CALLER, POP, POP]);
+        out.push(Loop::new(filler).put(&body).close());
+    }
+}
+
+fn paired_loops(filler: u8, out: &mut Vec<Vec<u8>>) {
     for op in [0x01, 0x02, 0x03, 0x10, 0x11, 0x14, 0x16, 0x17, 0x18, 0x1b, 0x1c, 0x1d] {
         out.push(Loop::new(filler).put(&[CALLER, 0x60, 7, op, CALLER, POP, POP]).close());
     }
@@ -163,24 +162,29 @@ fn every_handler_hands_over_without_growing_the_stack() {
         let mut loops = Vec::new();
         for filler in [0u8, 0x20] {
             plain_loops(&spec, filler, &mut loops);
+            push_loops(filler, &mut loops);
             if spec.amsterdam {
                 shuffle_loops(filler, &mut loops);
             } else {
-                fused_loops(filler, &mut loops);
+                paired_loops(filler, &mut loops);
                 branch_loops(filler, &mut loops);
             }
         }
         let table = build_table(&spec);
         for code in loops {
-            for inst in &Bytecode::new(&code).program(&table, spec.fork).unwrap().2.plain {
-                met[inst.op as usize] = true;
+            let image = Bytecode::new(&code);
+            let (text, _) = image.script(&table, spec.fork).unwrap();
+            let mut pc = 0;
+            while pc < code.len() {
+                met[text[pc] as usize] = true;
+                pc += if (0x60..=0x7f).contains(&text[pc]) { text[pc] as usize - 0x5e } else { 1 };
             }
             runs.push((spec, code));
         }
     }
-    let invalid = op_invalid as usize;
+    let row = table_for::<InMemoryDb, NoPrecompiles, NoNatives, false>(&Spec::amsterdam());
     for op in 0..=255u8 {
-        let known = handler_for(RawInst { op, aux: 1, pc_after: 0, imm: 0 }) as usize != invalid;
+        let known = unsafe { (*row.add(op as usize)).0 as usize } != op_invalid as usize;
         assert!(met[op as usize] || !known || LEAVES.contains(&op), "no loop reaches {op:#x}");
     }
     std::thread::scope(|scope| {
@@ -188,7 +192,7 @@ fn every_handler_hands_over_without_growing_the_stack() {
             let narrow = std::thread::Builder::new().stack_size(256 << 10);
             let run = narrow.spawn_scoped(scope, move || {
                 for (spec, code) in share {
-                    let end = run_case(&single(*spec, code.clone(), 20_000_000), Choice::Engine, 0);
+                    let end = run_case(&single(*spec, code.clone(), 20_000_000), Choice::Natural, 0);
                     assert_eq!(end.status, format!("{:?}", ExitStatus::Halt(HaltReason::OutOfGas)), "{code:02x?}");
                 }
             });
@@ -228,7 +232,7 @@ fn a_word_added_or_taken_carries_through_every_limb() {
             case.input = value.to_be_bytes().to_vec();
             let sum = value.add(U256::from_u64(word)).to_be_bytes();
             let rest = value.sub(U256::from_u64(word)).to_be_bytes();
-            assert_eq!(run_case(&case, Choice::Engine, 0).output, [sum, rest, sum].concat(), "{limbs:x?} {word:x}");
+            assert_eq!(run_case(&case, Choice::Natural, 0).output, [sum, rest, sum].concat(), "{limbs:x?} {word:x}");
         }
     }
 }

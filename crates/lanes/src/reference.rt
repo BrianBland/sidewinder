@@ -1,0 +1,331 @@
+#![dialect(Rust)]
+
+use crate::{W, representation::{from_words, to_words}};
+
+ghost { from Rattle.core.specs.Numbers.Simd use get_or, map, replicate, u64 as word };
+ghost { from RattleIntegers.Integer use magnitude, modulo };
+ghost { from Rattle.lanes.specs use BytePermutation, arithmetic_right, at, lane_mask, lanes4, masked_lane, double_left_word, double_right_word, pick_word };
+
+#[inline(always)]
+#[total]
+pub fn add_epi64(a: W, b: W) -> W
+    ensures { result ≡ lanes4 (λ i. word.add (at a i) (at b i)) }
+{
+    let a = to_words(a);
+    let b = to_words(b);
+    from_words([
+        a[0].wrapping_add(b[0]),
+        a[1].wrapping_add(b[1]),
+        a[2].wrapping_add(b[2]),
+        a[3].wrapping_add(b[3]),
+    ])
+}
+
+#[inline(always)]
+#[total]
+pub fn sub_epi64(a: W, b: W) -> W
+    ensures { result ≡ lanes4 (λ i. word.sub (at a i) (at b i)) }
+{
+    let a = to_words(a);
+    let b = to_words(b);
+    from_words([
+        a[0].wrapping_sub(b[0]),
+        a[1].wrapping_sub(b[1]),
+        a[2].wrapping_sub(b[2]),
+        a[3].wrapping_sub(b[3]),
+    ])
+}
+
+#[inline(always)]
+#[total]
+pub fn and_si256(a: W, b: W) -> W
+    ensures { result ≡ lanes4 (λ i. word.and (at a i) (at b i)) }
+{
+    let a = to_words(a);
+    let b = to_words(b);
+    from_words([
+        a[0] & b[0],
+        a[1] & b[1],
+        a[2] & b[2],
+        a[3] & b[3],
+    ])
+}
+
+#[inline(always)]
+#[total]
+pub fn or_si256(a: W, b: W) -> W
+    ensures { result ≡ lanes4 (λ i. word.or (at a i) (at b i)) }
+{
+    let a = to_words(a);
+    let b = to_words(b);
+    from_words([
+        a[0] | b[0],
+        a[1] | b[1],
+        a[2] | b[2],
+        a[3] | b[3],
+    ])
+}
+
+#[inline(always)]
+#[total]
+pub fn xor_si256(a: W, b: W) -> W
+    ensures { result ≡ lanes4 (λ i. word.xor (at a i) (at b i)) }
+{
+    let a = to_words(a);
+    let b = to_words(b);
+    from_words([
+        a[0] ^ b[0],
+        a[1] ^ b[1],
+        a[2] ^ b[2],
+        a[3] ^ b[3],
+    ])
+}
+
+#[inline(always)]
+#[total]
+pub fn from_low(low: u64) -> W
+    ensures { result ≡ low ∷ 0 ∷ 0 ∷ 0 ∷ [] }
+{
+    from_words([low, 0, 0, 0])
+}
+
+#[inline(always)]
+#[total]
+pub fn to_low(word: W) -> u64
+    ensures { result ≡ get_or word 0 0 }
+{
+    to_words(word)[0]
+}
+
+#[inline(always)]
+#[total]
+pub fn set1_epi64x(a: i64) -> W
+    ensures { result ≡ replicate 4 (modulo a (2 ^ 64)) }
+{
+    from_words([a as u64; 4])
+}
+
+#[inline(always)]
+#[total]
+pub fn setr_epi64x(a: i64, b: i64, c: i64, d: i64) -> W
+    ensures { result ≡ map (λ x. modulo x (2 ^ 64)) (a ∷ b ∷ c ∷ d ∷ []) }
+{
+    from_words([a as u64, b as u64, c as u64, d as u64])
+}
+
+#[inline(always)]
+#[total]
+pub fn setzero_si256() -> W
+    ensures { result ≡ replicate 4 0 }
+{
+    from_words([0; 4])
+}
+
+#[inline(always)]
+#[total]
+pub fn mask_add_epi64(src: W, k: u8, a: W, b: W) -> W
+    ensures { result ≡ lanes4 (λ i. masked_lane k i (at src i) (word.add (at a i) (at b i))) }
+{
+    let src = to_words(src);
+    let updated = to_words(add_epi64(a, b));
+    from_words([
+        if k & 1 != 0 { updated[0] } else { src[0] },
+        if k & 2 != 0 { updated[1] } else { src[1] },
+        if k & 4 != 0 { updated[2] } else { src[2] },
+        if k & 8 != 0 { updated[3] } else { src[3] },
+    ])
+}
+
+#[inline(always)]
+#[total]
+pub fn mask_sub_epi64(src: W, k: u8, a: W, b: W) -> W
+    ensures { result ≡ lanes4 (λ i. masked_lane k i (at src i) (word.sub (at a i) (at b i))) }
+{
+    let src = to_words(src);
+    let updated = to_words(sub_epi64(a, b));
+    from_words([
+        if k & 1 != 0 { updated[0] } else { src[0] },
+        if k & 2 != 0 { updated[1] } else { src[1] },
+        if k & 4 != 0 { updated[2] } else { src[2] },
+        if k & 8 != 0 { updated[3] } else { src[3] },
+    ])
+}
+
+#[inline(always)]
+#[total]
+pub fn cmpeq_epu64_mask(a: W, b: W) -> u8
+    ensures { result ≡ lane_mask (λ i. word.eq (at a i) (at b i)) }
+{
+    let a = to_words(a);
+    let b = to_words(b);
+    ((a[0] == b[0]) as u8)
+        | (((a[1] == b[1]) as u8) << 1)
+        | (((a[2] == b[2]) as u8) << 2)
+        | (((a[3] == b[3]) as u8) << 3)
+}
+
+#[inline(always)]
+#[total]
+pub fn cmplt_epu64_mask(a: W, b: W) -> u8
+    ensures { result ≡ lane_mask (λ i. word.lt (at a i) (at b i)) }
+{
+    let a = to_words(a);
+    let b = to_words(b);
+    ((a[0] < b[0]) as u8)
+        | (((a[1] < b[1]) as u8) << 1)
+        | (((a[2] < b[2]) as u8) << 2)
+        | (((a[3] < b[3]) as u8) << 3)
+}
+
+#[inline(always)]
+#[total]
+pub fn cmpgt_epu64_mask(a: W, b: W) -> u8
+    ensures { result ≡ lane_mask (λ i. word.lt (at b i) (at a i)) }
+{
+    let a = to_words(a);
+    let b = to_words(b);
+    ((a[0] > b[0]) as u8)
+        | (((a[1] > b[1]) as u8) << 1)
+        | (((a[2] > b[2]) as u8) << 2)
+        | (((a[3] > b[3]) as u8) << 3)
+}
+
+#[inline(always)]
+#[total]
+pub fn test_epi64_mask(a: W, b: W) -> u8
+    ensures { result ≡ lane_mask (λ i. not (eqb (bit_and (at a i) (at b i)) 0)) }
+{
+    let a = to_words(a);
+    let b = to_words(b);
+    ((a[0] & b[0] != 0) as u8)
+        | (((a[1] & b[1] != 0) as u8) << 1)
+        | (((a[2] & b[2] != 0) as u8) << 2)
+        | (((a[3] & b[3] != 0) as u8) << 3)
+}
+
+#[inline(always)]
+#[total]
+pub fn testz_si256(a: W, b: W) -> i32
+    ensures { result ≡ pos (cond (eqb (lane_mask (λ i. not (eqb (bit_and (at a i) (at b i)) 0))) 0) 1 0) }
+{
+    (test_epi64_mask(a, b) == 0) as i32
+}
+
+#[inline(always)]
+#[total]
+pub fn srai_epi64<const IMM8: u32>(a: W) -> W
+    requires { IMM8 < 256 }
+    ensures { result ≡ lanes4 (λ i. arithmetic_right IMM8 (at a i)) }
+{
+    let count = IMM8.min(63);
+    let [a0, a1, a2, a3] = to_words(a);
+    from_words([
+        ((a0 as i64) >> count) as u64,
+        ((a1 as i64) >> count) as u64,
+        ((a2 as i64) >> count) as u64,
+        ((a3 as i64) >> count) as u64,
+    ])
+}
+
+#[inline(always)]
+#[total]
+fn double_left(a: u64, b: u64, count: u64) -> u64
+    ensures { result ≡ double_left_word a b count }
+{
+    let shift = (count % 64) as u32;
+    if shift == 0 { a } else { (a << shift) | (b >> (64 - shift)) }
+}
+
+#[inline(always)]
+#[total]
+fn double_right(a: u64, b: u64, count: u64) -> u64
+    ensures { result ≡ double_right_word a b count }
+{
+    let shift = (count % 64) as u32;
+    if shift == 0 { a } else { (a >> shift) | (b << (64 - shift)) }
+}
+
+#[inline(always)]
+#[total]
+pub fn shldv_epi64(a: W, b: W, count: W) -> W
+    ensures { result ≡ lanes4 (λ i. double_left_word (at a i) (at b i) (at count i)) }
+{
+    let a = to_words(a);
+    let b = to_words(b);
+    let count = to_words(count);
+    from_words([
+        double_left(a[0], b[0], count[0]),
+        double_left(a[1], b[1], count[1]),
+        double_left(a[2], b[2], count[2]),
+        double_left(a[3], b[3], count[3]),
+    ])
+}
+
+#[inline(always)]
+#[total]
+pub fn shrdv_epi64(a: W, b: W, count: W) -> W
+    ensures { result ≡ lanes4 (λ i. double_right_word (at a i) (at b i) (at count i)) }
+{
+    let a = to_words(a);
+    let b = to_words(b);
+    let count = to_words(count);
+    from_words([
+        double_right(a[0], b[0], count[0]),
+        double_right(a[1], b[1], count[1]),
+        double_right(a[2], b[2], count[2]),
+        double_right(a[3], b[3], count[3]),
+    ])
+}
+
+#[inline(always)]
+#[total]
+pub fn permute4x64_epi64<const IMM8: i32>(a: W) -> W
+    requires { (pos 0 ≤ℤ IMM8) × (IMM8 <ℤ pos 256) }
+    ensures { result ≡ map (λ i. get_or a ((magnitude IMM8 / 4 ^ i) % 4) 0) (0 ∷ 1 ∷ 2 ∷ 3 ∷ []) }
+{
+    let order = IMM8 as usize;
+    let a = to_words(a);
+    from_words([a[order % 4], a[(order / 4) % 4], a[(order / 16) % 4], a[(order / 64) % 4]])
+}
+
+#[inline(always)]
+#[total]
+fn select_word(a: &[u64; 4], b: &[u64; 4], index: u64) -> u64
+    ensures { result ≡ pick_word a.now b.now index }
+{
+    let lane = (index % 4) as usize;
+    if index % 8 < 4 { a[lane] } else { b[lane] }
+}
+
+#[inline(always)]
+#[total]
+pub fn permutex2var_epi64(a: W, idx: W, b: W) -> W
+    ensures { result ≡ lanes4 (λ i. pick_word a b (at idx i)) }
+{
+    let a = to_words(a);
+    let b = to_words(b);
+    let [i0, i1, i2, i3] = to_words(idx);
+    from_words([
+        select_word(&a, &b, i0),
+        select_word(&a, &b, i1),
+        select_word(&a, &b, i2),
+        select_word(&a, &b, i3),
+    ])
+}
+
+
+#[inline(always)]
+#[total]
+pub fn permutexvar_epi8(idx: W, a: W) -> W
+    ensures { BytePermutation 4294967295 idx a result }
+{
+    maskz_permutexvar_epi8(u32::MAX, idx, a)
+}
+
+#[inline(always)]
+#[total]
+pub fn maskz_permutexvar_epi8(k: u32, idx: W, a: W) -> W
+    ensures { BytePermutation k idx a result }
+{
+    crate::representation::maskz_permutexvar_epi8(k, idx, a)
+}

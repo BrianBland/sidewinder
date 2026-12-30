@@ -12,6 +12,7 @@ use evm::Desk;
 use evm::Env;
 use evm::Flight;
 use evm::FrozenCode;
+use evm::Gate;
 use evm::Journal;
 use evm::Landing;
 use evm::NativeCall;
@@ -184,6 +185,18 @@ impl<'a, N: NativeSet> NativeSet for SharedLane<'a, N> {
         self.natives.fly(flight, desk)
     }
 
+    #[inline]
+    #[never_panics]
+    fn board<D: Database>(&self, script: &Script, gate: &mut Gate) -> bool {
+        self.natives.board::<D>(script, gate)
+    }
+
+    #[inline]
+    #[never_panics]
+    fn settle(&self, script: &Script, cell: u32, gate: &mut Gate) -> u64 {
+        self.natives.settle(script, cell, gate)
+    }
+
     #[never_panics]
     fn contains(&self, address: &Address) -> bool {
         self.natives.contains(address)
@@ -253,6 +266,18 @@ impl<N: NativeSet> NativeSet for OwnedNatives<N> {
     #[inline]
     fn fly<D: Database>(&self, flight: Flight, desk: &mut Desk<D>) -> Option<Landing> {
         self.natives.fly(flight, desk)
+    }
+
+    #[inline]
+    #[never_panics]
+    fn board<D: Database>(&self, script: &Script, gate: &mut Gate) -> bool {
+        self.natives.board::<D>(script, gate)
+    }
+
+    #[inline]
+    #[never_panics]
+    fn settle(&self, script: &Script, cell: u32, gate: &mut Gate) -> u64 {
+        self.natives.settle(script, cell, gate)
     }
 
     #[never_panics]
