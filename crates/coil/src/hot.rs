@@ -128,6 +128,9 @@ impl<K: Copy + Eq, V: Copy> Table<K, V> {
     }
 
     fn save(&self, file: &mut ImageFile, record: usize, encode: impl Fn(&K, &V, &mut [u8]) -> Option<()>) -> Result<u64, Error> {
+        if self.entries.len() != self.heads.len() * WAYS {
+            return Err(Error::Corrupt(crate::io::CORRUPT_RECORD));
+        }
         let mut chunk: Vec<u8> = Vec::with_capacity(CHUNK_RECORDS * record + 8);
         let mut count = 0u64;
         for (head, set_entries) in self.heads.iter().zip(self.entries.chunks_exact(WAYS)) {
@@ -190,7 +193,10 @@ impl<K: Copy + Eq, V: Copy> Table<K, V> {
         Ok(())
     }
 
-    fn parts(&mut self, count: usize) -> Vec<Part<'_, K, V>> {
+    fn parts(&mut self, count: usize) -> Result<Vec<Part<'_, K, V>>, Error> {
+        if self.entries.len() != self.heads.len() * WAYS {
+            return Err(Error::Corrupt(crate::io::CORRUPT_RECORD));
+        }
         let count = count.max(1);
         let sets = self.heads.len();
         let per = sets.div_ceil(count).max(1);
@@ -204,7 +210,7 @@ impl<K: Copy + Eq, V: Copy> Table<K, V> {
         while parts.len() < count {
             parts.push(Part { sets, first, heads: &mut [], entries: &mut [], generation: self.generation });
         }
-        parts
+        Ok(parts)
     }
 }
 
@@ -405,7 +411,18 @@ impl HotCache {
 
     pub fn put_changes(&mut self, hands: usize, accounts: &[([u8; 20], HotAccount)], slots: &[SlotChange]) -> Result<(), Error> {
         let keyed = &self.keyed;
-        let parts: Vec<_> = self.accounts.parts(hands).into_iter().zip(self.slots.parts(hands)).collect();
+        let (account_parts, slot_parts) = match (self.accounts.parts(hands), self.slots.parts(hands)) {
+            (Ok(a), Ok(s)) if a.len() == s.len() => (a, s),
+            (Err(err), _) | (_, Err(err)) => {
+                self.clear();
+                return Err(err);
+            }
+            _ => {
+                self.clear();
+                return Err(Error::Corrupt(crate::io::CORRUPT_RECORD));
+            }
+        };
+        let parts: Vec<_> = account_parts.into_iter().zip(slot_parts).collect();
         let outcomes = match share(hands, parts, |(mut held, mut values)| -> Result<(), Error> {
             for (address, account) in accounts {
                 held.put(account_hash(keyed, address), address, *account)?;
@@ -432,7 +449,18 @@ impl HotCache {
 
     pub(crate) fn put_finds(&mut self, hands: usize, finds: &[Find]) -> Result<(), Error> {
         let keyed = &self.keyed;
-        let parts: Vec<_> = self.accounts.parts(hands).into_iter().zip(self.slots.parts(hands)).collect();
+        let (account_parts, slot_parts) = match (self.accounts.parts(hands), self.slots.parts(hands)) {
+            (Ok(a), Ok(s)) if a.len() == s.len() => (a, s),
+            (Err(err), _) | (_, Err(err)) => {
+                self.clear();
+                return Err(err);
+            }
+            _ => {
+                self.clear();
+                return Err(Error::Corrupt(crate::io::CORRUPT_RECORD));
+            }
+        };
+        let parts: Vec<_> = account_parts.into_iter().zip(slot_parts).collect();
         let outcomes = match share(hands, parts, |(mut held, mut values)| -> Result<(), Error> {
             for find in finds {
                 match find {

@@ -1034,6 +1034,9 @@ fn save_into(fd: i32, order: &[(&[u8; 32], &Filter)], offsets: &[u64], lanes: &[
             *sums.get_mut(index).ok_or(Error::Io(EIO))? = sum;
         }
     }
+    if order.len() != sums.len() {
+        return Err(Error::Io(EIO));
+    }
     let mut index_bytes = Vec::with_capacity(order.len() * IMAGE_ENTRY);
     for ((account, filter), sum) in order.iter().zip(sums.iter()) {
         index_bytes.extend_from_slice(&sieve::image_entry(account, filter.blocks, *sum, filter.spared()));

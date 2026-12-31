@@ -162,6 +162,9 @@ impl TailReader {
         }
         let hangs = hangs_of(climbs.as_slice());
         let mut found = self.slots_under(view, &key, &hangs, latest, rest)?;
+        if hangs.len() != found.len() {
+            return Err(Fault::Damaged);
+        }
         for (hang, slots) in hangs.values().zip(found.iter_mut()) {
             rest();
             let olds = then.olds(&key, &range_of(hang))?;

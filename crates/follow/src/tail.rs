@@ -544,6 +544,9 @@ pub(crate) fn hangs_of(climbs: &[Climb]) -> BTreeMap<(usize, usize), Hang> {
 }
 
 pub(crate) fn slot_proofs<R: Fn()>(climbs: Vec<Climb>, slot_keys: &[B256], hangs: &BTreeMap<(usize, usize), Hang>, found: Vec<Vec<(B256, U256)>>, rest: &R) -> Result<Vec<SlotProof>, Fault> {
+    if hangs.len() != found.len() || climbs.len() != slot_keys.len() {
+        return Err(Fault::Damaged);
+    }
     let mut twigs: BTreeMap<(usize, usize), (Twig, BTreeMap<B256, U256>)> = BTreeMap::new();
     for ((at, hang), slots) in hangs.iter().zip(found.into_iter()) {
         rest();
@@ -589,6 +592,9 @@ impl TailReader {
             }
         }
         let Some(over) = over else { return Ok(out) };
+        if out.len() != ranges.len() {
+            return Err(Fault::Damaged);
+        }
         for (range, slots) in ranges.iter().zip(out.iter_mut()) {
             let mut merged: BTreeMap<B256, U256> = std::mem::take(slots).into_iter().collect();
             for (key, value) in over.slots.range(range.0..).take_while(|(key, _)| within(range, key)) {
@@ -619,6 +625,9 @@ impl TailReader {
         rest();
         let kept = self.below(view, latest, |checkpoint| self.snapshot.accounts_between(checkpoint, &range.0, range.1.as_ref(), MOST_UNTRACKED))?;
         let mut accounts: BTreeMap<B256, AccountValue> = kept.into_iter().collect();
+        if changed.len() != roots.len() {
+            return Err(Fault::Damaged);
+        }
         for ((other, info, storage), root) in changed.iter().zip(roots.into_iter()) {
             if let Some(None) = info {
                 accounts.remove(other);

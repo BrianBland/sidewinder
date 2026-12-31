@@ -252,11 +252,15 @@ fn borrow<'a, V: LeafValue>(shelf: &Shelf<V>, item: &'a SlotWork<V>, lent: &'a m
     lent.last().map(|last| last.1.as_slice())
 }
 
-fn settle<V: LeafValue>(shelf: &Shelf<V>, items: &[SlotWork<V>], done: &mut TrieDone<V>) {
+fn settle<V: LeafValue>(shelf: &Shelf<V>, items: &[SlotWork<V>], done: &mut TrieDone<V>) -> Result<(), Error> {
     if done.miss.is_some() || done.chained || done.error.is_some() {
-        return;
+        return Ok(());
     }
-    for (item, fresh) in items.iter().zip(std::mem::take(&mut done.fresh)) {
+    let fresh = std::mem::take(&mut done.fresh);
+    if fresh.len() != items.len() {
+        return Err(Error::Corrupt);
+    }
+    for (item, fresh) in items.iter().zip(fresh) {
         if let Some(fresh) = fresh {
             shelf.put(item.key, fresh);
         }
@@ -264,6 +268,7 @@ fn settle<V: LeafValue>(shelf: &Shelf<V>, items: &[SlotWork<V>], done: &mut Trie
     if done.lent.iter().map(|lent| lent.1.len()).sum::<usize>() >= WINDOW {
         done.lent = Vec::new();
     }
+    Ok(())
 }
 
 struct Laying<'a, V: LeafValue> {
@@ -400,8 +405,11 @@ pub fn run_storage(lane: &mut Lane, readers: &[Option<TrieRead>], reads: &StoreR
         return Err(Error::Corrupt);
     }
     finish_climbs(climbs, dones.as_mut_slice(), live.as_slice())?;
+    if dones.len() != work.len() {
+        return Err(Error::Corrupt);
+    }
     for (done, job) in dones.iter_mut().zip(work.iter()).filter(|(_, job)| job.depth > 0) {
-        settle(shelf, job.items.as_slice(), done);
+        settle(shelf, job.items.as_slice(), done)?;
     }
     let mut out = Vec::with_capacity(count);
     for (task, done) in dones.into_iter().enumerate() {
@@ -476,7 +484,7 @@ pub fn run_early(lane: &mut Lane, reader: TrieRead, reads: &StoreRead, shelf: &S
     if work.items.is_empty() && done.miss.is_none() {
         done = climb_accounts(lane, reader, depth, top, done)?;
     }
-    settle(shelf, work.early.as_slice(), &mut done);
+    settle(shelf, work.early.as_slice(), &mut done)?;
     Ok(done)
 }
 
@@ -493,7 +501,7 @@ pub fn run_accounts(lane: &mut Lane, reader: TrieRead, reads: &StoreRead, shelf:
         done.writes.sort_unstable_by_key(|write| write.index);
     }
     let mut done = climb_accounts(lane, reader, depth, top, done)?;
-    settle(shelf, work.items.as_slice(), &mut done);
+    settle(shelf, work.items.as_slice(), &mut done)?;
     Ok(done)
 }
 

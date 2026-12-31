@@ -3250,3 +3250,416 @@ fn a_page_that_left_after_the_look_costs_a_read_and_no_root() {
     }
     assert!(missed > 100, "{} reads", missed);
 }
+
+fn tight_store_config(pool_pages: usize) -> coil::Config {
+    let mut config = store_config();
+    config.pool_pages = pool_pages;
+    config.checkpoint_dirty_pages = (pool_pages / 3).max(16);
+    config.checkpoint_blocks = 1;
+    config
+}
+
+fn commit_block(store: &mut Store, block: u64, changes: &mut ChangeSet) {
+    let mut hash = [0u8; 32];
+    hash[0..8].copy_from_slice(&block.to_le_bytes());
+    let info = BlockInfo { number: block, hash, parent_hash: [0u8; 32] };
+    store.commit(&info, changes).unwrap();
+}
+
+#[test]
+fn streamed_roots_and_early_accounts_survive_page_misses() {
+    let mut total_storage = 0u64;
+    let mut total_early = 0u64;
+    let mut total_accounts = 0u64;
+    let mut total_reads = 0u64;
+    for (offset, lanes) in [(0u32, 1usize), (10, 4)] {
+        let mut config = root_config(1, 4);
+        config.root_lanes = lanes;
+        config.stream_fold = true;
+        let mut harness = Harness::with_config(3500 + offset, 0x51de_3500 + lanes as u64, config);
+        let mut dice = Rng(0xb11d_0100 ^ lanes as u64);
+        for _ in 0..6 {
+            harness.block(110, 4, 0, 140, 450, 0);
+        }
+        assert!(harness.state.account_trie().depth >= 2);
+        let split_fold = Split { feeds: 4, folds: true, noise: true, lossy: true, near: false };
+        let split_batch = Split { feeds: 4, folds: false, noise: true, lossy: true, near: false };
+        for round in 0..18u64 {
+            harness.store.checkpoint().unwrap();
+            let prefix = harness.prefix.clone();
+            harness.store = Store::open(prefix.as_slice(), tight_store_config(256)).unwrap();
+            let mut changes = harness.changes(4, 72, 2, 160, 120, 20);
+            changes.seal().unwrap();
+            let before_batch = harness.state.batch_misses();
+            harness.block += 1;
+            let root = if round % 3 == 0 {
+                let mut touches: Vec<([u8; 32], Option<[u8; 32]>)> = Vec::new();
+                for change in changes.accounts.iter() {
+                    touches.push((change.key, None));
+                }
+                for change in changes.slots.iter() {
+                    touches.push((change.account_key, Some(change.slot_key)));
+                }
+                let mut blind = Blind { store: &mut harness.store, dice: &mut dice };
+                harness.state.hint(&mut blind, touches.as_slice());
+                let root = harness.state.apply(&mut blind, &mut changes, harness.block).unwrap();
+                total_reads += harness.store.stats().page_misses;
+                root
+            } else {
+                let use_fold = round % 3 == 1;
+                harness.state.config.stream_fold = use_fold;
+                let parts = split_feeds(&mut harness.store, &changes, &mut harness.rng, if use_fold { &split_fold } else { &split_batch });
+                for mut part in parts.into_iter() {
+                    harness.store = Store::open(prefix.as_slice(), tight_store_config(256)).unwrap();
+                    let mut blind = Blind { store: &mut harness.store, dice: &mut dice };
+                    harness.state.feed(&mut blind, &mut part).unwrap();
+                    total_reads += harness.store.stats().page_misses;
+                }
+                assert!(harness.state.streaming());
+                harness.store = Store::open(prefix.as_slice(), tight_store_config(256)).unwrap();
+                let mut blind = Blind { store: &mut harness.store, dice: &mut dice };
+                let root = harness.state.apply(&mut blind, &mut changes, harness.block).unwrap();
+                total_reads += harness.store.stats().page_misses;
+                assert!(!harness.state.streaming());
+                root
+            };
+            let after_batch = harness.state.batch_misses();
+            total_storage += after_batch.storage - before_batch.storage;
+            total_early += after_batch.early - before_batch.early;
+            total_accounts += after_batch.accounts - before_batch.accounts;
+            commit_block(&mut harness.store, harness.block, &mut changes);
+            let (expected, _) = oracle_root(&harness.model);
+            assert!(root == expected, "stream/early block {} lanes {}", harness.block, lanes);
+        }
+        let stats = harness.state.stream_stats();
+        assert!(stats.feeds > 0 && stats.folds > 0 && stats.reconciled > 0);
+        harness.finish();
+    }
+    assert!(total_storage > 20, "storage batch misses {}", total_storage);
+    assert!(total_early > 10, "early account batch misses {}", total_early);
+    assert!(total_accounts > 10, "late account batch misses {}", total_accounts);
+    assert!(total_reads > 100, "store reads {}", total_reads);
+}
+
+#[test]
+fn growing_a_trie_in_slices_survives_page_misses() {
+    let mut total_split = 0u64;
+    let mut total_reads = 0u64;
+    for (offset, lanes) in [(0u32, 1usize), (10, 4)] {
+        let mut config = root_config(1, 1);
+        config.grow_beside = true;
+        config.grow_leaves = 1;
+        config.root_lanes = lanes;
+        let mut harness = Harness::with_config(3520 + offset, 0x51de_3520 + lanes as u64, config);
+        let mut dice = Rng(0xb11d_0200 ^ lanes as u64);
+        let heavy = harness.rng.key(false);
+        harness.heavy = vec![heavy];
+        harness.grow_storage(&heavy, 300);
+        assert!(harness.depth_of(&heavy) == 2 && harness.state.growing() == 0);
+        harness.grow_storage(&heavy, 3900);
+        assert!(harness.depth_of(&heavy) == 2 && harness.state.growing() == 1);
+        let mut steps = 0u64;
+        while harness.state.growing() > 0 {
+            if steps % 3 == 0 {
+                harness.store.checkpoint().unwrap();
+                let prefix = harness.prefix.clone();
+                harness.store = Store::open(prefix.as_slice(), tight_store_config(192)).unwrap();
+            }
+            let before_split = harness.state.batch_misses().split;
+            if steps % 5 == 0 {
+                let prefix = harness.prefix.clone();
+                harness.store = Store::open(prefix.as_slice(), tight_store_config(32)).unwrap();
+                harness.state.advance(&mut harness.store, 0).unwrap();
+                total_reads += harness.store.stats().page_misses;
+                harness.store = Store::open(prefix.as_slice(), tight_store_config(192)).unwrap();
+            } else {
+                let before_reads = harness.store.stats().page_misses;
+                let budget = if steps > 45 { u64::MAX } else { 0 };
+                let mut blind = Blind { store: &mut harness.store, dice: &mut dice };
+                harness.state.advance_leaves(&mut blind, budget).unwrap();
+                total_reads += harness.store.stats().page_misses - before_reads;
+            }
+            total_split += harness.state.batch_misses().split - before_split;
+            if harness.state.growing() > 0 && steps % 6 == 0 {
+                let mut changes = harness.changes(2, 4, 0, 12, 8, 2);
+                harness.block += 1;
+                let mut blind = Blind { store: &mut harness.store, dice: &mut dice };
+                let root = harness.state.apply(&mut blind, &mut changes, harness.block).unwrap();
+                commit_block(&mut harness.store, harness.block, &mut changes);
+                assert!(root == oracle_root(&harness.model).0);
+            }
+            steps += 1;
+        }
+        assert!(harness.depth_of(&heavy) == 3 && harness.state.stats().grows >= 1);
+        assert!(harness.state.root() == oracle_root(&harness.model).0);
+        harness.block(280, 0, 0, 0, 0, 0);
+        while harness.state.growing() > 0 {
+            harness.store.checkpoint().unwrap();
+            let prefix = harness.prefix.clone();
+            harness.store = Store::open(prefix.as_slice(), tight_store_config(192)).unwrap();
+            let before_split = harness.state.batch_misses().split;
+            let mut blind = Blind { store: &mut harness.store, dice: &mut dice };
+            harness.state.advance_leaves(&mut blind, 0).unwrap();
+            total_split += harness.state.batch_misses().split - before_split;
+            total_reads += harness.store.stats().page_misses;
+        }
+        assert!(harness.state.account_trie().depth >= 2);
+        assert!(harness.state.root() == oracle_root(&harness.model).0);
+        harness.rebuild_matches();
+        harness.finish();
+    }
+    assert!(total_split > 25, "split batch misses {}", total_split);
+    assert!(total_reads > 50, "store reads {}", total_reads);
+}
+
+#[test]
+fn building_roots_survives_small_pool_and_misses() {
+    let mut build_reads = 0u64;
+    let mut follow_storage = 0u64;
+    let mut follow_accounts = 0u64;
+    for (offset, lanes) in [(0u32, 1usize), (10, 4)] {
+        let mut config = root_config(1, 4);
+        config.root_lanes = lanes;
+        config.eager_storage = true;
+        let mut harness = Harness::with_config(3540 + offset, 0x51de_3540 + lanes as u64, config);
+        let mut dice = Rng(0xb11d_0300 ^ lanes as u64);
+        for _ in 0..6 {
+            harness.block(100, 4, 0, 300, 450, 0);
+        }
+        let (expected, _) = oracle_root(&harness.model);
+        let expected_acct_depth = harness.state.account_trie().depth;
+        assert!(expected_acct_depth >= 2);
+        harness.store.checkpoint().unwrap();
+        let prefix = harness.prefix.clone();
+        harness.store = Store::open(prefix.as_slice(), tight_store_config(32)).unwrap();
+        let before = harness.store.stats().page_misses;
+        let built = RootState::build(&mut Blind { store: &mut harness.store, dice: &mut dice }, config, harness.block).unwrap();
+        build_reads += harness.store.stats().page_misses - before;
+        assert!(built.root() == expected);
+        assert!(built.account_trie().depth == expected_acct_depth);
+        assert!(built.account_trie().count == harness.model.accounts.len() as u64);
+
+        harness.store = Store::open(prefix.as_slice(), tight_store_config(32)).unwrap();
+        let before = harness.store.stats().page_misses;
+        let mut split_built = RootState::empty(config).unwrap();
+        let mut mid = [0u8; 32];
+        mid[0] = 0x80;
+        let mut blind = Blind { store: &mut harness.store, dice: &mut dice };
+        let left = split_built.build_storage_range(&mut blind, &[0u8; 32], Some(&mid)).unwrap();
+        let right = split_built.build_storage_range(&mut blind, &mid, None).unwrap();
+        let acct_root = split_built.build_accounts(&mut blind, harness.block).unwrap();
+        build_reads += harness.store.stats().page_misses - before;
+        assert!(acct_root == expected && left.tries + right.tries > 0 && left.tracked + right.tracked > 0);
+        assert!(split_built.entries(split_built.account_trie()) == built.entries(built.account_trie()));
+
+        harness.adopt(split_built);
+        harness.store = Store::open(prefix.as_slice(), tight_store_config(256)).unwrap();
+        harness.block(2, 10, 0, 260, 60, 10);
+        harness.store.checkpoint().unwrap();
+        harness.store = Store::open(prefix.as_slice(), tight_store_config(256)).unwrap();
+        let mut changes = harness.changes(4, 72, 2, 280, 120, 20);
+        harness.block += 1;
+        let before_batch = harness.state.batch_misses();
+        let root = harness.state.apply(&mut Blind { store: &mut harness.store, dice: &mut dice }, &mut changes, harness.block).unwrap();
+        let after_batch = harness.state.batch_misses();
+        follow_storage += after_batch.storage - before_batch.storage;
+        follow_accounts += (after_batch.early - before_batch.early) + (after_batch.accounts - before_batch.accounts);
+        commit_block(&mut harness.store, harness.block, &mut changes);
+        assert!(root == oracle_root(&harness.model).0);
+        harness.finish();
+    }
+    assert!(build_reads > 100, "build store misses {}", build_reads);
+    assert!(follow_storage > 5, "post-build storage batch misses {}", follow_storage);
+    assert!(follow_accounts > 5, "post-build account batch misses {}", follow_accounts);
+}
+
+#[test]
+fn reverts_under_page_misses_return_to_the_prior_root() {
+    let mut revert_storage = 0u64;
+    let mut revert_accounts = 0u64;
+    let mut total_reads = 0u64;
+    for (offset, lanes) in [(0u32, 1usize), (10, 4)] {
+        let mut config = root_config(1, 4);
+        config.root_lanes = lanes;
+        let mut harness = Harness::with_config(3560 + offset, 0x51de_3560 + lanes as u64, config);
+        let mut dice = Rng(0xb11d_0400 ^ lanes as u64);
+        for _ in 0..4 {
+            harness.block(80, 4, 0, 300, 500, 0);
+        }
+        assert!(harness.state.account_trie().depth >= 2);
+        for round in 0..6u64 {
+            harness.block(2, 10, 0, 260, 60, 10);
+            let prior_accounts = harness.model.accounts.clone();
+            let prior_slots = harness.model.slots.clone();
+            let prior_root = harness.state.root();
+            let prior_block = harness.block;
+            let mut changes = harness.changes(4, 72, 2, 280, 120, 20);
+            changes.seal().unwrap();
+            let mut inverse = ChangeSet::new();
+            for change in changes.accounts.iter() {
+                match prior_accounts.get(&change.key) {
+                    Some(value) => inverse.set_account_hashed(&change.key, value),
+                    None => inverse.delete_account_hashed(&change.key),
+                }
+                if change.value.is_none() {
+                    for ((account, slot), value) in prior_slots.range((change.key, [0u8; 32])..=(change.key, [0xffu8; 32])) {
+                        inverse.set_slot_hashed(account, slot, *value);
+                    }
+                }
+            }
+            for change in changes.slots.iter() {
+                let value = prior_slots.get(&(change.account_key, change.slot_key)).copied().unwrap_or(U256::ZERO);
+                inverse.set_slot_hashed(&change.account_key, &change.slot_key, value);
+            }
+            let mut replay = copy_changes(&changes);
+            let forward_model = Model { accounts: harness.model.accounts.clone(), slots: harness.model.slots.clone() };
+            harness.store.checkpoint().unwrap();
+            let prefix = harness.prefix.clone();
+            harness.store = Store::open(prefix.as_slice(), tight_store_config(256)).unwrap();
+            harness.block += 1;
+            let after_root = harness.state.apply(&mut Blind { store: &mut harness.store, dice: &mut dice }, &mut changes, harness.block).unwrap();
+            commit_block(&mut harness.store, harness.block, &mut changes);
+            assert!(after_root == oracle_root(&forward_model).0 && after_root != prior_root);
+
+            harness.store.checkpoint().unwrap();
+            harness.store = Store::open(prefix.as_slice(), tight_store_config(256)).unwrap();
+            let before_reads = harness.store.stats().page_misses;
+            let before_batch = harness.state.batch_misses();
+            let reverted = if round % 2 == 0 {
+                let mut undo = ChangeSet::new();
+                harness.store.undo_changes(1, &mut undo).unwrap();
+                let root = harness.state.apply(&mut Blind { store: &mut harness.store, dice: &mut dice }, &mut undo, prior_block).unwrap();
+                harness.store.unwind().unwrap();
+                harness.block = prior_block;
+                root
+            } else {
+                harness.block += 1;
+                let root = harness.state.apply(&mut Blind { store: &mut harness.store, dice: &mut dice }, &mut inverse, harness.block).unwrap();
+                commit_block(&mut harness.store, harness.block, &mut inverse);
+                root
+            };
+            let after_batch = harness.state.batch_misses();
+            revert_storage += after_batch.storage - before_batch.storage;
+            revert_accounts += (after_batch.early - before_batch.early) + (after_batch.accounts - before_batch.accounts);
+            total_reads += harness.store.stats().page_misses - before_reads;
+            assert!(reverted == prior_root, "revert round {} lanes {}", round, lanes);
+
+            harness.block += 1;
+            let again = harness.state.apply(&mut Blind { store: &mut harness.store, dice: &mut dice }, &mut replay, harness.block).unwrap();
+            commit_block(&mut harness.store, harness.block, &mut replay);
+            assert!(again == after_root);
+            harness.model = forward_model;
+        }
+        harness.finish();
+    }
+    assert!(revert_storage > 20, "revert storage batch misses {}", revert_storage);
+    assert!(revert_accounts > 5, "revert account batch misses {}", revert_accounts);
+    assert!(total_reads > 100, "revert store reads {}", total_reads);
+}
+
+#[test]
+fn lookout_and_proofs_stay_exact_while_pages_leave() {
+    let mut batch_misses = 0u64;
+    let mut proof_reads = 0u64;
+    let mut older_checked = 0u64;
+    for (offset, lanes) in [(0u32, 1usize), (10, 4)] {
+        let mut config = root_config(1, 4);
+        config.root_lanes = lanes;
+        config.grow_beside = true;
+        config.grow_leaves = 1;
+        let mut harness = Harness::with_config(3580 + offset, 0x51de_3580 + lanes as u64, config);
+        harness.keep_logs();
+        let mut dice = Rng(0xb11d_0500 ^ lanes as u64);
+        for _ in 0..4 {
+            harness.block(80, 4, 0, 300, 500, 0);
+        }
+        harness.advance(u64::MAX);
+        assert!(harness.state.account_trie().depth >= 2);
+        let mut past: Vec<Past> = vec![harness.remember()];
+        let prefix = harness.prefix.clone();
+        for _ in 0..6u64 {
+            harness.store.checkpoint().unwrap();
+            harness.store = Store::open(prefix.as_slice(), tight_store_config(256)).unwrap();
+            harness.block(2, 10, 0, 260, 60, 10);
+            harness.store.checkpoint().unwrap();
+            harness.store = Store::open(prefix.as_slice(), tight_store_config(256)).unwrap();
+            let mut changes = harness.changes(4, 72, 2, 280, 120, 20);
+            let depths = harness.depths();
+            let version = harness.lookout.version();
+            harness.block += 1;
+            let before_batch = harness.state.batch_misses();
+            let root = harness.state.apply(&mut Blind { store: &mut harness.store, dice: &mut dice }, &mut changes, harness.block).unwrap();
+            let after_batch = harness.state.batch_misses();
+            batch_misses += (after_batch.storage - before_batch.storage) + (after_batch.early - before_batch.early) + (after_batch.accounts - before_batch.accounts);
+            harness.log(depths, version);
+            commit_block(&mut harness.store, harness.block, &mut changes);
+            let (expected, roots) = oracle_root(&harness.model);
+            assert!(root == expected);
+            past.push(harness.remember());
+
+            harness.store.checkpoint().unwrap();
+            harness.store = Store::open(prefix.as_slice(), tight_store_config(32)).unwrap();
+            let before_reads = harness.store.stats().page_misses;
+            let mut trodden = Trodden::new();
+            let account_place = harness.lookout.accounts();
+            for key in harness.model.accounts.keys().take(12) {
+                let climb = harness.lookout.climb(account_place, &root, key, &mut trodden).unwrap();
+                let mut nodes = climb.nodes;
+                if let Some(hang) = climb.hang {
+                    let start = prefix_start(hang.prefix, hang.depth);
+                    let end = prefix_end(hang.prefix, hang.depth);
+                    let mut under: Vec<([u8; 32], Vec<u8>)> = Vec::new();
+                    harness.store.scan_accounts(&start, end.as_ref(), |k, v| {
+                        let mut encoded = Vec::new();
+                        crate::subtrie::encode_account_leaf(&mut encoded, v);
+                        under.push((*k, encoded));
+                        true
+                    }).unwrap();
+                    let twig = Twig::grow(under, hang.from);
+                    assert!(hang.holds(&twig));
+                    twig.collect(key, &mut nodes);
+                }
+                let views: Vec<&[u8]> = nodes.iter().map(|node| node.as_slice()).collect();
+                let verified = trie::verify_proof(&root, key.as_slice(), views.as_slice()).unwrap();
+                assert!(verified.is_some());
+            }
+            for owner in harness.heavy.iter().take(2) {
+                let Some(sroot) = roots.get(owner) else { continue };
+                let splace = harness.lookout.storage(owner);
+                let mut strodden = Trodden::new();
+                for slot in harness.slots_of(owner).into_iter().take(8) {
+                    let climb = harness.lookout.climb(splace, sroot, &slot, &mut strodden).unwrap();
+                    let mut nodes = climb.nodes;
+                    if let Some(hang) = climb.hang {
+                        let start = prefix_start(hang.prefix, hang.depth);
+                        let end = prefix_end(hang.prefix, hang.depth);
+                        let mut under: Vec<([u8; 32], Vec<u8>)> = Vec::new();
+                        harness.store.scan_storage(owner, &start, end.as_ref(), |k, v| {
+                            let mut encoded = Vec::new();
+                            crate::subtrie::encode_slot_leaf(&mut encoded, v);
+                            under.push((*k, encoded));
+                            true
+                        }).unwrap();
+                        let twig = Twig::grow(under, hang.from);
+                        assert!(hang.holds(&twig));
+                        twig.collect(&slot, &mut nodes);
+                    }
+                    let views: Vec<&[u8]> = nodes.iter().map(|node| node.as_slice()).collect();
+                    let verified = trie::verify_proof(sroot, slot.as_slice(), views.as_slice()).unwrap();
+                    assert!(verified.is_some());
+                }
+            }
+            proof_reads += harness.store.stats().page_misses - before_reads;
+            harness.check_proofs(&root, &roots);
+        }
+        harness.check_older(&past[0..1]);
+        harness.check_older(&past[past.len() / 2..past.len() / 2 + 1]);
+        assert!(harness.older[0] > 0 && harness.older[1] > 0);
+        older_checked += harness.older[0] + harness.older[1];
+        assert!(harness.proofs[0] > 0 && harness.proofs[1] > 0);
+        harness.finish();
+    }
+    assert!(batch_misses > 20, "lookout block batch misses {}", batch_misses);
+    assert!(proof_reads > 30, "proof scan store misses {}", proof_reads);
+    assert!(older_checked > 0, "older proofs checked {}", older_checked);
+}

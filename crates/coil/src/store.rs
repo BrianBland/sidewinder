@@ -1887,6 +1887,9 @@ impl Store {
     }
 
     fn ask(&mut self, wants: &mut Vec<(Segment, [u8; 32])>, askers: &mut Vec<Pending>, places: &mut [Place; GROUP]) -> Result<(), Error> {
+        if wants.len() != askers.len() || askers.len() > GROUP {
+            return Err(Error::Corrupt(CORRUPT_SEGMENT));
+        }
         approach(&self.pool, wants.as_slice(), places);
         for (asker, place) in askers.iter().zip(places.iter()) {
             if *place == Place::Away {

@@ -502,6 +502,15 @@ pub fn is_kept(level: usize, depth: usize) -> bool {
     level % 2 == 1 && level < depth
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct BatchMisses {
+    pub storage: u64,
+    pub early: u64,
+    pub accounts: u64,
+    pub split: u64,
+}
+
 struct Core {
     frontier: Frontier,
     fold: Fold,
@@ -527,6 +536,8 @@ struct Core {
     notes: Vec<(u32, u8, usize)>,
     beside: bool,
     olds: Option<Vec<Old>>,
+    #[cfg(test)]
+    batch_misses: BatchMisses,
 }
 
 impl Core {
@@ -1781,6 +1792,8 @@ impl RootState {
                 notes: Vec::new(),
                 beside: config.grow_beside,
                 olds: None,
+                #[cfg(test)]
+                batch_misses: BatchMisses::default(),
             },
             accounts: TrieState::untracked(),
             accounts_sign: Arc::new(AtomicU64::new(0)),
@@ -1844,6 +1857,32 @@ impl RootState {
     #[cfg(test)]
     pub(crate) fn lane_mut(&mut self) -> &mut Lane {
         &mut self.core.lane
+    }
+
+    #[cfg(test)]
+    pub(crate) fn batch_misses(&self) -> BatchMisses {
+        self.core.batch_misses
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_leaves(&mut self, store: &mut dyn Leaves, budget_nanos: u64) -> Result<usize, Error> {
+        self.check_fault()?;
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        self.core.settle_notes();
+        self.check_fault()?;
+        if self.core.growths.len() == 0 {
+            return Ok(0);
+        }
+        let began = sys::time::monotonic_nanos();
+        self.turn_version();
+        self.poisoned = true;
+        let result = self.advance_all(store, began, budget_nanos);
+        result?;
+        self.check_fault()?;
+        self.poisoned = false;
+        Ok(self.core.growths.len())
     }
 
     pub fn build_accounts(&mut self, store: &mut dyn Leaves, block: u64) -> Result<[u8; 32], Error> {
@@ -2271,6 +2310,10 @@ impl RootState {
                         if miss == Miss::Corrupt {
                             return Err(Error::Corrupt);
                         }
+                        #[cfg(test)]
+                        {
+                            self.core.batch_misses.split += 1;
+                        }
                         split = self.split_chunk(store, at, split.low, split.high)?;
                     }
                     if split.wrong {
@@ -2690,6 +2733,10 @@ impl RootState {
             if miss == Miss::Corrupt {
                 return Err(Error::Corrupt);
             }
+            #[cfg(test)]
+            {
+                self.core.batch_misses.early += 1;
+            }
             self.core.account_shelf.restore(std::iter::empty(), std::mem::take(&mut done.lent).into_iter());
             return Ok(false);
         }
@@ -2714,6 +2761,9 @@ impl RootState {
 
     fn account_lanes(&mut self, store: &mut dyn Leaves, overlay: &mut [AccountOverlay], plan: AccountPlan) -> Result<Option<([u8; 32], TrieState)>, Error> {
         let AccountPlan { state, mut work, parts, met } = plan;
+        if work.len() != parts.len() {
+            return Err(Error::Corrupt);
+        }
         let depth = state.depth;
         for (task, done) in work.iter_mut().zip(parts.iter()) {
             if done.is_none() {
@@ -2740,6 +2790,10 @@ impl RootState {
                 if let Some(miss) = done.miss {
                     if miss == Miss::Corrupt || tries > LAST_TRY {
                         return Err(Error::Corrupt);
+                    }
+                    #[cfg(test)]
+                    {
+                        self.core.batch_misses.accounts += 1;
                     }
                     self.core.account_shelf.restore(std::iter::empty(), std::mem::take(&mut done.lent).into_iter());
                     missed.push(at);
@@ -2945,9 +2999,15 @@ impl RootState {
             for (at, done) in outcome?.into_iter() {
                 match done {
                     Done::Storage(mut done) => {
-                        if tries < LAST_TRY && matches!(done.miss, Some(Miss::Need(_))) {
-                            self.core.storage_shelf.restore(std::iter::empty(), std::mem::take(&mut done.lent).into_iter());
-                            packs.push((at, at + 1));
+                        if matches!(done.miss, Some(Miss::Need(_))) {
+                            #[cfg(test)]
+                            {
+                                self.core.batch_misses.storage += 1;
+                            }
+                            if tries < LAST_TRY {
+                                self.core.storage_shelf.restore(std::iter::empty(), std::mem::take(&mut done.lent).into_iter());
+                                packs.push((at, at + 1));
+                            }
                         }
                         *results.get_mut(at).ok_or(Error::Corrupt)? = Some(done);
                     }
@@ -2978,6 +3038,9 @@ impl RootState {
                 needs.extend(plan.work.iter().flat_map(|task| self.core.account_needs(task, plan.state.depth)));
             }
             self.settle_ranges(store, needs)?;
+        }
+        if results.len() != origin.len() || parts.len() != origin.len() || split.len() != work.len() {
+            return Err(Error::Corrupt);
         }
         let mut gathered: Vec<Vec<TrieDone<U256>>> = Vec::with_capacity(work.len());
         while gathered.len() < work.len() {

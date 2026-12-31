@@ -1372,6 +1372,9 @@ impl Frontier {
         let mut sums: Vec<u64> = Vec::new();
         sums.resize(end / PAGE, 0u64);
         let bytes = frontier.unshared()?.get_mut(0..end).ok_or(corrupt)?;
+        if per == 0 || per % PAGE != 0 || bytes.len() != sums.len() * PAGE {
+            return Err(corrupt);
+        }
         let lanes: Vec<Result<u64, Error>> = std::thread::scope(|scope| {
             let mut handles = Vec::new();
             let mut results = Vec::new();
@@ -1397,6 +1400,9 @@ impl Frontier {
                             spare.clear();
                             spare.resize(len, 0u8);
                             read_full(fds[1], spare.as_mut_slice(), (start + at) as u64)?;
+                            if dst.len() != spare.len() || dst.len() % PAGE != 0 {
+                                return Err(corrupt);
+                            }
                             for (page, (to, from)) in dst.chunks_exact_mut(PAGE).zip(spare.chunks_exact(PAGE)).enumerate() {
                                 if second(first + page) {
                                     copy_bytes(to, from).ok_or(corrupt)?;
@@ -1404,6 +1410,9 @@ impl Frontier {
                             }
                         }
                         at += len;
+                    }
+                    if part.len() != sums.len() * PAGE {
+                        return Err(corrupt);
                     }
                     let mut folded = 0u64;
                     for (page, (chunk, slot)) in part.chunks_exact(PAGE).zip(sums.iter_mut()).enumerate() {
@@ -1463,6 +1472,9 @@ impl Frontier {
         let corrupt = Error::Corrupt(CORRUPT_FRONTIER);
         if !self.journaled.is_empty() {
             let per = lane_span(self.pages_in_use() * PAGE) / PAGE;
+            if per == 0 || per % 64 != 0 {
+                return Err(corrupt);
+            }
             let bytes = unsafe { self.arena.as_slice() };
             let journaled = self.journaled.as_slice();
             let lanes = std::thread::scope(|scope| {

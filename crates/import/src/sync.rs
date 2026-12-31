@@ -92,7 +92,7 @@ fn push_keys(out: &mut Vec<u8>, keys: &[[u8; 32]]) {
     }
 }
 
-fn push_cell(out: &mut Vec<u8>, cell: &Cell) {
+fn push_cell(out: &mut Vec<u8>, cell: &Cell) -> Result<(), Error> {
     push_u64(out, cell.prefix);
     out.push(cell.branch as u8);
     let mut bytes = [0u8; 32];
@@ -103,8 +103,10 @@ fn push_cell(out: &mut Vec<u8>, cell: &Cell) {
         }
         None => {
             let inline = cell.node.inline_node();
-            let take = inline.len().min(32);
-            out.push(take as u8);
+            if inline.len() > 32 {
+                return Err(Error::State);
+            }
+            out.push(inline.len() as u8);
             for (dst, &src) in bytes.iter_mut().zip(inline.iter()) {
                 *dst = src;
             }
@@ -112,12 +114,14 @@ fn push_cell(out: &mut Vec<u8>, cell: &Cell) {
     }
     out.extend_from_slice(bytes.as_slice());
     push_u32(out, cell.leaves);
+    Ok(())
 }
 
-fn push_cells(out: &mut Vec<u8>, cells: &[Cell]) {
+fn push_cells(out: &mut Vec<u8>, cells: &[Cell]) -> Result<(), Error> {
     for cell in cells.iter() {
-        push_cell(out, cell);
+        push_cell(out, cell)?;
     }
+    Ok(())
 }
 
 struct Seed {
@@ -1310,7 +1314,7 @@ impl<'a> Hand<'a> {
                         work.cells.extend_from_slice(key.as_slice());
                         work.cells.push(slots.depth);
                         push_u32(&mut work.cells, slots.cells.len() as u32);
-                        push_cells(&mut work.cells, slots.cells.as_slice());
+                        push_cells(&mut work.cells, slots.cells.as_slice())?;
                     }
                     storage += 1;
                 }
@@ -1323,7 +1327,7 @@ impl<'a> Hand<'a> {
         if batch.cells.len() > 0 {
             work.cells.push(CELLS_ACCOUNTS);
             push_u32(&mut work.cells, batch.cells.len() as u32);
-            push_cells(&mut work.cells, batch.cells.as_slice());
+            push_cells(&mut work.cells, batch.cells.as_slice())?;
         }
         Ok(())
     }
@@ -1377,7 +1381,7 @@ impl<'a> Hand<'a> {
             work.wire += 32 + body.len() as u64;
         }
         work.slots += part.slots.len() as u64;
-        push_cells(&mut work.cells, part.cells.as_slice());
+        push_cells(&mut work.cells, part.cells.as_slice())?;
         if !part.last {
             return Ok(());
         }
