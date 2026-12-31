@@ -1,7 +1,7 @@
 use crate::alloc::Allocator;
 use crate::approach::near;
 use crate::codec::{PAGE_SIZE, compare};
-use crate::io::{CORRUPT_SEGMENT, Error, write_all};
+use crate::io::{CORRUPT_SEGMENT, Error, copy_bytes, write_all};
 use crate::map::Shared;
 use crate::page;
 use crate::pool::Pool;
@@ -41,7 +41,7 @@ fn beyond(bytes: &[u8], suffix: &[u8]) -> bool {
 pub fn probe(pool: &mut Pool, segment: &Segment, key: &[u8; 32]) -> Result<Probe, Error> {
     let (mut id, size) = segment.home(key).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
     let skip = sizes::skip(size);
-    let suffix = &key[skip..32];
+    let suffix = key.get(skip..).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
     loop {
         let frame = match pool.peek(id) {
             Some(frame) => frame,
@@ -86,7 +86,7 @@ pub fn find(pool: &mut Pool, segment: &Segment, key: &[u8; 32]) -> Result<Option
 fn locate(pool: &mut Pool, segment: &Segment, key: &[u8; 32]) -> Result<(usize, u64, u64, usize), Error> {
     let (mut id, size) = segment.home(key).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
     let skip = sizes::skip(size);
-    let suffix = &key[skip..32];
+    let suffix = key.get(skip..).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
     let mut previous = 0u64;
     loop {
         let frame = pool.fetch(id)?;
@@ -164,11 +164,10 @@ fn spill(
     page::init(pool.page_mut(current), kind, skip, id);
     page::set_lsn(pool.raw_mut(current), lsn);
     let mut filled = 0usize;
-    let mut index = 0usize;
-    while index < entries {
-        let start = spill.offsets[index] as usize;
-        let end = if index + 1 < entries { spill.offsets[index + 1] as usize } else { spill.staged.len() };
-        let size = end - start + 2;
+    for (index, start) in spill.offsets.iter().enumerate() {
+        let start = *start as usize;
+        let end = spill.offsets.get(index + 1).map_or(spill.staged.len(), |next| *next as usize);
+        let size = end.checked_sub(start).ok_or(Error::Corrupt(CORRUPT_SEGMENT))? + 2;
         if filled > 0 && filled + size > target {
             let fresh = allocator.alloc(0).ok_or(Error::Full)?;
             pool.stats.overflow_pages += 1;
@@ -178,14 +177,15 @@ fn spill(
             page::set_lsn(pool.raw_mut(current), lsn);
             filled = 0;
         }
-        let entry = &spill.staged[start..end];
+        let entry = spill.staged.get(start..end).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
+        let key_part = entry.get(0..key_len).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
+        let value_part = entry.get(key_len + 2..).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
         let bytes = pool.raw_mut(current);
         let position = page::count(bytes);
-        if !page::insert(bytes, position, &entry[0..key_len], &entry[key_len + 2..end - start]) {
+        if !page::insert(bytes, position, key_part, value_part) {
             return Err(Error::Corrupt(CORRUPT_SEGMENT));
         }
         filled += size;
-        index += 1;
     }
     page::set_next(pool.raw_mut(current), tail);
     pool.stats.spills += 1;
@@ -205,7 +205,7 @@ pub fn put(
         return Err(Error::TooLarge);
     }
     let (frame, id, _, skip) = locate(pool, segment, key)?;
-    let suffix = &key[skip..32];
+    let suffix = key.get(skip..).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
     let (found, index) = page::search(pool.page(frame), suffix);
     let added = suffix.len() + 4 + value.len();
     let mut removed = 0usize;
@@ -233,7 +233,7 @@ pub fn delete(
     lsn: u64,
 ) -> Result<Option<usize>, Error> {
     let (frame, id, previous, skip) = locate(pool, segment, key)?;
-    let suffix = &key[skip..32];
+    let suffix = key.get(skip..).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
     let (found, index) = page::search(pool.page(frame), suffix);
     if !found {
         return Ok(None);
@@ -253,9 +253,9 @@ pub fn delete(
     } else if page::count(bytes) == 0 && next != 0 {
         let after = pool.fetch(next)?;
         let mut copy = [0u8; PAGE_SIZE];
-        copy.copy_from_slice(pool.page(after));
+        copy_bytes(copy.as_mut_slice(), pool.page(after)).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
         let bytes = pool.page_mut(frame);
-        bytes.copy_from_slice(copy.as_slice());
+        copy_bytes(bytes, copy.as_slice()).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
         page::set_id(bytes, id);
         page::set_lsn(bytes, lsn);
         pool.discard(next)?;
@@ -296,7 +296,7 @@ fn scan_layout<F: FnMut(&[u8; 32], &[u8]) -> bool>(
             let count = page::count(bytes);
             let mut index = 0usize;
             if bucket == first {
-                index = page::search(bytes, &start[skip..32]).1;
+                index = page::search(bytes, start.get(skip..).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?).1;
             }
             while index < count && !past {
                 let key = full_key(layout.size, bucket, page::key_at(bytes, index)).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
@@ -360,7 +360,8 @@ impl Sweep {
         let key_len = 32 - segment.skip();
         for start in self.offsets.iter() {
             let start = *start as usize;
-            take(&full_key(segment.size, segment.front, &self.staged[start..start + key_len]).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?);
+            let suffix = self.staged.get(start..start + key_len).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
+            take(&full_key(segment.size, segment.front, suffix).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?);
         }
         Ok(())
     }
@@ -398,7 +399,8 @@ pub fn advance(pool: &mut Pool, allocator: &mut Allocator, sweep: &mut Sweep, se
                 let key = full_key(old.size, bucket, page::key_at(bytes, index)).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
                 let at = head(&key);
                 if at >= low && at <= high {
-                    stash(&mut sweep.staged, &mut sweep.offsets, &key[new_skip..32], page::value_at(bytes, index));
+                    let suffix = key.get(new_skip..).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
+                    stash(&mut sweep.staged, &mut sweep.offsets, suffix, page::value_at(bytes, index));
                     entries += 1;
                 }
                 index += 1;
@@ -422,15 +424,15 @@ pub fn advance(pool: &mut Pool, allocator: &mut Allocator, sweep: &mut Sweep, se
     let mut current = pool.create(segment.base + target)?;
     page::init(pool.raw_mut(current), segment.kind, new_skip, segment.base + target);
     page::set_lsn(pool.raw_mut(current), lsn);
-    let count = sweep.offsets.len();
-    let mut index = 0usize;
-    while index < count {
-        let start = sweep.offsets[index] as usize;
-        let end = if index + 1 < count { sweep.offsets[index + 1] as usize } else { sweep.staged.len() };
-        let entry = &sweep.staged[start..end];
+    for (index, start) in sweep.offsets.iter().enumerate() {
+        let start = *start as usize;
+        let end = sweep.offsets.get(index + 1).map_or(sweep.staged.len(), |next| *next as usize);
+        let entry = sweep.staged.get(start..end).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
+        let key_part = entry.get(0..key_len).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
+        let value_part = entry.get(key_len + 2..).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
         let bytes = pool.raw_mut(current);
         let position = page::count(bytes);
-        if !page::insert(bytes, position, &entry[0..key_len], &entry[key_len + 2..end - start]) {
+        if !page::insert(bytes, position, key_part, value_part) {
             let fresh = allocator.alloc(0).ok_or(Error::Full)?;
             page::set_next(bytes, fresh);
             pool.stats.overflow_pages += 1;
@@ -438,11 +440,10 @@ pub fn advance(pool: &mut Pool, allocator: &mut Allocator, sweep: &mut Sweep, se
             let bytes = pool.raw_mut(current);
             page::init(bytes, segment.kind, new_skip, fresh);
             page::set_lsn(bytes, lsn);
-            if !page::insert(bytes, 0, &entry[0..key_len], &entry[key_len + 2..end - start]) {
+            if !page::insert(bytes, 0, key_part, value_part) {
                 return Err(Error::Corrupt(CORRUPT_SEGMENT));
             }
         }
-        index += 1;
     }
     segment.front = target;
     pool.stats.front_steps += 1;
@@ -489,7 +490,7 @@ impl ExtentBuilder {
             self.open(pool, self.segment.base + self.opened)?;
             self.opened += 1;
         }
-        let suffix = &key[self.segment.skip()..32];
+        let suffix = key.get(self.segment.skip()..).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
         self.entry_bytes += (suffix.len() + 4 + value.len()) as u64;
         let bytes = pool.raw_mut(self.frame);
         let position = page::count(bytes);
@@ -550,7 +551,7 @@ impl ExtentWriter {
 
     fn close_overflow(&mut self, scratch: &mut [u8]) -> Result<(), Error> {
         if self.overflow_id != 0 {
-            let bytes = &mut scratch[0..PAGE_SIZE];
+            let bytes = scratch.get_mut(0..PAGE_SIZE).ok_or(Error::TooLarge)?;
             page::seal(bytes);
             let slot = self.shared.grant(1)?;
             write_all(self.shared.pages, bytes, slot * PAGE_SIZE as u64)?;
@@ -566,13 +567,12 @@ impl ExtentWriter {
         if count == 0 {
             return Ok(());
         }
-        let mut index = 0usize;
-        while index < count {
-            page::seal(&mut scratch[(index + 1) * PAGE_SIZE..(index + 2) * PAGE_SIZE]);
-            index += 1;
+        let window = scratch.get_mut(PAGE_SIZE..(count + 1) * PAGE_SIZE).ok_or(Error::TooLarge)?;
+        for bytes in window.chunks_exact_mut(PAGE_SIZE) {
+            page::seal(bytes);
         }
         let slot = self.shared.grant(count as u64)?;
-        write_all(self.shared.pages, &scratch[PAGE_SIZE..(count + 1) * PAGE_SIZE], slot * PAGE_SIZE as u64)?;
+        write_all(self.shared.pages, window, slot * PAGE_SIZE as u64)?;
         self.spans.push((self.segment.base + self.window_first, slot, count as u64));
         self.written_pages += count as u64;
         self.window_first = self.opened;
@@ -585,7 +585,7 @@ impl ExtentWriter {
             self.flush_window(scratch)?;
         }
         let slot = (self.opened - self.window_first) as usize + 1;
-        let bytes = &mut scratch[slot * PAGE_SIZE..(slot + 1) * PAGE_SIZE];
+        let bytes = scratch.get_mut(slot * PAGE_SIZE..(slot + 1) * PAGE_SIZE).ok_or(Error::TooLarge)?;
         page::init(bytes, self.segment.kind, self.segment.skip(), self.segment.base + self.opened);
         page::set_lsn(bytes, self.lsn);
         self.opened += 1;
@@ -600,11 +600,11 @@ impl ExtentWriter {
         while self.opened <= bucket {
             self.open_bucket(scratch)?;
         }
-        let suffix = &key[self.segment.skip()..32];
+        let suffix = key.get(self.segment.skip()..).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
         self.entry_bytes += (suffix.len() + 4 + value.len()) as u64;
         let slot = if self.overflow_id != 0 { 0 } else { (self.opened - self.window_first) as usize };
         {
-            let bytes = &mut scratch[slot * PAGE_SIZE..(slot + 1) * PAGE_SIZE];
+            let bytes = scratch.get_mut(slot * PAGE_SIZE..(slot + 1) * PAGE_SIZE).ok_or(Error::TooLarge)?;
             let position = page::count(bytes);
             if page::insert(bytes, position, suffix, value) {
                 return Ok(());
@@ -615,7 +615,7 @@ impl ExtentWriter {
             self.overflow_id = fresh;
             self.overflow_pages += 1;
         }
-        let bytes = &mut scratch[0..PAGE_SIZE];
+        let bytes = scratch.get_mut(0..PAGE_SIZE).ok_or(Error::TooLarge)?;
         page::init(bytes, self.segment.kind, self.segment.skip(), self.overflow_id);
         page::set_lsn(bytes, self.lsn);
         if !page::insert(bytes, 0, suffix, value) {

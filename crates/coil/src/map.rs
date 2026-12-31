@@ -1,10 +1,11 @@
 use crate::codec::{PAGE_SIZE, get_u64, push_u64};
-use crate::io::{CORRUPT_BASE, CORRUPT_META, Error, io, path, read_full, write_all};
+use crate::io::{CORRUPT_BASE, CORRUPT_META, Error, Fault, io, path, read_full, write_all};
 use crate::page;
 use pagemap::free::FreeMap;
 use pagemap::number::{BASE_BIT, MOST_SLOTS, in_base, own_slot, padded, slot_of};
 use pagemap::record::{Body, HEAD, Head, decode_head};
 use pagemap::table::{GRANULE, GRANULE_BYTES, GROUP, MOST_GRANULES, TableHead, decode_table_head, dir_entry, dir_sound, encode_table_head, push_fix, sum_of};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use sys::numbers::{AT_FDCWD, EIO, ENOENT, O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR};
@@ -31,6 +32,7 @@ pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct Live {
     words: Mapping,
     touched: Vec<AtomicU64>,
+    fault: Fault,
 }
 
 impl Live {
@@ -41,7 +43,21 @@ impl Live {
         while touched.len() < MOST_GRANULES as usize / 64 {
             touched.push(AtomicU64::new(0));
         }
-        Ok(Live { words, touched })
+        Ok(Live { words, touched, fault: Fault::new() })
+    }
+
+    pub fn fault(&self) -> Fault {
+        self.fault.clone()
+    }
+
+    #[inline(always)]
+    pub fn is_faulted(&self) -> bool {
+        self.fault.is_tripped()
+    }
+
+    #[inline(always)]
+    pub fn check_fault(&self) -> Result<(), Error> {
+        self.fault.check(CORRUPT_META)
     }
 
     #[inline(always)]
@@ -58,7 +74,10 @@ impl Live {
     }
 
     fn touch(&self, granule: u64) {
-        let word = &self.touched[(granule >> 6) as usize];
+        let Some(word) = self.touched.get((granule >> 6) as usize) else {
+            self.fault.trip();
+            return;
+        };
         let bit = 1u64 << (granule & 63);
         if word.load(Ordering::Relaxed) & bit == 0 {
             word.fetch_or(bit, Ordering::AcqRel);
@@ -66,7 +85,13 @@ impl Live {
     }
 
     pub fn is_touched(&self, granule: u64) -> bool {
-        self.touched[(granule >> 6) as usize].load(Ordering::Acquire) & (1u64 << (granule & 63)) != 0
+        match self.touched.get((granule >> 6) as usize) {
+            Some(word) => word.load(Ordering::Acquire) & (1u64 << (granule & 63)) != 0,
+            None => {
+                self.fault.trip();
+                false
+            }
+        }
     }
 
     pub fn store(&self, page: u64, word: u32) {
@@ -78,15 +103,13 @@ impl Live {
     }
 
     pub fn granules(&self) -> u64 {
-        let mut last = self.touched.len();
-        while last > 0 && self.touched[last - 1].load(Ordering::Acquire) == 0 {
-            last -= 1;
+        for (index, slot) in self.touched.iter().enumerate().rev() {
+            let word = slot.load(Ordering::Acquire);
+            if word != 0 {
+                return index as u64 * 64 + 64 - word.leading_zeros() as u64;
+            }
         }
-        if last == 0 {
-            return 0;
-        }
-        let word = self.touched[last - 1].load(Ordering::Acquire);
-        (last as u64 - 1) * 64 + 64 - word.leading_zeros() as u64
+        0
     }
 
     pub fn touched_granules(&self) -> u64 {
@@ -100,7 +123,11 @@ impl Live {
     fn each_touched<F: FnMut(u64) -> bool>(&self, first: u64, end: u64, mut visit: F) -> bool {
         let mut granule = first;
         while granule < end {
-            let word = self.touched[(granule >> 6) as usize].load(Ordering::Acquire) >> (granule & 63);
+            let Some(slot) = self.touched.get((granule >> 6) as usize) else {
+                self.fault.trip();
+                return false;
+            };
+            let word = slot.load(Ordering::Acquire) >> (granule & 63);
             if word == 0 {
                 granule = (granule | 63) + 1;
                 continue;
@@ -154,17 +181,20 @@ impl Live {
         });
     }
 
-    fn copy_granule(&self, granule: u64, out: &mut [u8]) -> bool {
+    fn copy_granule(&self, granule: u64, out: &mut [u8]) -> Result<bool, Error> {
+        if out.len() != GRANULE_BYTES || granule >= MOST_GRANULES {
+            self.fault.trip();
+            return Err(Error::Corrupt(CORRUPT_META));
+        }
         let mut any = 0u32;
-        let mut index = 0usize;
         let first = granule * GRANULE;
-        while index < GRANULE as usize {
+        for (index, slot) in out.chunks_exact_mut(4).take(GRANULE as usize).enumerate() {
             let word = self.word(first + index as u64).load(Ordering::Acquire);
             any |= word;
-            out[index * 4..index * 4 + 4].copy_from_slice(word.to_le_bytes().as_slice());
-            index += 1;
+            let dst = slot.first_chunk_mut::<4>().ok_or(Error::Corrupt(CORRUPT_META))?;
+            *dst = word.to_le_bytes();
         }
-        any != 0
+        Ok(any != 0)
     }
 
     unsafe fn table(&self) -> &mut [u32] {
@@ -203,7 +233,7 @@ impl Pairs {
         let (mut low, mut high) = (0usize, self.entries.len());
         while low < high {
             let middle = low + (high - low) / 2;
-            let entry = self.entries[middle];
+            let entry = *self.entries.get(middle)?;
             if (entry.0 as u64) < page {
                 low = middle + 1;
             } else if entry.0 as u64 > page {
@@ -226,8 +256,9 @@ pub struct Space {
 
 pub struct Shared {
     pub live: Live,
+    pub fault: Fault,
     pub space: Mutex<Space>,
-    pub views: Mutex<Vec<Arc<Pairs>>>,
+    pub views: Mutex<VecDeque<Arc<Pairs>>>,
     pub pages: i32,
     pub base: i32,
 }
@@ -244,13 +275,25 @@ pub struct Audit {
 
 impl Shared {
     pub fn new(live: Live, free: FreeMap, quarantine: Vec<u32>, pages: i32, base: i32) -> Shared {
+        let fault = live.fault();
         Shared {
             live,
+            fault,
             space: Mutex::new(Space { free, quarantine, runs: Vec::new(), floor: 0, granted: 0 }),
-            views: Mutex::new(Vec::new()),
+            views: Mutex::new(VecDeque::new()),
             pages,
             base,
         }
+    }
+
+    #[inline(always)]
+    pub fn is_faulted(&self) -> bool {
+        self.fault.is_tripped()
+    }
+
+    #[inline(always)]
+    pub fn check_fault(&self) -> Result<(), Error> {
+        self.fault.check(CORRUPT_META)
     }
 
     #[inline(always)]
@@ -268,6 +311,7 @@ impl Shared {
     }
 
     pub fn grant(&self, count: u64) -> Result<u64, Error> {
+        self.check_fault()?;
         let mut space = lock(&self.space);
         let floor = space.floor;
         match pagemap::place::grant(&mut space.free, count, 1, floor, GRANT_TRIES) {
@@ -280,6 +324,7 @@ impl Shared {
     }
 
     pub fn lay(&self, page: u64, slot: u64, count: u64, lsn: u64) -> Result<(), Error> {
+        self.check_fault()?;
         if page + count > PAGE_NUMBERS || slot + count > MOST_SLOTS {
             return Err(Error::TooLarge);
         }
@@ -336,9 +381,9 @@ impl Shared {
 
     pub fn publish(&self, pairs: Arc<Pairs>) {
         let mut views = lock(&self.views);
-        views.push(pairs);
+        views.push_back(pairs);
         while views.len() > VIEWS_KEPT {
-            views.remove(0);
+            let _ = views.pop_front();
         }
     }
 
@@ -413,6 +458,7 @@ pub const FOLD_NO_HEAD: u8 = 1;
 pub const FOLD_NO_FIXES: u8 = 2;
 
 pub fn write_table(fd: i32, live: &Live, store: u64, epoch: u64, seq: u64, lsn: u64, fixes: &dyn Fn() -> Vec<u8>, mark: u32, stop: u8) -> Result<u64, Error> {
+    live.check_fault()?;
     io(sys::file::ftruncate(fd, 0))?;
     io(sys::file::fsync(fd))?;
     let granules = live.granules();
@@ -425,9 +471,17 @@ pub fn write_table(fd: i32, live: &Live, store: u64, epoch: u64, seq: u64, lsn: 
     let chunks_at = head.chunks_at();
     let mut failed: Option<Error> = None;
     live.each_touched(0, granules, |granule| {
-        let room = &mut group[held * GRANULE_BYTES..(held + 1) * GRANULE_BYTES];
-        if !live.copy_granule(granule, room) {
-            return true;
+        let Some(room) = group.get_mut(held * GRANULE_BYTES..(held + 1) * GRANULE_BYTES) else {
+            failed = Some(Error::Corrupt(CORRUPT_META));
+            return false;
+        };
+        match live.copy_granule(granule, room) {
+            Ok(false) => return true,
+            Ok(true) => {}
+            Err(error) => {
+                failed = Some(error);
+                return false;
+            }
         }
         if mark != 0 {
             let mut index = 0usize;
@@ -456,9 +510,11 @@ pub fn write_table(fd: i32, live: &Live, store: u64, epoch: u64, seq: u64, lsn: 
     if let Some(error) = failed {
         return Err(error);
     }
+    live.check_fault()?;
     if held > 0 {
-        push_u64(&mut sums, sum_of(&group[0..held * GRANULE_BYTES]));
-        write_all(fd, &group[0..held * GRANULE_BYTES], chunks_at + written)?;
+        let tail = group.get(0..held * GRANULE_BYTES).ok_or(Error::Corrupt(CORRUPT_META))?;
+        push_u64(&mut sums, sum_of(tail));
+        write_all(fd, tail, chunks_at + written)?;
     }
     let fixes = fixes();
     head.fixes = (fixes.len() / pagemap::table::FIX) as u64;
@@ -524,25 +580,21 @@ fn load_table(fd: i32, head: &TableHead, live: &Live) -> Result<bool, Error> {
     let mut number = 0u64;
     while number < head.groups() {
         let count = (head.chunks - number * GROUP).min(GROUP) as usize;
-        let bytes = &mut group[0..count * GRANULE_BYTES];
+        let Some(bytes) = group.get_mut(0..count * GRANULE_BYTES) else { return Ok(false) };
         if read_full(fd, bytes, head.chunks_at() + number * GROUP_BYTES as u64)? != bytes.len() || sum_of(bytes) != get_u64(sums.as_slice(), number as usize * 8) {
             return Ok(false);
         }
-        let mut chunk = 0usize;
-        while chunk < count {
+        for words in bytes.chunks_exact(GRANULE_BYTES) {
             while dir_entry(dir.as_slice(), granule) == 0 {
                 granule += 1;
             }
             let first = granule * GRANULE as usize;
-            let words = &bytes[chunk * GRANULE_BYTES..(chunk + 1) * GRANULE_BYTES];
-            let mut index = 0usize;
-            while index < GRANULE as usize {
-                table[first + index] = pagemap::number::get_u32(words, index * 4);
-                index += 1;
+            let Some(dst) = table.get_mut(first..first + GRANULE as usize) else { return Ok(false) };
+            for (index, slot) in dst.iter_mut().enumerate() {
+                *slot = pagemap::number::get_u32(words, index * 4);
             }
             live.touch(granule as u64);
             granule += 1;
-            chunk += 1;
         }
         number += 1;
     }
@@ -705,31 +757,42 @@ fn check_pages(pages: i32, wanted: &[(u64, u64, u64, bool)]) -> Result<bool, Err
     let mut issued = 0usize;
     let mut done = 0usize;
     let mut sound = true;
+    let mut malformed = false;
     while done < wanted.len() {
-        while issued < wanted.len() && !spare.is_empty() {
-            let lane = spare[spare.len() - 1];
+        while issued < wanted.len() {
+            let Some(lane) = spare.pop() else { break };
+            let Some(item) = wanted.get(issued) else {
+                spare.push(lane);
+                break;
+            };
             let room = unsafe { buffers.as_mut_ptr().add(lead + lane * PAGE_SIZE) };
-            let sqe = Sqe::read(pages, room, PAGE_SIZE as u32, wanted[issued].1 * PAGE_SIZE as u64, lane as u64);
+            let sqe = Sqe::read(pages, room, PAGE_SIZE as u32, item.1 * PAGE_SIZE as u64, lane as u64);
             if !unsafe { ring.push(&sqe) } {
+                spare.push(lane);
                 break;
             }
-            spare.pop();
-            owner[lane] = issued;
+            let slot = owner.get_mut(lane).ok_or(Error::Corrupt(CORRUPT_META))?;
+            *slot = issued;
             issued += 1;
         }
         io(ring.submit_and_wait(1))?;
         while let Some(cqe) = ring.pop() {
             let lane = cqe.user_data as usize;
-            let (page, _, sum, by_lsn) = wanted[owner[lane]];
-            let bytes = &buffers[lead + lane * PAGE_SIZE..lead + (lane + 1) * PAGE_SIZE];
+            let &(page, _, sum, by_lsn) = owner.get(lane).and_then(|which| wanted.get(*which)).ok_or(Error::Corrupt(CORRUPT_META))?;
+            let bytes = buffers.get(lead + lane * PAGE_SIZE..lead + (lane + 1) * PAGE_SIZE).ok_or(Error::Corrupt(CORRUPT_META))?;
             let whole = cqe.result == PAGE_SIZE as i32 && page::verify(bytes, page);
             let same = if by_lsn { page::lsn(bytes) as u32 == sum as u32 } else { page::stored_checksum(bytes) == sum };
-            if !(whole && same) {
+            if whole && same {
+                malformed |= page::check_entries(bytes).is_none();
+            } else {
                 sound = false;
             }
             spare.push(lane);
             done += 1;
         }
+    }
+    if malformed {
+        return Err(Error::Corrupt(crate::io::CORRUPT_PAGE));
     }
     Ok(sound)
 }
@@ -789,7 +852,7 @@ fn older_meta(prefix: &[u8], store: u64, loaded: &Loaded, epoch: u64) -> Result<
         Some(fd) => Closing(fd),
         None => return Ok(None),
     };
-    let (at, head) = loaded.records[count - 2];
+    let &(at, head) = loaded.records.get(count - 2).ok_or(Error::Corrupt(CORRUPT_META))?;
     match read_record(fd.0, at, store, epoch, head.seq)? {
         Some((record, bytes)) => Ok(Some(meta_of(&record, bytes.as_slice())?)),
         None => Ok(None),
@@ -818,10 +881,9 @@ pub fn recover(prefix: &[u8], store: u64, pages: i32, base: i32, read_only: bool
     let mut emptied: Option<u64> = None;
     let mut cuts: Vec<(&'static [u8], u64)> = Vec::new();
     loop {
-        if at >= epochs.len() {
+        let Some(&epoch) = epochs.get(at) else {
             return Err(Error::Corrupt(damaged));
-        }
-        let epoch = epochs[at];
+        };
         let loaded = match load_epoch(prefix, store, epoch, most)? {
             Some(loaded) => loaded,
             None => {
@@ -849,7 +911,9 @@ pub fn recover(prefix: &[u8], store: u64, pages: i32, base: i32, read_only: bool
                 return Err(Error::Corrupt(damaged));
             }
             fell_back = true;
-            let (cut, _) = loaded.records[loaded.records.len() - 1];
+            let Some(&(cut, _)) = loaded.records.last() else {
+                return Err(Error::Corrupt(damaged));
+            };
             cuts.push((generation_file(epoch), cut));
             most = loaded.records.len() - 1;
             if most == 0 {

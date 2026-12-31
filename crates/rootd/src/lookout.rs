@@ -78,7 +78,7 @@ impl Rung {
         let mut rung = Rung { tags: [0u8; FANOUT], refs: [0u8; FANOUT_BYTES], kind: NODE_EMPTY, encoded: Vec::new() };
         rung.tags.copy_from_slice(tags);
         rung.refs.copy_from_slice(refs);
-        rung.kind = combine(tags, refs, &mut rung.encoded).0;
+        rung.kind = combine(&rung.tags, &rung.refs, &mut rung.encoded).0;
         rung
     }
 
@@ -113,14 +113,14 @@ fn hangs(encoded: &[u8], from: usize, expected: &NodeRef) -> bool {
     same_ref(&NodeRef::of_node(encoded), expected)
 }
 
-fn ref_of(tag: u8, bytes: &[u8]) -> NodeRef {
+fn ref_of(tag: u8, bytes: &[u8]) -> Option<NodeRef> {
     if tag == TAG_EMPTY {
-        return NodeRef::empty();
+        return Some(NodeRef::empty());
     }
     if tag >= TAG_HASH {
-        return NodeRef::hash(&root_of_ref(tag, bytes));
+        return bytes.first_chunk::<32>().map(|arr| NodeRef::hash(&root_of_ref(tag, arr)));
     }
-    NodeRef::of_node(&bytes[0..tag as usize])
+    bytes.get(0..tag as usize).map(NodeRef::of_node)
 }
 
 impl Lookout {
@@ -134,10 +134,16 @@ impl Lookout {
     }
 
     pub fn accounts(&self) -> Option<Place> {
+        if self.window.is_faulted() {
+            return None;
+        }
         Place::unpack(self.accounts.load(Ordering::Acquire))
     }
 
     pub fn storage(&self, account_key: &[u8; 32]) -> Option<Place> {
+        if self.window.is_faulted() {
+            return None;
+        }
         self.signs.place(account_key)
     }
 
@@ -147,10 +153,13 @@ impl Lookout {
 
     pub fn root(&self, place: &Place) -> [u8; 32] {
         let (tag, bytes) = self.window.top(place);
-        root_of_ref(tag, bytes.as_slice())
+        root_of_ref(tag, &bytes)
     }
 
     pub fn climb(&self, place: Option<Place>, root: &[u8; 32], key: &[u8; 32], trodden: &mut Trodden) -> Option<Climb> {
+        if self.window.is_faulted() {
+            return None;
+        }
         let mut nodes: Vec<Vec<u8>> = Vec::new();
         if *root == EMPTY_ROOT {
             return Some(Climb { nodes, hang: None });
@@ -172,7 +181,7 @@ impl Lookout {
                 if step.tags[nibble] == TAG_EMPTY {
                     return Some(Climb { nodes, hang: None });
                 }
-                expected = ref_of(step.tags[nibble], &step.refs[nibble * 32..nibble * 32 + 32]);
+                expected = ref_of(step.tags[nibble], &step.refs[nibble * 32..nibble * 32 + 32])?;
                 index = index * FANOUT + nibble;
                 level += 1;
                 continue;
@@ -184,6 +193,9 @@ impl Lookout {
                     return Some(Climb { nodes, hang: Some(Hang { from, depth: level, prefix: index, node: expected }) });
                 }
                 self.window.children(&place, level, index, &mut tags, &mut refs);
+                if self.window.is_faulted() {
+                    return None;
+                }
                 let mut present = 0usize;
                 let mut only = 0usize;
                 let mut nibble = 0usize;
@@ -205,7 +217,7 @@ impl Lookout {
                 level += 1;
             }
             let mut branch: Vec<u8> = Vec::new();
-            combine(tags.as_slice(), refs.as_slice(), &mut branch);
+            combine(&tags, &refs, &mut branch);
             if level == from {
                 if !hangs(branch.as_slice(), from, &expected) {
                     return None;
@@ -237,7 +249,7 @@ impl Lookout {
             if tags[nibble] == TAG_EMPTY {
                 return Some(Climb { nodes, hang: None });
             }
-            expected = ref_of(tags[nibble], &refs[nibble * 32..nibble * 32 + 32]);
+            expected = ref_of(tags[nibble], &refs[nibble * 32..nibble * 32 + 32])?;
             index = index * FANOUT + nibble;
             level += 1;
         }
@@ -254,6 +266,9 @@ impl Lookout {
         let mut bytes = [0u8; FANOUT_BYTES];
         for parent in 0..parents {
             self.window.children(place, below - 1, first + parent, &mut some, &mut bytes);
+            if self.window.is_faulted() {
+                return Ok(None);
+            }
             tags[parent * FANOUT..parent * FANOUT + FANOUT].copy_from_slice(some.as_slice());
             refs[parent * FANOUT_BYTES..parent * FANOUT_BYTES + FANOUT_BYTES].copy_from_slice(bytes.as_slice());
         }
@@ -312,7 +327,10 @@ impl Lookout {
                 if rung.tags[nibble] == TAG_EMPTY {
                     return Ok((Climb { nodes, hang: None }, true));
                 }
-                expected = ref_of(rung.tags[nibble], &rung.refs[nibble * 32..nibble * 32 + 32]);
+                let Some(next) = ref_of(rung.tags[nibble], &rung.refs[nibble * 32..nibble * 32 + 32]) else {
+                    return Ok((Climb { nodes, hang: Some(hang) }, false));
+                };
+                expected = next;
                 prefix = prefix * FANOUT + nibble;
                 level += 1;
                 if level < below {

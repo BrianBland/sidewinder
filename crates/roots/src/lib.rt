@@ -1,0 +1,13 @@
+#![dialect(Rust)]
+#![never_panics]
+
+pub mod cell;
+pub mod memo;
+pub mod sheets;
+pub mod spill;
+pub mod strip;
+pub mod subtrie;
+pub mod table;
+
+#[cfg(test)]
+mod tests;

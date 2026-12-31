@@ -218,7 +218,7 @@ impl CodeStore {
                 return Err(Error::Corrupt(CORRUPT_CODE));
             }
             let (hash, len, next) = code::entry(&header, at, to).ok_or(Error::Corrupt(CORRUPT_CODE))?;
-            self.index(&hash, at, len);
+            self.index(&hash, at, len)?;
             at = next;
         }
         if at != to {
@@ -322,11 +322,8 @@ impl CodeStore {
         self.table.clear();
         self.table.resize(1024, blank());
         self.count = 0;
-        let mut index = 0usize;
-        while index < keep.len() {
-            let slot = keep[index];
-            self.index(&slot.hash, slot.offset, slot.len);
-            index += 1;
+        for slot in keep {
+            self.index(&slot.hash, slot.offset, slot.len)?;
         }
         Ok(())
     }
@@ -367,49 +364,63 @@ impl CodeStore {
     }
 
     fn home(&self, hash: &[u8; 32]) -> usize {
-        get_u64(hash.as_slice(), 0) as usize & (self.table.len() - 1)
+        get_u64(hash.as_slice(), 0) as usize & self.table.len().saturating_sub(1)
     }
 
     fn lookup(&self, hash: &[u8; 32]) -> Option<(u64, u32)> {
+        if self.table.is_empty() {
+            return None;
+        }
+        let mask = self.table.len() - 1;
         let mut at = self.home(hash);
-        loop {
-            let slot = &self.table[at];
+        for _ in 0..self.table.len() {
+            let slot = self.table.get(at)?;
             if slot.offset == EMPTY {
                 return None;
             }
             if slot.hash == *hash {
                 return Some((slot.offset, slot.len));
             }
-            at = (at + 1) & (self.table.len() - 1);
+            at = (at + 1) & mask;
         }
+        None
     }
 
-    fn place(&mut self, slot: Slot) {
+    fn place(&mut self, slot: Slot) -> Result<(), Error> {
+        if self.table.is_empty() {
+            return Err(Error::Corrupt(CORRUPT_CODE));
+        }
+        let mask = self.table.len() - 1;
         let mut at = self.home(&slot.hash);
-        while self.table[at].offset != EMPTY {
-            at = (at + 1) & (self.table.len() - 1);
+        for _ in 0..self.table.len() {
+            let cell = self.table.get_mut(at).ok_or(Error::Corrupt(CORRUPT_CODE))?;
+            if cell.offset == EMPTY {
+                *cell = slot;
+                return Ok(());
+            }
+            at = (at + 1) & mask;
         }
-        self.table[at] = slot;
+        Err(Error::Corrupt(CORRUPT_CODE))
     }
 
-    fn index(&mut self, hash: &[u8; 32], offset: u64, len: u32) {
+    fn index(&mut self, hash: &[u8; 32], offset: u64, len: u32) -> Result<(), Error> {
         if self.lookup(hash).is_some() {
-            return;
+            return Ok(());
         }
         if (self.count + 1) * 2 > self.table.len() {
+            let next = if self.table.is_empty() { 1024 } else { self.table.len() * 2 };
             let mut larger = Vec::new();
-            larger.resize(self.table.len() * 2, blank());
+            larger.resize(next, blank());
             let old = std::mem::replace(&mut self.table, larger);
-            let mut i = 0usize;
-            while i < old.len() {
-                if old[i].offset != EMPTY {
-                    self.place(old[i]);
+            for slot in old {
+                if slot.offset != EMPTY {
+                    self.place(slot)?;
                 }
-                i += 1;
             }
         }
-        self.place(Slot { hash: *hash, offset, len });
+        self.place(Slot { hash: *hash, offset, len })?;
         self.count += 1;
+        Ok(())
     }
 
     pub fn contains(&self, hash: &[u8; 32]) -> Result<bool, Error> {
@@ -435,7 +446,7 @@ impl CodeStore {
         write_all(self.fd, self.scratch.as_slice(), self.len)?;
         let offset = self.len;
         self.len = end;
-        self.index(hash, offset, code.len() as u32);
+        self.index(hash, offset, code.len() as u32)?;
         Ok(true)
     }
 

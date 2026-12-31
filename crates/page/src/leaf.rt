@@ -444,3 +444,61 @@ pub fn verify(page: &[u8], id: u64) -> bool
     let heap = get_u16(page, AT_HEAP) as usize;
     heap <= PAGE_SIZE && HEADER + 2 * count <= heap
 }
+
+fn occupy(used: &mut [u64; PAGE_SIZE / 64], start: usize, end: usize) -> Option<()> {
+    let last = end.checked_sub(1)?;
+    let first_word = start / 64;
+    let last_word = last / 64;
+    let words = used.get_mut(first_word..last_word + 1)?;
+    let mut low = u64::MAX << (start % 64);
+    let high = u64::MAX >> (63 - last % 64);
+    let (last, rest) = words.split_last_mut()?;
+    for word in rest.iter_mut() {
+        if *word & low != 0 {
+            return None;
+        }
+        *word |= low;
+        low = u64::MAX;
+    }
+    let mask = low & high;
+    if *last & mask != 0 {
+        return None;
+    }
+    *last |= mask;
+    Some(())
+}
+
+pub fn check_entries(page: &[u8]) -> Option<()> {
+    if page.len() != PAGE_SIZE || skip(page) > 5 {
+        return None;
+    }
+    let key_len = key_len(page);
+    let heap = get_u16(page, AT_HEAP) as usize;
+    let end = HEADER + 2 * get_u16(page, AT_COUNT) as usize;
+    if end > heap {
+        return None;
+    }
+    let mut remaining = PAGE_SIZE.checked_sub(heap)?.checked_sub(get_u16(page, AT_GARBAGE) as usize)?;
+    let mut used = [0u64; PAGE_SIZE / 64];
+    let mut previous: Option<&[u8]> = None;
+    for raw in page.get(HEADER..end)?.as_chunks::<2>().0 {
+        let start = u16::from_le_bytes(*raw) as usize;
+        if start < heap {
+            return None;
+        }
+        let key_end = start.checked_add(key_len)?;
+        let key = page.get(start..key_end)?;
+        if previous.is_some_and(|earlier| compare(earlier, key) >= 0) {
+            return None;
+        }
+        previous = Some(key);
+        let len = u16::from_le_bytes(*page.get(key_end..)?.first_chunk::<2>()?) as usize;
+        let end = key_end.checked_add(2 + len)?;
+        if end > PAGE_SIZE {
+            return None;
+        }
+        occupy(&mut used, start, end)?;
+        remaining = remaining.checked_sub(end.checked_sub(start)?)?;
+    }
+    (remaining == 0).then_some(())
+}

@@ -1,0 +1,95 @@
+use std::sync::Arc;
+
+pub const ROWS: usize = 1024;
+
+#[derive(Clone)]
+pub struct Sheets {
+    sheets: Vec<Arc<Vec<u8>>>,
+    width: usize,
+    rows: usize,
+}
+
+impl Sheets {
+    #[inline]
+    pub fn new(width: usize) -> Sheets {
+        Sheets { sheets: Vec::new(), width, rows: 0 }
+    }
+
+    #[inline]
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.rows.saturating_mul(self.width)
+    }
+
+    #[inline]
+    pub fn row(&self, row: usize) -> &[u8] {
+        if self.width == 0 {
+            return &[];
+        }
+        let Some(at) = (row % ROWS).checked_mul(self.width) else {
+            return &[];
+        };
+        let Some(end) = at.checked_add(self.width) else {
+            return &[];
+        };
+        match self.sheets.get(row / ROWS).and_then(|sheet| sheet.get(at..end)) {
+            Some(bytes) => bytes,
+            None => &[],
+        }
+    }
+
+    #[inline]
+    pub fn write(&mut self, row: usize, bytes: &[u8]) {
+        if self.width == 0 || bytes.len() != self.width {
+            return;
+        }
+        let Some(sheet_bytes) = ROWS.checked_mul(self.width) else {
+            return;
+        };
+        let Some(at) = (row % ROWS).checked_mul(self.width) else {
+            return;
+        };
+        let Some(end) = at.checked_add(self.width) else {
+            return;
+        };
+        let sheet_index = row / ROWS;
+        while self.sheets.len() <= sheet_index {
+            let mut blank: Vec<u8> = Vec::new();
+            blank.resize(sheet_bytes, 0u8);
+            self.sheets.push(Arc::new(blank));
+        }
+        if row >= self.rows {
+            self.rows = row.saturating_add(1);
+        }
+        let Some(sheet) = self.sheets.get_mut(sheet_index) else {
+            return;
+        };
+        if Arc::get_mut(sheet).is_none() {
+            let copy: Vec<u8> = sheet.as_slice().to_vec();
+            *sheet = Arc::new(copy);
+        }
+        if let Some(own) = Arc::get_mut(sheet) {
+            if let Some(dst) = own.as_mut_slice().get_mut(at..end) {
+                for (to, from) in dst.iter_mut().zip(bytes.iter()) {
+                    *to = *from;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn append_to(&self, out: &mut Vec<u8>) {
+        let mut left = self.len();
+        for sheet in self.sheets.iter() {
+            let take = left.min(sheet.len());
+            if let Some(part) = sheet.as_slice().get(0..take) {
+                out.extend_from_slice(part);
+            }
+            left = left.saturating_sub(take);
+        }
+    }
+}

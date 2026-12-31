@@ -1,0 +1,79 @@
+pub const RUN_PAGES: usize = 256;
+pub const SLACK_NANOS: u64 = 1_000_000;
+pub const NAP_NANOS: u64 = 5_000_000;
+
+#[inline]
+pub fn padded_len(len: usize, page: usize) -> Option<usize> {
+    if page == 0 {
+        return None;
+    }
+    let pages = len.checked_add(page - 1)? / page;
+    pages.checked_mul(page)
+}
+
+#[inline]
+pub fn due_nanos(written: u64, bytes_per_second: u64) -> Option<u64> {
+    if bytes_per_second == 0 {
+        return None;
+    }
+    let nanos = (written as u128).saturating_mul(1_000_000_000) / bytes_per_second as u128;
+    Some(if nanos > u64::MAX as u128 { u64::MAX } else { nanos as u64 })
+}
+
+#[inline]
+pub fn next_stream(at: usize, total: usize, page: usize) -> Option<(usize, usize)> {
+    if at >= total || page == 0 {
+        return None;
+    }
+    let max_run = RUN_PAGES.saturating_mul(page).max(page);
+    Some((at, total.min(at.saturating_add(max_run))))
+}
+
+#[inline]
+pub fn next_run(pages: &[u32], targets: &[u8], start: usize) -> Option<(usize, usize, usize, u8)> {
+    let first = *pages.get(start)? as usize;
+    let target = *targets.get(start)?;
+    let limit = pages.len().min(targets.len());
+    let mut len = 1usize;
+    while len < RUN_PAGES {
+        let Some(end) = start.checked_add(len) else {
+            break;
+        };
+        if end >= limit {
+            break;
+        }
+        let Some(expected) = first.checked_add(len) else {
+            break;
+        };
+        if pages[end] as usize != expected || targets[end] != target {
+            break;
+        }
+        len += 1;
+    }
+    Some((start, start.saturating_add(len), first, target))
+}
+
+#[inline]
+pub fn next_scatter(count: usize, start: usize, page_at: &impl Fn(usize) -> usize) -> Option<(usize, usize, usize)> {
+    if start >= count {
+        return None;
+    }
+    let first = page_at(start);
+    let mut len = 1usize;
+    while len < RUN_PAGES {
+        let Some(end) = start.checked_add(len) else {
+            break;
+        };
+        if end >= count {
+            break;
+        }
+        let Some(expected) = first.checked_add(len) else {
+            break;
+        };
+        if page_at(end) != expected {
+            break;
+        }
+        len += 1;
+    }
+    Some((start, start.saturating_add(len), first))
+}

@@ -17,6 +17,7 @@ pub mod hot;
 pub mod invert;
 pub mod journal;
 pub mod keytable;
+pub mod layout;
 pub mod manifest;
 pub mod number;
 pub mod read;

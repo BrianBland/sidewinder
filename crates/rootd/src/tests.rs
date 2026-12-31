@@ -1792,7 +1792,7 @@ fn level_refs_compose_to_builder_root() {
         }
         if present >= 2 {
             let mut node = Vec::new();
-            let (kind, _) = combine(tags.as_slice(), refs.as_slice(), &mut node);
+            let (kind, _) = combine(&tags, &refs, &mut node);
             assert!(kind == NODE_BRANCH);
             assert!(keccak::keccak256(node.as_slice()) == expected);
         }
@@ -2992,4 +2992,59 @@ fn sparse_saves_resume_across_torn_frames_and_compaction() {
     harness.rebuild_matches();
     remove_files(&saved);
     harness.finish();
+}
+
+#[test]
+fn fault_on_unknown_trie_and_short_keeper_stops_rootd_root_commit_save_and_read() {
+    let mut harness = Harness::new(91, 0x51de_0910, 1, 1);
+    let saved = prefix(92);
+    let untouched = prefix(93);
+    remove_files(&saved);
+    remove_files(&untouched);
+    harness.block(200, 0, 0, 0, 20, 0);
+    harness.state.save(&saved).unwrap();
+    let rootd_before = file_bytes(&saved, b".rootd");
+    let frontier_before = file_bytes(&saved, b".frontier");
+    let root_before = harness.state.root();
+    let lookout = harness.state.lookout();
+    let some_key = [0x33u8; 32];
+
+    let _ = harness.state.frontier().get(999, 0, 0);
+    assert!(harness.state.frontier().is_faulted());
+    assert!(lookout.accounts().is_none());
+    assert!(lookout.climb(None, &root_before, &some_key, &mut crate::lookout::Trodden::new()).is_none());
+    let mut changes = ChangeSet::new();
+    changes.set_account_hashed(&some_key, &coil::AccountValue { nonce: 1, balance: U256::from_u64(1), storage_root: coil::EMPTY_STORAGE_ROOT, code_hash: coil::EMPTY_CODE_HASH });
+    assert_eq!(harness.state.apply(&mut harness.store, &mut changes, harness.block + 1), Err(crate::Error::Corrupt));
+    assert_eq!(harness.state.warm_storage(&mut harness.store, &some_key), Err(crate::Error::Corrupt));
+    assert_eq!(harness.state.save(&saved), Err(crate::Error::Corrupt));
+    assert_eq!(harness.state.save(&untouched), Err(crate::Error::Corrupt));
+    assert_eq!(harness.state.persist(&untouched), Err(crate::Error::Corrupt));
+    assert_eq!(file_bytes(&saved, b".rootd"), rootd_before);
+    assert_eq!(file_bytes(&saved, b".frontier"), frontier_before);
+    assert!(file_bytes(&untouched, b".rootd").is_empty());
+    assert!(file_bytes(&untouched, b".frontier").is_empty());
+    assert!(file_bytes(&untouched, b".fstate").is_empty());
+    remove_files(&saved);
+    remove_files(&untouched);
+    harness.finish();
+
+    let mut second = Harness::new(94, 0x51de_0940, 1, 1);
+    let saved2 = prefix(95);
+    remove_files(&saved2);
+    second.block(200, 0, 0, 0, 20, 0);
+    let basket = coil::frontier::Basket::new(4, 1);
+    second.state.frontier_mut().keep(&[u32::MAX], std::sync::Arc::clone(&basket));
+    assert!(second.state.frontier().is_faulted());
+    let mut changes = ChangeSet::new();
+    changes.set_account_hashed(&some_key, &coil::AccountValue { nonce: 2, balance: U256::from_u64(2), storage_root: coil::EMPTY_STORAGE_ROOT, code_hash: coil::EMPTY_CODE_HASH });
+    assert_eq!(second.state.apply(&mut second.store, &mut changes, second.block + 1), Err(crate::Error::Corrupt));
+    assert_eq!(second.state.warm_storage(&mut second.store, &some_key), Err(crate::Error::Corrupt));
+    assert_eq!(second.state.save(&saved2), Err(crate::Error::Corrupt));
+    assert_eq!(second.state.persist(&saved2), Err(crate::Error::Corrupt));
+    assert!(file_bytes(&saved2, b".rootd").is_empty());
+    assert!(file_bytes(&saved2, b".frontier").is_empty());
+    assert!(file_bytes(&saved2, b".fstate").is_empty());
+    remove_files(&saved2);
+    second.finish();
 }

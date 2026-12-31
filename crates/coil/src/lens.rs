@@ -67,18 +67,31 @@ impl Lens {
     }
 
     pub(crate) fn rules_out(&self, account_key: &[u8; 32], slot_key: &[u8; 32], home: Option<Segment>) -> bool {
+        if self.index.is_faulted() {
+            return false;
+        }
         self.answering && rules_out(&self.filters, account_key, slot_key, || home.is_none_or(|segment| segment.page_of(slot_key).is_some_and(|id| !self.reader().holds(id))))
     }
 
     fn note(&self, stripe: usize, find: Find) {
         let stripe = stripe % STRIPES;
-        locked(&self.stripes[stripe].finds).push(find);
-        self.stirred.fetch_or(1 << stripe, Ordering::Release);
+        match self.stripes.get(stripe) {
+            Some(bucket) => {
+                locked(&bucket.finds).push(find);
+                self.stirred.fetch_or(1 << stripe, Ordering::Release);
+            }
+            None => self.index.fault.trip(),
+        }
     }
 
     pub fn account(&self, stripe: usize, address: &[u8; 20]) -> Glance<Option<AccountValue>> {
+        if self.index.is_faulted() {
+            return Glance::Away;
+        }
         if let Some(account) = self.hot.account(address) {
-            self.stripes[stripe % STRIPES].accounts.fetch_add(1, Ordering::Relaxed);
+            if let Some(bucket) = self.stripes.get(stripe % STRIPES) {
+                bucket.accounts.fetch_add(1, Ordering::Relaxed);
+            }
             return Glance::Held(account.value);
         }
         let key = keccak::keccak256_20(address);
@@ -96,8 +109,13 @@ impl Lens {
     }
 
     pub fn slot(&self, stripe: usize, address: &[u8; 20], slot: &[u8; 32]) -> Glance<U256> {
+        if self.index.is_faulted() {
+            return Glance::Away;
+        }
         if let Some(value) = self.hot.slot(address, slot) {
-            self.stripes[stripe % STRIPES].slots.fetch_add(1, Ordering::Relaxed);
+            if let Some(bucket) = self.stripes.get(stripe % STRIPES) {
+                bucket.slots.fetch_add(1, Ordering::Relaxed);
+            }
             return Glance::Held(value);
         }
         let (account_key, locator) = match self.hot.account(address) {
@@ -135,7 +153,10 @@ impl Lens {
         while stirred != 0 {
             let stripe = stirred.trailing_zeros() as usize;
             stirred &= stirred - 1;
-            out.append(&mut *locked(&self.stripes[stripe].finds));
+            match self.stripes.get(stripe) {
+                Some(bucket) => out.append(&mut *locked(&bucket.finds)),
+                None => self.index.fault.trip(),
+            }
         }
         true
     }

@@ -1,0 +1,393 @@
+use keyed::lawful::HashMap;
+use record::account::AccountValue;
+use std::sync::atomic::{AtomicU32, Ordering};
+use trie::NodeRef;
+use u256::U256;
+
+pub const UNSETTLED: u8 = 0xff;
+
+pub trait LeafValue: Copy + PartialEq {
+    fn place(&self, row: &mut [u8], at: usize) -> usize
+        ensures { result ≤ 140 };
+}
+
+#[inline]
+fn place_number(row: &mut [u8], at: usize, value: &U256) -> usize
+    ensures { result ≤ 33 }
+{
+    let bits = value.bit_len() as usize;
+    let count = if bits == 0 { 0 } else { (bits - 1) / 8 + 1 };
+    let Some(limit) = at.checked_add(33) else {
+        return 0;
+    };
+    if count > 32 || limit > row.len() {
+        return 0;
+    }
+    if count == 0 {
+        row[at] = 0x80;
+        return 1;
+    }
+    if count == 1 && value.0[0] < 0x80 {
+        row[at] = value.0[0] as u8;
+        return 1;
+    }
+    let bytes = value.to_be_bytes();
+    row[at] = 0x80 + count as u8;
+    let mut i = 0usize;
+    while i < count {
+        row[at + 1 + i] = bytes[32 - count + i];
+        i += 1;
+    }
+    1 + count
+}
+
+impl LeafValue for AccountValue {
+    #[inline]
+    fn place(&self, row: &mut [u8], at: usize) -> usize {
+        let Some(limit) = at.checked_add(140) else {
+            return 0;
+        };
+        if limit > row.len() {
+            return 0;
+        }
+        let nonce = at + 4;
+        let nonce_len = place_number(row, nonce, &U256::from_u64(self.nonce));
+        let balance = nonce + nonce_len;
+        let balance_len = place_number(row, balance, &self.balance);
+        let root = balance + balance_len;
+        let payload = nonce_len + balance_len + 66;
+        row[at] = 0xb8;
+        row[at + 1] = (payload + 2) as u8;
+        row[at + 2] = 0xf8;
+        row[at + 3] = payload as u8;
+        row[root] = 0xa0;
+        let mut i = 0usize;
+        while i < 32 {
+            row[root + 1 + i] = self.storage_root[i];
+            i += 1;
+        }
+        row[root + 33] = 0xa0;
+        i = 0;
+        while i < 32 {
+            row[root + 34 + i] = self.code_hash[i];
+            i += 1;
+        }
+        4 + payload
+    }
+}
+
+impl LeafValue for U256 {
+    #[inline]
+    fn place(&self, row: &mut [u8], at: usize) -> usize {
+        if at.saturating_add(34) > row.len() {
+            return 0;
+        }
+        let count = place_number(row, at + 1, self);
+        if count == 1 && row[at + 1] < 0x80 {
+            row[at] = row[at + 1];
+            return 1;
+        }
+        row[at] = 0x80 + count as u8;
+        1 + count
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Leaf<V: LeafValue> {
+    pub key: [u8; 32],
+    pub value: V,
+    pub hang: u8,
+    pub split_hang: u8,
+    pub clean: bool,
+    pub node: NodeRef,
+    pub split: NodeRef,
+}
+
+impl<V: LeafValue> Leaf<V> {
+    #[inline]
+    pub fn fresh(key: [u8; 32], value: V) -> Leaf<V> {
+        Leaf { key, value, hang: UNSETTLED, split_hang: UNSETTLED, clean: false, node: NodeRef::empty(), split: NodeRef::empty() }
+    }
+}
+
+pub type MemoKey = (u32, u32, u8, u64);
+
+#[inline]
+pub fn range_id(key: &MemoKey) -> u64 {
+    let (trie, generation, depth, prefix) = *key;
+    (trie as u64 | (generation as u64) << 32).wrapping_mul(0xd6e8_feb8_6659_fd93) ^ prefix ^ (depth as u64) << 56
+}
+
+const EACH: usize = 64;
+const HEADROOM: usize = 8;
+
+#[inline]
+fn weight<V: LeafValue>(leaves: &Vec<Leaf<V>>) -> usize {
+    EACH.saturating_add(leaves.capacity().saturating_mul(std::mem::size_of::<Leaf<V>>()))
+}
+
+pub struct Memo<V: LeafValue> {
+    entries: HashMap<MemoKey, (Vec<Leaf<V>>, u64)>,
+    bytes: usize,
+    budget: usize,
+    clock: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+}
+
+impl<V: LeafValue> Memo<V> {
+    pub fn new(budget: usize) -> Memo<V> {
+        Memo { entries: HashMap::default(), bytes: 0, budget, clock: 0, hits: 0, misses: 0, evictions: 0 }
+    }
+
+    #[inline]
+    pub fn take(&mut self, key: &MemoKey) -> Option<Vec<Leaf<V>>> {
+        match self.entries.remove(key) {
+            Some((leaves, _)) => {
+                self.bytes = self.bytes.saturating_sub(weight(&leaves));
+                self.hits = self.hits.saturating_add(1);
+                Some(leaves)
+            }
+            None => {
+                self.misses = self.misses.saturating_add(1);
+                None
+            }
+        }
+    }
+
+    #[inline]
+    pub fn put(&mut self, key: MemoKey, leaves: Vec<Leaf<V>>) {
+        let bytes = weight(&leaves);
+        if self.budget == 0 || bytes > self.budget / 4 {
+            return;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.bytes = self.bytes.saturating_add(bytes);
+        if let Some((old, _)) = self.entries.insert(key, (leaves, self.clock)) {
+            self.bytes = self.bytes.saturating_sub(weight(&old));
+        }
+        while self.bytes > self.budget && !self.entries.is_empty() {
+            self.evict();
+        }
+    }
+
+    #[inline]
+    pub fn trim(&mut self) {
+        if self.bytes > self.budget.saturating_sub(self.budget / HEADROOM) && !self.entries.is_empty() {
+            self.evict();
+        }
+    }
+
+    fn evict(&mut self) {
+        let mut stamps: Vec<u64> = Vec::with_capacity(self.entries.len());
+        for entry in self.entries.values() {
+            stamps.push(entry.1);
+        }
+        if stamps.is_empty() {
+            self.bytes = 0;
+            return;
+        }
+        stamps.sort_unstable();
+        let Some(&cutoff) = stamps.get(stamps.len() / 2) else {
+            self.bytes = 0;
+            return;
+        };
+        let before = self.entries.len();
+        self.entries.retain(|_, entry| entry.1 > cutoff);
+        if self.entries.len() == before {
+            self.entries.clear();
+            self.evictions = self.evictions.saturating_add(before as u64);
+            self.bytes = 0;
+            return;
+        }
+        self.evictions = self.evictions.saturating_add(before.saturating_sub(self.entries.len()) as u64);
+        let mut total = 0usize;
+        for entry in self.entries.values() {
+            total = total.saturating_add(weight(&entry.0));
+        }
+        self.bytes = total;
+    }
+
+    #[inline]
+    pub fn remove(&mut self, key: &MemoKey) {
+        if let Some((old, _)) = self.entries.remove(key) {
+            self.bytes = self.bytes.saturating_sub(weight(&old));
+        }
+    }
+
+    #[inline]
+    pub fn held(&self, key: &MemoKey) -> Option<usize> {
+        self.entries.get(key).map(|entry| entry.0.len())
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+
+    #[inline]
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+pub struct SmallMemo<V: LeafValue> {
+    entries: HashMap<[u8; 32], (Vec<Leaf<V>>, u64)>,
+    bytes: usize,
+    budget: usize,
+    clock: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+}
+
+impl<V: LeafValue> SmallMemo<V> {
+    pub fn new(budget: usize) -> SmallMemo<V> {
+        SmallMemo { entries: HashMap::default(), bytes: 0, budget, clock: 0, hits: 0, misses: 0, evictions: 0 }
+    }
+
+    #[inline]
+    pub fn take(&mut self, key: &[u8; 32]) -> Option<Vec<Leaf<V>>> {
+        match self.entries.remove(key) {
+            Some((leaves, _)) => {
+                self.bytes = self.bytes.saturating_sub(weight(&leaves));
+                self.hits = self.hits.saturating_add(1);
+                Some(leaves)
+            }
+            None => {
+                self.misses = self.misses.saturating_add(1);
+                None
+            }
+        }
+    }
+
+    #[inline]
+    pub fn put(&mut self, key: [u8; 32], leaves: Vec<Leaf<V>>) {
+        let bytes = weight(&leaves);
+        if self.budget == 0 || bytes > self.budget / 4 {
+            return;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.bytes = self.bytes.saturating_add(bytes);
+        if let Some((old, _)) = self.entries.insert(key, (leaves, self.clock)) {
+            self.bytes = self.bytes.saturating_sub(weight(&old));
+        }
+        while self.bytes > self.budget && !self.entries.is_empty() {
+            self.evict();
+        }
+    }
+
+    #[inline]
+    pub fn trim(&mut self) {
+        if self.bytes > self.budget.saturating_sub(self.budget / HEADROOM) && !self.entries.is_empty() {
+            self.evict();
+        }
+    }
+
+    fn evict(&mut self) {
+        let mut stamps: Vec<u64> = Vec::with_capacity(self.entries.len());
+        for entry in self.entries.values() {
+            stamps.push(entry.1);
+        }
+        if stamps.is_empty() {
+            self.bytes = 0;
+            return;
+        }
+        stamps.sort_unstable();
+        let Some(&cutoff) = stamps.get(stamps.len() / 2) else {
+            self.bytes = 0;
+            return;
+        };
+        let before = self.entries.len();
+        self.entries.retain(|_, entry| entry.1 > cutoff);
+        if self.entries.len() == before {
+            self.entries.clear();
+            self.evictions = self.evictions.saturating_add(before as u64);
+            self.bytes = 0;
+            return;
+        }
+        self.evictions = self.evictions.saturating_add(before.saturating_sub(self.entries.len()) as u64);
+        let mut total = 0usize;
+        for entry in self.entries.values() {
+            total = total.saturating_add(weight(&entry.0));
+        }
+        self.bytes = total;
+    }
+
+    #[inline]
+    pub fn remove(&mut self, key: &[u8; 32]) {
+        if let Some((old, _)) = self.entries.remove(key) {
+            self.bytes = self.bytes.saturating_sub(weight(&old));
+        }
+    }
+
+    #[inline]
+    pub fn held(&self, key: &[u8; 32]) -> Option<usize> {
+        self.entries.get(key).map(|entry| entry.0.len())
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+
+    #[inline]
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+#[inline]
+pub fn shared_nibbles(a: &[u8; 32], b: &[u8; 32]) -> usize
+    ensures { result ≤ 64 }
+{
+    let mut i = 0usize;
+    while i < 4 {
+        let base = i * 8;
+        let left = u64::from_be_bytes([a[base], a[base + 1], a[base + 2], a[base + 3], a[base + 4], a[base + 5], a[base + 6], a[base + 7]]);
+        let right = u64::from_be_bytes([b[base], b[base + 1], b[base + 2], b[base + 3], b[base + 4], b[base + 5], b[base + 6], b[base + 7]]);
+        let differ = left ^ right;
+        if differ != 0 {
+            let leading = ((differ.leading_zeros() as usize) / 4).min(16);
+            return i * 16 + leading;
+        }
+        i += 1;
+    }
+    64
+}
+
+const SEEN_BITS: u32 = 16;
+
+pub struct Seen {
+    marks: Vec<AtomicU32>,
+}
+
+impl Seen {
+    pub fn new() -> Seen {
+        let count = 1usize << SEEN_BITS;
+        let mut marks = Vec::with_capacity(count);
+        let mut i = 0usize;
+        while i < count {
+            marks.push(AtomicU32::new(0));
+            i += 1;
+        }
+        Seen { marks }
+    }
+
+    #[inline]
+    pub fn again(&self, id: u64) -> bool {
+        let mixed = (id ^ (id >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mark = mixed as u32 | 1;
+        let Some(slot) = self.marks.get((mixed >> (64 - SEEN_BITS)) as usize) else {
+            return false;
+        };
+        if slot.load(Ordering::Relaxed) == mark {
+            return true;
+        }
+        slot.store(mark, Ordering::Relaxed);
+        false
+    }
+}

@@ -1,0 +1,534 @@
+use crate::cell::CellRef;
+use crate::memo::{shared_nibbles, Leaf, LeafValue};
+use keccak::{keccak256_many_padded, pad, RATE};
+use trie::{encode_branch, encode_extension, NodeRef};
+
+pub const ROW: usize = 320;
+const HEAD: usize = 40;
+const CLEAR: usize = 192;
+const BRANCH_ROW: usize = 576;
+const TIE_ROW: usize = 192;
+const LANES: usize = 64;
+const LEVELS: usize = 64;
+const KNOT: u32 = 1 << 31;
+
+#[derive(Clone, Copy)]
+struct Kid {
+    nibble: u8,
+    at: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Knot {
+    depth: u8,
+    hang: u8,
+    count: u8,
+    leaf: u32,
+    kids: u32,
+}
+
+pub struct Strip<V> {
+    keys: Vec<[u8; 32]>,
+    values: Vec<V>,
+    hangs: Vec<u8>,
+    rows: Vec<u8>,
+    refs: Vec<NodeRef>,
+    open: Vec<(usize, usize)>,
+    pending: Vec<Kid>,
+    kids: Vec<Kid>,
+    knots: Vec<Knot>,
+    knot_refs: Vec<NodeRef>,
+    levels: Vec<Vec<u32>>,
+    nodes: Vec<u8>,
+    ties: Vec<u8>,
+    tied: Vec<(u32, usize)>,
+    encoded: Vec<u8>,
+    spans: Vec<(usize, usize)>,
+    ranges: Vec<(usize, usize, u32, bool)>,
+    sealed: usize,
+    pub leaves_hashed: u64,
+    pub nodes_hashed: u64,
+}
+
+#[inline]
+fn nibble_at(key: &[u8; 32], position: usize) -> u8 {
+    if position >= 64 {
+        return 0;
+    }
+    let byte = key[position / 2];
+    if position % 2 == 0 { byte >> 4 } else { byte & 0x0f }
+}
+
+#[inline]
+fn copy_bytes(dst: &mut [u8], src: &[u8]) {
+    for (to, from) in dst.iter_mut().zip(src.iter()) {
+        *to = *from;
+    }
+}
+
+#[inline]
+pub fn encode_node<V: LeafValue>(row: &mut [u8], key: &[u8; 32], hang: usize, value: &V) -> (usize, usize) {
+    if row.len() < ROW {
+        return (0, 0);
+    }
+    let hang = if hang > 64 { 64 } else { hang };
+    let whole = hang / 2;
+    let path = if hang % 2 == 0 { 33 - whole } else { 32 - whole };
+    let mark = if hang % 2 == 0 { 0x20 } else { 0x30 | (key[whole] & 0x0f) };
+    let at = HEAD - path;
+    row[HEAD..HEAD + CLEAR].fill(0);
+    let mut i = 0usize;
+    while i < 32 {
+        row[HEAD - 32 + i] = key[i];
+        i += 1;
+    }
+    row[at] = mark;
+    let start = if path > 1 {
+        row[at - 1] = 0x80 + path as u8;
+        at - 1
+    } else {
+        at
+    };
+    let placed = value.place(row, HEAD);
+    let end = HEAD + placed;
+    let payload = end - start;
+    if payload < 56 {
+        row[start - 1] = 0xc0 + payload as u8;
+        return (start - 1, end);
+    }
+    row[start - 1] = payload as u8;
+    row[start - 2] = 0xf8;
+    (start - 2, end)
+}
+
+#[inline]
+fn hash_rows(rows: &mut [u8], width: usize, spans: &[(usize, usize)], out: &mut [NodeRef]) -> u64 {
+    if width == 0 {
+        return 0;
+    }
+    for (row, &(start, end)) in rows.chunks_exact_mut(width).zip(spans.iter()) {
+        let row_len = row.len();
+        if start <= end && end <= row_len {
+            let len = end - start;
+            if len >= RATE {
+                let padded = (len / RATE).saturating_add(1).saturating_mul(RATE);
+                if let Some(sub) = row.get_mut(start..) {
+                    if sub.len() >= padded && len / RATE < usize::MAX / RATE - 1 {
+                        pad(sub, len);
+                    }
+                }
+            } else if len >= 32 {
+                if let Some(limit) = start.checked_add(RATE) {
+                    if end < row_len && limit <= row_len {
+                        row[end] = 0x01;
+                        row[limit - 1] |= 0x80;
+                    }
+                }
+            }
+        }
+    }
+    let nothing: &[u8] = &[];
+    let mut hashed = 0u64;
+    let Some(chunk_bytes) = LANES.checked_mul(width) else {
+        return 0;
+    };
+    for ((rows, spans), out) in rows.chunks(chunk_bytes).zip(spans.chunks(LANES)).zip(out.chunks_mut(LANES)) {
+        let mut inputs: [&[u8]; LANES] = [nothing; LANES];
+        let mut targets = [0usize; LANES];
+        let mut hashes = [[0u8; 32]; LANES];
+        let mut lanes = 0usize;
+        for (at, (row, &(start, end))) in rows.chunks_exact(width).zip(spans.iter()).enumerate() {
+            let row_len = row.len();
+            if at >= out.len() || start > end || end > row_len {
+                continue;
+            }
+            let len = end - start;
+            if len < 32 {
+                if let Some(bytes) = row.get(start..end) {
+                    out[at] = NodeRef::of_node(bytes);
+                }
+                continue;
+            }
+            if lanes < LANES {
+                let padded = (len / RATE).saturating_add(1).saturating_mul(RATE);
+                if let Some(limit) = start.checked_add(padded) {
+                    if let Some(bytes) = row.get(start..limit) {
+                        inputs[lanes] = bytes;
+                        targets[lanes] = at;
+                        lanes += 1;
+                    }
+                }
+            }
+        }
+        let lanes = lanes.min(LANES);
+        keccak256_many_padded(&inputs[0..lanes], &mut hashes[0..lanes]);
+        for (target, hash) in targets[0..lanes].iter().zip(hashes[0..lanes].iter()) {
+            if let Some(slot) = out.get_mut(*target) {
+                *slot = NodeRef::hash(hash);
+            }
+        }
+        hashed = hashed.saturating_add(lanes as u64);
+    }
+    hashed
+}
+
+impl<V: LeafValue> Strip<V> {
+    pub fn new() -> Strip<V> {
+        let mut levels = Vec::with_capacity(LEVELS);
+        let mut i = 0usize;
+        while i < LEVELS {
+            levels.push(Vec::new());
+            i += 1;
+        }
+        Strip {
+            keys: Vec::new(),
+            values: Vec::new(),
+            hangs: Vec::new(),
+            rows: vec![0u8; LANES * ROW],
+            refs: Vec::new(),
+            open: Vec::new(),
+            pending: Vec::new(),
+            kids: Vec::new(),
+            knots: Vec::new(),
+            knot_refs: Vec::new(),
+            levels,
+            nodes: vec![0u8; LANES * BRANCH_ROW],
+            ties: vec![0u8; LANES * TIE_ROW],
+            tied: Vec::with_capacity(LANES),
+            encoded: Vec::with_capacity(TIE_ROW),
+            spans: Vec::with_capacity(LANES),
+            ranges: Vec::new(),
+            sealed: 0,
+            leaves_hashed: 0,
+            nodes_hashed: 0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.keys.clear();
+        self.values.clear();
+        self.hangs.clear();
+        self.kids.clear();
+        self.knots.clear();
+        self.ranges.clear();
+        for level in self.levels.iter_mut() {
+            level.clear();
+        }
+        self.sealed = 0;
+    }
+
+    #[inline]
+    pub fn push(&mut self, key: &[u8; 32], value: V) {
+        self.keys.push(*key);
+        self.values.push(value);
+    }
+
+    #[inline]
+    pub fn drop_open(&mut self) {
+        self.keys.truncate(self.sealed);
+        self.values.truncate(self.sealed);
+    }
+
+    #[inline]
+    pub fn ranges(&self) -> usize {
+        self.ranges.len()
+    }
+
+    #[inline]
+    pub fn close(&mut self, base: usize) -> usize {
+        let base = if base > 64 { 64 } else { base };
+        let low = self.sealed.min(self.keys.len());
+        let high = self.keys.len();
+        self.sealed = high;
+        let mut root = (low, high, 0u32, false);
+        self.open.clear();
+        self.pending.clear();
+        let mut left = base;
+        let mut at = low;
+        while at < high {
+            let right = if at + 1 < high {
+                let s = shared_nibbles(&self.keys[at], &self.keys[at + 1]);
+                if s < 64 { s + 1 } else { 64 }
+            } else {
+                base
+            };
+            let hang = if left > right { left } else { right };
+            self.hangs.push(hang as u8);
+            if right > left {
+                self.open.push((right, self.pending.len()));
+            }
+            if hang > base {
+                self.pending.push(Kid { nibble: nibble_at(&self.keys[at], hang - 1), at: at as u32 });
+            } else {
+                root.2 = at as u32;
+            }
+            while let Some((below, first)) = self.open.last().copied() {
+                if below <= right {
+                    break;
+                }
+                self.open.pop();
+                let outer = match self.open.last() {
+                    Some((below, _)) => *below,
+                    None => base,
+                };
+                let hang = if outer > right { outer } else { right };
+                let depth = below.saturating_sub(1);
+                let knot = self.knots.len() as u32;
+                if let Some(level) = self.levels.get_mut(depth) {
+                    level.push(knot);
+                }
+                let count = self.pending.len().saturating_sub(first);
+                self.knots.push(Knot { depth: depth as u8, hang: hang as u8, count: count as u8, leaf: at as u32, kids: self.kids.len() as u32 });
+                if let Some(slice) = self.pending.get(first..) {
+                    self.kids.extend_from_slice(slice);
+                }
+                self.pending.truncate(first);
+                if hang > outer {
+                    self.open.push((hang, first));
+                }
+                if hang > base {
+                    self.pending.push(Kid { nibble: nibble_at(&self.keys[at], hang - 1), at: KNOT | knot });
+                } else {
+                    root.2 = KNOT | knot;
+                    root.3 = depth == base;
+                }
+            }
+            left = right;
+            at += 1;
+        }
+        self.ranges.push(root);
+        high.saturating_sub(low)
+    }
+
+    #[inline]
+    fn find(&self, at: u32) -> NodeRef {
+        if at & KNOT != 0 {
+            self.knot_refs.get((at ^ KNOT) as usize).copied().unwrap_or(NodeRef::empty())
+        } else {
+            self.refs.get(at as usize).copied().unwrap_or(NodeRef::empty())
+        }
+    }
+
+    fn hash_leaves(&mut self) {
+        let count = self.sealed.min(self.keys.len()).min(self.values.len()).min(self.hangs.len());
+        self.refs.resize(count, NodeRef::empty());
+        let count = count.min(self.refs.len());
+        let mut at = 0usize;
+        while at < count {
+            let end = if count - at < LANES { count } else { at + LANES };
+            let batch = (end - at).min(LANES);
+            let mut spans = [(0usize, 0usize); LANES];
+            let keys = &self.keys[at..end];
+            let values = &self.values[at..end];
+            let hangs = &self.hangs[at..end];
+            for ((row, span), ((key, value), hang)) in self.rows.chunks_exact_mut(ROW).zip(spans.iter_mut()).zip(keys.iter().zip(values.iter()).zip(hangs.iter())) {
+                *span = encode_node(row, key, *hang as usize, value);
+            }
+            if let Some(out) = self.refs.get_mut(at..end) {
+                self.leaves_hashed = self.leaves_hashed.saturating_add(hash_rows(self.rows.as_mut_slice(), ROW, &spans[0..batch], out));
+            }
+            at = end;
+        }
+    }
+
+    fn encode_knot(&mut self, knot: Knot, at: usize) {
+        let Some(row_start) = at.checked_mul(BRANCH_ROW) else {
+            self.spans.push((0, 0));
+            return;
+        };
+        let Some(row_end) = row_start.checked_add(BRANCH_ROW) else {
+            self.spans.push((0, 0));
+            return;
+        };
+        let kids_start = knot.kids as usize;
+        let kids_count = (knot.count as usize).min(16);
+        let Some(kids_end) = kids_start.checked_add(kids_count) else {
+            self.spans.push((0, 0));
+            return;
+        };
+        let (Some(row), Some(kids)) = (self.nodes.get_mut(row_start..row_end), self.kids.get(kids_start..kids_end)) else {
+            self.spans.push((0, 0));
+            return;
+        };
+        let payload = 17 + 32 * kids.len();
+        let head = if payload < 256 {
+            row[0] = 0xf8;
+            row[1] = payload as u8;
+            2
+        } else {
+            row[0] = 0xf9;
+            row[1] = (payload >> 8) as u8;
+            row[2] = payload as u8;
+            3
+        };
+        let total = head + payload;
+        if total > BRANCH_ROW {
+            self.spans.push((0, 0));
+            return;
+        }
+        row[head..total].fill(0x80);
+        let mut index = 0usize;
+        while index < kids.len() {
+            let kid = kids[index];
+            let found = if kid.at & KNOT != 0 {
+                self.knot_refs.get((kid.at ^ KNOT) as usize).copied().unwrap_or(NodeRef::empty())
+            } else {
+                self.refs.get(kid.at as usize).copied().unwrap_or(NodeRef::empty())
+            };
+            let Some(hash) = found.as_hash() else {
+                let mut refs = [NodeRef::empty(); 16];
+                for kid in kids.iter() {
+                    let nib = (kid.nibble & 0x0f) as usize;
+                    refs[nib] = if kid.at & KNOT != 0 {
+                        self.knot_refs.get((kid.at ^ KNOT) as usize).copied().unwrap_or(NodeRef::empty())
+                    } else {
+                        self.refs.get(kid.at as usize).copied().unwrap_or(NodeRef::empty())
+                    };
+                }
+                let mut encoded: Vec<u8> = Vec::with_capacity(BRANCH_ROW);
+                encode_branch(&mut encoded, &refs, &[]);
+                row.fill(0);
+                let len = encoded.len().min(BRANCH_ROW);
+                copy_bytes(&mut row[0..len], &encoded[0..len]);
+                self.spans.push((0, len));
+                return;
+            };
+            let slot = head + (kid.nibble & 0x0f) as usize + 32 * index;
+            if slot + 33 <= BRANCH_ROW {
+                row[slot] = 0xa0;
+                copy_bytes(&mut row[slot + 1..slot + 33], &hash);
+            }
+            index += 1;
+        }
+        row[total..].fill(0);
+        self.spans.push((0, total));
+    }
+
+    fn tie(&mut self, knot: Knot, index: u32, node: &NodeRef) {
+        let Some(key) = self.keys.get(knot.leaf as usize) else {
+            return;
+        };
+        let mut path = [0u8; 64];
+        let count = (knot.depth.saturating_sub(knot.hang) as usize).min(64);
+        let mut at = 0usize;
+        while at < count {
+            path[at] = nibble_at(key, (knot.hang as usize).saturating_add(at));
+            at += 1;
+        }
+        self.encoded.clear();
+        encode_extension(&mut self.encoded, &path[0..count], node);
+        let Some(start) = self.tied.len().checked_mul(TIE_ROW) else {
+            return;
+        };
+        let Some(end) = start.checked_add(TIE_ROW) else {
+            return;
+        };
+        let Some(row) = self.ties.get_mut(start..end) else {
+            return;
+        };
+        row.fill(0);
+        let len = self.encoded.len().min(TIE_ROW);
+        copy_bytes(&mut row[0..len], &self.encoded[0..len]);
+        self.tied.push((index, len));
+    }
+
+    fn hash_ties(&mut self) {
+        self.spans.clear();
+        for tie in self.tied.iter() {
+            self.spans.push((0, tie.1));
+        }
+        let count = self.tied.len().min(LANES);
+        let mut found = [NodeRef::empty(); LANES];
+        self.nodes_hashed = self.nodes_hashed.saturating_add(hash_rows(self.ties.as_mut_slice(), TIE_ROW, self.spans.as_slice(), &mut found[0..count]));
+        for ((index, _), node) in self.tied.iter().zip(found[0..count].iter()) {
+            if let Some(slot) = self.knot_refs.get_mut(*index as usize) {
+                *slot = *node;
+            }
+        }
+        self.tied.clear();
+    }
+
+    fn hash_level(&mut self, depth: usize) {
+        let Some(slot) = self.levels.get_mut(depth) else {
+            return;
+        };
+        let level = std::mem::take(slot);
+        for list in level.chunks(LANES) {
+            self.spans.clear();
+            for (at, index) in list.iter().enumerate() {
+                if let Some(&knot) = self.knots.get(*index as usize) {
+                    self.encode_knot(knot, at);
+                } else {
+                    self.spans.push((0, 0));
+                }
+            }
+            let count = list.len().min(LANES);
+            let mut found = [NodeRef::empty(); LANES];
+            self.nodes_hashed = self.nodes_hashed.saturating_add(hash_rows(self.nodes.as_mut_slice(), BRANCH_ROW, self.spans.as_slice(), &mut found[0..count]));
+            for (index, node) in list.iter().zip(found[0..count].iter()) {
+                let Some(&knot) = self.knots.get(*index as usize) else {
+                    continue;
+                };
+                if knot.hang == knot.depth {
+                    if let Some(out) = self.knot_refs.get_mut(*index as usize) {
+                        *out = *node;
+                    }
+                    continue;
+                }
+                self.tie(knot, *index, node);
+                if self.tied.len() == LANES {
+                    self.hash_ties();
+                }
+            }
+        }
+        if !self.tied.is_empty() {
+            self.hash_ties();
+        }
+        if let Some(slot) = self.levels.get_mut(depth) {
+            *slot = level;
+        }
+    }
+
+    pub fn hash(&mut self) {
+        self.hash_leaves();
+        self.knot_refs.clear();
+        self.knot_refs.resize(self.knots.len(), NodeRef::empty());
+        let mut depth = self.levels.len();
+        while depth > 0 {
+            depth -= 1;
+            if self.levels.get(depth).is_some_and(|level| !level.is_empty()) {
+                self.hash_level(depth);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn root(&self, range: usize) -> CellRef {
+        let Some(&(low, high, at, branch)) = self.ranges.get(range) else {
+            return CellRef { node: NodeRef::empty(), branch: false };
+        };
+        CellRef { node: if low == high { NodeRef::empty() } else { self.find(at) }, branch }
+    }
+
+    #[inline]
+    pub fn leaves(&self, range: usize) -> Vec<Leaf<V>> {
+        let Some(&(low, high, _, _)) = self.ranges.get(range) else {
+            return Vec::new();
+        };
+        let high = high.min(self.keys.len()).min(self.values.len()).min(self.refs.len()).min(self.hangs.len());
+        if low >= high {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(high - low);
+        let mut at = low;
+        while at < high {
+            let mut leaf = Leaf::fresh(self.keys[at], self.values[at]);
+            leaf.node = self.refs[at];
+            leaf.hang = self.hangs[at];
+            leaf.clean = true;
+            out.push(leaf);
+            at += 1;
+        }
+        out
+    }
+}

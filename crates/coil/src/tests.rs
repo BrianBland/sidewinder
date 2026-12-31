@@ -4577,12 +4577,12 @@ fn check_frozen_pages(tag: u32, beside: bool) {
     let (epoch, frozen) = pool.freeze_dirty();
     let mut sorted = pages.clone();
     sorted.sort_unstable();
-    let set = frozen.by_page();
+    let set = frozen.by_page().unwrap();
     assert_eq!(pages_of(&set), sorted);
     let ids = sorted;
     let seen = |at: usize| {
         let place = set[at].1 as usize;
-        let image = unsafe { std::slice::from_raw_parts(frozen.claim(place) as *const u8, PAGE_SIZE) };
+        let image = unsafe { std::slice::from_raw_parts(frozen.claim(place).unwrap() as *const u8, PAGE_SIZE) };
         assert!(image.iter().all(|byte| *byte == ids[at] as u8), "page {}", ids[at]);
         frozen.done(place);
     };
@@ -4594,7 +4594,7 @@ fn check_frozen_pages(tag: u32, beside: bool) {
         Some(std::thread::spawn(move || {
             for at in 5..ids.len() {
                 let place = set[at].1 as usize;
-                let image = unsafe { std::slice::from_raw_parts(frozen.claim(place) as *const u8, PAGE_SIZE) };
+                let image = unsafe { std::slice::from_raw_parts(frozen.claim(place).unwrap() as *const u8, PAGE_SIZE) };
                 assert!(image.iter().all(|byte| *byte == ids[at] as u8), "page {}", ids[at]);
                 if at % 16 == 0 {
                     std::thread::yield_now();
@@ -4639,7 +4639,7 @@ fn check_frozen_pages(tag: u32, beside: bool) {
     changed.extend((30..ids.len()).filter(|at| (at - 30) % 7 < 3).map(|at| ids[at]));
     changed.sort_unstable();
     let (epoch, frozen) = pool.freeze_dirty();
-    assert!(pages_of(&frozen.by_page()) == changed && pool.dirty_pages() == changed.len());
+    assert!(pages_of(&frozen.by_page().unwrap()) == changed && pool.dirty_pages() == changed.len());
     let held = pool.fetch(ids[3]).unwrap();
     pool.page_mut(held).fill(0xc0);
     frozen.close();
@@ -6864,6 +6864,38 @@ fn a_storage_that_outgrows_its_account_has_the_page_of_its_next_home_asked_for()
 }
 
 #[test]
+fn a_sealed_page_with_a_broken_directory_is_a_store_error() {
+    let mut path = fresh_prefix();
+    path.push(0);
+    let fd = sys::file::openat(AT_FDCWD, path.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o600).unwrap();
+    let mut pool = crate::pool::Pool::new(bare_table(fd), 8, 8, PageBacking::Base, false).unwrap();
+    for id in 1..=3 {
+        let mut bytes = [0; PAGE_SIZE];
+        page::init(&mut bytes, page::KIND_ACCOUNT, 0, id);
+        assert!(page::insert(&mut bytes, 0, &[1; 32], b"first"));
+        assert!(page::insert(&mut bytes, 1, &[2; 32], b"second"));
+        let first = page::entry_start(&bytes, 0) as u16;
+        let second = page::entry_start(&bytes, 1) as u16;
+        let (left, right) = match id {
+            1 => (u16::MAX, second),
+            2 => (second, first),
+            _ => (first, first),
+        };
+        crate::codec::put_u16(&mut bytes, page::HEADER, left);
+        crate::codec::put_u16(&mut bytes, page::HEADER + 2, right);
+        page::seal(&mut bytes);
+        assert!(page::verify(&bytes, id));
+        pool.shared().lay(id, id, 1, 0).unwrap();
+        crate::io::write_all(fd, &bytes, id * PAGE_SIZE as u64).unwrap();
+        let result = pool.fetch(id).map(|frame| page::search(pool.page(frame), &[1; 32]));
+        assert_eq!(result, Err(Error::Corrupt(crate::io::CORRUPT_PAGE)));
+    }
+    drop(pool);
+    let _ = sys::file::close(fd);
+    let _ = sys::file::unlinkat(AT_FDCWD, path.as_slice(), 0);
+}
+
+#[test]
 fn pages_read_together_are_the_pages_read_alone_and_leave_the_pool_as_it_was() {
     let mut path = prefix(1813);
     path.push(0);
@@ -6876,7 +6908,7 @@ fn pages_read_together_are_the_pages_read_alone_and_leave_the_pool_as_it_was() {
         crate::page::seal(pool.raw_mut(frame));
     }
     let (epoch, frozen) = pool.freeze_dirty();
-    for (page, _) in frozen.by_page().iter() {
+    for (page, _) in frozen.by_page().unwrap().iter() {
         let frame = pool.fetch(*page).unwrap();
         crate::io::write_all(fd, pool.page(frame), page * PAGE_SIZE as u64).unwrap();
         pool.shared().lay(*page, *page, 1, 0).unwrap();
@@ -7640,4 +7672,126 @@ fn scrub_builds_filters_without_a_second_read_and_streamed_filters_survive_reope
     drop(store);
     sys::file::unlinkat(AT_FDCWD, &file, 0).unwrap();
     remove_files(&prefix);
+}
+
+#[test]
+fn empty_code_store_and_short_output_slices_do_not_panic() {
+    let empty = crate::code::CodeStore::empty();
+    let hash = [0x42u8; 32];
+    let mut out = Vec::new();
+    assert_eq!(empty.locate(&hash), None);
+    assert_eq!(empty.contains(&hash), Ok(false));
+    assert_eq!(empty.get(&hash, &mut out), Ok(false));
+
+    let path = prefix(1899);
+    remove_files(path.as_slice());
+    let mut store = Store::create(path.as_slice(), small_config()).unwrap();
+    let keys = [[1u8; 32], [2u8; 32]];
+    let mut short_accounts = [None; 1];
+    assert_eq!(store.get_accounts(&keys, &mut short_accounts), Err(Error::InvalidChange));
+    let slot_keys = [([1u8; 32], [3u8; 32]), ([2u8; 32], [4u8; 32])];
+    let mut short_slots = [U256::ZERO; 1];
+    assert_eq!(store.get_slots(&slot_keys, &mut short_slots), Err(Error::InvalidChange));
+    drop(store);
+    remove_files(path.as_slice());
+}
+
+#[test]
+fn share_preserves_order_and_counts_across_hands() {
+    for count in [0usize, 1, 2, 7, 33] {
+        for hands in [1usize, 2, 4] {
+            let input: Vec<usize> = (0..count).collect();
+            let got = crate::hands::share(hands, input, |x| x * 3 + 1).unwrap();
+            let want: Vec<usize> = (0..count).map(|x| x * 3 + 1).collect();
+            assert_eq!(got, want);
+        }
+    }
+}
+
+#[test]
+fn fault_on_out_of_range_frame_stops_store_reads_commits_checkpoints_and_writes() {
+    let dir = prefix(1901);
+    remove_files(dir.as_slice());
+    let mut store = Store::create(dir.as_slice(), small_config()).unwrap();
+    let address = [0x11u8; 20];
+    let slot = [0x22u8; 32];
+    let mut changes = ChangeSet::new();
+    let value = AccountValue { nonce: 7, balance: U256::from_u64(100), storage_root: EMPTY_STORAGE_ROOT, code_hash: EMPTY_CODE_HASH };
+    changes.set_account(&address, &value);
+    changes.set_slot(&address, &slot, U256::from_u64(55));
+    let b1 = BlockInfo { number: 1, hash: [1u8; 32], parent_hash: [0u8; 32] };
+    store.commit(&b1, &mut changes).unwrap();
+    store.checkpoint().unwrap();
+    let (snap, snap_state) = store.snapshot().unwrap();
+    let acc_key = keccak::keccak256_20(&address);
+    let slot_key = keccak::keccak256_32(&slot);
+    assert_eq!(store.account(&address).unwrap(), Some(value));
+    assert_eq!(store.storage(&address, &slot).unwrap(), U256::from_u64(55));
+
+    let wal_before = store.wal_position();
+    let lsn_before = store.lsn();
+    let pages_path = crate::io::path(dir.as_slice(), b".pages");
+    let pages_fd = sys::file::openat(AT_FDCWD, pages_path.as_slice(), O_RDONLY | O_CLOEXEC, 0).unwrap();
+    let pages_size_before = sysraw::file::size(pages_fd).unwrap();
+    let _ = sys::file::close(pages_fd);
+
+    let bad_page = store.global_segments().0.page_of(&acc_key).unwrap();
+    let lens = store.lend().unwrap();
+    lens.index.corrupt_table_slot(bad_page, u32::MAX - 1);
+    assert_eq!(lens.reader().account(&acc_key), Err(crate::view::Miss::Corrupt));
+    assert_eq!(lens.account(0, &address), crate::lens::Glance::Away);
+    assert_eq!(lens.slot(0, &address, &slot), crate::lens::Glance::Away);
+    drop(lens);
+    assert!(matches!(store.recall(), Err(Error::Corrupt(_))));
+
+    assert!(store.is_faulted());
+    assert!(store.lend().is_none());
+    assert!(matches!(store.account(&address), Err(Error::Corrupt(_))));
+    assert!(matches!(store.storage(&address, &slot), Err(Error::Corrupt(_))));
+    assert!(matches!(store.account_hashed(&acc_key), Err(Error::Corrupt(_))));
+    assert!(matches!(store.storage_hashed(&acc_key, &slot_key), Err(Error::Corrupt(_))));
+    assert!(matches!(snap.account(&snap_state, &address), Err(Error::Corrupt(_))));
+    let mut next = ChangeSet::new();
+    next.set_slot(&address, &slot, U256::from_u64(99));
+    let b2 = BlockInfo { number: 2, hash: [2u8; 32], parent_hash: [1u8; 32] };
+    assert!(matches!(store.commit(&b2, &mut next), Err(Error::Corrupt(_))));
+    assert!(matches!(store.checkpoint(), Err(Error::Corrupt(_))));
+    assert!(matches!(store.save_values(), Err(Error::Corrupt(_))));
+    assert!(matches!(store.save_sieve(), Err(Error::Corrupt(_))));
+    assert!(matches!(store.sync(), Err(Error::Corrupt(_))));
+
+    assert_eq!(store.wal_position(), wal_before);
+    assert_eq!(store.lsn(), lsn_before);
+    let pages_fd = sys::file::openat(AT_FDCWD, pages_path.as_slice(), O_RDONLY | O_CLOEXEC, 0).unwrap();
+    assert_eq!(sysraw::file::size(pages_fd).unwrap(), pages_size_before);
+    let _ = sys::file::close(pages_fd);
+    drop(snap);
+    drop(store);
+
+    let mut reopened = Store::open(dir.as_slice(), small_config()).unwrap();
+    assert_eq!(reopened.head(), b1);
+    assert_eq!(reopened.storage(&address, &slot).unwrap(), U256::from_u64(55));
+    drop(reopened);
+    remove_files(dir.as_slice());
+}
+
+#[test]
+fn fault_on_keeper_with_a_page_too_few_stops_frontier_saves() {
+    use crate::frontier::{Basket, Frontier, TAG_HASH};
+    use crate::io::CORRUPT_FRONTIER;
+
+    let capacity = Frontier::bytes_for(2);
+    let mut frontier = Frontier::new(capacity, PageBacking::Base).unwrap();
+    let trie = frontier.create(2).unwrap();
+    frontier.set(trie, 2, 3, TAG_HASH, &[0x5au8; 32]);
+    let basket = Basket::new(4, 1);
+    frontier.keep_with_extra_left(&[0], Arc::clone(&basket), 1);
+    assert_eq!(frontier.keep_some(0, 0, true), 0);
+    assert!(frontier.is_faulted());
+    assert!(matches!(frontier.check_fault(), Err(Error::Corrupt(CORRUPT_FRONTIER))));
+    let snap = crate::io::path(prefix(1902).as_slice(), b".frontier");
+    let _ = sys::file::unlinkat(AT_FDCWD, snap.as_slice(), 0);
+    assert_eq!(frontier.save(snap.as_slice(), 1), Err(Error::Corrupt(CORRUPT_FRONTIER)));
+    assert_eq!(frontier.create(0), Err(Error::Corrupt(CORRUPT_FRONTIER)));
+    assert!(sys::file::openat(AT_FDCWD, snap.as_slice(), O_RDONLY | O_CLOEXEC, 0).is_err());
 }

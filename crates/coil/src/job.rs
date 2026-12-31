@@ -157,11 +157,13 @@ impl Job {
     }
 
     fn write_pages(&self, ring: &mut Ring, set: &[(u64, u32)], slots: &[u32], count: usize, sums: &mut [u64], fresh: u64, tally: &mut Tally) -> Result<(), Error> {
+        self.shared.check_fault()?;
+        if set.len() < count || slots.len() < count || sums.len() < count {
+            return Err(Error::Corrupt(CORRUPT_META));
+        }
         let mut order: Vec<(u32, u32)> = Vec::with_capacity(count);
-        let mut index = 0usize;
-        while index < count {
-            order.push((slots[index], index as u32));
-            index += 1;
+        for (index, &slot) in slots.iter().take(count).enumerate() {
+            order.push((slot, index as u32));
         }
         order.sort_unstable();
         let mut pieces: Vec<IoVec> = Vec::with_capacity(count);
@@ -186,7 +188,8 @@ impl Job {
                     break;
                 }
                 let together = if self.spread_nanos > 0 && !self.hurried() { (count / STEPS).clamp(1, MOST_TOGETHER) } else { MOST_TOGETHER };
-                let apart = order[issued].0 as u64 >= fresh;
+                let &(first_slot, _) = order.get(issued).ok_or(Error::Corrupt(CORRUPT_META))?;
+                let apart = first_slot as u64 >= fresh;
                 if apart && spare.is_empty() {
                     if rooms.len() == APART {
                         break;
@@ -195,37 +198,45 @@ impl Job {
                     spare.push(rooms.len() - 1);
                 }
                 let mut end = issued + 1;
-                while end < count && end - issued < together && order[end].0 == order[end - 1].0 + 1 && order[end].0 as u64 != fresh {
+                let mut prev = first_slot;
+                while end < count && end - issued < together {
+                    let &(next_slot, _) = order.get(end).ok_or(Error::Corrupt(CORRUPT_META))?;
+                    if next_slot != prev + 1 || next_slot as u64 == fresh {
+                        break;
+                    }
+                    prev = next_slot;
                     end += 1;
                 }
                 let pages = end - issued;
                 let mut held = 0usize;
                 let mut vectors = pages;
                 if apart {
-                    held = spare[spare.len() - 1] + 1;
-                    spare.pop();
+                    held = spare.pop().ok_or(Error::Io(EIO))? + 1;
                     vectors = 1;
                 }
                 let mut at = issued;
                 while at < end {
-                    let index = order[at].1 as usize;
-                    let mut room = self.frozen.claim(set[index].1 as usize);
+                    let index = order.get(at).ok_or(Error::Corrupt(CORRUPT_META))?.1 as usize;
+                    let frozen_at = set.get(index).ok_or(Error::Corrupt(CORRUPT_META))?.1 as usize;
+                    let mut room = self.frozen.claim(frozen_at)?;
                     if apart {
-                        let copy = unsafe { rooms[held - 1].as_ptr().add((at - issued) * PAGE_SIZE) };
+                        let base = rooms.get(held - 1).ok_or(Error::Io(EIO))?.as_ptr();
+                        let copy = unsafe { base.add((at - issued) * PAGE_SIZE) };
                         unsafe { std::ptr::copy_nonoverlapping(room as *const u8, copy, PAGE_SIZE) };
-                        self.frozen.done(set[index].1 as usize);
+                        self.frozen.done(frozen_at);
                         room = copy;
                     }
                     let bytes = unsafe { std::slice::from_raw_parts_mut(room, PAGE_SIZE) };
                     page::seal(bytes);
-                    sums[index] = page::stored_checksum(bytes);
-                    pieces[at] = iovec(room, PAGE_SIZE);
+                    *sums.get_mut(index).ok_or(Error::Corrupt(CORRUPT_META))? = page::stored_checksum(bytes);
+                    *pieces.get_mut(at).ok_or(Error::Corrupt(CORRUPT_META))? = iovec(room, PAGE_SIZE);
                     at += 1;
                 }
                 if apart {
-                    pieces[issued] = iovec(rooms[held - 1].as_ptr(), pages * PAGE_SIZE);
+                    let base = rooms.get(held - 1).ok_or(Error::Io(EIO))?.as_ptr();
+                    *pieces.get_mut(issued).ok_or(Error::Corrupt(CORRUPT_META))? = iovec(base, pages * PAGE_SIZE);
                 }
-                let offset = order[issued].0 as u64 * PAGE_SIZE as u64;
+                let offset = first_slot as u64 * PAGE_SIZE as u64;
                 let token = (issued as u64) << 16 | (held as u64) << 10 | pages as u64;
                 let sqe = Sqe::writev(self.shared.pages, unsafe { pieces.as_ptr().add(issued) }, vectors as u32, offset, token);
                 if !unsafe { ring.push(&sqe) } {
@@ -250,10 +261,12 @@ impl Job {
                 if held > 0 {
                     spare.push(held - 1);
                 }
-                let mut at = first;
-                while at < first + pages && held == 0 {
-                    self.frozen.done(set[order[at].1 as usize].1 as usize);
-                    at += 1;
+                if held == 0 {
+                    let done_slice = order.get(first..first + pages).ok_or(Error::Corrupt(CORRUPT_META))?;
+                    for &(_, index) in done_slice {
+                        let &(_, frozen_at) = set.get(index as usize).ok_or(Error::Corrupt(CORRUPT_META))?;
+                        self.frozen.done(frozen_at as usize);
+                    }
                 }
                 done += pages;
                 inflight -= 1;
@@ -297,6 +310,7 @@ impl Job {
     }
 
     fn run(&mut self, tally: &mut Tally) -> Result<(), Error> {
+        self.shared.check_fault()?;
         if !self.settled {
             self.settle(self.code, tally)?;
             if let Some(tail) = &self.wal_tail {
@@ -320,7 +334,7 @@ impl Job {
                 return Err(Error::Injected);
             }
         }
-        let set = self.frozen.by_page();
+        let set = self.frozen.by_page()?;
         let count = set.len();
         let mut pages: Vec<u32> = Vec::with_capacity(count);
         let mut old: Vec<u32> = Vec::with_capacity(count);
@@ -373,11 +387,13 @@ impl Job {
         if fault == FAULT_PAGES || fault == FAULT_UNSYNCED {
             return Err(Error::Injected);
         }
+        if pages.len() != count || slots.len() != count || sums.len() != count || set.len() != count {
+            return Err(Error::Corrupt(CORRUPT_META));
+        }
+        self.shared.check_fault()?;
         let mut pairs: Vec<(u32, u32, u64)> = Vec::with_capacity(count);
-        let mut index = 0usize;
-        while index < count {
-            pairs.push((pages[index], slots[index], sums[index]));
-            index += 1;
+        for ((&page, &slot), &sum) in pages.iter().zip(slots.iter()).zip(sums.iter()) {
+            pairs.push((page, slot, sum));
         }
         let mut head = Head { store: self.store, epoch: self.epoch, seq: self.seq, lsn: self.lsn, pairs: 0, runs: 0, drops: 0, flags: 0, meta_len: 0, slots: total, body_len: 0, body_sum: 0 };
         let record = encode_record(&mut head, pairs.as_slice(), self.runs.as_slice(), drops.as_slice(), self.meta.as_slice());
@@ -391,18 +407,18 @@ impl Job {
             None => return Err(Error::Io(EIO)),
         };
         let length = if fault == FAULT_RECORD { (pagemap::record::HEAD + head.body_len as usize) / 2 } else { record.len() };
-        write_all(generation.0, &record[0..length], self.end)?;
+        write_all(generation.0, record.get(0..length).ok_or(Error::Corrupt(CORRUPT_META))?, self.end)?;
         self.settle(generation.0, tally)?;
         tally.bytes += length as u64;
         if fault == FAULT_RECORD {
             return Err(Error::Injected);
         }
         if fault == FAULT_STALE {
-            if count > 0 {
+            if let Some(&first_slot) = slots.first() {
                 let junk = io(sysraw::Mapping::anonymous(PAGE_SIZE, 0))?;
                 let bytes = unsafe { std::slice::from_raw_parts_mut(junk.as_ptr(), PAGE_SIZE) };
                 bytes.fill(0xa5);
-                write_all(self.shared.pages, bytes, slots[0] as u64 * PAGE_SIZE as u64)?;
+                write_all(self.shared.pages, bytes, first_slot as u64 * PAGE_SIZE as u64)?;
                 ring_sync(&mut ring, self.shared.pages)?;
             }
             return Err(Error::Injected);
@@ -414,14 +430,12 @@ impl Job {
         self.records += 1;
         let mut gone: Vec<u32> = Vec::new();
         let mut entries: Vec<(u32, u32, u32)> = Vec::with_capacity(count);
-        index = 0;
-        while index < count {
-            let before = self.shared.live.load(set[index].0);
+        for ((&(id, _), &page), &slot) in set.iter().zip(pages.iter()).zip(slots.iter()) {
+            let before = self.shared.live.load(id);
             if own_slot(before) != 0 {
                 gone.push(before);
             }
-            entries.push((pages[index], before, slots[index]));
-            index += 1;
+            entries.push((page, before, slot));
         }
         let mut sound = true;
         {
@@ -441,12 +455,12 @@ impl Job {
             }
             space.quarantine = gone;
         }
+        self.shared.check_fault()?;
         self.shared.publish(Arc::new(Pairs { seq: self.seq, lsn: self.lsn, entries }));
-        index = 0;
-        while index < count {
-            self.shared.live.store(set[index].0, slots[index]);
-            index += 1;
+        for (&(id, _), &slot) in set.iter().zip(slots.iter()) {
+            self.shared.live.store(id, slot);
         }
+        self.shared.check_fault()?;
         if !sound {
             return Err(Error::Corrupt(CORRUPT_META));
         }

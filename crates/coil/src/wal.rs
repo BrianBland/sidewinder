@@ -3,7 +3,7 @@ use crate::record;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use sys::numbers::{AT_FDCWD, ENOENT, O_CLOEXEC, O_CREAT, O_RDWR, O_TRUNC};
+use sys::numbers::{AT_FDCWD, EIO, ENOENT, O_CLOEXEC, O_CREAT, O_RDWR, O_TRUNC};
 
 pub use ::record::journal::{SEGMENT_HEADER, SEGMENT_MAGIC};
 
@@ -144,11 +144,11 @@ pub fn segment_path(prefix: &[u8], seq: u64) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(prefix);
     out.extend_from_slice(b".wal.".as_slice());
-    let digits = b"0123456789abcdef";
     let mut shift = 64u32;
     while shift > 0 {
         shift -= 4;
-        out.push(digits[((seq >> shift) & 15) as usize]);
+        let nibble = ((seq >> shift) & 15) as u8;
+        out.push(if nibble < 10 { b'0' + nibble } else { b'a' + nibble - 10 });
     }
     out.push(0);
     out
@@ -216,7 +216,7 @@ fn create_segment(prefix: &[u8], seq: u64) -> Result<i32, Error> {
 }
 
 impl Wal {
-    fn start(prefix: &[u8], seq: u64, fd: i32, limit: u64) -> Wal {
+    fn start(prefix: &[u8], seq: u64, fd: i32, limit: u64) -> Result<Wal, Error> {
         let mut owned = Vec::new();
         owned.extend_from_slice(prefix);
         let desk = Desk {
@@ -233,17 +233,26 @@ impl Wal {
         let room = Arc::new(Room { desk: Mutex::new(desk), work: Condvar::new(), idle: Condvar::new() });
         let shared = Arc::clone(&room);
         let name = owned.clone();
-        let writer = std::thread::spawn(move || write_jobs(shared, name));
-        Wal { prefix: owned, seq, offset: SEGMENT_HEADER, limit, room, writer: Some(writer) }
+        let writer = match std::thread::Builder::new().name("wal".to_string()).spawn(move || write_jobs(shared, name)) {
+            Ok(writer) => writer,
+            Err(_) => {
+                let _ = sys::file::close(fd);
+                return Err(Error::Io(EIO));
+            }
+        };
+        Ok(Wal { prefix: owned, seq, offset: SEGMENT_HEADER, limit, room, writer: Some(writer) })
     }
 
     pub fn create(prefix: &[u8], seq: u64, limit: u64) -> Result<Wal, Error> {
         let fd = create_segment(prefix, seq)?;
-        Ok(Wal::start(prefix, seq, fd, limit))
+        Wal::start(prefix, seq, fd, limit)
     }
 
     pub fn open(prefix: &[u8], seq: u64, limit: u64) -> Result<Option<Wal>, Error> {
-        Ok(open_segment(prefix, seq)?.map(|fd| Wal::start(prefix, seq, fd, limit)))
+        match open_segment(prefix, seq)? {
+            Some(fd) => Ok(Some(Wal::start(prefix, seq, fd, limit)?)),
+            None => Ok(None),
+        }
     }
 
     fn quiet(&self) -> Result<MutexGuard<'_, Desk>, Error> {

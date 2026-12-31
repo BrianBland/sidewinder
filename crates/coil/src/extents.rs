@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -36,8 +36,8 @@ struct Shared {
 
 impl Shared {
     fn rest(&self, most: Duration) -> bool {
-        let stop = self.stop.lock().unwrap();
-        *self.changed.wait_timeout_while(stop, most, |stop| !*stop).unwrap().0
+        let stop = self.stop.lock().unwrap_or_else(PoisonError::into_inner);
+        *self.changed.wait_timeout_while(stop, most, |stop| !*stop).unwrap_or_else(PoisonError::into_inner).0
     }
 }
 
@@ -81,7 +81,7 @@ impl Extents {
 
 impl Drop for Extents {
     fn drop(&mut self) {
-        *self.shared.stop.lock().unwrap() = true;
+        *self.shared.stop.lock().unwrap_or_else(PoisonError::into_inner) = true;
         self.shared.changed.notify_all();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();

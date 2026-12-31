@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use crate::code::CodeStore;
-use crate::codec::{AccountValue, LOCATOR_EXTENT, LOCATOR_INLINE, LOCATOR_SMALL, Locator, PAGE_SIZE, compare, decode_account, decode_word, inline_blob, key32};
-use crate::io::{CORRUPT_BASE, CORRUPT_CODE, CORRUPT_SEGMENT, Error, io, path, read_full};
+use crate::codec::{AccountValue, LOCATOR_EXTENT, LOCATOR_INLINE, LOCATOR_NONE, LOCATOR_SMALL, Locator, PAGE_SIZE, compare, decode_account, decode_word, inline_blob, key32};
+use crate::io::{CORRUPT_BASE, CORRUPT_CODE, CORRUPT_PAGE, CORRUPT_SEGMENT, Error, io, path, read_full};
 use crate::map::Shared;
 use crate::page;
 use pagemap::number::{in_base, slot_of};
@@ -109,6 +109,7 @@ impl Snapshot {
     }
 
     pub fn advance_code(&self, new_len: u64) -> Result<(), Error> {
+        self.shared.check_fault()?;
         let mut guard = match self.code.write() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -117,6 +118,7 @@ impl Snapshot {
     }
 
     pub fn code(&self, hash: &[u8; 32], out: &mut Vec<u8>) -> Result<bool, Error> {
+        self.shared.check_fault()?;
         let guard = match self.code.read() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -125,6 +127,7 @@ impl Snapshot {
     }
 
     fn load_page(&self, state: &CheckpointState, kind: u8, skipped: usize, id: u64, buf: &mut [u8; PAGE_SIZE]) -> Result<bool, Error> {
+        self.shared.check_fault()?;
         let word = self.shared.word_at(state.seq, id);
         if word == 0 || (in_base(word) && self.base_pages_fd < 0) {
             return Ok(false);
@@ -141,6 +144,7 @@ impl Snapshot {
         if page::lsn(buf.as_slice()) > state.lsn {
             return Ok(false);
         }
+        page::check_entries(buf.as_slice()).ok_or(Error::Corrupt(CORRUPT_PAGE))?;
         if page::kind(buf.as_slice()) != kind || page::skip(buf.as_slice()) != skipped {
             return Ok(false);
         }
@@ -150,7 +154,7 @@ impl Snapshot {
     fn find(&self, state: &CheckpointState, segment: &Segment, key: &[u8; 32], out: &mut Vec<u8>) -> Result<Glance<bool>, Error> {
         let (mut id, size) = segment.home(key).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
         let skipped = skip(size);
-        let suffix = &key[skipped..32];
+        let suffix = key.get(skipped..).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
         let mut buf = [0u8; PAGE_SIZE];
         let mut hops: usize = 0;
         loop {
@@ -205,7 +209,11 @@ impl Snapshot {
                 }
                 hops += 1;
                 let bytes = buf.as_slice();
-                let mut index = if bucket == first { page::search(bytes, &start[skipped..32]).1 } else { 0 };
+                let mut index = if bucket == first {
+                    page::search(bytes, start.get(skipped..).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?).1
+                } else {
+                    0
+                };
                 while index < page::count(bytes) {
                     let key = full_key(layout.size, bucket, page::key_at(bytes, index)).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
                     if end.is_some_and(|end| compare(key.as_slice(), end.as_slice()) >= 0) {
@@ -259,6 +267,8 @@ impl Snapshot {
                 Glance::Ready(true) => {}
                 Glance::Ready(false) => return Err(Error::Corrupt(CORRUPT_SEGMENT)),
             }
+        } else if locator.kind != LOCATOR_NONE && locator.kind != LOCATOR_EXTENT {
+            return Err(Error::Corrupt(CORRUPT_SEGMENT));
         }
         for (start, end) in ranges.iter() {
             let mut slots: Vec<([u8; 32], U256)> = Vec::new();
@@ -295,16 +305,17 @@ impl Snapshot {
         let home = if kind == LOCATOR_INLINE { &state.accounts } else { &state.small };
         let found = self.find(state, home, account_key, blob)?;
         if kind == LOCATOR_INLINE && found == Glance::Ready(true) {
-            let from = match inline_blob(blob.as_slice()) {
-                Some(inner) => blob.len() - inner.len(),
+            let inner = match inline_blob(blob.as_slice()) {
+                Some(inner) => inner.to_vec(),
                 None => return Err(Error::Corrupt(CORRUPT_SEGMENT)),
             };
-            blob.drain(0..from);
+            *blob = inner;
         }
         Ok(found)
     }
 
     pub fn account_located(&self, state: &CheckpointState, key: &[u8; 32]) -> Result<Glance<Option<(AccountValue, Locator)>>, Error> {
+        self.shared.check_fault()?;
         let mut raw = Vec::new();
         match self.find(state, &state.accounts, key, &mut raw)? {
             Glance::Superseded => Ok(Glance::Superseded),
@@ -332,6 +343,7 @@ impl Snapshot {
     }
 
     pub fn slot_hashed(&self, state: &CheckpointState, account_key: &[u8; 32], slot_key: &[u8; 32]) -> Result<Glance<U256>, Error> {
+        self.shared.check_fault()?;
         let locator = match self.account_located(state, account_key)? {
             Glance::Superseded => return Ok(Glance::Superseded),
             Glance::Ready(Some((_, locator))) => locator,
@@ -341,7 +353,7 @@ impl Snapshot {
         if locator.kind == LOCATOR_SMALL || locator.kind == LOCATOR_INLINE {
             match self.packed(state, locator.kind, account_key, &mut raw)? {
                 Glance::Superseded => return Ok(Glance::Superseded),
-                Glance::Ready(false) => return Ok(Glance::Ready(U256::ZERO)),
+                Glance::Ready(false) => return Err(Error::Corrupt(CORRUPT_SEGMENT)),
                 Glance::Ready(true) => match blob_find(raw.as_slice(), slot_key) {
                     Ok(Some(value)) => match decode_word(value) {
                         Some(word) => return Ok(Glance::Ready(word)),
@@ -353,7 +365,7 @@ impl Snapshot {
             }
         }
         if locator.kind != LOCATOR_EXTENT {
-            return Ok(Glance::Ready(U256::ZERO));
+            return if locator.kind == LOCATOR_NONE { Ok(Glance::Ready(U256::ZERO)) } else { Err(Error::Corrupt(CORRUPT_SEGMENT)) };
         }
         let segment = locator.segment();
         match self.find(state, &segment, slot_key, &mut raw)? {

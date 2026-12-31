@@ -16,35 +16,52 @@ use crate::sieve::{ACCOUNTS, Sieve};
 use crate::store::{SlotIter, ZERO_KEY, blob_home, merge_blob, misshapen, pack, unpack};
 use crate::view::{Miss, StoreRead};
 
-pub(crate) fn share<I: Send, T: Send>(hands: usize, items: Vec<I>, work: impl Fn(I) -> T + Sync) -> Vec<T> {
+pub(crate) fn share<I: Send, T: Send>(hands: usize, items: Vec<I>, work: impl Fn(I) -> T + Sync) -> Result<Vec<T>, Error> {
     if hands < 2 || items.len() < 2 {
-        return items.into_iter().map(work).collect();
+        return Ok(items.into_iter().map(work).collect());
     }
     let count = items.len();
     let items: Vec<Mutex<Option<I>>> = items.into_iter().map(|item| Mutex::new(Some(item))).collect();
     let next = AtomicUsize::new(0);
-    let take = || {
+    let take = || -> Result<Vec<(usize, T)>, Error> {
         let mut done: Vec<(usize, T)> = Vec::new();
         loop {
             let at = next.fetch_add(1, Ordering::Relaxed);
             if at >= count {
-                return done;
+                return Ok(done);
             }
-            if let Some(item) = items[at].lock().ok().and_then(|mut item| item.take()) {
+            let Some(slot) = items.get(at) else {
+                return Err(Error::Poisoned);
+            };
+            let mut guard = slot.lock().map_err(|_| Error::Poisoned)?;
+            if let Some(item) = guard.take() {
+                drop(guard);
                 done.push((at, work(item)));
             }
         }
     };
     let mut done = std::thread::scope(|scope| {
         let helpers: Vec<_> = (1..hands.min(count)).filter_map(|_| std::thread::Builder::new().name("hand".to_string()).spawn_scoped(scope, &take).ok()).collect();
-        let mut done = take();
-        for helper in helpers {
-            done.extend(helper.join().expect("a thread of the commit panicked"));
+        let mut combined = Vec::with_capacity(count);
+        let mut failed = false;
+        match take() {
+            Ok(part) => combined.extend(part),
+            Err(_) => failed = true,
         }
-        done
-    });
+        for helper in helpers {
+            match helper.join() {
+                Ok(Ok(part)) => combined.extend(part),
+                Ok(Err(_)) | Err(_) => failed = true,
+            }
+        }
+        if failed || combined.len() != count {
+            Err(Error::Poisoned)
+        } else {
+            Ok(combined)
+        }
+    })?;
     done.sort_unstable_by_key(|(at, _)| *at);
-    done.into_iter().map(|(_, result)| result).collect()
+    Ok(done.into_iter().map(|(_, result)| result).collect())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -54,29 +71,31 @@ pub(crate) struct Cut {
 }
 
 pub(crate) fn goes_on(slots: &[SlotChange], at: usize) -> bool {
-    at > 0 && at < slots.len() && slots[at - 1].account_key == slots[at].account_key
+    at > 0 && slots.get(at - 1).zip(slots.get(at)).is_some_and(|(prev, curr)| prev.account_key == curr.account_key)
 }
 
-pub(crate) fn cut_at(accounts: &[AccountChange], slots: &[SlotChange], weight: usize) -> Cut {
+pub(crate) fn cut_at(accounts: &[AccountChange], slots: &[SlotChange], weight: usize) -> Result<Cut, Error> {
     let (mut low, mut high) = (0usize, slots.len());
     while low < high {
         let middle = (low + high) / 2;
-        let before = accounts.partition_point(|change| change.key < slots[middle].account_key);
+        let target = slots.get(middle).ok_or(Error::Corrupt(CORRUPT_RECORD))?;
+        let before = accounts.partition_point(|change| change.key < target.account_key);
         if middle + before < weight {
             low = middle + 1;
         } else {
             high = middle;
         }
     }
-    let least = if low == 0 { 0 } else { accounts.partition_point(|change| change.key <= slots[low - 1].account_key) };
-    let most = if low == slots.len() {
-        accounts.len()
-    } else if goes_on(slots, low) {
-        least
-    } else {
-        accounts.partition_point(|change| change.key < slots[low].account_key)
+    let least = match low.checked_sub(1).and_then(|prev| slots.get(prev)) {
+        Some(prev) => accounts.partition_point(|change| change.key <= prev.account_key),
+        None => 0,
     };
-    Cut { account: weight.saturating_sub(low).clamp(least, most), slot: low }
+    let most = match slots.get(low) {
+        None => accounts.len(),
+        Some(_) if goes_on(slots, low) => least,
+        Some(curr) => accounts.partition_point(|change| change.key < curr.account_key),
+    };
+    Ok(Cut { account: weight.saturating_sub(low).clamp(least, most), slot: low })
 }
 
 pub(crate) enum Halt {
@@ -139,7 +158,7 @@ fn close(open: Open, out: &mut Vec<u8>, starts: &mut Vec<usize>) {
     }
 }
 
-pub(crate) fn join(pieces: Vec<Piece>, out: &mut Vec<u8>) -> (Vec<usize>, bool) {
+pub(crate) fn join(pieces: Vec<Piece>, out: &mut Vec<u8>) -> Result<(Vec<usize>, bool), Error> {
     let mut starts: Vec<usize> = Vec::new();
     let mut open: Option<Open> = None;
     let mut expanded = false;
@@ -153,7 +172,8 @@ pub(crate) fn join(pieces: Vec<Piece>, out: &mut Vec<u8>) -> (Vec<usize>, bool) 
         }
         let mut from = 0usize;
         if let Some((bytes, count)) = piece.lead {
-            out.extend_from_slice(&piece.bytes[..bytes]);
+            let head = piece.bytes.get(..bytes).ok_or(Error::Corrupt(CORRUPT_RECORD))?;
+            out.extend_from_slice(head);
             from = bytes;
             if let Some(open) = open.as_mut() {
                 open.count += count;
@@ -166,14 +186,15 @@ pub(crate) fn join(pieces: Vec<Piece>, out: &mut Vec<u8>) -> (Vec<usize>, bool) 
             close(open, out, &mut starts);
         }
         let to = out.len();
-        out.extend_from_slice(&piece.bytes[from..]);
+        let tail = piece.bytes.get(from..).ok_or(Error::Corrupt(CORRUPT_RECORD))?;
+        out.extend_from_slice(tail);
         starts.extend(piece.starts.iter().map(|start| start - from + to));
         open = piece.open.map(|open| Open { start: open.start - from + to, count_at: open.count_at - from + to, ..open });
     }
     if let Some(open) = open {
         close(open, out, &mut starts);
     }
-    (starts, expanded)
+    Ok((starts, expanded))
 }
 
 #[derive(Clone, Copy)]
@@ -189,12 +210,18 @@ impl<'a> Scribe<'a> {
         let Cut { account, slot } = piece.at;
         let (accounts, slots) = (self.accounts, self.slots);
         let lead = piece.bytes.is_empty() && piece.lead.is_none() && goes_on(slots, slot);
-        let from_account = !lead && account < accounts.len() && (slot >= slots.len() || accounts[account].key <= slots[slot].account_key);
-        let key = if from_account { accounts[account].key } else { slots[slot].account_key };
+        let next_account = accounts.get(account);
+        let next_slot = slots.get(slot);
+        let from_account = !lead && next_account.is_some_and(|acc| next_slot.is_none_or(|sl| acc.key <= sl.account_key));
+        let key = if from_account {
+            next_account.ok_or(Halt::Failed(Error::Corrupt(CORRUPT_RECORD)))?.key
+        } else {
+            next_slot.ok_or(Halt::Failed(Error::Corrupt(CORRUPT_RECORD)))?.account_key
+        };
         let change = if from_account {
-            Some(&accounts[account])
-        } else if lead && account > 0 && accounts[account - 1].key == key {
-            Some(&accounts[account - 1])
+            next_account
+        } else if lead {
+            account.checked_sub(1).and_then(|prev| accounts.get(prev)).filter(|prev| prev.key == key)
         } else {
             None
         };
@@ -231,7 +258,7 @@ impl<'a> Scribe<'a> {
             let mut encoded = [0u8; ACCOUNT_MAX];
             for value in [current.map(|(value, _)| value), wanted.flatten()].into_iter().flatten() {
                 let len = encode_account(&value, &Locator::none(), &mut encoded);
-                record::push_short(out, &encoded[0..len]);
+                record::push_short(out, encoded.get(0..len).ok_or(Halt::Failed(Error::Corrupt(CORRUPT_RECORD)))?);
             }
         }
         open.count_at = out.len();
@@ -243,14 +270,22 @@ impl<'a> Scribe<'a> {
         let start = piece.bytes.len();
         let (out, count) = (&mut piece.bytes, &mut open.count);
         let mut word = [0u8; 32];
+        let mut bad = false;
         let scanned = self.read.scan_storage(&open.key, &ZERO_KEY, None, |slot_key, value| {
             out.extend_from_slice(slot_key.as_slice());
             let len = encode_word(value, &mut word);
-            record::push_short(out, &word[0..len]);
+            let Some(bytes) = word.get(0..len) else {
+                bad = true;
+                return false;
+            };
+            record::push_short(out, bytes);
             out.push(0);
             *count += 1;
             true
         });
+        if bad {
+            return Err(Halt::Failed(Error::Corrupt(CORRUPT_RECORD)));
+        }
         match scanned {
             Ok(()) => {
                 open.scanned = true;
@@ -285,7 +320,7 @@ impl<'a> Scribe<'a> {
         piece.bytes.extend_from_slice(change.slot_key.as_slice());
         for value in [old, change.value] {
             let len = encode_word(value, &mut word);
-            record::push_short(&mut piece.bytes, &word[0..len]);
+            record::push_short(&mut piece.bytes, word.get(0..len).ok_or(Halt::Failed(Error::Corrupt(CORRUPT_RECORD)))?);
         }
         open.count += 1;
         Ok(())
@@ -295,8 +330,14 @@ impl<'a> Scribe<'a> {
         if open.deleting && !open.scanned && open.locator.kind != LOCATOR_NONE {
             self.wipe(piece, open)?;
         }
-        while piece.at.slot < piece.end.slot && self.slots[piece.at.slot].account_key == open.key {
-            self.slot(piece, open, &self.slots[piece.at.slot])?;
+        while piece.at.slot < piece.end.slot {
+            let Some(change) = self.slots.get(piece.at.slot) else {
+                return Err(Halt::Failed(Error::Corrupt(CORRUPT_RECORD)));
+            };
+            if change.account_key != open.key {
+                break;
+            }
+            self.slot(piece, open, change)?;
             piece.at.slot += 1;
         }
         Ok(())
@@ -316,7 +357,7 @@ impl<'a> Scribe<'a> {
                 piece.open = Some(open);
                 return Err(halt);
             }
-            let unended = piece.at.slot == piece.end.slot && piece.end.slot < self.slots.len() && self.slots[piece.end.slot].account_key == open.key;
+            let unended = piece.at.slot == piece.end.slot && self.slots.get(piece.end.slot).is_some_and(|slot| slot.account_key == open.key);
             if open.lead {
                 piece.lead = Some((piece.bytes.len(), open.count));
                 piece.passes = unended;
@@ -393,14 +434,16 @@ pub(crate) struct Editor<'a> {
 
 impl<'a> Editor<'a> {
     fn edit(&self, tally: &mut Tally, segment: &Segment, key: &[u8; 32], value: Option<&[u8]>) -> Result<Edited, Error> {
+        self.index.check_fault()?;
         let (mut id, size) = segment.home(key).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
         let skipped = crate::segment::skip(size);
-        let suffix = &key[skipped..32];
+        let suffix = key.get(skipped..).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
         let mut first = true;
         loop {
             let frame = match self.index.settled(id) {
                 Some(frame) => frame,
                 None => {
+                    self.index.check_fault()?;
                     if !self.read.holds(id) {
                         tally.away.push(id);
                     }
@@ -570,7 +613,7 @@ impl<'a> Editor<'a> {
             };
             let mut encoded = [0u8; ENTRY_MAX];
             let len = encode_entry(&value, &locator, blob, &mut encoded).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
-            let edited = self.edit(tally, &self.accounts, &section.key, Some(&encoded[0..len]));
+            let edited = self.edit(tally, &self.accounts, &section.key, Some(encoded.get(0..len).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?));
             tally.coded = coded;
             match edited? {
                 Edited::Put { fresh, grown } => {

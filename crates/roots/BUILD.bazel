@@ -1,0 +1,22 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "roots",
+    unproved_tests = ["tests"],
+    deps = [
+        "@rattle//library/std",
+        "//crates/keccak",
+        "//crates/keyed",
+        "//crates/record",
+        "//crates/rlp",
+        "//crates/trie",
+        "//crates/u256",
+    ],
+)
+
+rattle_test(
+    name = "roots_test",
+    size = "small",
+    crate = ":roots",
+    proved = False,
+)

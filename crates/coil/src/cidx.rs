@@ -1,6 +1,6 @@
 pub use ::record::cidx::{ENTRY, HEADER, INDEX_MAGIC, MIN_SLOTS, tag_of};
 use ::record::cidx::{decode_header, encode_header, encode_pair, pair, position, table_bytes};
-use crate::io::{CORRUPT_CODE, Error, io, read_full, write_all};
+use crate::io::{CORRUPT_CODE, Error, copy_bytes, io, read_full, write_all};
 use sys::numbers::{AT_FDCWD, ENOENT, O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR};
 
 const CHUNK_SLOTS: usize = 1 << 16;
@@ -91,7 +91,7 @@ impl IndexFile {
         while slot < self.slots {
             let left = self.slots - slot;
             let count = if left < CHUNK_SLOTS as u64 { left as usize } else { CHUNK_SLOTS };
-            let bytes = &mut chunk[0..count * ENTRY];
+            let bytes = chunk.get_mut(0..count * ENTRY).ok_or(Error::TooLarge)?;
             if read_full(self.fd, bytes, position(slot).ok_or(Error::Corrupt(CORRUPT_CODE))?)? != count * ENTRY {
                 return Err(Error::Corrupt(CORRUPT_CODE));
             }
@@ -135,14 +135,13 @@ impl IndexFile {
             self.rewrite(first, entries, true)?;
         } else if entries.len() > 0 {
             let mut seen = Window { base: None, bytes: [0u8; WINDOW_SLOTS * ENTRY] };
-            let mut index = 0usize;
-            while index < entries.len() {
-                let (tag, offset) = entries[index];
+            for &(tag, offset) in entries.iter() {
                 let slot = self.place(tag, offset, &mut seen)?;
                 let pair = encode_pair(tag, offset);
                 write_all(self.fd, pair.as_slice(), position(slot).ok_or(Error::Corrupt(CORRUPT_CODE))?)?;
-                seen.bytes[(slot % WINDOW_SLOTS as u64) as usize * ENTRY..][..ENTRY].copy_from_slice(pair.as_slice());
-                index += 1;
+                let at = (slot % WINDOW_SLOTS as u64) as usize * ENTRY;
+                let target = seen.bytes.get_mut(at..at + ENTRY).ok_or(Error::Corrupt(CORRUPT_CODE))?;
+                copy_bytes(target, pair.as_slice()).ok_or(Error::Corrupt(CORRUPT_CODE))?;
             }
             self.count += entries.len() as u64;
             io(sys::file::fsync(self.fd))?;

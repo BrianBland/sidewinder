@@ -70,24 +70,28 @@ impl Filter {
         Ok(unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr() as *mut u8, words.len() * 4) })
     }
 
-    pub fn insert(&mut self, key: &[u8; 32]) {
-        self.admit(Ticket::of(key));
+    pub fn insert(&mut self, key: &[u8; 32]) -> bool {
+        self.admit(Ticket::of(key))
     }
 
-    pub fn admit(&mut self, ticket: Ticket) {
-        self.mark(ticket.block(self.blocks) * 8, ticket.mix);
+    pub fn admit(&mut self, ticket: Ticket) -> bool {
+        self.mark(ticket.block(self.blocks) * 8, ticket.mix)
     }
 
     #[inline]
-    fn mark(&mut self, at: usize, mix: u32) {
-        if self.mark_bits(at, mix) && (self.saved.is_some() || self.copying) {
+    fn mark(&mut self, at: usize, mix: u32) -> bool {
+        let Some(changed) = self.mark_bits(at, mix) else {
+            return false;
+        };
+        if changed && (self.saved.is_some() || self.copying) {
             self.notes.push((at as u64, mix));
         }
+        true
     }
 
     #[inline]
-    fn mark_bits(&self, at: usize, mix: u32) -> bool {
-        let Some(block) = self.words.get(at..).and_then(|tail| tail.first_chunk::<8>()) else { return false };
+    fn mark_bits(&self, at: usize, mix: u32) -> Option<bool> {
+        let block = self.words.get(at..)?.first_chunk::<8>()?;
         let mut changed = false;
         for (lane, word) in block.iter().enumerate() {
             let old = word.load(Ordering::Relaxed);
@@ -95,7 +99,7 @@ impl Filter {
             changed |= bits != old;
             word.store(bits, Ordering::Relaxed);
         }
-        changed
+        Some(changed)
     }
 
     #[inline]
@@ -135,23 +139,32 @@ pub struct Sower {
     filter: Filter,
     waiting: [(usize, u32); SOWING],
     count: usize,
+    broken: bool,
 }
 
 impl Sower {
     pub fn new(filter: Filter) -> Sower {
-        Sower { filter, waiting: [(0, 0); SOWING], count: 0 }
+        Sower { filter, waiting: [(0, 0); SOWING], count: 0, broken: false }
     }
 
     #[inline]
     pub fn sow(&mut self, ticket: Ticket) {
         let place = self.count % SOWING;
+        let Some(slot) = self.waiting.get_mut(place) else {
+            self.broken = true;
+            return;
+        };
         if self.count >= SOWING {
-            let (at, mix) = self.waiting[place];
-            self.filter.mark(at, mix);
+            let (at, mix) = *slot;
+            if !self.filter.mark(at, mix) {
+                self.broken = true;
+            }
         }
         let at = ticket.block(self.filter.blocks) * 8;
-        crate::approach::touch(&self.filter.words[at]);
-        self.waiting[place] = (at, ticket.mix);
+        if let Some(word) = self.filter.words.get(at) {
+            crate::approach::touch(word);
+        }
+        *slot = (at, ticket.mix);
         self.count += 1;
     }
 
@@ -166,11 +179,13 @@ impl Sower {
         self.filter.bytes()
     }
 
-    pub fn finish(mut self) -> Filter {
-        for (at, mix) in &self.waiting[..self.count.min(SOWING)] {
-            self.filter.mark(*at, *mix);
+    pub fn finish(mut self) -> Option<Filter> {
+        for &(at, mix) in self.waiting.iter().take(self.count.min(SOWING)) {
+            if !self.filter.mark(at, mix) {
+                self.broken = true;
+            }
         }
-        self.filter
+        if self.broken { None } else { Some(self.filter) }
     }
 }
 
@@ -265,11 +280,11 @@ pub(crate) fn belongs(bytes: &[u8], kind: u8, skip: usize) -> bool {
     page::kind(bytes) == kind && page::skip(bytes) == skip
 }
 
-fn spans_of(pieces: &[Piece]) -> Vec<Span> {
+fn spans_of(pieces: &[Piece]) -> Result<Vec<Span>, Error> {
     let mut spans: Vec<Span> = Vec::new();
     for (index, piece) in pieces.iter().enumerate() {
         if let Some(span) = spans.last_mut() {
-            let from = &pieces[span.first];
+            let from = pieces.get(span.first).ok_or(Error::Corrupt(crate::io::CORRUPT_PAGE))?;
             let reach = ((piece.place - if piece.fd == from.fd { from.place } else { piece.place }) as usize) / PAGE_SIZE;
             if piece.fd == from.fd && reach <= span.pages + GAP_PAGES && reach + piece.count <= READ_PAGES {
                 span.pages = span.pages.max(reach + piece.count);
@@ -279,25 +294,29 @@ fn spans_of(pieces: &[Piece]) -> Vec<Span> {
         }
         spans.push(Span { pages: piece.count, first: index, end: index + 1 });
     }
-    spans
+    Ok(spans)
 }
 
 fn glean(pieces: &[Piece], span: &Span, room: &mut [u8]) -> Result<Yield, Error> {
-    let from = &pieces[span.first];
-    let bytes = &mut room[..span.pages * PAGE_SIZE];
+    let from = pieces.get(span.first).ok_or(Error::Corrupt(crate::io::CORRUPT_PAGE))?;
+    let bytes = room.get_mut(..span.pages * PAGE_SIZE).ok_or(Error::TooLarge)?;
     let got = read_full(from.fd, bytes, from.place)?;
-    bytes[got..].fill(0);
+    if let Some(tail) = bytes.get_mut(got..) {
+        tail.fill(0);
+    }
     let mut found = Yield { tickets: Vec::with_capacity(span.pages * 80), shares: Vec::new(), again: Vec::new(), disk: Vec::new() };
     let mut charged = 0usize;
     let read = got.div_ceil(PAGE_SIZE);
-    for piece in pieces[span.first..span.end].iter() {
+    for piece in pieces.get(span.first..span.end).ok_or(Error::Corrupt(crate::io::CORRUPT_PAGE))?.iter() {
         let at = (piece.place - from.place) as usize;
         let end = (at / PAGE_SIZE + piece.count).min(read);
         found.disk.push((piece.scan, end.saturating_sub(charged) as u64));
         charged = charged.max(end);
-        for (index, page) in bytes[at..at + piece.count * PAGE_SIZE].chunks_exact(PAGE_SIZE).enumerate() {
+        let slice = bytes.get(at..at + piece.count * PAGE_SIZE).ok_or(Error::Corrupt(crate::io::CORRUPT_PAGE))?;
+        for (index, page) in slice.chunks_exact(PAGE_SIZE).enumerate() {
             let sound = page::verify(page, piece.id + index as u64) && belongs(page, piece.kind, segment::skip(piece.size));
             if sound {
+                page::check_entries(page).ok_or(Error::Corrupt(crate::io::CORRUPT_PAGE))?;
                 for entry in 0..page::count(page) {
                     found.tickets.push(Ticket::suffix(page::key_at(page, entry)).ok_or(Error::Corrupt(crate::io::CORRUPT_PAGE))?);
                 }
@@ -319,7 +338,11 @@ fn reader(pieces: &[Piece], spans: &[Span], next: &AtomicUsize, stop: &AtomicBoo
     let offset = (PAGE_SIZE - room.as_ptr() as usize % PAGE_SIZE) % PAGE_SIZE;
     while !stop.load(Ordering::Acquire) {
         let Some(span) = spans.get(next.fetch_add(1, Ordering::Relaxed)) else { return };
-        let found = glean(pieces, span, &mut room[offset..]);
+        let Some(aligned) = room.get_mut(offset..) else {
+            let _ = out.send(Err(Error::TooLarge));
+            return;
+        };
+        let found = glean(pieces, span, aligned);
         let failed = found.is_err();
         if out.send(found).is_err() || failed {
             return;
@@ -333,30 +356,39 @@ pub(crate) fn scan_all(mut scans: Vec<Scan>, stop: &AtomicBool) -> Result<Vec<Sc
         pieces.extend(std::mem::take(&mut scan.pieces).into_iter().map(|piece| Piece { scan: index, ..piece }));
     }
     pieces.sort_unstable_by_key(|piece| (piece.fd, piece.place));
-    let spans = spans_of(pieces.as_slice());
+    let spans = spans_of(pieces.as_slice())?;
     let next = AtomicUsize::new(0);
     let read = std::thread::scope(|scope| -> Result<usize, Error> {
         let (sender, receiver) = sync_channel(READERS * 2);
+        let mut spawned = 0usize;
         for _ in 0..READERS.min(spans.len()) {
             let (sender, pieces, spans, next) = (sender.clone(), pieces.as_slice(), spans.as_slice(), &next);
-            scope.spawn(move || reader(pieces, spans, next, stop, sender));
+            if std::thread::Builder::new().name("sieve".to_string()).spawn_scoped(scope, move || reader(pieces, spans, next, stop, sender)).is_ok() {
+                spawned += 1;
+            }
         }
-        drop(sender);
+        if spawned == 0 && !spans.is_empty() {
+            reader(pieces.as_slice(), spans.as_slice(), &next, stop, sender);
+        } else {
+            drop(sender);
+        }
         let mut read = 0usize;
         for found in receiver {
             let found = found?;
             let mut from = 0usize;
-            for (scan, end) in found.shares.iter() {
-                for ticket in found.tickets[from..*end].iter() {
-                    scans[*scan].sower.sow(*ticket);
+            for &(scan, end) in found.shares.iter() {
+                let Some(slice) = found.tickets.get(from..end) else { return Err(Error::Corrupt(crate::io::CORRUPT_PAGE)) };
+                let Some(target) = scans.get_mut(scan) else { return Err(Error::Corrupt(crate::io::CORRUPT_PAGE)) };
+                for ticket in slice.iter() {
+                    target.sower.sow(*ticket);
                 }
-                from = *end;
+                from = end;
             }
             for (scan, pages) in found.disk {
-                scans[scan].disk += pages;
+                scans.get_mut(scan).ok_or(Error::Corrupt(crate::io::CORRUPT_PAGE))?.disk += pages;
             }
             for (scan, size, bucket) in found.again {
-                scans[scan].again.push((size, bucket));
+                scans.get_mut(scan).ok_or(Error::Corrupt(crate::io::CORRUPT_PAGE))?.again.push((size, bucket));
             }
             read += 1;
         }
@@ -374,10 +406,11 @@ pub(crate) struct Sift {
 }
 
 impl Sift {
-    pub fn start(scans: Vec<Scan>) -> Sift {
+    pub fn start(scans: Vec<Scan>) -> Result<Sift, Error> {
         let stop = Arc::new(AtomicBool::new(false));
         let seen = Arc::clone(&stop);
-        Sift { handle: std::thread::spawn(move || scan_all(scans, &seen)), stop }
+        let handle = std::thread::Builder::new().name("sift".to_string()).spawn(move || scan_all(scans, &seen)).map_err(|_| Error::Io(EIO))?;
+        Ok(Sift { handle, stop })
     }
 
     pub fn finished(&self) -> bool {
@@ -506,16 +539,31 @@ impl Sieve {
     }
 
     pub fn insert(&mut self, account: &[u8; 32], slot: &[u8; 32], fresh: bool) {
+        let mut drop_filter = false;
         if let Some(filter) = self.filters.get_mut(account) {
             let crowded = fresh && filter.crowded_by(slot);
-            filter.insert(slot);
-            self.copyable |= filter.saved.is_some() && filter.needs_copy();
-            if crowded {
-                self.outgrow(account);
+            if !filter.insert(slot) {
+                drop_filter = true;
+            } else {
+                self.copyable |= filter.saved.is_some() && filter.needs_copy();
+                if crowded {
+                    self.outgrow(account);
+                }
             }
         }
+        if drop_filter {
+            if self.take(account).is_some() {
+                self.stats.dropped += 1;
+            }
+        }
+        let mut drop_riding = false;
         if let Some(filter) = self.riding.get_mut(account) {
-            filter.insert(slot);
+            if !filter.insert(slot) {
+                drop_riding = true;
+            }
+        }
+        if drop_riding {
+            self.riding.remove(account);
         }
         if let Some(notes) = self.scanning.get_mut(account) {
             notes.push(Ticket::of(slot));
@@ -573,8 +621,16 @@ impl Sieve {
     }
 
     pub fn moved<F: FnMut(&mut dyn FnMut(&[u8; 32])) -> Result<(), Error>>(&mut self, account: &[u8; 32], mut each: F) -> Result<(), Error> {
+        let mut broken = false;
         if let Some(filter) = self.riding.get_mut(account) {
-            each(&mut |key| filter.insert(key))?;
+            each(&mut |key| {
+                if !filter.insert(key) {
+                    broken = true;
+                }
+            })?;
+        }
+        if broken {
+            self.riding.remove(account);
         }
         if let Some(notes) = self.scanning.get_mut(account) {
             each(&mut |key| notes.push(Ticket::of(key)))?;
@@ -757,7 +813,7 @@ impl Sieve {
             offsets.push(at);
             at += filter.bytes() as u64;
         }
-        let lanes = lane_split(order.iter().map(|(_, filter)| filter.bytes()).collect::<Vec<usize>>().as_slice());
+        let lanes = lane_split(order.iter().map(|(_, filter)| filter.bytes()).collect::<Vec<usize>>().as_slice())?;
         let name = path(prefix, b".sieve".as_slice());
         let fd = io(sys::file::openat(AT_FDCWD, name.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o644))?;
         let result = save_into(fd, &order, &offsets, &lanes, at, lsn, head);
@@ -780,10 +836,12 @@ impl Sieve {
             .filter(|(_, filter)| filter.needs_copy())
             .max_by_key(|(account, filter)| (filter.spared(), std::cmp::Reverse(**account)));
         if let Some((account, filter)) = next {
-            filter.saved = None;
-            filter.notes.clear();
-            filter.copying = true;
-            self.copier = Some(FilterCopy::start(prefix, *account, Arc::clone(&filter.words)));
+            if let Some(job) = FilterCopy::start(prefix, *account, Arc::clone(&filter.words)) {
+                filter.saved = None;
+                filter.notes.clear();
+                filter.copying = true;
+                self.copier = Some(job);
+            }
         } else {
             self.copyable = false;
         }
@@ -922,22 +980,22 @@ impl SieveImage {
     }
 }
 
-fn lane_split(sizes: &[usize]) -> Vec<Vec<usize>> {
+fn lane_split(sizes: &[usize]) -> Result<Vec<Vec<usize>>, Error> {
     let mut lanes: Vec<Vec<usize>> = (0..IMAGE_LANES).map(|_| Vec::new()).collect();
     let mut loads = [0usize; IMAGE_LANES];
     for (index, size) in sizes.iter().enumerate() {
         let mut lightest = 0usize;
-        let mut lane = 1usize;
-        while lane < IMAGE_LANES {
-            if loads[lane] < loads[lightest] {
+        let mut least = *loads.first().ok_or(Error::Io(EIO))?;
+        for (lane, &load) in loads.iter().enumerate().skip(1) {
+            if load < least {
+                least = load;
                 lightest = lane;
             }
-            lane += 1;
         }
-        loads[lightest] += *size;
-        lanes[lightest].push(index);
+        *loads.get_mut(lightest).ok_or(Error::Io(EIO))? += *size;
+        lanes.get_mut(lightest).ok_or(Error::Io(EIO))?.push(index);
     }
-    lanes
+    Ok(lanes)
 }
 
 fn save_into(fd: i32, order: &[(&[u8; 32], &Filter)], offsets: &[u64], lanes: &[Vec<usize>], total: u64, lsn: u64, head: &[u8; 32]) -> Result<(), Error> {
@@ -946,18 +1004,23 @@ fn save_into(fd: i32, order: &[(&[u8; 32], &Filter)], offsets: &[u64], lanes: &[
     let mut sums = vec![0u64; order.len()];
     let outcome: Result<Vec<Vec<(usize, u64)>>, Error> = std::thread::scope(|scope| {
         let mut handles = Vec::new();
+        let mut all = Vec::new();
         for lane in lanes.iter() {
-            handles.push(scope.spawn(move || -> Result<Vec<(usize, u64)>, Error> {
+            let work = move || -> Result<Vec<(usize, u64)>, Error> {
                 let mut done = Vec::with_capacity(lane.len());
-                for index in lane.iter() {
-                    let raw = order[*index].1.raw();
-                    write_all(fd, raw, offsets[*index])?;
-                    done.push((*index, wide_sum(raw)));
+                for &index in lane.iter() {
+                    let raw = order.get(index).ok_or(Error::Io(EIO))?.1.raw();
+                    let offset = *offsets.get(index).ok_or(Error::Io(EIO))?;
+                    write_all(fd, raw, offset)?;
+                    done.push((index, wide_sum(raw)));
                 }
                 Ok(done)
-            }));
+            };
+            match std::thread::Builder::new().name("sieve-save".to_string()).spawn_scoped(scope, work) {
+                Ok(handle) => handles.push(handle),
+                Err(_) => all.push(work()?),
+            }
         }
-        let mut all = Vec::new();
         for handle in handles {
             match handle.join() {
                 Ok(lane) => all.push(lane?),
@@ -967,8 +1030,8 @@ fn save_into(fd: i32, order: &[(&[u8; 32], &Filter)], offsets: &[u64], lanes: &[
         Ok(all)
     });
     for lane in outcome?.iter() {
-        for (index, sum) in lane.iter() {
-            sums[*index] = *sum;
+        for &(index, sum) in lane.iter() {
+            *sums.get_mut(index).ok_or(Error::Io(EIO))? = sum;
         }
     }
     let mut index_bytes = Vec::with_capacity(order.len() * IMAGE_ENTRY);
@@ -1019,27 +1082,34 @@ fn read_from(fd: i32) -> Result<Option<SieveImage>, Error> {
     let Some(Image { lsn, head, accounts, sizes, sums, offsets, spared }) = sieve::decode(&fixed, index_bytes.as_slice(), size) else {
         return Ok(None);
     };
-    let lanes = lane_split(sizes.as_slice());
+    let lanes = lane_split(sizes.as_slice())?;
     let outcome: Result<Vec<Vec<(usize, Filter)>>, Error> = std::thread::scope(|scope| {
         let mut handles = Vec::new();
+        let mut all = Vec::new();
         for lane in lanes.iter() {
             let sizes = &sizes;
             let sums = &sums;
             let offsets = &offsets;
-            handles.push(scope.spawn(move || -> Result<Vec<(usize, Filter)>, Error> {
+            let work = move || -> Result<Vec<(usize, Filter)>, Error> {
                 let mut done = Vec::with_capacity(lane.len());
-                for index in lane.iter() {
-                    let mut filter = Filter::zeroed((sizes[*index] / 32) as u64);
+                for &index in lane.iter() {
+                    let size = *sizes.get(index).ok_or(Error::Corrupt(0))?;
+                    let offset = *offsets.get(index).ok_or(Error::Corrupt(0))?;
+                    let sum = *sums.get(index).ok_or(Error::Corrupt(0))?;
+                    let mut filter = Filter::zeroed((size / 32) as u64);
                     let raw = filter.raw_mut()?;
-                    if read_full(fd, raw, offsets[*index])? != raw.len() || wide_sum(raw) != sums[*index] {
+                    if read_full(fd, raw, offset)? != raw.len() || wide_sum(raw) != sum {
                         return Err(Error::Corrupt(0));
                     }
-                    done.push((*index, filter));
+                    done.push((index, filter));
                 }
                 Ok(done)
-            }));
+            };
+            match std::thread::Builder::new().name("sieve-load".to_string()).spawn_scoped(scope, work) {
+                Ok(handle) => handles.push(handle),
+                Err(_) => all.push(work()?),
+            }
         }
-        let mut all = Vec::new();
         for handle in handles {
             match handle.join() {
                 Ok(lane) => all.push(lane?),
@@ -1056,15 +1126,18 @@ fn read_from(fd: i32) -> Result<Option<SieveImage>, Error> {
     let mut slots: Vec<Option<Filter>> = (0..accounts.len()).map(|_| None).collect();
     for lane in lanes {
         for (index, filter) in lane {
-            slots[index] = Some(filter);
+            *slots.get_mut(index).ok_or(Error::Corrupt(0))? = Some(filter);
         }
     }
+    if slots.len() != accounts.len() || spared.len() != accounts.len() {
+        return Ok(None);
+    }
     let mut filters = Vec::with_capacity(accounts.len());
-    for (index, slot) in slots.into_iter().enumerate() {
+    for ((slot, &spared), &account) in slots.into_iter().zip(spared.iter()).zip(accounts.iter()) {
         match slot {
             Some(filter) => {
-                filter.credit(spared[index]);
-                filters.push((accounts[index], filter));
+                filter.credit(spared);
+                filters.push((account, filter));
             }
             None => return Ok(None),
         }
@@ -1084,27 +1157,28 @@ struct FilterCopy {
 }
 
 impl FilterCopy {
-    fn start(prefix: &[u8], key: [u8; 32], words: Arc<Vec<AtomicU32>>) -> FilterCopy {
+    fn start(prefix: &[u8], key: [u8; 32], words: Arc<Vec<AtomicU32>>) -> Option<FilterCopy> {
         let stop = Arc::new(AtomicBool::new(false));
         let seen = Arc::clone(&stop);
         let name = filter_path(prefix, &key);
         let bits = Arc::clone(&words);
-        let handle = std::thread::spawn(move || {
+        let handle = std::thread::Builder::new().name("sieve-copy".to_string()).spawn(move || {
             let fd = io(sys::file::openat(AT_FDCWD, name.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o644))?;
             let result = copy_bits(fd, bits.as_slice(), &seen);
             let _ = sys::file::close(fd);
             result
-        });
-        FilterCopy { key, words, stop, handle }
+        }).ok()?;
+        Some(FilterCopy { key, words, stop, handle })
     }
 }
 
 pub(crate) fn filter_path(prefix: &[u8], key: &[u8; 32]) -> Vec<u8> {
-    let hex = b"0123456789abcdef";
     let mut suffix = b".sieve-".to_vec();
     for byte in key {
-        suffix.push(hex[(byte >> 4) as usize]);
-        suffix.push(hex[(byte & 15) as usize]);
+        let high = byte >> 4;
+        let low = byte & 15;
+        suffix.push(if high < 10 { b'0' + high } else { b'a' + high - 10 });
+        suffix.push(if low < 10 { b'0' + low } else { b'a' + low - 10 });
     }
     path(prefix, suffix.as_slice())
 }
@@ -1201,23 +1275,27 @@ fn read_saved_at(prefix: &[u8], fd: i32, expected_lsn: u64, expected_head: &[u8;
         left = entry.rest;
         entries.push(entry);
     }
-    let lanes = lane_split(entries.iter().map(|entry| entry.blocks as usize * 32).collect::<Vec<_>>().as_slice());
+    let lanes = lane_split(entries.iter().map(|entry| entry.blocks as usize * 32).collect::<Vec<_>>().as_slice())?;
     let filters = std::thread::scope(|scope| -> Result<Vec<([u8; 32], Filter)>, Error> {
         let mut handles = Vec::new();
-        for lane in lanes {
+        let mut filters = Vec::new();
+        for lane in lanes.iter() {
             let entries = entries.as_slice();
-            handles.push(scope.spawn(move || -> Result<Vec<([u8; 32], Filter)>, Error> {
+            let work = move || -> Result<Vec<([u8; 32], Filter)>, Error> {
                 let mut found = Vec::new();
-                for at in lane {
-                    let entry = &entries[at];
+                for &at in lane.iter() {
+                    let entry = entries.get(at).ok_or(Error::Corrupt(0))?;
                     if let Some(filter) = load_bits(prefix, entry)? {
                         found.push((entry.account, filter));
                     }
                 }
                 Ok(found)
-            }));
+            };
+            match std::thread::Builder::new().name("sieve-saved".to_string()).spawn_scoped(scope, work) {
+                Ok(handle) => handles.push(handle),
+                Err(_) => filters.extend(work()?),
+            }
         }
-        let mut filters = Vec::new();
         for handle in handles {
             filters.extend(handle.join().map_err(|_| Error::Io(EIO))??);
         }

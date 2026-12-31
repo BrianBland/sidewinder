@@ -876,3 +876,30 @@ fn sieve_saved_index_binds_the_head_and_every_note() {
     assert!(entry.rest.is_empty());
     assert_eq!(crate::sieve::saved_bit(entry.notes.first_chunk::<{crate::sieve::SAVED_BIT}>().unwrap()), (32, 53));
 }
+
+#[test]
+fn frontier_layout_checks_depth_and_bounds() {
+    use crate::layout::{FANOUT, FANOUT_BYTES, MAX_DEPTH, PAGE, REF_SIZE, build, bytes_for, page_of, page_range};
+
+    assert!(build(MAX_DEPTH + 1, 0).is_none());
+    assert!(bytes_for(MAX_DEPTH + 1).is_none());
+    let shape = build(3, 128).unwrap();
+    assert_eq!(shape.depth, 3);
+    assert_eq!(shape.base, 128);
+    assert!(shape.end > 128);
+    assert!(shape.ref_offset(3, 4095).is_some_and(|at| at + REF_SIZE <= shape.end));
+    assert!(shape.ref_offset(3, 4096).is_none());
+    assert!(shape.ref_offset(4, 0).is_none());
+    assert!(shape.tag_offset(3, 4095).is_some_and(|at| at < shape.end));
+    assert!(shape.tag_offset(3, 4096).is_none());
+    assert!(shape.children_offsets(2, 255).is_some_and(|(t, r)| t + FANOUT <= shape.end && r + FANOUT_BYTES <= shape.end));
+    assert!(shape.children_offsets(3, 0).is_none());
+    assert!(shape.dirty_word(3, 4095).is_some_and(|(at, bit)| at + 8 <= shape.end && bit == 1u64 << 63));
+    assert!(shape.dirty_word(3, 4096).is_none());
+    assert!(shape.dirty_words(3).is_some_and(|(base, words)| words == 64 && base + words * 8 <= shape.end));
+    assert!(shape.dirty_words(4).is_none());
+    assert_eq!(page_of(PAGE * 2 + 5, PAGE * 3), Some(2));
+    assert!(page_of(PAGE * 3, PAGE * 3).is_none());
+    assert_eq!(page_range(1, 2, PAGE * 2), Some((PAGE, PAGE * 2)));
+    assert!(page_range(2, 2, PAGE * 2).is_none());
+}

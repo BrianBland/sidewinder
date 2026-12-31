@@ -1,5 +1,6 @@
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -22,23 +23,23 @@ struct Progress {
 
 impl Progress {
     fn stopped(&self) -> bool {
-        self.turn.lock().unwrap().stop
+        self.turn.lock().unwrap_or_else(PoisonError::into_inner).stop
     }
 
     fn settle(&self) {
-        self.turn.lock().unwrap().settled = true;
+        self.turn.lock().unwrap_or_else(PoisonError::into_inner).settled = true;
         self.changed.notify_all();
     }
 
     fn rest(&self, most: Duration) {
         let until = sys::time::monotonic_nanos() + most.as_nanos() as u64;
-        let mut turn = self.turn.lock().unwrap();
+        let mut turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
         while !turn.stop {
             let now = sys::time::monotonic_nanos();
             if now >= until {
                 return;
             }
-            turn = self.changed.wait_timeout(turn, Duration::from_nanos(until - now)).unwrap().0;
+            turn = self.changed.wait_timeout(turn, Duration::from_nanos(until - now)).unwrap_or_else(PoisonError::into_inner).0;
         }
     }
 }
@@ -48,35 +49,34 @@ pub struct Merger {
     thread: Option<JoinHandle<()>>,
 }
 
-fn sweep<F: Fn(usize) -> bool>(collapse: &F, pending: &mut Vec<usize>, patience: usize, breath: Duration, progress: &Progress) {
-    let mut kept = 0usize;
-    let mut index = 0usize;
+fn sweep<F: Fn(usize) -> bool>(collapse: &F, pending: &mut VecDeque<usize>, patience: usize, breath: Duration, progress: &Progress) {
+    let limit = pending.len();
+    let mut tried = 0usize;
     let mut row = 0usize;
-    while index < pending.len() && row < patience {
+    while tried < limit && row < patience {
         if progress.stopped() {
             return;
         }
-        let block = pending[index];
-        index += 1;
+        let Some(block) = pending.pop_front() else {
+            return;
+        };
+        tried += 1;
         let began = sys::time::monotonic_nanos();
         if collapse(block) {
             progress.merged.fetch_add(1, Ordering::Relaxed);
             row = 0;
         } else {
-            pending[kept] = block;
-            kept += 1;
+            pending.push_back(block);
             row += 1;
         }
         if sys::time::monotonic_nanos() - began > QUICK_NANOS {
             std::thread::sleep(breath);
         }
     }
-    pending.drain(kept..index);
-    pending.rotate_left(kept);
 }
 
 fn merge<F: Fn(usize) -> bool>(collapse: &F, breath: Duration, progress: &Progress) {
-    let mut pending: Vec<usize> = (0..progress.blocks).collect();
+    let mut pending: VecDeque<usize> = (0..progress.blocks).collect();
     let mut pass = 0usize;
     while !progress.stopped() {
         let patience = if pass < PASSES { progress.blocks } else { REFUSALS };
@@ -107,16 +107,16 @@ impl Merger {
     }
 
     pub fn settle(&self) {
-        let mut turn = self.progress.turn.lock().unwrap();
+        let mut turn = self.progress.turn.lock().unwrap_or_else(PoisonError::into_inner);
         while !turn.settled {
-            turn = self.progress.changed.wait(turn).unwrap();
+            turn = self.progress.changed.wait(turn).unwrap_or_else(PoisonError::into_inner);
         }
     }
 }
 
 impl Drop for Merger {
     fn drop(&mut self) {
-        self.progress.turn.lock().unwrap().stop = true;
+        self.progress.turn.lock().unwrap_or_else(PoisonError::into_inner).stop = true;
         self.progress.changed.notify_all();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();

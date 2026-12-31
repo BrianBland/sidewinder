@@ -36,10 +36,10 @@ pub trait Leaves {
             let key = keccak::keccak256_20(address);
             let from = changes.slots.partition_point(|change| compare(change.account_key.as_slice(), key.as_slice()) < 0);
             let to = changes.slots.partition_point(|change| compare(change.account_key.as_slice(), key.as_slice()) <= 0);
-            let written = &changes.slots[from..to];
+            let written = changes.slots.get(from..to).ok_or(Error::InvalidChange)?;
             self.scan_storage(&key, &ZERO_KEY, None, &mut |slot_key, _| {
                 let at = written.partition_point(|change| compare(change.slot_key.as_slice(), slot_key.as_slice()) < 0);
-                if at == written.len() || written[at].slot_key != *slot_key {
+                if written.get(at).is_none_or(|change| change.slot_key != *slot_key) {
                     gone.push((key, *slot_key));
                 }
                 true
@@ -72,8 +72,9 @@ impl Leaves for Store {
     }
 
     fn read(&self, work: &mut dyn FnMut(&StoreRead<'_>)) -> Result<(), Error> {
+        self.check_fault()?;
         work(&self.reader());
-        Ok(())
+        self.check_fault()
     }
 
     fn range_resident(&mut self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<bool, Error> {
@@ -136,7 +137,8 @@ impl Loan {
         }
         let mut asked = locked(&self.asked);
         let left = asked.len().saturating_sub(most);
-        out.extend(asked.drain(left..));
+        out.extend(asked.iter().skip(left).copied());
+        asked.truncate(left);
         self.waiting.store(left > 0, Ordering::Release);
         true
     }
@@ -167,18 +169,27 @@ impl<'a> LentLeaves<'a> {
                 pages.clear();
                 let mut corrupt = false;
                 let mut after = left.clone();
-                after.retain(|index| match reader.account(&keys[*index]) {
-                    Ok(value) => {
-                        found[*index] = value.map(|(value, _)| value);
-                        false
-                    }
-                    Err(Miss::Need(page)) => {
-                        pages.push(page);
-                        true
-                    }
-                    Err(Miss::Corrupt) => {
+                after.retain(|index| {
+                    let Some(key) = keys.get(*index) else {
                         corrupt = true;
-                        false
+                        return false;
+                    };
+                    match reader.account(key) {
+                        Ok(value) => {
+                            match found.get_mut(*index) {
+                                Some(slot) => *slot = value.map(|(value, _)| value),
+                                None => corrupt = true,
+                            }
+                            false
+                        }
+                        Err(Miss::Need(page)) => {
+                            pages.push(page);
+                            true
+                        }
+                        Err(Miss::Corrupt) => {
+                            corrupt = true;
+                            false
+                        }
                     }
                 });
                 if corrupt { Err(Error::Corrupt(CORRUPT_SEGMENT)) } else { Ok(after) }
@@ -206,17 +217,24 @@ impl<'a> LentLeaves<'a> {
                 let mut after = left.clone();
                 after.retain(|index| {
                     let found = if *index < accounts {
-                        reader.account(&changes.accounts[*index].key).map(|_| ())
+                        match changes.accounts.get(*index) {
+                            Some(change) => reader.account(&change.key).map(|_| ()),
+                            None => Err(Miss::Corrupt),
+                        }
                     } else {
-                        let change = &changes.slots[*index - accounts];
-                        let locator = match holder {
-                            Some((key, locator)) if key == change.account_key => Ok(locator),
-                            _ => reader.account(&change.account_key).map(|found| found.map_or(Locator::none(), |(_, locator)| locator)),
-                        };
-                        locator.and_then(|locator| {
-                            holder = Some((change.account_key, locator));
-                            reader.slot(&locator, &change.account_key, &change.slot_key).map(|_| ())
-                        })
+                        match changes.slots.get(*index - accounts) {
+                            Some(change) => {
+                                let locator = match holder {
+                                    Some((key, locator)) if key == change.account_key => Ok(locator),
+                                    _ => reader.account(&change.account_key).map(|found| found.map_or(Locator::none(), |(_, locator)| locator)),
+                                };
+                                locator.and_then(|locator| {
+                                    holder = Some((change.account_key, locator));
+                                    reader.slot(&locator, &change.account_key, &change.slot_key).map(|_| ())
+                                })
+                            }
+                            None => Err(Miss::Corrupt),
+                        }
                     };
                     match found {
                         Ok(()) => false,

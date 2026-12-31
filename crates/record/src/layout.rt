@@ -1,0 +1,217 @@
+#![dialect(Rust)]
+
+pub const MAX_DEPTH: usize = 8;
+pub const REF_SIZE: usize = 32;
+pub const FANOUT: usize = 16;
+pub const FANOUT_BYTES: usize = FANOUT * REF_SIZE;
+pub const PAGE: usize = 4096;
+const MAX_BASE: usize = 1usize << 48;
+const MAX_SPAN: usize = 1usize << 40;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Layout {
+    pub depth: usize,
+    pub base: usize,
+    pub refs: [usize; MAX_DEPTH + 1],
+    pub tags: [usize; MAX_DEPTH + 1],
+    pub dirty: [usize; MAX_DEPTH + 1],
+    pub end: usize,
+}
+
+#[inline]
+fn align64(value: usize) -> Option<usize>
+    ensures bound { (aligned : _) → result ≡ Some aligned → (value ≤ aligned) × (aligned ≤ value + 63) }
+{
+    let rounded = value.checked_add(63)?;
+    Some((rounded / 64) * 64)
+}
+
+#[inline]
+pub fn level_nodes(depth: usize) -> Option<usize>
+    ensures bound { (nodes : _) → result ≡ Some nodes → (depth ≤ 8) × (1 ≤ nodes) × (nodes ≤ 4_294_967_296) }
+{
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    let nodes = 1u64 << (4 * depth);
+    usize::try_from(nodes).ok()
+}
+
+#[inline]
+pub fn build(depth: usize, base: usize) -> Option<Layout>
+    ensures valid { (shape : _) → result ≡ Some shape → (shape.depth ≡ depth) × (shape.depth ≤ 8) × (shape.base ≡ base) × (shape.base ≤ shape.end) }
+{
+    if depth > MAX_DEPTH || base > MAX_BASE {
+        return None;
+    }
+    let mut out = Layout {
+        depth,
+        base,
+        refs: [0; MAX_DEPTH + 1],
+        tags: [0; MAX_DEPTH + 1],
+        dirty: [0; MAX_DEPTH + 1],
+        end: base,
+    };
+    let mut at = base;
+    let mut level = 0usize;
+    while level <= depth {
+        out.refs[level] = at;
+        let nodes = level_nodes(level)?;
+        let bytes = nodes.checked_mul(REF_SIZE)?;
+        at = align64(at.checked_add(bytes)?)?;
+        level += 1;
+    }
+    level = 0;
+    while level <= depth {
+        out.tags[level] = at;
+        let nodes = level_nodes(level)?;
+        at = align64(at.checked_add(nodes)?)?;
+        level += 1;
+    }
+    level = 0;
+    while level <= depth {
+        out.dirty[level] = at;
+        let nodes = level_nodes(level)?;
+        let words = (nodes + 63) / 64;
+        let bytes = words.checked_mul(8)?;
+        at = align64(at.checked_add(bytes)?)?;
+        level += 1;
+    }
+    if at < base {
+        return None;
+    }
+    out.end = at;
+    Some(out)
+}
+
+#[inline]
+pub fn bytes_for(depth: usize) -> Option<usize> {
+    build(depth, 0).map(|shape| shape.end)
+}
+
+#[inline]
+pub fn page_of(at: usize, used: usize) -> Option<usize>
+    ensures in_pages { (page : _) → result ≡ Some page → (at < used) × (page * 4096 ≤ at) × (page < (used + 4095) / 4096) }
+{
+    if at >= used || used > MAX_SPAN {
+        return None;
+    }
+    Some(at / PAGE)
+}
+
+#[inline]
+pub fn page_range(page: usize, pages_in_use: usize, arena_len: usize) -> Option<(usize, usize)>
+    ensures in_arena { (start : _) (end : _) → result ≡ Some (start, end) → (start + 4096 ≡ end) × (end ≤ arena_len) × (page < pages_in_use) }
+{
+    if page >= pages_in_use {
+        return None;
+    }
+    let start = page.checked_mul(PAGE)?;
+    let end = start.checked_add(PAGE)?;
+    if end > arena_len {
+        return None;
+    }
+    Some((start, end))
+}
+
+impl Layout {
+    #[inline]
+    pub fn ref_offset(&self, depth: usize, index: usize) -> Option<usize>
+        ensures in_shape { (at : _) → result ≡ Some at → (depth ≤ self.now.depth) × (self.now.depth ≤ 8) × (at + 32 ≤ self.now.end) }
+    {
+        if depth > self.depth || self.depth > MAX_DEPTH {
+            return None;
+        }
+        let nodes = level_nodes(depth)?;
+        if index >= nodes {
+            return None;
+        }
+        let base = self.refs[depth];
+        let span = index.checked_mul(REF_SIZE)?;
+        let at = base.checked_add(span)?;
+        let end = at.checked_add(REF_SIZE)?;
+        if end > self.end {
+            return None;
+        }
+        Some(at)
+    }
+
+    #[inline]
+    pub fn tag_offset(&self, depth: usize, index: usize) -> Option<usize>
+        ensures in_shape { (at : _) → result ≡ Some at → (depth ≤ self.now.depth) × (self.now.depth ≤ 8) × (at < self.now.end) }
+    {
+        if depth > self.depth || self.depth > MAX_DEPTH {
+            return None;
+        }
+        let nodes = level_nodes(depth)?;
+        if index >= nodes {
+            return None;
+        }
+        let base = self.tags[depth];
+        let at = base.checked_add(index)?;
+        if at >= self.end {
+            return None;
+        }
+        Some(at)
+    }
+
+    #[inline]
+    pub fn children_offsets(&self, depth: usize, index: usize) -> Option<(usize, usize)>
+        ensures in_shape { (tags : _) (refs : _) → result ≡ Some (tags, refs) → (depth < self.now.depth) × (self.now.depth ≤ 8) × (tags + 16 ≤ self.now.end) × (refs + 512 ≤ self.now.end) }
+    {
+        if depth >= self.depth || self.depth > MAX_DEPTH {
+            return None;
+        }
+        let nodes = 1usize << (4 * depth);
+        if index >= nodes {
+            return None;
+        }
+        let next = depth + 1;
+        let tags = self.tags[next].checked_add(index.checked_mul(FANOUT)?)?;
+        let refs = self.refs[next].checked_add(index.checked_mul(FANOUT_BYTES)?)?;
+        let tags_end = tags.checked_add(FANOUT)?;
+        let refs_end = refs.checked_add(FANOUT_BYTES)?;
+        if tags_end > self.end || refs_end > self.end {
+            return None;
+        }
+        Some((tags, refs))
+    }
+
+    #[inline]
+    pub fn dirty_word(&self, depth: usize, index: usize) -> Option<(usize, u64)>
+        ensures in_shape { (at : _) (bit : _) → result ≡ Some (at, bit) → (depth ≤ self.now.depth) × (self.now.depth ≤ 8) × (at + 8 ≤ self.now.end) }
+    {
+        if depth > self.depth || self.depth > MAX_DEPTH {
+            return None;
+        }
+        let nodes = level_nodes(depth)?;
+        if index >= nodes {
+            return None;
+        }
+        let word = index / 64;
+        let at = self.dirty[depth].checked_add(word.checked_mul(8)?)?;
+        let end = at.checked_add(8)?;
+        if end > self.end {
+            return None;
+        }
+        Some((at, 1u64 << ((index % 64) as u32)))
+    }
+
+    #[inline]
+    pub fn dirty_words(&self, depth: usize) -> Option<(usize, usize)>
+        ensures in_shape { (base : _) (words : _) → result ≡ Some (base, words) → (depth ≤ self.now.depth) × (self.now.depth ≤ 8) × (base + words * 8 ≤ self.now.end) }
+    {
+        if depth > self.depth || self.depth > MAX_DEPTH {
+            return None;
+        }
+        let nodes = level_nodes(depth)?;
+        let words = nodes.checked_add(63)? / 64;
+        let bytes = words.checked_mul(8)?;
+        let base = self.dirty[depth];
+        let end = base.checked_add(bytes)?;
+        if end > self.end {
+            return None;
+        }
+        Some((base, words))
+    }
+}

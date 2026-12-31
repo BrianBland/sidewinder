@@ -67,6 +67,7 @@ rattle_binary(
         "//crates/precompiles",
         "//crates/rlp",
         "//crates/rootd",
+        "//crates/roots",
         "//crates/rpc",
         "//crates/rpcserver",
         "//crates/safehead",

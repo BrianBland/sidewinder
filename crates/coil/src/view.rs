@@ -1,5 +1,5 @@
 use crate::approach::near;
-use crate::codec::{AccountValue, LOCATOR_EXTENT, LOCATOR_INLINE, LOCATOR_SMALL, Locator, compare, decode_account, decode_word, inline_blob, key32};
+use crate::codec::{AccountValue, LOCATOR_EXTENT, LOCATOR_INLINE, LOCATOR_NONE, LOCATOR_SMALL, Locator, compare, decode_account, decode_word, inline_blob, key32};
 use crate::store::blob_find;
 use crate::page;
 use crate::pool::Index;
@@ -47,9 +47,12 @@ impl<'a> StoreRead<'a> {
     }
 
     fn page(&self, kind: u8, skipped: usize, id: u64) -> Result<&'a [u8], Miss> {
+        if self.pool.is_faulted() {
+            return Err(Miss::Corrupt);
+        }
         let bytes = match self.pool.page(id) {
             Some(bytes) => bytes,
-            None => return Err(Miss::Need(id)),
+            None => return Err(if self.pool.is_faulted() { Miss::Corrupt } else { Miss::Need(id) }),
         };
         near(bytes);
         if page::kind(bytes) != kind || page::skip(bytes) != skipped {
@@ -61,7 +64,7 @@ impl<'a> StoreRead<'a> {
     fn find(&self, segment: &Segment, key: &[u8; 32]) -> Result<Option<&'a [u8]>, Miss> {
         let (mut id, size) = segment.home(key).ok_or(Miss::Corrupt)?;
         let skipped = skip(size);
-        let suffix = &key[skipped..32];
+        let suffix = key.get(skipped..).ok_or(Miss::Corrupt)?;
         loop {
             let bytes = self.page(segment.kind, skipped, id)?;
             if beyond(bytes, suffix) {
@@ -74,10 +77,16 @@ impl<'a> StoreRead<'a> {
     }
 
     pub fn holds(&self, page: u64) -> bool {
+        if self.pool.is_faulted() {
+            return false;
+        }
         self.pool.page(page).is_some()
     }
 
     pub fn range_gaps(&self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64, gaps: &mut Vec<u64>) -> Result<(), Miss> {
+        if self.pool.is_faulted() {
+            return Err(Miss::Corrupt);
+        }
         let segment = match account_key {
             None => self.accounts,
             Some(account_key) => match self.account(account_key)? {
@@ -88,7 +97,9 @@ impl<'a> StoreRead<'a> {
                         found => found.map(|_| ()),
                     };
                 }
-                _ => return Ok(()),
+                Some((_, locator)) if locator.kind == LOCATOR_NONE || locator.kind == LOCATOR_INLINE => return Ok(()),
+                Some(_) => return Err(Miss::Corrupt),
+                None => return Ok(()),
             },
         };
         let halves = segment.halves(start, end);
@@ -101,14 +112,21 @@ impl<'a> StoreRead<'a> {
 
     fn layout_gaps(&self, layout: &Layout, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64, gaps: &mut Vec<u64>) -> Result<u64, Miss> {
         let (first, last, skipped) = (layout.bucket(start), layout.last_bucket(end), layout.skip());
-        let past = (last + 1).max(first).min(first + limit);
+        let past = (last + 1).max(first).min(first.saturating_add(limit));
         for bucket in first..past {
             let bound = end.filter(|end| layout.bucket(end) == bucket);
             let mut id = layout.base + bucket;
             while id != 0 {
                 match self.page(layout.kind, skipped, id) {
-                    Ok(bytes) if bound.is_some_and(|end| !beyond(bytes, &end[skipped..32])) => break,
-                    Ok(bytes) => id = page::next(bytes),
+                    Ok(bytes) => {
+                        if let Some(end) = bound {
+                            let suffix = end.get(skipped..).ok_or(Miss::Corrupt)?;
+                            if !beyond(bytes, suffix) {
+                                break;
+                            }
+                        }
+                        id = page::next(bytes);
+                    }
                     Err(Miss::Need(page)) => {
                         gaps.push(page);
                         break;
@@ -121,6 +139,9 @@ impl<'a> StoreRead<'a> {
     }
 
     pub fn account(&self, key: &[u8; 32]) -> Result<Option<(AccountValue, Locator)>, Miss> {
+        if self.pool.is_faulted() {
+            return Err(Miss::Corrupt);
+        }
         let accounts = self.accounts;
         match self.find(&accounts, key)? {
             Some(bytes) => match decode_account(bytes) {
@@ -141,6 +162,9 @@ impl<'a> StoreRead<'a> {
     }
 
     pub fn slot(&self, locator: &Locator, account_key: &[u8; 32], slot_key: &[u8; 32]) -> Result<U256, Miss> {
+        if self.pool.is_faulted() {
+            return Err(Miss::Corrupt);
+        }
         if locator.kind == LOCATOR_SMALL || locator.kind == LOCATOR_INLINE {
             let blob = self.packed(locator.kind, account_key)?;
             return match blob_find(blob, slot_key) {
@@ -153,7 +177,7 @@ impl<'a> StoreRead<'a> {
             };
         }
         if locator.kind != LOCATOR_EXTENT {
-            return Ok(U256::ZERO);
+            return if locator.kind == LOCATOR_NONE { Ok(U256::ZERO) } else { Err(Miss::Corrupt) };
         }
         let segment = locator.segment();
         match self.find(&segment, slot_key)? {
@@ -172,6 +196,9 @@ impl<'a> StoreRead<'a> {
         end: Option<&[u8; 32]>,
         mut visit: F,
     ) -> Result<(), Miss> {
+        if self.pool.is_faulted() {
+            return Err(Miss::Corrupt);
+        }
         let locator = match self.account(account_key)? {
             Some((_, locator)) => locator,
             None => return Ok(()),
@@ -204,7 +231,7 @@ impl<'a> StoreRead<'a> {
             return Ok(());
         }
         if locator.kind != LOCATOR_EXTENT {
-            return Ok(());
+            return if locator.kind == LOCATOR_NONE { Ok(()) } else { Err(Miss::Corrupt) };
         }
         let segment = locator.segment();
         self.scan_segment(&segment, start, end, |key, bytes, index| match page::word_at(bytes, index) {
@@ -214,6 +241,9 @@ impl<'a> StoreRead<'a> {
     }
 
     pub fn scan_accounts<F: FnMut(&[u8; 32], &AccountValue) -> bool>(&self, start: &[u8; 32], end: Option<&[u8; 32]>, mut visit: F) -> Result<(), Miss> {
+        if self.pool.is_faulted() {
+            return Err(Miss::Corrupt);
+        }
         let accounts = self.accounts;
         self.scan_segment(&accounts, start, end, |key, bytes, index| match decode_account(page::value_at(bytes, index)) {
             Some((value, _)) => Ok(visit(key, &value)),
@@ -246,8 +276,15 @@ impl<'a> StoreRead<'a> {
             loop {
                 let bytes = self.page(layout.kind, skipped, id)?;
                 let count = page::count(bytes);
-                let from = if bucket == first { page::search(bytes, &start[skipped..32]).1 } else { 0 };
-                let to = bound.map_or(count, |end| page::search(bytes, &end[skipped..32]).1);
+                let from = if bucket == first {
+                    page::search(bytes, start.get(skipped..).ok_or(Miss::Corrupt)?).1
+                } else {
+                    0
+                };
+                let to = match bound {
+                    Some(end) => page::search(bytes, end.get(skipped..).ok_or(Miss::Corrupt)?).1,
+                    None => count,
+                };
                 for index in from..to {
                     if !visit(&page::whole_key(bytes, index, head).ok_or(Miss::Corrupt)?, bytes, index)? {
                         return Ok(false);

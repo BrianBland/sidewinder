@@ -68,6 +68,7 @@ record
 ripemd160
 rlp
 rlpx
+roots
 rpc
 rpcconnection
 rpcserver

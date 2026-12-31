@@ -1,5 +1,5 @@
 use crate::codec::PAGE_SIZE;
-use crate::io::{CORRUPT_PAGE, Error, Stats, io};
+use crate::io::{CORRUPT_CODE, CORRUPT_PAGE, Error, Fault, Stats, copy_bytes, io};
 use crate::approach::touch;
 use crate::map::Shared;
 use crate::page;
@@ -56,6 +56,8 @@ pub fn lane_token(lane: usize) -> u64 {
 
 pub struct Index {
     arena: Arc<HugeArena>,
+    frames: usize,
+    pub(crate) fault: Fault,
     page_of: Vec<AtomicU64>,
     state: Vec<AtomicU8>,
     table: Vec<AtomicU32>,
@@ -71,7 +73,7 @@ fn noted(epoch: u32, at: usize) -> u64 {
 }
 
 impl Index {
-    fn new(arena: Arc<HugeArena>, frames: usize) -> Index {
+    fn new(arena: Arc<HugeArena>, frames: usize, fault: Fault) -> Index {
         let mut slots = 16usize;
         let mut log = 4u32;
         while slots < frames * 2 {
@@ -90,7 +92,25 @@ impl Index {
         while table.len() < slots {
             table.push(AtomicU32::new(NO_FRAME));
         }
-        Index { arena, page_of, state, table, mask: slots - 1, shift: 64 - log, touched, saving: AtomicU32::new(0), frozen: RwLock::new(None) }
+        Index { arena, frames, fault, page_of, state, table, mask: slots - 1, shift: 64 - log, touched, saving: AtomicU32::new(0), frozen: RwLock::new(None) }
+    }
+
+    #[inline(always)]
+    pub fn is_faulted(&self) -> bool {
+        self.fault.is_tripped()
+    }
+
+    #[inline(always)]
+    pub(crate) fn check_fault(&self) -> Result<(), Error> {
+        self.fault.check(CORRUPT_PAGE)
+    }
+
+    #[cfg(test)]
+    pub fn corrupt_table_slot(&self, page: u64, bad_frame: u32) {
+        let at = self.home(page);
+        if let Some(slot) = self.table.get(at) {
+            slot.store(bad_frame, Ordering::Release);
+        }
     }
 
     fn home(&self, page: u64) -> usize {
@@ -102,20 +122,35 @@ impl Index {
     }
 
     pub fn page(&self, page: u64) -> Option<&[u8]> {
+        if self.is_faulted() {
+            return None;
+        }
         let mut at = self.home(page);
         loop {
-            let frame = self.table[at].load(Ordering::Acquire);
+            let Some(table_slot) = self.table.get(at) else {
+                self.fault.trip();
+                return None;
+            };
+            let frame = table_slot.load(Ordering::Acquire);
             if frame == NO_FRAME {
                 return None;
             }
             let frame = frame as usize;
-            if self.page_of[frame].load(Ordering::Acquire) == page {
-                let state = self.state[frame].load(Ordering::Acquire);
-                if state & VALID == 0 || self.page_of[frame].load(Ordering::Relaxed) != page {
+            let Some(page_slot) = self.page_of.get(frame) else {
+                self.fault.trip();
+                return None;
+            };
+            if page_slot.load(Ordering::Acquire) == page {
+                let Some(state_slot) = self.state.get(frame) else {
+                    self.fault.trip();
+                    return None;
+                };
+                let state = state_slot.load(Ordering::Acquire);
+                if state & VALID == 0 || page_slot.load(Ordering::Relaxed) != page {
                     return None;
                 }
                 if state & REFERENCED == 0 {
-                    self.state[frame].fetch_or(REFERENCED, Ordering::Relaxed);
+                    state_slot.fetch_or(REFERENCED, Ordering::Relaxed);
                 }
                 return Some(self.bytes(frame));
             }
@@ -124,15 +159,30 @@ impl Index {
     }
 
     pub(crate) fn settled(&self, page: u64) -> Option<usize> {
+        if self.is_faulted() {
+            return None;
+        }
         let mut at = self.home(page);
         loop {
-            let frame = self.table[at].load(Ordering::Relaxed);
+            let Some(table_slot) = self.table.get(at) else {
+                self.fault.trip();
+                return None;
+            };
+            let frame = table_slot.load(Ordering::Relaxed);
             if frame == NO_FRAME {
                 return None;
             }
             let frame = frame as usize;
-            if self.page_of[frame].load(Ordering::Relaxed) == page {
-                let state = self.state[frame].load(Ordering::Relaxed);
+            let Some(page_slot) = self.page_of.get(frame) else {
+                self.fault.trip();
+                return None;
+            };
+            if page_slot.load(Ordering::Relaxed) == page {
+                let Some(state_slot) = self.state.get(frame) else {
+                    self.fault.trip();
+                    return None;
+                };
+                let state = state_slot.load(Ordering::Relaxed);
                 if state & VALID == 0 {
                     return None;
                 }
@@ -148,7 +198,11 @@ impl Index {
         if saving == 0 {
             return;
         }
-        let touched = self.touched[frame].load(Ordering::Relaxed);
+        let Some(slot) = self.touched.get(frame) else {
+            self.fault.trip();
+            return;
+        };
+        let touched = slot.load(Ordering::Relaxed);
         if (touched >> 32) as u32 != saving || touched as u32 == THAWED {
             return;
         }
@@ -159,7 +213,7 @@ impl Index {
         if let Some(frozen) = frozen {
             frozen.release(touched as u32 as usize);
         }
-        self.touched[frame].store(noted(saving, THAWED as usize), Ordering::Release);
+        slot.store(noted(saving, THAWED as usize), Ordering::Release);
     }
 
     fn set_frozen(&self, frozen: Option<Arc<Frozen>>, epoch: u32) {
@@ -182,6 +236,8 @@ struct Slabs {
 
 pub struct Frozen {
     arena: Arc<HugeArena>,
+    frames: usize,
+    fault: Fault,
     pages: Vec<(u64, u32)>,
     count: usize,
     state: Vec<AtomicU8>,
@@ -193,28 +249,40 @@ pub struct Frozen {
 }
 
 impl Frozen {
-    fn frame(&self, at: usize) -> *mut u8 {
-        unsafe { self.arena.as_ptr().add(self.pages[at].1 as usize * PAGE_SIZE) }
+    fn frame(&self, at: usize) -> Option<*mut u8> {
+        let &(_, frame) = self.pages.get(at)?;
+        let frame = frame as usize;
+        if frame >= self.frames {
+            return None;
+        }
+        Some(unsafe { self.arena.as_ptr().add(frame * PAGE_SIZE) })
     }
 
-    fn new(arena: Arc<HugeArena>, pages: Vec<(u64, u32)>, count: usize) -> Frozen {
+    fn new(arena: Arc<HugeArena>, frames: usize, fault: Fault, pages: Vec<(u64, u32)>, count: usize) -> Frozen {
         let state = pages.iter().map(|_| AtomicU8::new(WAITING)).collect();
         let copy = pages.iter().map(|_| AtomicUsize::new(0)).collect();
-        Frozen { arena, pages, count, state, copy, slabs: Mutex::new(Slabs { held: Vec::new(), used: SLAB_PAGES }), copies: AtomicU64::new(0), waits: AtomicU64::new(0), wait_nanos: AtomicU64::new(0) }
+        Frozen { arena, frames, fault, pages, count, state, copy, slabs: Mutex::new(Slabs { held: Vec::new(), used: SLAB_PAGES }), copies: AtomicU64::new(0), waits: AtomicU64::new(0), wait_nanos: AtomicU64::new(0) }
     }
 
     pub fn len(&self) -> usize {
         self.count
     }
 
-    pub fn by_page(&self) -> Vec<(u64, u32)> {
+    pub fn by_page(&self) -> Result<Vec<(u64, u32)>, Error> {
+        self.fault.check(CORRUPT_PAGE)?;
         let mut held: Vec<(u64, u32)> = Vec::with_capacity(self.count);
         for (at, (page, frame)) in self.pages.iter().enumerate() {
             if *frame != NO_FRAME {
                 held.push((*page, at as u32));
             }
         }
-        by_page(held)
+        match by_page(held) {
+            Ok(sorted) => Ok(sorted),
+            Err(error) => {
+                self.fault.trip();
+                Err(error)
+            }
+        }
     }
 
     fn room(&self) -> Option<*mut u8> {
@@ -235,9 +303,13 @@ impl Frozen {
     }
 
     fn pause(&self, at: usize, state: u8) {
+        let Some(cell) = self.state.get(at) else {
+            self.fault.trip();
+            return;
+        };
         let began = sys::time::monotonic_nanos();
         let mut spins = 0u32;
-        while self.state[at].load(Ordering::Acquire) == state {
+        while cell.load(Ordering::Acquire) == state {
             if spins < SPINS {
                 std::hint::spin_loop();
                 spins += 1;
@@ -250,20 +322,24 @@ impl Frozen {
     }
 
     pub fn release(&self, at: usize) {
+        let (Some(cell), Some(copy_slot), Some(src_ptr)) = (self.state.get(at), self.copy.get(at), self.frame(at)) else {
+            self.fault.trip();
+            return;
+        };
         loop {
-            match self.state[at].compare_exchange(WAITING, COPYING, Ordering::AcqRel, Ordering::Acquire) {
+            match cell.compare_exchange(WAITING, COPYING, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
                     match self.room() {
                         Some(room) => {
-                            let from = unsafe { std::slice::from_raw_parts(self.frame(at) as *const u8, PAGE_SIZE) };
+                            let from = unsafe { std::slice::from_raw_parts(src_ptr as *const u8, PAGE_SIZE) };
                             unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), room, PAGE_SIZE) };
-                            self.copy[at].store(room as usize, Ordering::Release);
+                            copy_slot.store(room as usize, Ordering::Release);
                             self.copies.fetch_add(1, Ordering::Relaxed);
-                            self.state[at].store(COPIED, Ordering::Release);
+                            cell.store(COPIED, Ordering::Release);
                             return;
                         }
                         None => {
-                            self.state[at].store(WAITING, Ordering::Release);
+                            cell.store(WAITING, Ordering::Release);
                             self.pause(at, WAITING);
                         }
                     }
@@ -275,32 +351,46 @@ impl Frozen {
         }
     }
 
-    pub fn claim(&self, at: usize) -> *mut u8 {
+    pub fn claim(&self, at: usize) -> Result<*mut u8, Error> {
+        self.fault.check(CORRUPT_PAGE)?;
+        let (Some(cell), Some(copy_slot), Some(ptr)) = (self.state.get(at), self.copy.get(at), self.frame(at)) else {
+            self.fault.trip();
+            return Err(Error::Corrupt(CORRUPT_PAGE));
+        };
         loop {
-            match self.state[at].compare_exchange(WAITING, CLAIMED, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return self.frame(at),
+            match cell.compare_exchange(WAITING, CLAIMED, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Ok(ptr),
                 Err(COPYING) => self.pause(at, COPYING),
-                Err(COPIED) => return self.copy[at].load(Ordering::Acquire) as *mut u8,
-                Err(_) => return self.frame(at),
+                Err(COPIED) => return Ok(copy_slot.load(Ordering::Acquire) as *mut u8),
+                Err(_) => {
+                    self.fault.trip();
+                    return Err(Error::Corrupt(CORRUPT_PAGE));
+                }
             }
         }
     }
 
     pub fn done(&self, at: usize) {
-        let _ = self.state[at].compare_exchange(CLAIMED, DONE, Ordering::AcqRel, Ordering::Acquire);
+        let Some(cell) = self.state.get(at) else {
+            self.fault.trip();
+            return;
+        };
+        if let Err(state) = cell.compare_exchange(CLAIMED, DONE, Ordering::AcqRel, Ordering::Acquire) {
+            if state != COPIED && state != DONE {
+                self.fault.trip();
+            }
+        }
     }
 
     pub fn close(&self) {
-        let mut at = 0usize;
-        while at < self.state.len() {
+        for (at, cell) in self.state.iter().enumerate() {
             loop {
-                match self.state[at].compare_exchange(WAITING, DONE, Ordering::AcqRel, Ordering::Acquire) {
+                match cell.compare_exchange(WAITING, DONE, Ordering::AcqRel, Ordering::Acquire) {
                     Err(COPYING) => self.pause(at, COPYING),
                     Err(CLAIMED) => self.done(at),
                     _ => break,
                 }
             }
-            at += 1;
         }
         let mut slabs = match self.slabs.lock() {
             Ok(guard) => guard,
@@ -403,7 +493,7 @@ pub struct Pool {
     pub stats: Stats,
 }
 
-fn by_page(mut pairs: Vec<(u64, u32)>) -> Vec<(u64, u32)> {
+fn by_page(mut pairs: Vec<(u64, u32)>) -> Result<Vec<(u64, u32)>, Error> {
     let mut highest = 0u64;
     for pair in pairs.iter() {
         highest |= pair.0;
@@ -414,7 +504,8 @@ fn by_page(mut pairs: Vec<(u64, u32)>) -> Vec<(u64, u32)> {
     while shift < 64 && highest >> shift != 0 {
         let mut starts = [0usize; 2048];
         for pair in pairs.iter() {
-            starts[(pair.0 >> shift) as usize & 2047] += 1;
+            let count = starts.get_mut((pair.0 >> shift) as usize & 2047).ok_or(Error::Corrupt(CORRUPT_PAGE))?;
+            *count += 1;
         }
         let mut total = 0usize;
         for start in starts.iter_mut() {
@@ -424,13 +515,15 @@ fn by_page(mut pairs: Vec<(u64, u32)>) -> Vec<(u64, u32)> {
         }
         for pair in pairs.iter() {
             let digit = (pair.0 >> shift) as usize & 2047;
-            other[starts[digit]] = *pair;
-            starts[digit] += 1;
+            let start = starts.get_mut(digit).ok_or(Error::Corrupt(CORRUPT_PAGE))?;
+            let slot = other.get_mut(*start).ok_or(Error::Corrupt(CORRUPT_PAGE))?;
+            *slot = *pair;
+            *start += 1;
         }
         std::mem::swap(&mut pairs, &mut other);
         shift += 11;
     }
-    pairs
+    Ok(pairs)
 }
 
 impl Pool {
@@ -454,7 +547,7 @@ impl Pool {
         };
         let tiller = if till && !fixed { Tiller::start(arena.as_ptr() as usize, frames) } else { None };
         let mut pool = Pool {
-            index: Arc::new(Index::new(Arc::new(arena), frames)),
+            index: Arc::new(Index::new(Arc::new(arena), frames, shared.fault.clone())),
             tiller,
             fresh: 0,
             frames,
@@ -519,47 +612,99 @@ impl Pool {
         self.reads_inflight
     }
 
+    #[inline(always)]
+    pub fn is_faulted(&self) -> bool {
+        self.index.is_faulted()
+    }
+
+    #[inline(always)]
+    pub fn check_fault(&self) -> Result<(), Error> {
+        self.index.check_fault()
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn trip_fault(&self) {
+        self.index.fault.trip();
+    }
+
     fn held(&self, frame: usize) -> u64 {
-        self.index.page_of[frame].load(Ordering::Relaxed)
+        match self.index.page_of.get(frame) {
+            Some(slot) => slot.load(Ordering::Relaxed),
+            None => {
+                self.index.fault.trip();
+                NO_PAGE
+            }
+        }
     }
 
     fn assign(&self, frame: usize, page: u64) {
-        self.index.page_of[frame].store(page, Ordering::Release);
+        match self.index.page_of.get(frame) {
+            Some(slot) => slot.store(page, Ordering::Release),
+            None => self.index.fault.trip(),
+        }
     }
 
     fn flags(&self, frame: usize) -> u8 {
-        self.index.state[frame].load(Ordering::Relaxed)
+        match self.index.state.get(frame) {
+            Some(slot) => slot.load(Ordering::Relaxed),
+            None => {
+                self.index.fault.trip();
+                0
+            }
+        }
     }
 
     fn mark(&self, frame: usize, flags: u8) {
-        self.index.state[frame].store(flags, Ordering::Release);
+        match self.index.state.get(frame) {
+            Some(slot) => slot.store(flags, Ordering::Release),
+            None => self.index.fault.trip(),
+        }
     }
 
     fn raise(&self, frame: usize, flags: u8) {
-        if self.flags(frame) & flags == flags {
+        let Some(slot) = self.index.state.get(frame) else {
+            self.index.fault.trip();
+            return;
+        };
+        let current = slot.load(Ordering::Relaxed);
+        if current & flags == flags {
             return;
         }
         if self.lent {
-            self.index.state[frame].fetch_or(flags, Ordering::Relaxed);
+            slot.fetch_or(flags, Ordering::Relaxed);
         } else {
-            self.mark(frame, self.flags(frame) | flags);
+            slot.store(current | flags, Ordering::Release);
         }
     }
 
     fn lower(&self, frame: usize, flags: u8) {
+        let Some(slot) = self.index.state.get(frame) else {
+            self.index.fault.trip();
+            return;
+        };
         if self.lent {
-            self.index.state[frame].fetch_and(!flags, Ordering::Relaxed);
+            slot.fetch_and(!flags, Ordering::Relaxed);
         } else {
-            self.mark(frame, self.flags(frame) & !flags);
+            slot.store(slot.load(Ordering::Relaxed) & !flags, Ordering::Release);
         }
     }
 
     fn slot_at(&self, at: usize) -> u32 {
-        self.index.table[at].load(Ordering::Relaxed)
+        match self.index.table.get(at) {
+            Some(slot) => slot.load(Ordering::Relaxed),
+            None => {
+                self.index.fault.trip();
+                NO_FRAME
+            }
+        }
     }
 
     fn place(&self, at: usize, frame: u32) {
-        self.index.table[at].store(frame, Ordering::Release);
+        match self.index.table.get(at) {
+            Some(slot) => slot.store(frame, Ordering::Release),
+            None => self.index.fault.trip(),
+        }
     }
 
     pub(crate) fn lend(&mut self, spares: usize, least: usize) -> Option<Arc<Index>> {
@@ -618,7 +763,13 @@ impl Pool {
     }
 
     fn touched(&self, frame: usize) -> (u32, usize) {
-        let touched = self.index.touched[frame].load(Ordering::Relaxed);
+        let touched = match self.index.touched.get(frame) {
+            Some(slot) => slot.load(Ordering::Relaxed),
+            None => {
+                self.index.fault.trip();
+                0
+            }
+        };
         ((touched >> 32) as u32, touched as u32 as usize)
     }
 
@@ -639,7 +790,7 @@ impl Pool {
             }
         }
         let room = Vec::with_capacity(self.written.len());
-        let frozen = Arc::new(Frozen::new(Arc::clone(&self.index.arena), std::mem::replace(&mut self.written, room), self.dirty));
+        let frozen = Arc::new(Frozen::new(Arc::clone(&self.index.arena), self.frames, self.index.fault.clone(), std::mem::replace(&mut self.written, room), self.dirty));
         self.index.set_frozen(Some(Arc::clone(&frozen)), self.epoch);
         self.frozen = Some(Arc::clone(&frozen));
         self.epoch += 1;
@@ -671,7 +822,13 @@ impl Pool {
 
     fn note(&mut self, frame: usize) {
         if self.touched(frame).0 != self.epoch {
-            self.index.touched[frame].store(noted(self.epoch, self.written.len()), Ordering::Release);
+            match self.index.touched.get(frame) {
+                Some(slot) => slot.store(noted(self.epoch, self.written.len()), Ordering::Release),
+                None => {
+                    self.index.fault.trip();
+                    return;
+                }
+            }
             self.written.push((self.held(frame), frame as u32));
         }
     }
@@ -765,10 +922,16 @@ impl Pool {
             self.dirty -= 1;
             let (epoch, at) = self.touched(frame);
             if epoch == self.epoch {
-                self.written[at].1 = NO_FRAME;
+                match self.written.get_mut(at) {
+                    Some(entry) => entry.1 = NO_FRAME,
+                    None => self.index.fault.trip(),
+                }
                 self.dropped += 1;
             }
-            self.index.touched[frame].store(0, Ordering::Release);
+            match self.index.touched.get(frame) {
+                Some(slot) => slot.store(0, Ordering::Release),
+                None => self.index.fault.trip(),
+            }
         }
         let page = self.held(frame);
         self.table_remove(page);
@@ -777,7 +940,10 @@ impl Pool {
     }
 
     fn land(&mut self, token: u64) {
-        self.landings[self.landed as usize % LANDINGS] = token;
+        match self.landings.get_mut(self.landed as usize % LANDINGS) {
+            Some(slot) => *slot = token,
+            None => self.index.fault.trip(),
+        }
         self.landed += 1;
     }
 
@@ -788,7 +954,13 @@ impl Pool {
     pub fn landed_since(&self, seen: &mut u64, out: &mut Vec<u64>) -> bool {
         let whole = self.landed - *seen <= LANDINGS as u64;
         while whole && *seen < self.landed {
-            out.push(self.landings[*seen as usize % LANDINGS]);
+            match self.landings.get(*seen as usize % LANDINGS) {
+                Some(&token) => out.push(token),
+                None => {
+                    self.index.fault.trip();
+                    return false;
+                }
+            }
             *seen += 1;
         }
         *seen = self.landed;
@@ -807,14 +979,26 @@ impl Pool {
                 if self.fault_reads % 2 == 0 { -EAGAIN } else if result > 1 { result / 2 } else { result }
             };
             let transient = result == -EAGAIN || result == -EINTR || (result > 0 && (result as usize) < PAGE_SIZE);
-            if transient && self.retries[frame] < READ_RETRIES {
-                self.retries[frame] += 1;
-                self.stats.read_retries += 1;
-                self.resubmit.push(frame);
-                return;
+            if transient {
+                let Some(tries) = self.retries.get_mut(frame) else {
+                    self.index.fault.trip();
+                    return;
+                };
+                if *tries < READ_RETRIES {
+                    *tries += 1;
+                    self.stats.read_retries += 1;
+                    self.resubmit.push(frame);
+                    return;
+                }
             }
             self.stats.page_reads += 1;
-            let issued = self.issued[frame];
+            let issued = match self.issued.get(frame) {
+                Some(&at) => at,
+                None => {
+                    self.index.fault.trip();
+                    return;
+                }
+            };
             let lag = ticks().wrapping_sub(issued);
             let waited = checked.saturating_sub(issued);
             self.stats.read_ticks += waited;
@@ -830,10 +1014,13 @@ impl Pool {
             if good {
                 let got = result as usize;
                 let bytes = self.raw_mut(frame);
-                if got < PAGE_SIZE {
-                    bytes[got..PAGE_SIZE].fill(0);
+                match bytes.get_mut(got..PAGE_SIZE) {
+                    Some(tail) => {
+                        tail.fill(0);
+                        good = page::verify(bytes, id) && page::check_entries(bytes).is_some();
+                    }
+                    None => good = false,
                 }
-                good = page::verify(bytes, id);
             }
             self.mark(frame, if good { VALID | REFERENCED } else { FAILED });
         } else if tag == TAG_CODE {
@@ -841,7 +1028,10 @@ impl Pool {
             self.stats.code_fills += 1;
             let lane = (user_data & INDEX_MASK) as usize;
             self.land(lane_token(lane));
-            self.lanes[lane] = Lane::Landed(result);
+            match self.lanes.get_mut(lane) {
+                Some(slot) => *slot = Lane::Landed(result),
+                None => self.index.fault.trip(),
+            }
         } else {
             self.writes_inflight -= 1;
             let expected = if tag == TAG_WRITE { PAGE_SIZE as i32 } else { 0 };
@@ -852,30 +1042,34 @@ impl Pool {
     }
 
     pub fn start_code(&mut self, fd: i32, offset: u64) -> Result<Option<usize>, Error> {
-        let mut lane = 0usize;
-        while lane < CODE_LANES && self.lanes[lane] != Lane::Free {
-            lane += 1;
-        }
-        if lane == CODE_LANES {
+        self.check_fault()?;
+        let Some(lane) = self.lanes.iter().position(|state| *state == Lane::Free) else {
             return Ok(None);
-        }
+        };
         let span = unsafe { self.spans.as_ptr().add(lane * CODE_SPAN) };
-        self.lanes[lane] = Lane::Reading;
+        let Some(slot) = self.lanes.get_mut(lane) else {
+            self.trip_fault();
+            return Err(Error::Corrupt(CORRUPT_CODE));
+        };
+        *slot = Lane::Reading;
         self.reads_inflight += 1;
         match self.push(&Sqe::read(fd, span, CODE_SPAN as u32, offset, TAG_CODE << TAG_SHIFT | lane as u64)) {
             Ok(()) => Ok(Some(lane)),
             Err(error) => {
                 self.reads_inflight -= 1;
-                self.lanes[lane] = Lane::Free;
+                match self.lanes.get_mut(lane) {
+                    Some(slot) => *slot = Lane::Free,
+                    None => self.trip_fault(),
+                }
                 Err(error)
             }
         }
     }
 
     pub fn landed_code(&self, lane: usize) -> Option<&[u8]> {
-        match self.lanes[lane] {
+        match self.lanes.get(lane).copied()? {
             Lane::Landed(result) => {
-                let got = if result > 0 { result as usize } else { 0 };
+                let got = if result > 0 { (result as usize).min(CODE_SPAN) } else { 0 };
                 Some(unsafe { std::slice::from_raw_parts(self.spans.as_ptr().add(lane * CODE_SPAN) as *const u8, got) })
             }
             _ => None,
@@ -883,10 +1077,14 @@ impl Pool {
     }
 
     pub fn free_code(&mut self, lane: usize) {
-        self.lanes[lane] = Lane::Free;
+        match self.lanes.get_mut(lane) {
+            Some(slot) => *slot = Lane::Free,
+            None => self.trip_fault(),
+        }
     }
 
     pub fn drain(&mut self, wait_for: u32) -> Result<(), Error> {
+        self.check_fault()?;
         self.stats.ring_enters += 1;
         let checked = self.checked;
         io(self.ring.submit_and_wait(wait_for))?;
@@ -896,6 +1094,7 @@ impl Pool {
                 None => break,
             }
         }
+        self.check_fault()?;
         self.checked = ticks();
         if self.resubmit.len() > 0 {
             let frames = std::mem::take(&mut self.resubmit);
@@ -994,12 +1193,21 @@ impl Pool {
     }
 
     fn start(&mut self, page: u64) -> Result<usize, Error> {
+        self.check_fault()?;
         let frame = self.acquire()?;
         self.assign(frame, page);
         self.mark(frame, LOADING);
         self.table_insert(page, frame);
-        self.retries[frame] = 0;
-        self.issued[frame] = ticks();
+        let Some(retries_slot) = self.retries.get_mut(frame) else {
+            self.trip_fault();
+            return Err(Error::Corrupt(CORRUPT_PAGE));
+        };
+        *retries_slot = 0;
+        let Some(issued_slot) = self.issued.get_mut(frame) else {
+            self.trip_fault();
+            return Err(Error::Corrupt(CORRUPT_PAGE));
+        };
+        *issued_slot = ticks();
         match self.submit_read(frame) {
             Ok(true) => Ok(frame),
             Ok(false) => {
@@ -1026,10 +1234,12 @@ impl Pool {
                 let grown = word + 1 + (word >> 3);
                 self.loaded.resize(if grown > (TRACKED_PAGES >> 6) as usize { (TRACKED_PAGES >> 6) as usize } else { grown }, 0);
             }
-            if self.loaded[word] & (1u64 << (page & 63)) != 0 {
-                self.stats.page_rereads += 1;
+            if let Some(slot) = self.loaded.get_mut(word) {
+                if *slot & (1u64 << (page & 63)) != 0 {
+                    self.stats.page_rereads += 1;
+                }
+                *slot |= 1u64 << (page & 63);
             }
-            self.loaded[word] |= 1u64 << (page & 63);
         }
         self.stats.table_loads += 1;
         let (fd, offset) = match self.shared.place(page) {
@@ -1072,7 +1282,9 @@ impl Pool {
     }
 
     pub fn call(&self, page: u64) {
-        touch(&self.index.table[self.index.home(page)]);
+        if let Some(slot) = self.index.table.get(self.index.home(page)) {
+            touch(slot);
+        }
     }
 
     pub fn usher(&self, page: u64) {
@@ -1081,12 +1293,22 @@ impl Pool {
             return;
         }
         let frame = frame as usize;
-        touch(&self.index.page_of[frame]);
-        touch(&self.index.state[frame]);
+        if frame >= self.frames {
+            self.trip_fault();
+            return;
+        }
+        if let Some(slot) = self.index.page_of.get(frame) {
+            touch(slot);
+        }
+        if let Some(slot) = self.index.state.get(frame) {
+            touch(slot);
+        }
         let bytes = self.page(frame);
-        touch(&bytes[0]);
-        touch(&bytes[64]);
-        touch(&bytes[128]);
+        for at in [0usize, 64, 128] {
+            if let Some(byte) = bytes.get(at) {
+                touch(byte);
+            }
+        }
     }
 
     pub fn standing(&self, page: u64) -> Option<usize> {
@@ -1098,19 +1320,19 @@ impl Pool {
     }
 
     pub fn read_run(&mut self, first: u64, count: usize, out: &mut [u8]) -> Result<bool, Error> {
+        self.check_fault()?;
         let mut held = [None; RUN_PAGES];
-        if count > RUN_PAGES {
+        if count > RUN_PAGES || out.len() < count * PAGE_SIZE {
             return Err(Error::TooLarge);
         }
-        let mut index = 0usize;
-        while index < count {
-            held[index] = self.valid_frame(first + index as u64);
-            index += 1;
+        for (index, slot) in held.iter_mut().take(count).enumerate() {
+            *slot = self.valid_frame(first + index as u64);
         }
         let mut index = 0usize;
         while index < count {
-            if let Some(frame) = held[index] {
-                out[index * PAGE_SIZE..(index + 1) * PAGE_SIZE].copy_from_slice(self.page(frame));
+            if let Some(Some(frame)) = held.get(index).copied() {
+                let dst = out.get_mut(index * PAGE_SIZE..(index + 1) * PAGE_SIZE).ok_or(Error::TooLarge)?;
+                copy_bytes(dst, self.page(frame)).ok_or(Error::TooLarge)?;
                 index += 1;
                 continue;
             }
@@ -1119,27 +1341,33 @@ impl Pool {
                 None => return Ok(false),
             };
             let mut end = index + 1;
-            while end < count && held[end].is_none() && self.shared.place(first + end as u64) == Some((fd, offset + ((end - index) * PAGE_SIZE) as u64)) {
+            while end < count && held.get(end).copied().flatten().is_none() && self.shared.place(first + end as u64) == Some((fd, offset + ((end - index) * PAGE_SIZE) as u64)) {
                 end += 1;
             }
-            let span = &mut out[index * PAGE_SIZE..end * PAGE_SIZE];
+            let span = out.get_mut(index * PAGE_SIZE..end * PAGE_SIZE).ok_or(Error::TooLarge)?;
             let mut filled = 0usize;
-            while filled < span.len() {
-                let got = io(sys::file::pread(fd, &mut span[filled..], offset + filled as u64))?;
+            while let Some(rest) = span.get_mut(filled..) {
+                if rest.is_empty() {
+                    break;
+                }
+                let got = io(sys::file::pread(fd, rest, offset + filled as u64))?;
                 if got == 0 {
-                    span[filled..].fill(0);
+                    rest.fill(0);
                     break;
                 }
                 filled += got;
             }
             while index < end {
-                let bytes = &mut out[index * PAGE_SIZE..(index + 1) * PAGE_SIZE];
-                match held[index] {
-                    Some(frame) => bytes.copy_from_slice(self.page(frame)),
+                let bytes = out.get_mut(index * PAGE_SIZE..(index + 1) * PAGE_SIZE).ok_or(Error::TooLarge)?;
+                match held.get(index).copied().flatten() {
+                    Some(frame) => {
+                        copy_bytes(bytes, self.page(frame)).ok_or(Error::TooLarge)?;
+                    }
                     None => {
                         if !page::verify(bytes, first + index as u64) {
                             return Ok(false);
                         }
+                        page::check_entries(bytes).ok_or(Error::Corrupt(CORRUPT_PAGE))?;
                     }
                 }
                 index += 1;
@@ -1149,6 +1377,10 @@ impl Pool {
     }
 
     pub fn read_each(&mut self, ids: &[u64], out: &mut [u8]) -> Result<bool, Error> {
+        self.check_fault()?;
+        if out.len() < ids.len().saturating_mul(PAGE_SIZE) {
+            return Err(Error::TooLarge);
+        }
         let mut brought = Vec::with_capacity(ids.len());
         for id in ids {
             if self.lookup(*id).is_none() {
@@ -1189,7 +1421,9 @@ impl Pool {
     }
 
     pub fn fetch(&mut self, page: u64) -> Result<usize, Error> {
+        self.check_fault()?;
         if let Some(frame) = self.lookup(page) {
+            self.check_fault()?;
             if self.flags(frame) & LOADING != 0 {
                 self.stats.page_waits += 1;
                 self.settle(frame)?;
@@ -1220,6 +1454,7 @@ impl Pool {
     }
 
     pub fn prefetch(&mut self, page: u64) -> Result<(), Error> {
+        self.check_fault()?;
         if let Some(frame) = self.lookup(page) {
             if self.flags(frame) & FAILED == 0 {
                 return Ok(());
@@ -1232,6 +1467,7 @@ impl Pool {
     }
 
     pub fn create(&mut self, page: u64) -> Result<usize, Error> {
+        self.check_fault()?;
         assert!(!self.lent, "a lent page does not change");
         let frame = match self.lookup(page) {
             Some(frame) => {
@@ -1255,6 +1491,7 @@ impl Pool {
     }
 
     pub fn discard(&mut self, page: u64) -> Result<(), Error> {
+        self.check_fault()?;
         if let Some(frame) = self.lookup(page) {
             self.settle(frame)?;
             self.drop_frame(frame);
@@ -1263,6 +1500,7 @@ impl Pool {
     }
 
     pub fn discard_range(&mut self, base: u64, count: u64) -> Result<(), Error> {
+        self.check_fault()?;
         if count <= self.frames as u64 {
             let mut page = base;
             while page < base + count {
@@ -1305,6 +1543,7 @@ impl Pool {
     }
 
     pub fn sync_file(&mut self, fd: i32) -> Result<(), Error> {
+        self.check_fault()?;
         let sqe = Sqe::fsync(fd, IORING_FSYNC_DATASYNC, TAG_SYNC << TAG_SHIFT);
         self.writes_inflight += 1;
         if let Err(error) = self.push(&sqe) {

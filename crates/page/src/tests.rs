@@ -187,3 +187,21 @@ fn sums_are_those_of_stores_on_disk() {
         assert_eq!(wide_sum(&bytes[0..len]), wide, "{} bytes", len);
     }
 }
+
+#[test]
+fn check_entries_rejects_broken_directories() {
+    let mut page = [0u8; PAGE_SIZE];
+    init(&mut page, KIND_ACCOUNT, 0, 1);
+    assert!(check_entries(&page).is_some());
+    assert!(insert(&mut page, 0, &[1u8; 32], b"first"));
+    assert!(insert(&mut page, 1, &[2u8; 32], b"second"));
+    assert!(check_entries(&page).is_some());
+    let first = entry_start(&page, 0) as u16;
+    let second = entry_start(&page, 1) as u16;
+    for (left, right) in [(u16::MAX, second), (second, first), (first, first)] {
+        let mut bad = page;
+        put_u16(&mut bad, HEADER, left);
+        put_u16(&mut bad, HEADER + 2, right);
+        assert!(check_entries(&bad).is_none());
+    }
+}

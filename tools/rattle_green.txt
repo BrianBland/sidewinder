@@ -90,6 +90,7 @@ ripemd160
 rlp
 rlpx
 rootd
+roots
 rpc
 rpcconnection
 rpcserver

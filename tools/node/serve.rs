@@ -637,7 +637,7 @@ impl Worker {
             let mut encoded = Vec::new();
             for (key, value) in leaves.iter() {
                 encoded.clear();
-                rootd::subtrie::encode_account_leaf(&mut encoded, value);
+                roots::subtrie::encode_account_leaf(&mut encoded, value);
                 plain.push(key, encoded.as_slice());
             }
             self.check(root, origin, &plain, &proof)?;
@@ -774,7 +774,7 @@ impl Worker {
                 let (Some(list), Some((_, origin, _))) = (lists.get(*index), asked.get(*index)) else { continue };
                 for (key, value) in list.iter() {
                     encoded.clear();
-                    rootd::subtrie::encode_slot_leaf(&mut encoded, *value);
+                    roots::subtrie::encode_slot_leaf(&mut encoded, *value);
                     plain.push(key, encoded.as_slice());
                 }
                 self.check(root, origin, &plain, if *index == last { proof.as_slice() } else { &[] })?;
@@ -800,7 +800,7 @@ impl Worker {
                         let list = rlp::begin_list(&mut out);
                         for (key, value) in slots.iter() {
                             body.clear();
-                            rootd::subtrie::encode_slot_leaf(&mut body, *value);
+                            roots::subtrie::encode_slot_leaf(&mut body, *value);
                             snap::message::put_entry(&mut out, key, body.as_slice());
                         }
                         rlp::end_list(&mut out, list);

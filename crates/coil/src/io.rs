@@ -1,5 +1,37 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use sys::Errno;
-use sys::numbers::{AT_FDCWD, EINTR, O_CLOEXEC, O_DIRECTORY, O_RDONLY};
+use sys::numbers::{AT_FDCWD, EINTR, EIO, O_CLOEXEC, O_DIRECTORY, O_RDONLY};
+
+#[derive(Clone)]
+pub struct Fault {
+    tripped: Arc<AtomicBool>,
+}
+
+impl Fault {
+    pub fn new() -> Fault {
+        Fault { tripped: Arc::new(AtomicBool::new(false)) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn trip(&self) {
+        self.tripped.store(true, Ordering::Release);
+    }
+
+    #[inline(always)]
+    pub fn is_tripped(&self) -> bool {
+        self.tripped.load(Ordering::Acquire)
+    }
+
+    #[inline(always)]
+    pub fn check(&self, code: u32) -> Result<(), Error> {
+        if self.is_tripped() {
+            return Err(Error::Corrupt(code));
+        }
+        Ok(())
+    }
+}
 
 pub const CORRUPT_PAGE: u32 = 1;
 pub const CORRUPT_META: u32 = 2;
@@ -151,45 +183,47 @@ pub fn io<T>(result: Result<T, Errno>) -> Result<T, Error> {
 }
 
 pub fn read_full(fd: i32, buffer: &mut [u8], offset: u64) -> Result<usize, Error> {
-    let len = buffer.len();
+    offset.checked_add(buffer.len() as u64).ok_or(Error::TooLarge)?;
     let mut done = 0usize;
-    while done < len {
-        match sys::file::pread(fd, &mut buffer[done..len], offset + done as u64) {
-            Ok(0) => return Ok(done),
-            Ok(count) => done += count,
-            Err(errno) => {
-                if errno.0 != EINTR {
-                    return Err(Error::Io(errno.0));
-                }
+    let mut rest = buffer;
+    while !rest.is_empty() {
+        match sys::file::pread(fd, rest, offset + done as u64) {
+            Ok(0) => break,
+            Ok(count) => {
+                rest = rest.get_mut(count..).ok_or(Error::Io(EIO))?;
+                done += count;
             }
+            Err(Errno(EINTR)) => {}
+            Err(errno) => return Err(Error::Io(errno.0)),
         }
     }
     Ok(done)
 }
 
 pub fn write_all(fd: i32, data: &[u8], offset: u64) -> Result<(), Error> {
-    let len = data.len();
+    offset.checked_add(data.len() as u64).ok_or(Error::TooLarge)?;
     let mut done = 0usize;
-    while done < len {
-        match sys::file::pwrite(fd, &data[done..len], offset + done as u64) {
-            Ok(count) => done += count,
-            Err(errno) => {
-                if errno.0 != EINTR {
-                    return Err(Error::Io(errno.0));
-                }
+    let mut rest = data;
+    while !rest.is_empty() {
+        match sys::file::pwrite(fd, rest, offset + done as u64) {
+            Ok(0) => return Err(Error::Io(EIO)),
+            Ok(count) => {
+                rest = rest.get(count..).ok_or(Error::Io(EIO))?;
+                done += count;
             }
+            Err(Errno(EINTR)) => {}
+            Err(errno) => return Err(Error::Io(errno.0)),
         }
     }
     Ok(())
 }
 
 pub fn sync_directory(prefix: &[u8]) -> Result<(), Error> {
-    let mut end = prefix.len();
-    while end > 0 && prefix[end - 1] != b'/' {
-        end -= 1;
-    }
-    let name = if end == 0 { path(b".", b"") } else { path(&prefix[0..end], b"") };
-    let fd = io(sys::file::openat(AT_FDCWD, name.as_slice(), O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0))?;
+    let name = match prefix.rsplitn(2, |byte| *byte == b'/').nth(1) {
+        Some(folder) if !folder.is_empty() => path(folder, b""),
+        _ => path(b".", b""),
+    };
+    let fd = io(sys::file::openat(AT_FDCWD, name.as_slice(), O_RDONLY | O_CLOEXEC | O_DIRECTORY, 0))?;
     let synced = io(sys::file::fsync(fd));
     let _ = sys::file::close(fd);
     synced
@@ -201,4 +235,15 @@ pub fn path(prefix: &[u8], suffix: &[u8]) -> Vec<u8> {
     out.extend_from_slice(suffix);
     out.push(0);
     out
+}
+
+#[inline(always)]
+pub(crate) fn copy_bytes(dst: &mut [u8], src: &[u8]) -> Option<()> {
+    if dst.len() != src.len() {
+        return None;
+    }
+    for (to, from) in dst.iter_mut().zip(src.iter()) {
+        *to = *from;
+    }
+    Some(())
 }

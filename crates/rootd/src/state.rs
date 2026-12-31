@@ -4,14 +4,14 @@ use crate::subtrie::{
 };
 use crate::lanes::{Beside, join_tops, merge_accounts, merge_storage, ref_entry, resolve, run_storage, split_close, split_leaf, Split, AccountMerge, AccountOverlay, AccountWork, Batch, Done, Held, Lane, Lent, SlotMerge, SlotWork, TrieDone, TrieWork, Write, MODE_DELETE, MODE_INHERIT, MODE_SET};
 use crate::lookout::Lookout;
-use crate::memo::{Leaf, LeafValue, Memo, MemoKey, Seen, Shelf};
+use crate::memo::{Leaf, MemoKey, Seen, Shelf, SmallMemo};
 use crate::pool::Pool;
 use crate::sheets::Sheets;
 use crate::spill::{open_direct, Spill};
 use crate::stream::Stream;
 use coil::frontier::{Basket, Place, PAGE, patch};
 use coil::view::Miss;
-use crate::table::{Table, TrieState, LINE};
+use crate::table::{Signs, Table, TrieState, LINE};
 use coil::changes::{AccountChange, SlotChange};
 use coil::codec::{checksum, compare, get_u64, put_u64};
 use coil::io::{path, read_full, write_all};
@@ -145,8 +145,9 @@ fn read_file(prefix: &[u8], suffix: &[u8]) -> Result<Option<Vec<u8>>, Error> {
     Ok(Some(bytes))
 }
 
-fn journal_sum(header: &[u8], indices: &[u8], side: &[u8], pages: u64) -> u64 {
-    checksum(&header[0..32]) ^ checksum(indices).rotate_left(3) ^ checksum(side).rotate_left(1) ^ pages.rotate_left(2)
+fn journal_sum(header: &[u8], indices: &[u8], side: &[u8], pages: u64) -> Result<u64, Error> {
+    let head = header.get(0..32).ok_or(Error::Corrupt)?;
+    Ok(checksum(head) ^ checksum(indices).rotate_left(3) ^ checksum(side).rotate_left(1) ^ pages.rotate_left(2))
 }
 
 struct Side {
@@ -566,7 +567,7 @@ struct Core {
     stats: Stats,
     account_shelf: Shelf<AccountValue>,
     storage_shelf: Shelf<U256>,
-    small_memo: Memo<[u8; 32], U256>,
+    small_memo: SmallMemo<U256>,
     spent: (Vec<Lent<AccountValue>>, Vec<Lent<U256>>),
     seen: Seen,
     keeps: bool,
@@ -633,15 +634,25 @@ impl Core {
         self.frontier.take_notes(&mut notes);
         for (trie, level, index) in notes.iter().copied() {
             let Some(at) = self.growing(trie) else { continue };
-            let growth = &mut self.growths[at];
+            let Some(growth) = self.growths.get_mut(at) else {
+                self.frontier.trip_fault();
+                continue;
+            };
             let level = level as usize;
             if level > growth.depth {
                 continue;
             }
             let bit = 1u64 << (index % 64) as u32;
-            if level == growth.depth && growth.done[index / 64] & bit != 0 {
-                growth.done[index / 64] &= !bit;
-                growth.left += 1;
+            if level == growth.depth {
+                match growth.done.get_mut(index / 64) {
+                    Some(word) => {
+                        if *word & bit != 0 {
+                            *word &= !bit;
+                            growth.left += 1;
+                        }
+                    }
+                    None => self.frontier.trip_fault(),
+                }
             }
             let (from, to) = (growth.from, growth.to);
             self.mirror(from, to, level, index);
@@ -651,8 +662,12 @@ impl Core {
     }
 
     fn copy_slice(&mut self, at: usize, mut entries: usize) {
-        let (from, to, depth) = (self.growths[at].from, self.growths[at].to, self.growths[at].depth);
-        let (mut level, mut index) = (self.growths[at].level, self.growths[at].index);
+        let Some(growth) = self.growths.get(at) else {
+            self.frontier.trip_fault();
+            return;
+        };
+        let (from, to, depth) = (growth.from, growth.to, growth.depth);
+        let (mut level, mut index) = (growth.level, growth.index);
         while entries > 0 && level <= depth {
             let nodes = 1usize << (4 * level) as u32;
             while index < nodes && entries > 0 {
@@ -665,8 +680,13 @@ impl Core {
                 index = 0;
             }
         }
-        self.growths[at].level = level;
-        self.growths[at].index = index;
+        match self.growths.get_mut(at) {
+            Some(growth) => {
+                growth.level = level;
+                growth.index = index;
+            }
+            None => self.frontier.trip_fault(),
+        }
     }
 
     fn free_tops(&self) -> usize {
@@ -727,7 +747,13 @@ impl Core {
 
     fn root_at(&self, id: u32) -> [u8; 32] {
         let (tag, reference) = self.frontier.get(id, 0, 0);
-        root_of_ref(tag, reference)
+        match reference.first_chunk::<32>() {
+            Some(reference) => root_of_ref(tag, reference),
+            None => {
+                self.frontier.trip_fault();
+                EMPTY_ROOT
+            }
+        }
     }
 
     fn worth_keeping(&self, id: u64) -> bool {
@@ -998,6 +1024,9 @@ impl Core {
                 let start = self.nodes.len();
                 let (kind, nibble) = {
                     let (tags, refs) = self.frontier.children(id, level, index);
+                    let (Some(tags), Some(refs)) = (tags.first_chunk::<16>(), refs.first_chunk::<512>()) else {
+                        return Err(Error::Corrupt);
+                    };
                     combine(tags, refs, &mut self.nodes)
                 };
                 let len = self.nodes.len() - start;
@@ -1317,6 +1346,7 @@ pub struct PersistJob {
     bytes: u64,
     sums: Vec<(u32, u64)>,
     done: Arc<AtomicU8>,
+    fault: coil::io::Fault,
 }
 
 struct Release(Arc<Basket>);
@@ -1379,6 +1409,9 @@ impl PersistJob {
     }
 
     fn write<F: FnOnce()>(&mut self, fault: u8, bytes_per_second: u64, hurry: &AtomicBool, lull: &Lull, before_it_counts: F) -> Result<usize, Error> {
+        if self.fault.is_tripped() {
+            return Err(Error::Corrupt);
+        }
         let page = coil::frontier::PAGE;
         let basket = Arc::clone(&self.basket);
         let mut spill = Spill::new(bytes_per_second, hurry, lull)?.pressed_by(basket.pressed());
@@ -1388,6 +1421,9 @@ impl PersistJob {
         } else {
             self.write_pages(&mut spill, limit)?
         };
+        if self.fault.is_tripped() {
+            return Err(Error::Corrupt);
+        }
         if fault == 1 || fault == 2 || fault == 4 {
             return Ok(self.pages);
         }
@@ -1426,7 +1462,10 @@ impl PersistJob {
         let mut frame = Vec::with_capacity(PATCH_FRAME);
         frame.resize(patch::FRAME_HEADER, 0);
         while self.sums.len() < limit {
-            let kept = self.basket.take().ok_or(Error::Poisoned)?;
+            let kept = match self.basket.take() {
+                Some(kept) => kept,
+                None => return Err(if self.fault.is_tripped() { Error::Corrupt } else { Error::Poisoned }),
+            };
             let take = kept.pages.len().min(limit - self.sums.len());
             for (index, id) in kept.pages[..take].iter().enumerate() {
                 let page = kept.bytes[index * PAGE..].first_chunk::<PAGE>().ok_or(Error::Corrupt)?;
@@ -1478,7 +1517,7 @@ impl PersistJob {
             self.basket.give_back(kept);
         }
         if result.is_ok() && self.sums.len() != limit {
-            result = Err(Error::Poisoned);
+            result = Err(if self.fault.is_tripped() { Error::Corrupt } else { Error::Poisoned });
         }
         for fd in fds {
             if result.is_ok() {
@@ -1619,7 +1658,7 @@ fn apply_journal(prefix: &[u8], bytes: &[u8], spill: &mut Spill) -> Result<bool,
         page_sums ^= coil::frontier::page_hash(at, &bytes[data_at + index * page..data_at + index * page + page]);
         index += 1;
     }
-    let sum = journal_sum(&bytes[0..JOURNAL_HEADER], &bytes[JOURNAL_HEADER..data_at], &bytes[side_at..side_at + side_len], page_sums);
+    let sum = journal_sum(&bytes[0..JOURNAL_HEADER], &bytes[JOURNAL_HEADER..data_at], &bytes[side_at..side_at + side_len], page_sums)?;
     if sum != get_u64(bytes, 32) {
         return Ok(false);
     }
@@ -1776,7 +1815,7 @@ impl RootState {
                 stats: Stats::new(),
                 account_shelf: Shelf::new(config.memo_bytes / 3),
                 storage_shelf: Shelf::new(config.memo_bytes / 3),
-                small_memo: Memo::new(config.memo_bytes / 3),
+                small_memo: SmallMemo::new(config.memo_bytes / 3),
                 spent: (Vec::new(), Vec::new()),
                 seen: Seen::new(),
                 keeps: config.memo_bytes > 0,
@@ -1820,13 +1859,32 @@ impl RootState {
         Ok(state)
     }
 
+    fn check_fault(&self) -> Result<(), Error> {
+        if self.core.frontier.is_faulted() {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn frontier(&self) -> &Frontier {
+        &self.core.frontier
+    }
+
+    #[cfg(test)]
+    pub(crate) fn frontier_mut(&mut self) -> &mut Frontier {
+        &mut self.core.frontier
+    }
+
     pub fn build_accounts(&mut self, store: &mut dyn Leaves, block: u64) -> Result<[u8; 32], Error> {
+        self.check_fault()?;
         self.poisoned = true;
         self.core.release(self.accounts);
         self.track_accounts(TrieState::untracked());
         let mut nothing: Vec<AccountOverlay> = Vec::new();
         let mut source = Source::Accounts(nothing.as_mut_slice());
         let (root, state) = self.core.build_trie(store, &mut source, self.config.account_leaves, self.config.account_hint)?;
+        self.check_fault()?;
         self.track_accounts(state);
         self.root = root;
         self.block = block;
@@ -1835,6 +1893,7 @@ impl RootState {
     }
 
     pub fn build_storage_range(&mut self, store: &mut dyn Leaves, start: &[u8; 32], end: Option<&[u8; 32]>) -> Result<StorageBuild, Error> {
+        self.check_fault()?;
         self.poisoned = true;
         let mut out = StorageBuild { tries: 0, tracked: 0, slots: 0 };
         let mut batch: Vec<([u8; 32], [u8; 32])> = Vec::new();
@@ -1877,11 +1936,14 @@ impl RootState {
                 None => break,
             };
         }
+        self.check_fault()?;
         self.poisoned = false;
         Ok(out)
     }
 
     pub fn absorb_storage(&mut self, other: &RootState) -> Result<(), Error> {
+        self.check_fault()?;
+        other.check_fault()?;
         let mut slot = 0usize;
         while slot < other.storage.capacity() {
             if let Some((key, state)) = other.storage.at(slot) {
@@ -1922,6 +1984,7 @@ impl RootState {
     }
 
     pub fn plant(&mut self, depth: usize) -> Result<Option<Planting>, Error> {
+        self.check_fault()?;
         if depth == 0 || depth > MAX_DEPTH || !self.core.fits(depth) {
             return Ok(None);
         }
@@ -1952,10 +2015,13 @@ impl RootState {
             planting.next += 1;
         }
         self.core.propagate(store, source, planting.id, planting.depth, true)?;
-        Ok(self.core.root_at(planting.id))
+        let root = self.core.root_at(planting.id);
+        self.check_fault()?;
+        Ok(root)
     }
 
     pub fn plant_accounts(&mut self, store: &mut dyn Leaves, mut planting: Planting, block: u64) -> Result<[u8; 32], Error> {
+        self.check_fault()?;
         self.poisoned = true;
         let mut nothing: Vec<AccountOverlay> = Vec::new();
         let mut source = Source::Accounts(nothing.as_mut_slice());
@@ -1969,6 +2035,7 @@ impl RootState {
     }
 
     pub fn plant_storage(&mut self, store: &mut dyn Leaves, account_key: &[u8; 32], mut planting: Planting) -> Result<[u8; 32], Error> {
+        self.check_fault()?;
         let nothing: Vec<SlotChange> = Vec::new();
         let mut source = Source::Storage(account_key, nothing.as_slice());
         let root = self.plant_close(store, &mut source, &mut planting)?;
@@ -1996,7 +2063,7 @@ impl RootState {
     }
 
     pub fn lookout(&self) -> Lookout {
-        Lookout::new(self.core.frontier.window(), self.storage.signs(), Arc::clone(&self.accounts_sign), Arc::clone(&self.version))
+        Lookout::new(self.core.frontier.window(), Signs::of(self.storage.rows()), Arc::clone(&self.accounts_sign), Arc::clone(&self.version))
     }
 
     pub fn keep_olds(&mut self) {
@@ -2303,10 +2370,12 @@ impl RootState {
     }
 
     pub fn advance(&mut self, store: &mut Store, budget_nanos: u64) -> Result<usize, Error> {
+        self.check_fault()?;
         if self.poisoned {
             return Err(Error::Poisoned);
         }
         self.core.settle_notes();
+        self.check_fault()?;
         if self.core.growths.len() == 0 || store.head().number != self.block {
             return Ok(self.core.growths.len());
         }
@@ -2320,6 +2389,7 @@ impl RootState {
             self.core.stats.grow_longest_nanos = took;
         }
         result?;
+        self.check_fault()?;
         self.poisoned = false;
         Ok(self.core.growths.len())
     }
@@ -2329,6 +2399,7 @@ impl RootState {
     }
 
     pub fn warm_storage(&mut self, store: &mut dyn Leaves, account_key: &[u8; 32]) -> Result<[u8; 32], Error> {
+        self.check_fault()?;
         let nothing: Vec<SlotChange> = Vec::new();
         let mut source = Source::Storage(account_key, nothing.as_slice());
         let state = match self.storage.get(account_key) {
@@ -2336,26 +2407,33 @@ impl RootState {
             None => TrieState::untracked(),
         };
         if state.depth > 0 {
-            return Ok(self.core.root_at(state.id));
+            let root = self.core.root_at(state.id);
+            self.check_fault()?;
+            return Ok(root);
         }
         let (root, fresh) = self.core.build_trie(store, &mut source, self.config.storage_leaves, 0)?;
+        self.check_fault()?;
         if fresh.depth > 0 {
             self.core.small_memo.remove(account_key);
             self.storage.put(account_key, fresh, self.core.frontier.place(fresh.id));
         }
+        self.check_fault()?;
         Ok(root)
     }
 
     pub fn apply(&mut self, store: &mut dyn Leaves, changes: &mut ChangeSet, block: u64) -> Result<[u8; 32], Error> {
+        self.check_fault()?;
         if self.poisoned {
             return Err(Error::Poisoned);
         }
         self.core.settle_notes();
+        self.check_fault()?;
         self.turn_version();
         self.poisoned = true;
         if self.stream.is_open() {
             changes.seal().ok_or(Error::InvalidChange)?;
             let root = self.finish_stream(store, changes)?;
+            self.check_fault()?;
             self.arrive(root, block);
             return Ok(root);
         }
@@ -2366,6 +2444,7 @@ impl RootState {
         let result = self.apply_inner(store, changes, &mut overlay);
         self.overlay = overlay;
         let root = result?;
+        self.check_fault()?;
         self.arrive(root, block);
         Ok(root)
     }
@@ -2957,7 +3036,7 @@ impl RootState {
                         self.core.stats.refused += 1;
                     }
                     let (tag, bytes) = done.root_ref();
-                    let root = root_of_ref(tag, bytes.as_slice());
+                    let root = root_of_ref(tag, &bytes);
                     if keep {
                         self.core.small_memo.put(entry.key, fresh_leaves);
                     }
@@ -3151,12 +3230,14 @@ impl RootState {
     }
 
     pub fn save(&mut self, prefix: &[u8]) -> Result<(), Error> {
+        self.check_fault()?;
         if self.poisoned {
             return Err(Error::Poisoned);
         }
+        let out = self.sidecar(SIDECAR_PLAIN, 0);
+        self.check_fault()?;
         let name = path(prefix, b".frontier".as_slice());
         stored(self.core.frontier.save(name.as_slice(), self.block))?;
-        let out = self.sidecar(SIDECAR_PLAIN, 0);
         replace_file(prefix, b".rootd".as_slice(), out.as_slice())
     }
 
@@ -3245,6 +3326,7 @@ impl RootState {
     }
 
     pub fn persist_begin(&mut self, prefix: &[u8]) -> Result<PersistJob, Error> {
+        self.check_fault()?;
         if self.poisoned {
             return Err(Error::Poisoned);
         }
@@ -3265,15 +3347,18 @@ impl RootState {
     }
 
     pub fn persist_settle(&mut self, job: PersistJob) -> Result<(), Error> {
+        self.check_fault()?;
         let whole = self.saving.take().is_some_and(|done| Arc::ptr_eq(&done, &job.done)) && job.done.load(std::sync::atomic::Ordering::Acquire) == 1;
         if !whole {
             self.poisoned = true;
             return Err(Error::Poisoned);
         }
         self.core.frontier.keep_some(0, 0, true);
+        self.check_fault()?;
         let pages: Vec<u32> = job.sums.iter().map(|held| held.0).collect();
         let fresh: Vec<u64> = job.sums.iter().map(|held| held.1).collect();
         self.core.frontier.resealed(pages.as_slice(), fresh.as_slice());
+        self.check_fault()?;
         self.patch_end = job.side.patch_end;
         self.base_pages = job.side.base_pages;
         Ok(())
@@ -3337,9 +3422,10 @@ impl RootState {
         let chunk = self.config.save_chunk_pages.max(1);
         let basket = Basket::new(self.config.save_buffer_pages / chunk, chunk);
         self.core.frontier.keep_image(pages.as_slice(), Arc::clone(&basket), patching);
+        self.check_fault()?;
         let done = Arc::new(AtomicU8::new(0));
         self.saving = Some(Arc::clone(&done));
-        Ok(PersistJob { prefix: prefix.to_vec(), basket, side, base, file: self.state_file, pages: pages.len(), patching, bytes: 0, sums: Vec::with_capacity(pages.len()), done })
+        Ok(PersistJob { prefix: prefix.to_vec(), basket, side, base, file: self.state_file, pages: pages.len(), patching, bytes: 0, sums: Vec::with_capacity(pages.len()), done, fault: self.core.frontier.fault() })
     }
 
     #[cfg(test)]
@@ -3375,7 +3461,7 @@ impl RootState {
         put_u64(image.as_mut_slice(), 8, self.block);
         put_u64(image.as_mut_slice(), 16, pages.len() as u64);
         put_u64(image.as_mut_slice(), 24, side.len() as u64);
-        let sum = journal_sum(&image[0..JOURNAL_HEADER], &image[JOURNAL_HEADER..data_at], side.as_slice(), page_sums);
+        let sum = journal_sum(&image[0..JOURNAL_HEADER], &image[JOURNAL_HEADER..data_at], side.as_slice(), page_sums)?;
         put_u64(image.as_mut_slice(), 32, sum);
         debug_assert!(image.len() == data_at + pages.len() * page + side.len());
         write_journal(prefix, image.as_slice(), fault == 3, &mut spill)?;
