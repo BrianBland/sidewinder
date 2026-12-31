@@ -236,7 +236,7 @@ fn finish_climbs<V: LeafValue>(climbs: Vec<Climb<Reader>>, dones: &mut [TrieDone
 
 #[derive(Clone, Copy)]
 enum Laid {
-    Cell,
+    Cell(usize),
     Range(usize),
 }
 
@@ -292,12 +292,12 @@ impl<'a, V: LeafValue> Laying<'a, V> {
         if !strip.hash() {
             return Err(Error::Corrupt);
         }
-        let mut cell_iter = self.cells.iter_mut().zip(refs.iter().copied());
         for &(owner, item, at) in self.laid.iter() {
             let (cell, fresh) = match at {
-                Laid::Cell => {
-                    let (buf, cell) = cell_iter.next().ok_or(Error::Corrupt)?;
-                    (cell, Some(std::mem::take(buf)))
+                Laid::Cell(at) => {
+                    let cell = *refs.get(at).ok_or(Error::Corrupt)?;
+                    let leaves = self.cells.get_mut(at).ok_or(Error::Corrupt)?;
+                    (cell, Some(std::mem::take(leaves)))
                 }
                 Laid::Range(at) => {
                     let keep = if item.source == Held::Ask { shelf.worth_keeping(&item.key) } else { item.keep };
@@ -336,7 +336,7 @@ pub fn run_storage(lane: &mut Lane, readers: &[Option<TrieRead>], reads: &StoreR
                 Some(old) => {
                     let fresh = merge_storage(old, changes, 0, changes.len()).ok_or(Error::Corrupt)?;
                     let sizes = (old.len() as u64, fresh.len() as u64);
-                    laying.laid.push((task, item, Laid::Cell));
+                    laying.laid.push((task, item, Laid::Cell(laying.cells.len())));
                     laying.cells.push(fresh);
                     laying.depths.push(job.depth);
                     done.found += !old.is_empty() as u64;
@@ -420,7 +420,7 @@ fn hash_accounts(lane: &mut Lane, reads: &StoreRead, shelf: &Shelf<AccountValue>
             Some(old) => {
                 let fresh = merge_accounts(old, overlay, item.low, item.high).ok_or(Error::Corrupt)?;
                 let sizes = (old.len() as u64, fresh.len() as u64);
-                laying.laid.push((0, item, Laid::Cell));
+                laying.laid.push((0, item, Laid::Cell(laying.cells.len())));
                 laying.cells.push(fresh);
                 laying.depths.push(depth);
                 done.found += !old.is_empty() as u64;

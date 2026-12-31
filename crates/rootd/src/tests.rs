@@ -3174,3 +3174,79 @@ fn impossible_climb_returns_error_from_apply() {
     assert_eq!(out, Err(Error::Corrupt));
     harness.finish();
 }
+
+struct Blind<'a> {
+    store: &'a mut Store,
+    dice: &'a mut Rng,
+}
+
+impl coil::Leaves for Blind<'_> {
+    fn account_hashed(&mut self, key: &[u8; 32]) -> Result<Option<AccountValue>, coil::Error> {
+        self.store.account_hashed(key)
+    }
+    fn storage_hashed(&mut self, account_key: &[u8; 32], slot_key: &[u8; 32]) -> Result<U256, coil::Error> {
+        self.store.storage_hashed(account_key, slot_key)
+    }
+    fn scan_accounts(&mut self, start: &[u8; 32], end: Option<&[u8; 32]>, visit: &mut dyn FnMut(&[u8; 32], &AccountValue) -> bool) -> Result<(), coil::Error> {
+        self.store.scan_accounts(start, end, visit)
+    }
+    fn scan_storage(&mut self, account_key: &[u8; 32], start: &[u8; 32], end: Option<&[u8; 32]>, visit: &mut dyn FnMut(&[u8; 32], U256) -> bool) -> Result<(), coil::Error> {
+        self.store.scan_storage(account_key, start, end, visit)
+    }
+    fn read(&self, work: &mut dyn FnMut(&coil::view::StoreRead<'_>)) -> Result<(), coil::Error> {
+        self.store.read(work)
+    }
+    fn range_resident(&mut self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<bool, coil::Error> {
+        if self.dice.below(2) == 0 {
+            return Ok(true);
+        }
+        self.store.range_resident(account_key, start, end, limit)
+    }
+    fn reach_range(&mut self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<coil::view::Reach, coil::Error> {
+        if self.dice.below(2) == 0 {
+            return Ok(coil::view::Reach::Whole);
+        }
+        self.store.reach_range(account_key, start, end, limit)
+    }
+    fn prefetch_poll(&mut self, wait: bool) -> Result<usize, coil::Error> {
+        self.store.prefetch_poll(wait)
+    }
+    fn reads_inflight(&self) -> u32 {
+        self.store.reads_inflight()
+    }
+    fn landings(&self) -> u64 {
+        self.store.landings()
+    }
+}
+
+#[test]
+fn a_page_that_left_after_the_look_costs_a_read_and_no_root() {
+    let mut missed = 0u64;
+    for (tag, lanes) in [(140u32, 1usize), (141, 4)] {
+        let mut config = root_config(1, 4);
+        config.root_lanes = lanes;
+        let mut harness = Harness::with_config(tag, 0x51de_0a00 + lanes as u64, config);
+        let mut dice = Rng(0xb11d ^ tag as u64);
+        for _ in 0..4 {
+            harness.block(60, 4, 0, 300, 600, 0);
+        }
+        for _ in 0..12 {
+            harness.block(2, 10, 0, 300, 60, 20);
+            harness.store.checkpoint().unwrap();
+            let prefix = harness.prefix.clone();
+            harness.store = Store::open(prefix.as_slice(), store_config()).unwrap();
+            let mut changes = harness.changes(2, 30, 1, 300, 100, 30);
+            harness.block += 1;
+            let before = harness.store.stats().page_misses;
+            let root = harness.state.apply(&mut Blind { store: &mut harness.store, dice: &mut dice }, &mut changes, harness.block).unwrap();
+            missed += harness.store.stats().page_misses - before;
+            let mut hash = [0u8; 32];
+            hash[0..8].copy_from_slice(&harness.block.to_le_bytes());
+            let info = BlockInfo { number: harness.block, hash, parent_hash: [0u8; 32] };
+            harness.store.commit(&info, &mut changes).unwrap();
+            assert!(root == oracle_root(&harness.model).0, "block {} with {} lanes", harness.block, lanes);
+        }
+        harness.finish();
+    }
+    assert!(missed > 100, "{} reads", missed);
+}
