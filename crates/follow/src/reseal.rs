@@ -70,15 +70,16 @@ pub fn diff_with(kept: &StateDiff, dropped: &[Dropped]) -> StateDiff {
             Dropped::Account(address) => (address, None),
             Dropped::Slot(address, slot) => (address, Some(*slot)),
         };
-        let at = match accounts.iter().position(|account| account.address == *address) {
-            Some(at) => at,
-            None => {
-                accounts.push(AccountDiff { address: *address, info: AccountInfo::empty(), storage: Vec::new(), storage_wiped: false });
-                accounts.len() - 1
+        if let Some(account) = accounts.iter_mut().find(|account| account.address == *address) {
+            if let Some(slot) = slot {
+                account.storage.push((slot, U256::ZERO));
             }
-        };
-        if let Some(slot) = slot {
-            accounts[at].storage.push((slot, U256::ZERO));
+        } else {
+            let mut storage = Vec::new();
+            if let Some(slot) = slot {
+                storage.push((slot, U256::ZERO));
+            }
+            accounts.push(AccountDiff { address: *address, info: AccountInfo::empty(), storage, storage_wiped: false });
         }
     }
     StateDiff { accounts, destroyed: Vec::new(), code: Vec::new() }

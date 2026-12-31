@@ -190,6 +190,7 @@ impl<'w> Windows<'w> {
             }
             tracer::Trouble::Late => said(SERVER_ERROR, "execution timeout"),
             tracer::Trouble::TooLarge => said(LIMIT_EXCEEDED, "response too large"),
+            tracer::Trouble::BadFrame => said(SERVER_ERROR, "tracing failed: invalid call frame"),
             tracer::Trouble::Refused(error) => said(SERVER_ERROR, &format!("tracing failed: {}", String::from_utf8_lossy(rejection(error)))),
         }
     }

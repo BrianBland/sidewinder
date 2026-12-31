@@ -6,6 +6,7 @@ use crate::frames::Frame;
 use crate::frames::Frames;
 use crate::reasons::revert_reason;
 use crate::run::Settled;
+use crate::run::Trouble;
 use crate::texts::kind_name;
 use crate::texts::put_end;
 use crate::words::quantity;
@@ -60,7 +61,7 @@ fn write_logs(writer: &mut Writer, placed: &[Placed], frame: usize, logs: &[Log]
     writer.end_array();
 }
 
-fn open_frame(writer: &mut Writer, frames: &Frames, frame: &Frame, gas: u64, used: u64, nests: bool) {
+fn open_frame(writer: &mut Writer, frames: &Frames, frame: &Frame, gas: u64, used: u64, nests: bool) -> Result<(), Trouble> {
     writer.begin_object();
     writer.key(b"from");
     writer.hex_bytes(&frame.from);
@@ -73,8 +74,8 @@ fn open_frame(writer: &mut Writer, frames: &Frames, frame: &Frame, gas: u64, use
         writer.hex_bytes(&frame.to);
     }
     writer.key(b"input");
-    writer.hex_bytes(frames.slice(frame.input));
-    let output = frames.slice(frame.output);
+    writer.hex_bytes(frames.slice(frame.input)?);
+    let output = frames.slice(frame.output)?;
     if !output.is_empty() {
         writer.key(b"output");
         writer.hex_bytes(output);
@@ -96,6 +97,7 @@ fn open_frame(writer: &mut Writer, frames: &Frames, frame: &Frame, gas: u64, use
         writer.key(b"calls");
         writer.begin_array();
     }
+    Ok(())
 }
 
 fn close_frame(writer: &mut Writer, frames: &Frames, place: usize, placed: &[Placed], logs: &[Log], settled: &Settled, nests: bool) {
@@ -128,10 +130,10 @@ fn close_frame(writer: &mut Writer, frames: &Frames, place: usize, placed: &[Pla
     writer.end_object();
 }
 
-pub fn write_calls(writer: &mut Writer, frames: &Frames, logs: &[Log], with_log: bool, top_only: bool, settled: &Settled) {
+pub fn write_calls(writer: &mut Writer, frames: &Frames, logs: &[Log], with_log: bool, top_only: bool, settled: &Settled) -> Result<(), Trouble> {
     if frames.all.is_empty() {
         writer.null();
-        return;
+        return Ok(());
     }
     let placed = if with_log { by_frame(frames) } else { Vec::new() };
     let mut open: Vec<usize> = Vec::new();
@@ -144,13 +146,19 @@ pub fn write_calls(writer: &mut Writer, frames: &Frames, logs: &[Log], with_log:
             open.pop();
         }
         if place == 0 {
-            open_frame(writer, frames, frame, settled.gas_limit, settled.gas_used, !top_only);
+            if frame.parent != 0 {
+                return Err(Trouble::BadFrame);
+            }
+            open_frame(writer, frames, frame, settled.gas_limit, settled.gas_used, !top_only)?;
         } else {
-            open_frame(writer, frames, frame, frame.gas, frame.used, true);
+            if open.last().copied() != Some(frame.parent) {
+                return Err(Trouble::BadFrame);
+            }
+            open_frame(writer, frames, frame, frame.gas, frame.used, true)?;
         }
         open.push(place);
         if writer.buf.len() > frames.most_bytes {
-            return;
+            return Ok(());
         }
         if top_only {
             break;
@@ -159,12 +167,13 @@ pub fn write_calls(writer: &mut Writer, frames: &Frames, logs: &[Log], with_log:
     while let Some(top) = open.pop() {
         close_frame(writer, frames, top, placed.as_slice(), logs, settled, !top_only);
     }
+    Ok(())
 }
 
-pub fn write_selectors(writer: &mut Writer, frames: &Frames) {
+pub fn write_selectors(writer: &mut Writer, frames: &Frames) -> Result<(), Trouble> {
     let mut found: Vec<([u8; 4], usize)> = Vec::new();
     for frame in frames.all.iter() {
-        let input = frames.slice(frame.input);
+        let input = frames.slice(frame.input)?;
         if frame.creates() || frame.native || input.len() < 4 {
             continue;
         }
@@ -187,4 +196,5 @@ pub fn write_selectors(writer: &mut Writer, frames: &Frames) {
         at = next;
     }
     writer.end_object();
+    Ok(())
 }

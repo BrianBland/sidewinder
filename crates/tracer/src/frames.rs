@@ -9,6 +9,8 @@ use evm::Left;
 use gas::Reserve;
 use u256::U256;
 
+use crate::run::Trouble;
+
 #[derive(Clone, Copy, Default)]
 pub struct Span {
     start: usize,
@@ -77,18 +79,16 @@ impl Frames {
         Frames { all: Vec::new(), logs: Vec::new(), full: false, coarse: false, bytes: Vec::new(), open: Vec::new(), most_bytes, top_only, skipped: 0 }
     }
 
-    pub fn slice(&self, span: Span) -> &[u8] {
-        match span.start.checked_add(span.len) {
-            Some(end) => self.bytes.get(span.start..end).unwrap_or(&[]),
-            None => &[],
-        }
+    pub fn slice(&self, span: Span) -> Result<&[u8], Trouble> {
+        let end = span.start.checked_add(span.len).ok_or(Trouble::BadFrame)?;
+        self.bytes.get(span.start..end).ok_or(Trouble::BadFrame)
     }
 
     fn keep(&mut self, bytes: &[u8], near: Span) -> Span {
         if bytes.is_empty() {
             return Span::default();
         }
-        if near.len == bytes.len() && self.slice(near) == bytes {
+        if near.len == bytes.len() && self.slice(near).is_ok_and(|held| held == bytes) {
             return near;
         }
         if self.bytes.len().saturating_add(self.all.len().saturating_mul(FRAME_BYTES)).saturating_add(bytes.len()) > self.most_bytes {

@@ -75,7 +75,11 @@ impl<'a> Backing for CoilBacking<'a> {
         }
         match read {
             Ok(value) => {
-                self.misses[if value.is_zero() { 3 } else { 2 }] += missed;
+                if value.is_zero() {
+                    self.misses[3] += missed;
+                } else {
+                    self.misses[2] += missed;
+                }
                 value
             }
             Err(error) => {

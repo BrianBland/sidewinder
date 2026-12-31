@@ -1,4 +1,5 @@
 use crate::lanes::{drain, Batch, Done, Lane};
+use crate::state::Error;
 use coil::view::StoreRead;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -16,6 +17,8 @@ struct Job<'a> {
     next: &'a AtomicUsize,
 }
 
+type Slot = Arc<Mutex<Result<Vec<(usize, Done)>, Error>>>;
+
 struct Shared {
     state: AtomicU64,
     job: AtomicUsize,
@@ -25,7 +28,7 @@ struct Shared {
     sleepers: AtomicUsize,
     sleep: Mutex<()>,
     wake: Condvar,
-    results: Vec<Mutex<Vec<(usize, Done)>>>,
+    results: Vec<Slot>,
 }
 
 pub struct Pool {
@@ -96,7 +99,7 @@ fn join(shared: &Shared, seen: &mut u64) -> bool {
     }
 }
 
-fn worker(shared: Arc<Shared>, index: usize) {
+fn worker(shared: Arc<Shared>, slot: Slot) {
     let mut lane = Lane::new();
     let mut seen: u64 = 0;
     loop {
@@ -111,8 +114,8 @@ fn worker(shared: Arc<Shared>, index: usize) {
         let mut leave = Leave { shared: &shared, clean: false };
         let job = unsafe { &*(shared.job.load(Ordering::Acquire) as *const Job) };
         let out = drain(&mut lane, job.reads, job.batch, job.next);
-        match shared.results[index].lock() {
-            Ok(mut slot) => *slot = out,
+        match slot.lock() {
+            Ok(mut cell) => *cell = out,
             Err(poisoned) => *poisoned.into_inner() = out,
         }
         leave.clean = true;
@@ -121,10 +124,10 @@ fn worker(shared: Arc<Shared>, index: usize) {
 
 impl Pool {
     pub fn new(helpers: usize) -> Pool {
-        let mut results = Vec::with_capacity(helpers);
+        let mut results: Vec<Slot> = Vec::with_capacity(helpers);
         let mut index = 0usize;
         while index < helpers {
-            results.push(Mutex::new(Vec::new()));
+            results.push(Arc::new(Mutex::new(Ok(Vec::new()))));
             index += 1;
         }
         let shared = Arc::new(Shared {
@@ -139,22 +142,25 @@ impl Pool {
             results,
         });
         let mut threads = Vec::with_capacity(helpers);
-        index = 0;
-        while index < helpers {
+        for (at, slot) in shared.results.iter().enumerate() {
             let shared = shared.clone();
-            let at = index;
-            let spawned = std::thread::Builder::new().name(format!("rootd{}", at)).spawn(move || worker(shared, at));
+            let slot = Arc::clone(slot);
+            let spawned = std::thread::Builder::new().name(format!("rootd{}", at)).spawn(move || worker(shared, slot));
             match spawned {
                 Ok(handle) => threads.push(handle),
                 Err(_) => break,
             }
-            index += 1;
         }
         Pool { shared, threads, epoch: 0 }
     }
 
     pub fn helpers(&self) -> usize {
         self.threads.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_broken(&self) {
+        self.shared.broken.store(true, Ordering::Release);
     }
 
     fn notify(&self) {
@@ -172,30 +178,51 @@ impl Pool {
         self.notify();
     }
 
-    pub fn run(&mut self, lane: &mut Lane, reads: &StoreRead, batch: &Batch) -> Option<Vec<(usize, Done)>> {
+    pub fn run(&mut self, lane: &mut Lane, reads: &StoreRead, batch: &Batch) -> Result<Vec<(usize, Done)>, Error> {
+        if self.shared.broken.load(Ordering::Acquire) {
+            return Err(Error::Poisoned);
+        }
         let next = AtomicUsize::new(0);
         let job = Job { reads, batch, next: &next };
         self.epoch += 1;
         self.shared.job.store(&job as *const Job as usize, Ordering::Release);
         self.shared.state.store(self.epoch << 32, Ordering::Release);
         self.notify();
-        let mut all = drain(lane, reads, batch, &next);
+        let main = drain(lane, reads, batch, &next);
         self.shared.state.fetch_or(CLOSED, Ordering::AcqRel);
         while self.shared.state.load(Ordering::Acquire) & COUNT != 0 {
             std::hint::spin_loop();
         }
         self.shared.primed.store(false, Ordering::Relaxed);
         if self.shared.broken.load(Ordering::Acquire) {
-            return None;
+            return Err(Error::Poisoned);
         }
+        let mut error = None;
+        let mut all = match main {
+            Ok(list) => list,
+            Err(err) => {
+                error = Some(err);
+                Vec::new()
+            }
+        };
         for slot in self.shared.results.iter() {
-            let mut part = match slot.lock() {
+            let mut guard = match slot.lock() {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            all.append(&mut part);
+            match std::mem::replace(&mut *guard, Ok(Vec::new())) {
+                Ok(mut part) => all.append(&mut part),
+                Err(err) => {
+                    if error.is_none() {
+                        error = Some(err);
+                    }
+                }
+            }
         }
-        Some(all)
+        if let Some(err) = error {
+            return Err(err);
+        }
+        Ok(all)
     }
 }
 

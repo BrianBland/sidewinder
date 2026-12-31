@@ -2635,11 +2635,11 @@ fn cells_hashed_a_window_at_a_time_get_the_nodes_they_get_alone() {
         }
         for round in 0..3 {
             let mut copies: Vec<Vec<Leaf<U256>>> = cells.iter().map(|cell| cell.to_vec()).collect();
-            hasher.hash_cells(cells.as_mut_slice(), depths.as_slice(), &mut refs);
+            assert!(hasher.hash_cells(cells.as_mut_slice(), depths.as_slice(), &mut refs));
             assert!(refs.len() == cells.len());
             for (at, copy) in copies.iter_mut().enumerate() {
                 let mut own: Vec<crate::cell::CellRef> = Vec::new();
-                alone.hash_cells(std::slice::from_mut(copy), &depths[at..at + 1], &mut own);
+                assert!(alone.hash_cells(std::slice::from_mut(copy), &depths[at..at + 1], &mut own));
                 assert!(same_ref(&own[0].node, &refs[at].node) && own[0].branch == refs[at].branch, "window {} round {} cell {}", window, round, at);
                 for (mine, other) in cells[at].iter().zip(copy.iter()) {
                     assert!(mine.clean && other.clean && same_ref(&mine.node, &other.node) && same_ref(&mine.split, &other.split));
@@ -2709,16 +2709,16 @@ fn incremental_cells_match_the_reference_subtrie_and_rehash_only_dirty_paths() {
                     model.insert(*key, *value);
                 }
             }
-            leaves = merge_storage(leaves.as_slice(), slots.as_slice(), 0, slots.len());
+            leaves = merge_storage(leaves.as_slice(), slots.as_slice(), 0, slots.len()).unwrap();
             let before = hasher.leaves_hashed + hasher.nodes_hashed;
             let mut cells = vec![leaves];
-            hasher.hash_cells(cells.as_mut_slice(), &[depth], &mut refs);
+            assert!(hasher.hash_cells(cells.as_mut_slice(), &[depth], &mut refs));
             leaves = cells.pop().unwrap();
             let cost = hasher.leaves_hashed + hasher.nodes_hashed - before;
             let mut fresh: Vec<Leaf<U256>> = leaves.iter().map(|leaf| Leaf::fresh(leaf.key, leaf.value)).collect();
             let full_before = full.leaves_hashed + full.nodes_hashed;
             let mut fresh_cells = vec![std::mem::take(&mut fresh)];
-            full.hash_cells(fresh_cells.as_mut_slice(), &[depth], &mut full_refs);
+            assert!(full.hash_cells(fresh_cells.as_mut_slice(), &[depth], &mut full_refs));
             let full_cost = full.leaves_hashed + full.nodes_hashed - full_before;
             assert!(leaves.len() == model.len());
             let keys: Vec<[u8; 32]> = model.keys().copied().collect();
@@ -2781,7 +2781,7 @@ fn strip_ranges_match<V: LeafValue>(rng: &mut Rng, value: impl Fn(&mut Rng) -> V
             strip.drop_open();
             ranges.push((depth, model));
         }
-        strip.hash();
+        assert!(strip.hash());
         for (index, (depth, model)) in ranges.iter().enumerate() {
             let keys: Vec<[u8; 32]> = model.keys().copied().collect();
             let mut encoded: Vec<Vec<u8>> = Vec::new();
@@ -2791,12 +2791,12 @@ fn strip_ranges_match<V: LeafValue>(rng: &mut Rng, value: impl Fn(&mut Rng) -> V
                 encoded.push(out);
             }
             let values: Vec<&[u8]> = encoded.iter().map(|held| held.as_slice()).collect();
-            let found = strip.root(index);
+            let found = strip.root(index).unwrap();
             match subtrie_ref(&mut fold, *depth, keys.as_slice(), values.as_slice()).unwrap() {
                 Some(sub) => assert!(same_ref(&sub.node, &found.node) && sub.branch == found.branch, "depth {} of {} leaves", depth, keys.len()),
                 None => assert!(found.node.is_empty()),
             }
-            let kept: Vec<[u8; 32]> = strip.leaves(index).iter().map(|leaf| leaf.key).collect();
+            let kept: Vec<[u8; 32]> = strip.leaves(index).unwrap().iter().map(|leaf| leaf.key).collect();
             assert!(kept == keys);
         }
     }
@@ -3047,4 +3047,130 @@ fn fault_on_unknown_trie_and_short_keeper_stops_rootd_root_commit_save_and_read(
     assert!(file_bytes(&saved2, b".fstate").is_empty());
     remove_files(&saved2);
     second.finish();
+}
+
+#[test]
+fn dead_lane_returns_poisoned() {
+    let harness = Harness::new(96, 0x51de_0960, 1, 1);
+    let mut pool = crate::pool::Pool::new(2);
+    pool.mark_broken();
+    let mut lane = crate::lanes::Lane::new();
+    let shelf = crate::memo::Shelf::new(0);
+    let batch = crate::lanes::Batch::Storage { readers: &[], shelf: &shelf, slots: &[], work: &[], packs: &[], beside: None };
+    let mut result = Ok(Vec::new());
+    coil::Leaves::read(&harness.store, &mut |reads| {
+        result = pool.run(&mut lane, reads, &batch);
+    }).unwrap();
+    assert!(matches!(result, Err(crate::Error::Poisoned)));
+    harness.finish();
+}
+
+struct BadScan<'a> {
+    store: &'a mut Store,
+    depth: usize,
+}
+
+impl coil::Leaves for BadScan<'_> {
+    fn account_hashed(&mut self, key: &[u8; 32]) -> Result<Option<AccountValue>, coil::Error> {
+        self.store.account_hashed(key)
+    }
+    fn storage_hashed(&mut self, account_key: &[u8; 32], slot_key: &[u8; 32]) -> Result<U256, coil::Error> {
+        self.store.storage_hashed(account_key, slot_key)
+    }
+    fn scan_accounts(&mut self, _start: &[u8; 32], _end: Option<&[u8; 32]>, visit: &mut dyn FnMut(&[u8; 32], &AccountValue) -> bool) -> Result<(), coil::Error> {
+        let value = AccountValue { nonce: 1, balance: U256::from_u64(1), storage_root: coil::EMPTY_STORAGE_ROOT, code_hash: coil::EMPTY_CODE_HASH };
+        let byte = self.depth / 2;
+        let bit = if self.depth % 2 == 0 { 0x10u8 } else { 0x01u8 };
+        for i in 0..18u8 {
+            let mut key = [0u8; 32];
+            if i % 2 == 1 {
+                key[byte] = bit;
+            }
+            if !visit(&key, &value) {
+                break;
+            }
+        }
+        Ok(())
+    }
+    fn scan_storage(&mut self, account_key: &[u8; 32], start: &[u8; 32], end: Option<&[u8; 32]>, visit: &mut dyn FnMut(&[u8; 32], U256) -> bool) -> Result<(), coil::Error> {
+        self.store.scan_storage(account_key, start, end, visit)
+    }
+    fn read(&self, work: &mut dyn FnMut(&coil::view::StoreRead<'_>)) -> Result<(), coil::Error> {
+        self.store.read(work)
+    }
+    fn range_resident(&mut self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<bool, coil::Error> {
+        self.store.range_resident(account_key, start, end, limit)
+    }
+    fn reach_range(&mut self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<coil::view::Reach, coil::Error> {
+        self.store.reach_range(account_key, start, end, limit)
+    }
+    fn prefetch_poll(&mut self, wait: bool) -> Result<usize, coil::Error> {
+        self.store.prefetch_poll(wait)
+    }
+    fn reads_inflight(&self) -> u32 {
+        self.store.reads_inflight()
+    }
+    fn landings(&self) -> u64 {
+        self.store.landings()
+    }
+}
+
+#[test]
+fn impossible_strip_returns_error_from_apply() {
+    let mut cfg = root_config(1, 1);
+    cfg.memo_bytes = 0;
+    cfg.root_lanes = 1;
+    let mut harness = Harness::with_config(97, 0x51de_0970, cfg);
+    harness.block(40, 0, 0, 0, 0, 0);
+    let depth = harness.state.accounts.depth;
+    assert!(depth >= 1);
+    let mut changes = ChangeSet::new();
+    let key = [0x00u8; 32];
+    changes.set_account_hashed(&key, &AccountValue { nonce: 2, balance: U256::from_u64(2), storage_root: coil::EMPTY_STORAGE_ROOT, code_hash: coil::EMPTY_CODE_HASH });
+    let mut bad = BadScan { store: &mut harness.store, depth };
+    let out = harness.state.apply(&mut bad, &mut changes, harness.block + 1);
+    assert_eq!(out, Err(Error::Corrupt));
+    assert!(harness.state.lane_mut().accounts.is_broken());
+    harness.finish();
+}
+
+#[test]
+fn impossible_cell_returns_error_from_apply() {
+    let mut cfg = root_config(1, 1);
+    cfg.memo_bytes = 1 << 20;
+    cfg.root_lanes = 1;
+    let mut harness = Harness::with_config(98, 0x51de_0980, cfg);
+    harness.block(40, 0, 0, 0, 0, 0);
+    assert!(harness.state.accounts.depth >= 1);
+    let depth = harness.state.accounts.depth;
+    let id = harness.state.accounts.id;
+    let key = harness.state.memo_key_for(id, depth, 0);
+    let val = AccountValue { nonce: 1, balance: U256::from_u64(1), storage_root: coil::EMPTY_STORAGE_ROOT, code_hash: coil::EMPTY_CODE_HASH };
+    harness.state.account_shelf().put(key, vec![Leaf::fresh([0x00u8; 32], val), Leaf::fresh([0xffu8; 32], val)]);
+    let mut changes = ChangeSet::new();
+    changes.set_account_hashed(&[0x00u8; 32], &AccountValue { nonce: 2, balance: U256::from_u64(2), storage_root: coil::EMPTY_STORAGE_ROOT, code_hash: coil::EMPTY_CODE_HASH });
+    let out = harness.state.apply(&mut harness.store, &mut changes, harness.block + 1);
+    assert_eq!(out, Err(Error::Corrupt));
+    assert!(harness.state.lane_mut().cells.is_broken());
+    harness.finish();
+}
+
+#[test]
+fn impossible_climb_returns_error_from_apply() {
+    let mut cfg = root_config(1, 1);
+    cfg.memo_bytes = 0;
+    cfg.root_lanes = 2;
+    let mut harness = Harness::with_config(99, 0x51de_0990, cfg);
+    harness.block(200, 0, 0, 0, 0, 0);
+    harness.state.accounts.depth = crate::subtrie::MAX_DEPTH + 1;
+    let mut changes = ChangeSet::new();
+    for i in 0..80u8 {
+        let mut key = [0u8; 32];
+        key[0] = i;
+        key[1] = i.wrapping_mul(7);
+        changes.set_account_hashed(&key, &AccountValue { nonce: i as u64 + 1, balance: U256::from_u64(i as u64 + 1), storage_root: coil::EMPTY_STORAGE_ROOT, code_hash: coil::EMPTY_CODE_HASH });
+    }
+    let out = harness.state.apply(&mut harness.store, &mut changes, harness.block + 1);
+    assert_eq!(out, Err(Error::Corrupt));
+    harness.finish();
 }

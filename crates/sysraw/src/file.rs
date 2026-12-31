@@ -3,7 +3,7 @@ use crate::numbers::*;
 use crate::raw;
 
 pub fn openat(directory_fd: i32, path_with_nul: &[u8], flags: i64, mode: u32) -> Result<i32, Errno> {
-    if path_with_nul.len() == 0 || path_with_nul[path_with_nul.len() - 1] != 0 {
+    if path_with_nul.last() != Some(&0) {
         return Err(Errno(EINVAL));
     }
     let result = unsafe {

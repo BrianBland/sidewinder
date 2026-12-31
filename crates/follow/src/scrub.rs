@@ -20,16 +20,15 @@ pub struct Scrubber {
     findings: Receiver<ScrubFinding>,
     inflight: Arc<AtomicUsize>,
     worker: Option<std::thread::JoinHandle<()>>,
+    inline: Option<Hasher>,
+    extra: Vec<ScrubFinding>,
     pub steps: u64,
     pub totals: coil::scrub::ScrubStep,
 }
 
 pub fn add_slots(builder: &mut HashBuilder, leaf: &mut Vec<u8>, slots: &[([u8; 32], U256)]) -> Option<u64> {
     let mut count = 0u64;
-    let mut index = 0usize;
-    while index < slots.len() {
-        let (slot, value) = &slots[index];
-        index += 1;
+    for (slot, value) in slots.iter() {
         if value.is_zero() {
             continue;
         }
@@ -54,15 +53,13 @@ impl Hasher {
             self.big = None;
             return None;
         }
-        let fresh = match self.big {
-            Some((key, _, _, _)) => key != *account_key,
-            None => true,
+        let (key, mut leaves, mut seen, mut broken) = match self.big {
+            Some(state) if part != coil::scrub::PART_WHOLE && state.0 == *account_key => state,
+            _ => {
+                self.builder.reset();
+                (*account_key, 0, 0, false)
+            }
         };
-        if part == coil::scrub::PART_WHOLE || fresh {
-            self.builder.reset();
-            self.big = Some((*account_key, 0, 0, false));
-        }
-        let (key, mut leaves, mut seen, mut broken) = self.big.unwrap();
         match add_slots(&mut self.builder, &mut self.leaf, slots) {
             Some(count) => leaves += count,
             None => broken = true,
@@ -87,7 +84,7 @@ impl Scrubber {
         let (report, findings) = channel::<ScrubFinding>();
         let inflight = Arc::new(AtomicUsize::new(0));
         let counter = inflight.clone();
-        let worker = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("scrub".to_string())
             .spawn(move || {
                 let mut hasher = Hasher { builder: HashBuilder::new(), leaf: Vec::with_capacity(34), big: None };
@@ -99,9 +96,14 @@ impl Scrubber {
                     }
                     counter.fetch_sub(1, Ordering::Release);
                 }
-            })
-            .expect("scrub thread");
-        Scrubber { jobs: Some(jobs), findings, inflight, worker: Some(worker), steps: 0, totals: coil::scrub::ScrubStep::default() }
+            });
+        let worker = spawned.ok();
+        let (jobs, inline) = if worker.is_some() {
+            (Some(jobs), None)
+        } else {
+            (None, Some(Hasher { builder: HashBuilder::new(), leaf: Vec::with_capacity(34), big: None }))
+        };
+        Scrubber { jobs, findings, inflight, worker, inline, extra: Vec::new(), steps: 0, totals: coil::scrub::ScrubStep::default() }
     }
 
     pub fn busy(&self, limit: usize) -> bool {
@@ -121,18 +123,27 @@ impl Scrubber {
         self.totals.unstable += step.unstable;
         self.totals.orphans += step.orphans;
         if !batch.is_empty() {
-            self.inflight.fetch_add(1, Ordering::AcqRel);
             if let Some(jobs) = self.jobs.as_ref() {
+                self.inflight.fetch_add(1, Ordering::AcqRel);
                 if jobs.send(batch).is_err() {
                     self.inflight.fetch_sub(1, Ordering::AcqRel);
+                    return Err(coil::Error::Poisoned);
                 }
+            } else if let Some(hasher) = self.inline.as_mut() {
+                for (account_key, stored, slots, part) in batch.iter() {
+                    if let Some(finding) = hasher.item(account_key, stored, slots.as_slice(), *part) {
+                        self.extra.push(finding);
+                    }
+                }
+            } else {
+                return Err(coil::Error::Poisoned);
             }
         }
         Ok(step)
     }
 
     pub fn findings(&mut self) -> Vec<ScrubFinding> {
-        let mut out = Vec::new();
+        let mut out = std::mem::take(&mut self.extra);
         while let Ok(finding) = self.findings.try_recv() {
             out.push(finding);
         }

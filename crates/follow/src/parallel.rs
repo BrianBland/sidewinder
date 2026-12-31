@@ -91,7 +91,9 @@ impl<'a> CoilSource<'a> {
             self.store.take_touches(&mut self.touched);
             let end = self.touched.len().min(self.hinted.saturating_add(most));
             if self.hinted < end || roots.unreached() > 0 {
-                roots.hint(self.store, &self.touched[self.hinted..end]);
+                if let Some(slice) = self.touched.get(self.hinted..end) {
+                    roots.hint(self.store, slice);
+                }
                 self.hinted = end;
             }
             if self.hinted == self.touched.len() {

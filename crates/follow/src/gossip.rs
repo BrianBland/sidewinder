@@ -33,10 +33,8 @@ pub fn block_from_envelope(version: Version, plain: &[u8]) -> Option<GossipBlock
             Some(transaction) => transaction,
             None => return None,
         };
-        if transaction.is_empty() {
-            return None;
-        }
-        if transaction[0] >= 0xc0 {
+        let first = *transaction.first()?;
+        if first >= 0xc0 {
             body.extend_from_slice(transaction);
         } else {
             rlp::encode_bytes(&mut body, transaction);

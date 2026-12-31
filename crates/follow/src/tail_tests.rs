@@ -569,3 +569,12 @@ fn a_kept_subtree_is_used_only_for_the_state_it_was_built_from() {
     assert!(twigs.find(&trie, &new).is_none());
     assert_eq!((twigs.built, twigs.found), (2 + TWIGS_KEPT as u64, 2));
 }
+
+#[test]
+fn slot_leaf_zero_and_short_step_do_not_panic() {
+    let mut leaf = Vec::new();
+    crate::verify::slot_leaf(&mut leaf, &U256::ZERO);
+    assert_eq!(leaf, vec![0x80]);
+    assert!(crate::older::state_step(&[1u8, 0, 0]).is_none());
+    assert!(crate::older::reference_step(&[1u8, 0, 0], &[]).is_none());
+}

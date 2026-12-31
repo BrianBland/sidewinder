@@ -32,9 +32,116 @@ const COUNT_AT: usize = 6;
 const ENTRY_WORDS: usize = 7;
 pub const LINE: usize = 48;
 
-pub struct Rows {
+struct Cells {
     words: Vec<AtomicU64>,
     capacity: usize,
+    ghost cap_min: { 16 ≤ capacity },
+    ghost cap_max: { capacity ≤ 268435456 },
+    ghost words_len: { capacity * 7 ≤ length words },
+}
+
+impl Cells {
+    fn blank(capacity: usize) -> Cells {
+        let cap = if capacity < MIN_CAPACITY { MIN_CAPACITY } else if capacity > MAX_CAPACITY { MAX_CAPACITY } else { capacity };
+        let total = cap * ENTRY_WORDS;
+        let mut words = Vec::with_capacity(total);
+        while words.len() < total {
+            words.push(AtomicU64::new(0));
+        }
+        Cells { words, capacity: cap }
+    }
+
+    #[inline]
+    fn capacity(&self) -> usize
+        ensures { result ≡ self.now.capacity }
+        ensures { 16 ≤ result }
+        ensures { result ≤ 268435456 }
+    {
+        self.capacity
+    }
+
+    #[inline]
+    fn word(&self, entry: usize, at: usize) -> u64
+        requires { entry < self.now.capacity }
+        requires { at < 7 }
+    {
+        self.words[entry * ENTRY_WORDS + at].load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn write(&self, entry: usize, at: usize, value: u64)
+        requires { entry < self.now.capacity }
+        requires { at < 7 }
+    {
+        self.words[entry * ENTRY_WORDS + at].store(value, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn mark(&self, entry: usize) -> u64
+        requires { entry < self.now.capacity }
+    {
+        self.word(entry, STATE_AT) & MARK_BITS
+    }
+
+    #[inline]
+    fn state(&self, entry: usize) -> TrieState
+        requires { entry < self.now.capacity }
+    {
+        let packed = self.word(entry, STATE_AT);
+        TrieState { depth: (packed >> DEPTH_SHIFT) as u8 as usize, id: (packed >> ID_SHIFT) as u32, count: self.word(entry, COUNT_AT) }
+    }
+
+    #[inline]
+    fn settle(&self, entry: usize, state: &TrieState, place: &Place)
+        requires { entry < self.now.capacity }
+    {
+        self.write(entry, PLACE_AT, place.pack());
+        self.write(entry, STATE_AT, USED | (state.depth as u64) << DEPTH_SHIFT | (state.id as u64) << ID_SHIFT);
+        self.write(entry, COUNT_AT, state.count);
+    }
+
+    #[inline]
+    fn holds(&self, entry: usize, key: &[u64; KEY_WORDS]) -> bool
+        requires { entry < self.now.capacity }
+    {
+        let mut index = 0usize;
+        while index < KEY_WORDS {
+            if self.word(entry, index) != key[index] {
+                return false;
+            }
+            index += 1;
+        }
+        true
+    }
+
+    #[inline]
+    fn find(&self, key: &[u64; KEY_WORDS]) -> Option<usize>
+        ensures { elim result [ Some i ↦ i < self.now.capacity | None ↦ ⊤ ] }
+    {
+        let cap = self.capacity;
+        let mask = cap - 1;
+        let mut index = key[0] as usize & mask;
+        let mut probes = 0usize;
+        while probes < cap {
+            if index >= cap {
+                index = 0;
+            }
+            let mark = self.mark(index);
+            if mark == FREE {
+                return None;
+            }
+            if mark == USED && self.holds(index, key) {
+                return Some(index);
+            }
+            index = index.wrapping_add(1);
+            probes += 1;
+        }
+        None
+    }
+}
+
+pub struct Rows {
+    cells: Cells,
     next: OnceLock<Arc<Rows>>,
 }
 
@@ -55,13 +162,7 @@ fn words_of(key: &[u8; 32]) -> [u64; KEY_WORDS] {
 
 impl Rows {
     fn blank(capacity: usize) -> Arc<Rows> {
-        let cap = if capacity < MIN_CAPACITY { MIN_CAPACITY } else if capacity > MAX_CAPACITY { MAX_CAPACITY } else { capacity };
-        let total = cap.saturating_mul(ENTRY_WORDS);
-        let mut words = Vec::with_capacity(total);
-        while words.len() < total {
-            words.push(AtomicU64::new(0));
-        }
-        Arc::new(Rows { words, capacity: cap, next: OnceLock::new() })
+        Arc::new(Rows { cells: Cells::blank(capacity), next: OnceLock::new() })
     }
 
     #[inline]
@@ -71,83 +172,10 @@ impl Rows {
 
     #[inline]
     pub fn place(&self, key: &[u8; 32]) -> Option<Place> {
-        match self.find(&words_of(key)) {
-            Some(entry) => Place::unpack(self.word(entry, PLACE_AT)),
+        match self.cells.find(&words_of(key)) {
+            Some(entry) => Place::unpack(self.cells.word(entry, PLACE_AT)),
             None => None,
         }
-    }
-
-    #[inline]
-    fn word(&self, entry: usize, at: usize) -> u64 {
-        let Some(idx) = entry.checked_mul(ENTRY_WORDS).and_then(|base| base.checked_add(at)) else {
-            return 0;
-        };
-        match self.words.get(idx) {
-            Some(slot) => slot.load(Ordering::Relaxed),
-            None => 0,
-        }
-    }
-
-    #[inline]
-    fn write(&self, entry: usize, at: usize, value: u64) {
-        let Some(idx) = entry.checked_mul(ENTRY_WORDS).and_then(|base| base.checked_add(at)) else {
-            return;
-        };
-        if let Some(slot) = self.words.get(idx) {
-            slot.store(value, Ordering::Relaxed);
-        }
-    }
-
-    #[inline]
-    fn mark(&self, entry: usize) -> u64 {
-        self.word(entry, STATE_AT) & MARK_BITS
-    }
-
-    #[inline]
-    fn state(&self, entry: usize) -> TrieState {
-        let packed = self.word(entry, STATE_AT);
-        TrieState { depth: (packed >> DEPTH_SHIFT) as u8 as usize, id: (packed >> ID_SHIFT) as u32, count: self.word(entry, COUNT_AT) }
-    }
-
-    #[inline]
-    fn settle(&self, entry: usize, state: &TrieState, place: &Place) {
-        self.write(entry, PLACE_AT, place.pack());
-        self.write(entry, STATE_AT, USED | (state.depth as u64) << DEPTH_SHIFT | (state.id as u64) << ID_SHIFT);
-        self.write(entry, COUNT_AT, state.count);
-    }
-
-    #[inline]
-    fn holds(&self, entry: usize, key: &[u64; KEY_WORDS]) -> bool {
-        let mut index = 0usize;
-        while index < KEY_WORDS {
-            if self.word(entry, index) != key[index] {
-                return false;
-            }
-            index += 1;
-        }
-        true
-    }
-
-    #[inline]
-    fn find(&self, key: &[u64; KEY_WORDS]) -> Option<usize> {
-        if self.capacity == 0 {
-            return None;
-        }
-        let mask = self.capacity - 1;
-        let mut index = key[0] as usize & mask;
-        let mut probes = 0usize;
-        while probes < self.capacity {
-            let mark = self.mark(index);
-            if mark == FREE {
-                return None;
-            }
-            if mark == USED && self.holds(index, key) {
-                return Some(index);
-            }
-            index = index.wrapping_add(1) & mask;
-            probes += 1;
-        }
-        None
     }
 }
 
@@ -175,11 +203,17 @@ pub struct Table {
     live: usize,
     filled: usize,
     lines: Sheets,
+    broken: bool,
 }
 
 impl Table {
     pub fn new() -> Table {
-        Table { rows: Rows::blank(MIN_CAPACITY), live: 0, filled: 0, lines: Sheets::new(LINE) }
+        Table { rows: Rows::blank(MIN_CAPACITY), live: 0, filled: 0, lines: Sheets::new(LINE), broken: false }
+    }
+
+    #[inline]
+    pub fn is_broken(&self) -> bool {
+        self.broken || self.lines.is_broken()
     }
 
     #[inline]
@@ -198,26 +232,31 @@ impl Table {
     }
 
     #[inline]
-    fn strike(&mut self, key: &[u8; 32], id: u32) {
+    fn strike(&mut self, key: &[u8; 32], id: u32) -> bool {
         if self.lines.row(id as usize).get(0..32) == Some(key.as_slice()) {
-            self.lines.write(id as usize, &[0u8; LINE]);
+            if !self.lines.write(id as usize, &[0u8; LINE]) {
+                self.broken = true;
+                return false;
+            }
         }
+        true
     }
 
     #[inline]
     pub fn capacity(&self) -> usize {
-        self.rows.capacity
+        self.rows.cells.capacity()
     }
 
     #[inline]
     pub fn at(&self, index: usize) -> Option<([u8; 32], TrieState)> {
-        if index >= self.rows.capacity || self.rows.mark(index) != USED {
+        let cells = &self.rows.cells;
+        if index >= cells.capacity() || cells.mark(index) != USED {
             return None;
         }
         let mut key = [0u8; 32];
         let mut word = 0usize;
         while word < KEY_WORDS {
-            let bytes = self.rows.word(index, word).to_le_bytes();
+            let bytes = cells.word(index, word).to_le_bytes();
             let base = word * 8;
             let mut b = 0usize;
             while b < 8 {
@@ -226,39 +265,48 @@ impl Table {
             }
             word += 1;
         }
-        Some((key, self.rows.state(index)))
+        Some((key, cells.state(index)))
     }
 
     #[inline]
     pub fn get(&self, key: &[u8; 32]) -> Option<TrieState> {
-        match self.rows.find(&words_of(key)) {
-            Some(index) => Some(self.rows.state(index)),
+        let cells = &self.rows.cells;
+        match cells.find(&words_of(key)) {
+            Some(index) => Some(cells.state(index)),
             None => None,
         }
     }
 
-    fn rehash(&mut self, capacity: usize) {
+    fn rehash(&mut self, capacity: usize) -> bool {
         let fresh = Rows::blank(capacity);
-        let fresh_cap = fresh.capacity;
-        if fresh_cap == 0 {
-            return;
-        }
+        let src = &self.rows.cells;
+        let dst = &fresh.cells;
+        let src_cap = src.capacity();
+        let fresh_cap = dst.capacity();
         let mask = fresh_cap - 1;
         let mut index = 0usize;
-        while index < self.rows.capacity {
-            if self.rows.mark(index) == USED {
-                let mut target = self.rows.word(index, 0) as usize & mask;
+        while index < src_cap {
+            if src.mark(index) == USED {
+                let mut target = src.word(index, 0) as usize & mask;
                 let mut probes = 0usize;
-                while probes < fresh_cap && fresh.mark(target) != FREE {
-                    target = target.wrapping_add(1) & mask;
+                while probes < fresh_cap {
+                    if target >= fresh_cap {
+                        target = 0;
+                    }
+                    if dst.mark(target) == FREE {
+                        break;
+                    }
+                    target = target.wrapping_add(1);
                     probes += 1;
                 }
-                if probes < fresh_cap {
-                    let mut word = 0usize;
-                    while word < ENTRY_WORDS {
-                        fresh.write(target, word, self.rows.word(index, word));
-                        word += 1;
-                    }
+                if probes >= fresh_cap || target >= fresh_cap {
+                    self.broken = true;
+                    return false;
+                }
+                let mut word = 0usize;
+                while word < ENTRY_WORDS {
+                    dst.write(target, word, src.word(index, word));
+                    word += 1;
                 }
             }
             index += 1;
@@ -266,67 +314,90 @@ impl Table {
         let _ = self.rows.next.set(Arc::clone(&fresh));
         self.rows = fresh;
         self.filled = self.live;
+        true
     }
 
     #[inline]
-    pub fn put(&mut self, key: &[u8; 32], state: TrieState, place: Place) {
+    pub fn put(&mut self, key: &[u8; 32], state: TrieState, place: Place) -> bool {
         let words = words_of(key);
-        if let Some(index) = self.rows.find(&words) {
-            let before = self.rows.state(index).id;
-            self.rows.settle(index, &state, &place);
-            if before != state.id {
-                self.strike(key, before);
+        let existing = {
+            let cells = &self.rows.cells;
+            match cells.find(&words) {
+                Some(index) => {
+                    let before = cells.state(index).id;
+                    cells.settle(index, &state, &place);
+                    Some(before)
+                }
+                None => None,
             }
-            self.lines.write(state.id as usize, &line_of(key, &state));
-            return;
+        };
+        if let Some(before) = existing {
+            if before != state.id && !self.strike(key, before) {
+                return false;
+            }
+            if !self.lines.write(state.id as usize, &line_of(key, &state)) {
+                self.broken = true;
+                return false;
+            }
+            return true;
         }
-        if self.filled.saturating_add(1).saturating_mul(2) > self.rows.capacity {
+        if self.filled.saturating_add(1).saturating_mul(2) > self.rows.cells.capacity() {
             let want = self.live.saturating_add(1).saturating_mul(4);
             let mut capacity = MIN_CAPACITY;
             while capacity < want && capacity < MAX_CAPACITY {
                 capacity = capacity.saturating_mul(2);
             }
-            self.rehash(capacity);
+            if !self.rehash(capacity) {
+                return false;
+            }
         }
-        let rows = &self.rows;
-        let cap = rows.capacity;
-        if cap == 0 {
-            return;
-        }
+        let cells = &self.rows.cells;
+        let cap = cells.capacity();
         let mask = cap - 1;
         let mut index = words[0] as usize & mask;
         let mut probes = 0usize;
-        while probes < cap && rows.mark(index) == USED {
-            index = index.wrapping_add(1) & mask;
+        while probes < cap {
+            if index >= cap {
+                index = 0;
+            }
+            if cells.mark(index) != USED {
+                break;
+            }
+            index = index.wrapping_add(1);
             probes += 1;
         }
-        if probes >= cap {
-            return;
+        if probes >= cap || index >= cap {
+            self.broken = true;
+            return false;
         }
-        if rows.mark(index) == FREE {
+        if cells.mark(index) == FREE {
             self.filled = self.filled.saturating_add(1);
         }
         let mut word = 0usize;
         while word < KEY_WORDS {
-            rows.write(index, word, words[word]);
+            cells.write(index, word, words[word]);
             word += 1;
         }
-        rows.settle(index, &state, &place);
+        cells.settle(index, &state, &place);
         self.live = self.live.saturating_add(1);
-        self.lines.write(state.id as usize, &line_of(key, &state));
+        if !self.lines.write(state.id as usize, &line_of(key, &state)) {
+            self.broken = true;
+            return false;
+        }
+        true
     }
 
     #[inline]
     pub fn remove(&mut self, key: &[u8; 32]) -> Option<TrieState> {
-        match self.rows.find(&words_of(key)) {
-            Some(index) => {
-                let state = self.rows.state(index);
-                self.rows.write(index, STATE_AT, DEAD);
-                self.live = self.live.saturating_sub(1);
-                self.strike(key, state.id);
-                Some(state)
-            }
-            None => None,
-        }
+        let state = {
+            let cells = &self.rows.cells;
+            let index = cells.find(&words_of(key))?;
+            let state = cells.state(index);
+            cells.write(index, STATE_AT, DEAD);
+            state
+        };
+        self.live = self.live.saturating_sub(1);
+        let _ = self.strike(key, state.id);
+        Some(state)
     }
 }

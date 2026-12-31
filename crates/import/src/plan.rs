@@ -59,12 +59,11 @@ impl Plan {
     }
 
     pub fn shard_start(&self, shard: u64) -> [u8; 32] {
-        let mut key = [0u8; 32];
-        if self.shard_bits > 0 {
-            let head = (shard << (64 - self.shard_bits as u32)).to_be_bytes();
-            key[0..8].copy_from_slice(head.as_slice());
+        if self.shard_bits == 0 {
+            return [0u8; 32];
         }
-        key
+        let [b0, b1, b2, b3, b4, b5, b6, b7] = (shard << (64 - self.shard_bits as u32)).to_be_bytes();
+        [b0, b1, b2, b3, b4, b5, b6, b7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     }
 
     fn range(&self, size: u8, shard: u64) -> (u64, u64) {

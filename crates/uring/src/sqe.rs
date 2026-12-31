@@ -19,47 +19,52 @@ pub struct Sqe {
     bytes: [u8; SQE_SIZE],
 }
 
+macro_rules! put_u16 {
+    ($bytes:expr, $at:expr, $value:expr) => {{
+        let b = ($value as u16).to_ne_bytes();
+        $bytes[$at] = b[0];
+        $bytes[$at + 1] = b[1];
+    }};
+}
+
+macro_rules! put_u32 {
+    ($bytes:expr, $at:expr, $value:expr) => {{
+        let b = ($value as u32).to_ne_bytes();
+        $bytes[$at] = b[0];
+        $bytes[$at + 1] = b[1];
+        $bytes[$at + 2] = b[2];
+        $bytes[$at + 3] = b[3];
+    }};
+}
+
+macro_rules! put_u64 {
+    ($bytes:expr, $at:expr, $value:expr) => {{
+        let b = ($value as u64).to_ne_bytes();
+        $bytes[$at] = b[0];
+        $bytes[$at + 1] = b[1];
+        $bytes[$at + 2] = b[2];
+        $bytes[$at + 3] = b[3];
+        $bytes[$at + 4] = b[4];
+        $bytes[$at + 5] = b[5];
+        $bytes[$at + 6] = b[6];
+        $bytes[$at + 7] = b[7];
+    }};
+}
+
 impl Sqe {
-    fn put_u16(&mut self, at: usize, value: u16) {
-        let bytes = value.to_ne_bytes();
-        let mut i = 0;
-        while i < 2 {
-            self.bytes[at + i] = bytes[i];
-            i += 1;
-        }
-    }
-
-    fn put_u32(&mut self, at: usize, value: u32) {
-        let bytes = value.to_ne_bytes();
-        let mut i = 0;
-        while i < 4 {
-            self.bytes[at + i] = bytes[i];
-            i += 1;
-        }
-    }
-
-    fn put_u64(&mut self, at: usize, value: u64) {
-        let bytes = value.to_ne_bytes();
-        let mut i = 0;
-        while i < 8 {
-            self.bytes[at + i] = bytes[i];
-            i += 1;
-        }
-    }
-
     fn blank(opcode: u8, fd: i32, user_data: u64) -> Sqe {
         let mut sqe = Sqe { bytes: [0u8; SQE_SIZE] };
         sqe.bytes[SQE_OPCODE] = opcode;
-        sqe.put_u32(SQE_FD, fd as u32);
-        sqe.put_u64(SQE_USER_DATA, user_data);
+        put_u32!(sqe.bytes, SQE_FD, fd as u32);
+        put_u64!(sqe.bytes, SQE_USER_DATA, user_data);
         sqe
     }
 
     fn transfer(opcode: u8, fd: i32, address: usize, len: u32, offset: u64, user_data: u64) -> Sqe {
         let mut sqe = Sqe::blank(opcode, fd, user_data);
-        sqe.put_u64(SQE_ADDR, address as u64);
-        sqe.put_u32(SQE_LEN, len);
-        sqe.put_u64(SQE_OFF, offset);
+        put_u64!(sqe.bytes, SQE_ADDR, address as u64);
+        put_u32!(sqe.bytes, SQE_LEN, len);
+        put_u64!(sqe.bytes, SQE_OFF, offset);
         sqe
     }
 
@@ -85,25 +90,25 @@ impl Sqe {
 
     pub fn read_fixed(fd: i32, buffer: *mut u8, len: u32, offset: u64, buffer_index: u16, user_data: u64) -> Sqe {
         let mut sqe = Sqe::transfer(IORING_OP_READ_FIXED, fd, buffer as usize, len, offset, user_data);
-        sqe.put_u16(SQE_BUF_INDEX, buffer_index);
+        put_u16!(sqe.bytes, SQE_BUF_INDEX, buffer_index);
         sqe
     }
 
     pub fn write_fixed(fd: i32, data: *const u8, len: u32, offset: u64, buffer_index: u16, user_data: u64) -> Sqe {
         let mut sqe = Sqe::transfer(IORING_OP_WRITE_FIXED, fd, data as usize, len, offset, user_data);
-        sqe.put_u16(SQE_BUF_INDEX, buffer_index);
+        put_u16!(sqe.bytes, SQE_BUF_INDEX, buffer_index);
         sqe
     }
 
     pub fn fsync(fd: i32, fsync_flags: u32, user_data: u64) -> Sqe {
         let mut sqe = Sqe::blank(IORING_OP_FSYNC, fd, user_data);
-        sqe.put_u32(SQE_FSYNC_FLAGS, fsync_flags);
+        put_u32!(sqe.bytes, SQE_FSYNC_FLAGS, fsync_flags);
         sqe
     }
 
     pub fn openat(directory_fd: i32, path_with_nul: *const u8, open_flags: u32, mode: u32, user_data: u64) -> Sqe {
         let mut sqe = Sqe::transfer(IORING_OP_OPENAT, directory_fd, path_with_nul as usize, mode, 0, user_data);
-        sqe.put_u32(SQE_OPEN_FLAGS, open_flags);
+        put_u32!(sqe.bytes, SQE_OPEN_FLAGS, open_flags);
         sqe
     }
 
@@ -113,34 +118,34 @@ impl Sqe {
 
     pub fn send(fd: i32, data: *const u8, len: u32, msg_flags: u32, user_data: u64) -> Sqe {
         let mut sqe = Sqe::transfer(IORING_OP_SEND, fd, data as usize, len, 0, user_data);
-        sqe.put_u32(SQE_MSG_FLAGS, msg_flags);
+        put_u32!(sqe.bytes, SQE_MSG_FLAGS, msg_flags);
         sqe
     }
 
     pub fn recv(fd: i32, buffer: *mut u8, len: u32, msg_flags: u32, user_data: u64) -> Sqe {
         let mut sqe = Sqe::transfer(IORING_OP_RECV, fd, buffer as usize, len, 0, user_data);
-        sqe.put_u32(SQE_MSG_FLAGS, msg_flags);
+        put_u32!(sqe.bytes, SQE_MSG_FLAGS, msg_flags);
         sqe
     }
 
     pub fn accept(fd: i32, peer: *mut u8, peer_len: *mut u32, accept_flags: u32, user_data: u64) -> Sqe {
         let mut sqe = Sqe::blank(IORING_OP_ACCEPT, fd, user_data);
-        sqe.put_u64(SQE_ADDR, peer as usize as u64);
-        sqe.put_u64(SQE_ADDR2, peer_len as usize as u64);
-        sqe.put_u32(SQE_ACCEPT_FLAGS, accept_flags);
+        put_u64!(sqe.bytes, SQE_ADDR, peer as usize as u64);
+        put_u64!(sqe.bytes, SQE_ADDR2, peer_len as usize as u64);
+        put_u32!(sqe.bytes, SQE_ACCEPT_FLAGS, accept_flags);
         sqe
     }
 
     pub fn connect(fd: i32, address: *const u8, address_len: u32, user_data: u64) -> Sqe {
         let mut sqe = Sqe::blank(IORING_OP_CONNECT, fd, user_data);
-        sqe.put_u64(SQE_ADDR, address as usize as u64);
-        sqe.put_u64(SQE_OFF, address_len as u64);
+        put_u64!(sqe.bytes, SQE_ADDR, address as usize as u64);
+        put_u64!(sqe.bytes, SQE_OFF, address_len as u64);
         sqe
     }
 
     pub fn timeout(duration: *const Timespec, completions: u32, timeout_flags: u32, user_data: u64) -> Sqe {
         let mut sqe = Sqe::transfer(IORING_OP_TIMEOUT, NO_FD, duration as usize, 1, completions as u64, user_data);
-        sqe.put_u32(SQE_TIMEOUT_FLAGS, timeout_flags);
+        put_u32!(sqe.bytes, SQE_TIMEOUT_FLAGS, timeout_flags);
         sqe
     }
 
@@ -159,13 +164,16 @@ impl Sqe {
     }
 
     pub fn user_data(&self) -> u64 {
-        let mut bytes = [0u8; 8];
-        let mut i = 0;
-        while i < 8 {
-            bytes[i] = self.bytes[SQE_USER_DATA + i];
-            i += 1;
-        }
-        u64::from_ne_bytes(bytes)
+        u64::from_ne_bytes([
+            self.bytes[SQE_USER_DATA],
+            self.bytes[SQE_USER_DATA + 1],
+            self.bytes[SQE_USER_DATA + 2],
+            self.bytes[SQE_USER_DATA + 3],
+            self.bytes[SQE_USER_DATA + 4],
+            self.bytes[SQE_USER_DATA + 5],
+            self.bytes[SQE_USER_DATA + 6],
+            self.bytes[SQE_USER_DATA + 7],
+        ])
     }
 
     pub fn as_bytes(&self) -> &[u8; SQE_SIZE] {

@@ -8,13 +8,11 @@ pub const SIGTERM: u32 = 15;
 
 fn set_of(signals: &[u32]) -> Result<[u64; 1], Errno> {
     let mut set = 0u64;
-    let mut index = 0;
-    while index < signals.len() {
-        if signals[index] == 0 || signals[index] > 64 {
+    for &signal in signals.iter() {
+        if signal == 0 || signal > 64 {
             return Err(Errno(EINVAL));
         }
-        set |= 1u64 << (signals[index] - 1);
-        index += 1;
+        set |= 1u64 << (signal - 1);
     }
     Ok([set])
 }

@@ -31,9 +31,12 @@ pub fn next_stream(at: usize, total: usize, page: usize) -> Option<(usize, usize
 
 #[inline]
 pub fn next_run(pages: &[u32], targets: &[u8], start: usize) -> Option<(usize, usize, usize, u8)> {
+    if pages.len() != targets.len() {
+        return None;
+    }
     let first = *pages.get(start)? as usize;
     let target = *targets.get(start)?;
-    let limit = pages.len().min(targets.len());
+    let limit = pages.len();
     let mut len = 1usize;
     while len < RUN_PAGES {
         let Some(end) = start.checked_add(len) else {

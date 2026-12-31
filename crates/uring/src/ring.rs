@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use sys::errno::Errno;
 use sysraw::memory::Mapping;
-use sysraw::numbers::{EINTR, MAP_POPULATE};
+use sysraw::numbers::{EINTR, EINVAL, MAP_POPULATE};
 
 use crate::layout::*;
 use crate::sqe::{IoVec, Sqe};
@@ -79,17 +79,15 @@ pub struct Ring {
     cq_ring: Option<Mapping>,
 }
 
-fn put_u32(params: &mut [u8; PARAMS_SIZE], at: usize, value: u32) {
-    let bytes = value.to_ne_bytes();
-    let mut i = 0;
-    while i < 4 {
-        params[at + i] = bytes[i];
-        i += 1;
-    }
+fn put_u32(params: &mut [u8; PARAMS_SIZE], at: usize, value: u32) -> Result<(), Errno> {
+    let dst = params.get_mut(at..).and_then(|s| s.first_chunk_mut::<4>()).ok_or(Errno(EINVAL))?;
+    *dst = value.to_ne_bytes();
+    Ok(())
 }
 
-fn get_u32(params: &[u8; PARAMS_SIZE], at: usize) -> u32 {
-    u32::from_ne_bytes([params[at], params[at + 1], params[at + 2], params[at + 3]])
+fn get_u32(params: &[u8; PARAMS_SIZE], at: usize) -> Result<u32, Errno> {
+    let src = params.get(at..).and_then(|s| s.first_chunk::<4>()).ok_or(Errno(EINVAL))?;
+    Ok(u32::from_ne_bytes(*src))
 }
 
 fn load(address: usize, order: Ordering) -> u32 {
@@ -130,21 +128,21 @@ fn map_ring(fd: i32, offset: u64, len: usize) -> Result<Mapping, Errno> {
 impl Ring {
     pub fn new(config: Config) -> Result<Ring, Errno> {
         let mut params = [0u8; PARAMS_SIZE];
-        put_u32(&mut params, PARAMS_CQ_ENTRIES, config.cq_entries);
-        put_u32(&mut params, PARAMS_FLAGS, config.flags);
-        put_u32(&mut params, PARAMS_SQ_THREAD_CPU, config.sq_thread_cpu);
-        put_u32(&mut params, PARAMS_SQ_THREAD_IDLE, config.sq_thread_idle);
+        put_u32(&mut params, PARAMS_CQ_ENTRIES, config.cq_entries)?;
+        put_u32(&mut params, PARAMS_FLAGS, config.flags)?;
+        put_u32(&mut params, PARAMS_SQ_THREAD_CPU, config.sq_thread_cpu)?;
+        put_u32(&mut params, PARAMS_SQ_THREAD_IDLE, config.sq_thread_idle)?;
         let params_address = params.as_mut_slice().as_mut_ptr() as usize;
         let fd = match unsafe { sysraw::ioring::io_uring_setup(config.entries, params_address) } {
             Ok(fd) => fd,
             Err(errno) => return Err(errno),
         };
-        let sq_entries = get_u32(&params, PARAMS_SQ_ENTRIES);
-        let cq_entries = get_u32(&params, PARAMS_CQ_ENTRIES);
-        let features = get_u32(&params, PARAMS_FEATURES);
-        let flags = get_u32(&params, PARAMS_FLAGS);
-        let sq_len = get_u32(&params, PARAMS_SQ_ARRAY) as usize + sq_entries as usize * 4;
-        let cq_len = get_u32(&params, PARAMS_CQ_CQES) as usize + cq_entries as usize * CQE_SIZE;
+        let sq_entries = get_u32(&params, PARAMS_SQ_ENTRIES)?;
+        let cq_entries = get_u32(&params, PARAMS_CQ_ENTRIES)?;
+        let features = get_u32(&params, PARAMS_FEATURES)?;
+        let flags = get_u32(&params, PARAMS_FLAGS)?;
+        let sq_len = get_u32(&params, PARAMS_SQ_ARRAY)? as usize + sq_entries as usize * 4;
+        let cq_len = get_u32(&params, PARAMS_CQ_CQES)? as usize + cq_entries as usize * CQE_SIZE;
         let single = features & IORING_FEAT_SINGLE_MMAP != 0;
         let first_len = if single && cq_len > sq_len { cq_len } else { sq_len };
         let sq_ring = match map_ring(fd, IORING_OFF_SQ_RING, first_len) {
@@ -166,24 +164,24 @@ impl Ring {
             Err(errno) => return Err(errno),
         };
         let sq_base = sq_ring.address();
-        let sq_tail = sq_base + get_u32(&params, PARAMS_SQ_TAIL) as usize;
+        let sq_tail = sq_base + get_u32(&params, PARAMS_SQ_TAIL)? as usize;
         Ok(Ring {
             fd,
             flags,
             features,
-            sq_head: sq_base + get_u32(&params, PARAMS_SQ_HEAD) as usize,
+            sq_head: sq_base + get_u32(&params, PARAMS_SQ_HEAD)? as usize,
             sq_tail,
-            sq_flags: sq_base + get_u32(&params, PARAMS_SQ_FLAGS) as usize,
-            sq_dropped: sq_base + get_u32(&params, PARAMS_SQ_DROPPED) as usize,
-            sq_array: sq_base + get_u32(&params, PARAMS_SQ_ARRAY) as usize,
-            sq_mask: read_u32(sq_base + get_u32(&params, PARAMS_SQ_RING_MASK) as usize),
-            sq_entries: read_u32(sq_base + get_u32(&params, PARAMS_SQ_RING_ENTRIES) as usize),
-            cq_head: cq_base + get_u32(&params, PARAMS_CQ_HEAD) as usize,
-            cq_tail: cq_base + get_u32(&params, PARAMS_CQ_TAIL) as usize,
-            cq_overflow: cq_base + get_u32(&params, PARAMS_CQ_OVERFLOW) as usize,
-            cq_cqes: cq_base + get_u32(&params, PARAMS_CQ_CQES) as usize,
-            cq_mask: read_u32(cq_base + get_u32(&params, PARAMS_CQ_RING_MASK) as usize),
-            cq_entries: read_u32(cq_base + get_u32(&params, PARAMS_CQ_RING_ENTRIES) as usize),
+            sq_flags: sq_base + get_u32(&params, PARAMS_SQ_FLAGS)? as usize,
+            sq_dropped: sq_base + get_u32(&params, PARAMS_SQ_DROPPED)? as usize,
+            sq_array: sq_base + get_u32(&params, PARAMS_SQ_ARRAY)? as usize,
+            sq_mask: read_u32(sq_base + get_u32(&params, PARAMS_SQ_RING_MASK)? as usize),
+            sq_entries: read_u32(sq_base + get_u32(&params, PARAMS_SQ_RING_ENTRIES)? as usize),
+            cq_head: cq_base + get_u32(&params, PARAMS_CQ_HEAD)? as usize,
+            cq_tail: cq_base + get_u32(&params, PARAMS_CQ_TAIL)? as usize,
+            cq_overflow: cq_base + get_u32(&params, PARAMS_CQ_OVERFLOW)? as usize,
+            cq_cqes: cq_base + get_u32(&params, PARAMS_CQ_CQES)? as usize,
+            cq_mask: read_u32(cq_base + get_u32(&params, PARAMS_CQ_RING_MASK)? as usize),
+            cq_entries: read_u32(cq_base + get_u32(&params, PARAMS_CQ_RING_ENTRIES)? as usize),
             local_tail: load(sq_tail, Ordering::Acquire),
             sqes,
             sq_ring,

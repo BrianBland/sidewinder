@@ -73,10 +73,8 @@ pub fn set_sched_slice(tid: i32, nanos: u64) -> Result<(), Errno> {
 
 pub fn pin_to_cpu(cpu: usize) -> Result<(), Errno> {
     let mut mask = [0u64; 16];
-    if cpu >= 1024 {
-        return Err(Errno(EINVAL));
-    }
-    mask[cpu / 64] = 1u64 << (cpu % 64);
+    let slot = mask.get_mut(cpu / 64).ok_or(Errno(EINVAL))?;
+    *slot = 1u64 << (cpu % 64);
     sched_setaffinity(0, &mask)
 }
 
@@ -92,10 +90,8 @@ pub fn getcpu() -> Result<(u32, u32), Errno> {
 
 pub fn set_thread_name(name: &[u8]) -> Result<(), Errno> {
     let mut buffer = [0u8; 16];
-    let mut i = 0;
-    while i < name.len() && i < THREAD_NAME_LIMIT {
-        buffer[i] = name[i];
-        i += 1;
+    for (dst, &src) in buffer.iter_mut().take(THREAD_NAME_LIMIT).zip(name.iter()) {
+        *dst = src;
     }
     check_unit(unsafe { raw::syscall2(SYS_PRCTL, PR_SET_NAME, buffer.as_mut_slice().as_mut_ptr() as usize as i64) })
 }

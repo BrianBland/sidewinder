@@ -13,12 +13,12 @@ pub struct StorageMismatch {
 
 pub fn slot_leaf(leaf: &mut Vec<u8>, value: &U256) {
     let bytes = value.to_be_bytes();
-    let mut start = 0usize;
-    while bytes[start] == 0 {
-        start += 1;
+    let mut slice = bytes.as_slice();
+    while let Some((&0, rest)) = slice.split_first() {
+        slice = rest;
     }
     leaf.clear();
-    rlp::encode_bytes(leaf, &bytes[start..]);
+    rlp::encode_bytes(leaf, slice);
 }
 
 pub fn storage_root_of(store: &mut Store, builder: &mut HashBuilder, account_key: &[u8; 32]) -> Result<([u8; 32], u64), Error> {
@@ -178,10 +178,7 @@ impl RelaidCheck {
 pub fn verify_storage_roots(store: &mut Store, keys: &[[u8; 32]]) -> Result<Result<u64, StorageMismatch>, Error> {
     let mut builder = HashBuilder::new();
     let mut slots_total = 0u64;
-    let mut index = 0usize;
-    while index < keys.len() {
-        let key = &keys[index];
-        index += 1;
+    for key in keys.iter() {
         let stored = match store.account_hashed(key)? {
             Some(value) => value.storage_root,
             None => EMPTY_STORAGE_ROOT,

@@ -96,11 +96,11 @@ pub struct Importer<'a> {
 }
 
 fn trimmed(word: &[u8; 32]) -> &[u8] {
-    let mut start = 0usize;
-    while start < 32 && word[start] == 0 {
-        start += 1;
+    let mut slice = word.as_slice();
+    while let Some((&0, rest)) = slice.split_first() {
+        slice = rest;
     }
-    &word[start..32]
+    slice
 }
 
 impl<'a> Importer<'a> {
@@ -203,14 +203,13 @@ impl<'a> Importer<'a> {
         let bytes = (expected * SLOT_MEAN_BYTES).max(self.hint_bytes).max(self.blob.len() as u64 + 3 * self.blob_slots as u64);
         self.open_extent(ideal_size(bytes));
         let scratch = unsafe { self.extent_scratch.as_mut_slice() };
-        let mut key = [0u8; 32];
-        let mut at = 0usize;
-        while at < self.blob.len() {
-            key.copy_from_slice(&self.blob[at..at + 32]);
-            let len = self.blob[at + 32] as usize;
-            let value = &self.blob[at + 33..at + 33 + len];
-            self.extent.push(self.pages, scratch, &mut self.chunk, self.arena, &key, value)?;
-            at += 33 + len;
+        let mut rest = self.blob.as_slice();
+        while !rest.is_empty() {
+            let (key, tail) = rest.split_first_chunk::<32>().ok_or(Error::State)?;
+            let (&len, tail) = tail.split_first().ok_or(Error::State)?;
+            let (value, tail) = tail.split_at_checked(len as usize).ok_or(Error::State)?;
+            self.extent.push(self.pages, scratch, &mut self.chunk, self.arena, key, value)?;
+            rest = tail;
         }
         self.blob.clear();
         self.coded.clear();
@@ -294,7 +293,8 @@ impl<'a> Importer<'a> {
         let len = encode_entry(value, locator, self.coded.as_slice(), &mut encoded).ok_or(Error::State)?;
         self.coded.clear();
         let scratch = unsafe { self.account_scratch.as_mut_slice() };
-        self.accounts.push(self.pages, scratch, &mut self.chunk, self.arena, key, &encoded[0..len])?;
+        let slice = encoded.get(0..len).ok_or(Error::State)?;
+        self.accounts.push(self.pages, scratch, &mut self.chunk, self.arena, key, slice)?;
         self.totals.accounts += 1;
         Ok(())
     }

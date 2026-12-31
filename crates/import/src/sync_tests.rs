@@ -795,3 +795,24 @@ fn the_code_log_writes_the_bytes_of_the_code_store_and_goes_on_after_a_torn_end(
     remove_files(stored.as_slice());
     remove_files(logged.as_slice());
 }
+
+#[test]
+fn malformed_batch_and_part_return_error() {
+    let dir = prefix(99);
+    remove_files(dir.as_slice());
+    let shared = Shared::create(dir.as_slice()).unwrap();
+    let plan = snap::sync::Plan { first: Pivot { number: 10, hash: [1u8; 32] }, accounts: 100, account_bytes: 7200, depth: 1, shard_bits: 0 };
+    shared.main(snap::sync::Order::Plan(plan)).unwrap();
+    let mut hand = Hand::new(&shared, 16, 16);
+    let bad_batch = snap::sync::Batch {
+        shard: 0,
+        pivot: 10,
+        keys: vec![[1u8; 32], [2u8; 32]],
+        accounts: vec![],
+        storages: vec![],
+        larges: vec![],
+        cells: vec![],
+    };
+    assert!(matches!(hand.apply(0, snap::sync::Order::Batch(bad_batch)), Err(crate::Error::Order)));
+    remove_files(dir.as_slice());
+}

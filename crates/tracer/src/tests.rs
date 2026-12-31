@@ -398,3 +398,38 @@ fn out_of_bounds_plan_indices_do_not_panic() {
     assert_eq!(crate::trace_one(&plan, &job, &ledger, 0, &Tracer::Noop, &NOWHERE).err(), Some(Trouble::Missing));
     assert_eq!(crate::frames_of_one(&plan, &job, &ledger, 0, None).err(), Some(Trouble::Missing));
 }
+
+#[test]
+fn malformed_frames_fail_instead_of_serializing_a_different_trace() {
+    use crate::calls::write_calls;
+    use crate::flat::{write_flat, write_frames, Wanted};
+    use crate::frames::Frames;
+    use crate::run::Settled;
+    use evm::{Entered, FrameKind};
+    use json::Writer;
+
+    let root = Entered {
+        kind: FrameKind::Call, depth: 0, from: address(SENDER), to: address(COINBASE), input: &[],
+        value: U256::ZERO, gas: 100_000, state_gas: 0, native: false, logs: 0,
+    };
+    let child = Entered { depth: 1, input: b"child", ..root };
+    let settled = Settled {
+        gas_limit: 100_000, gas_used: 20_000, amsterdam: false,
+        block_execution: 20_000, block_state: 0, refund: 0, first_log: 0,
+    };
+    let mut frames = Frames::new(4096, false);
+    frames.enter(&root);
+    frames.enter(&child);
+    frames.all[1].parent = 2;
+
+    assert_eq!(write_flat(&mut Writer::new(), &frames, true, false, &settled, &NOWHERE), Err(Trouble::BadFrame));
+    assert_eq!(write_frames(&mut Writer::new(), &frames, &Wanted::all(), &settled, &NOWHERE, &mut Vec::new()), Err(Trouble::BadFrame));
+    assert_eq!(write_calls(&mut Writer::new(), &frames, &[], false, false, &settled), Err(Trouble::BadFrame));
+
+    let mut other = Frames::new(4096, false);
+    other.enter(&root);
+    other.all[0].output = frames.all[1].input;
+    assert_eq!(write_flat(&mut Writer::new(), &other, true, false, &settled, &NOWHERE), Err(Trouble::BadFrame));
+    assert_eq!(write_frames(&mut Writer::new(), &other, &Wanted::all(), &settled, &NOWHERE, &mut Vec::new()), Err(Trouble::BadFrame));
+    assert_eq!(write_calls(&mut Writer::new(), &other, &[], false, false, &settled), Err(Trouble::BadFrame));
+}

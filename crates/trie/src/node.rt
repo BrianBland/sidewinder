@@ -81,6 +81,7 @@ impl NodeRef {
     #[total]
     pub fn inline_node(&self) -> &[u8]
         ensures { result.now ≡ cond (eqb (length self.now) 32) [] self.now }
+        ensures valid { length result.now < 32 }
     {
         if self.len == 32 {
             return &self.bytes[..0];

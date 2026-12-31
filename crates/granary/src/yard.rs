@@ -4,7 +4,6 @@ use std::cell::UnsafeCell;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-const PAGE: usize = 1 << 12;
 const HUGE_PAGE: usize = 1 << 21;
 const FIELD: usize = 1 << 25;
 const SLOTS: usize = 1 << 22;
@@ -88,13 +87,16 @@ fn stride_of(bytes: usize) -> usize {
     if bytes < HUGE_PAGE { bytes } else { bytes.next_multiple_of(HUGE_PAGE) }
 }
 
-fn enter(lot: usize) -> &'static mut Piles {
-    lock(&YARD[lot].locked);
-    unsafe { &mut *YARD[lot].piles.get() }
+fn enter(lot: usize) -> Option<&'static mut Piles> {
+    let slot = YARD.get(lot)?;
+    lock(&slot.locked);
+    Some(unsafe { &mut *slot.piles.get() })
 }
 
 fn leave(lot: usize) {
-    YARD[lot].locked.store(false, Ordering::Release);
+    if let Some(slot) = YARD.get(lot) {
+        slot.locked.store(false, Ordering::Release);
+    }
 }
 
 impl Piles {
@@ -176,15 +178,19 @@ pub fn take(size: usize) -> (*mut u8, bool) {
     }
     let class = class_of(size);
     let (lot, bytes) = (class - CLASSES, bytes_of(class));
-    let piles = enter(lot);
-    let warm = piles.pop_warm();
-    let block = if !warm.is_null() {
-        warm
+    let (block, warm) = if let Some(piles) = enter(lot) {
+        let warm = piles.pop_warm();
+        let block = if !warm.is_null() {
+            warm
+        } else {
+            let cold = piles.pop_cold();
+            if cold.is_null() { piles.carve(bytes) } else { cold }
+        };
+        leave(lot);
+        (block, warm)
     } else {
-        let cold = piles.pop_cold();
-        if cold.is_null() { piles.carve(bytes) } else { cold }
+        (null_mut(), null_mut())
     };
-    leave(lot);
     if !warm.is_null() {
         IDLE.fetch_sub(bytes, Ordering::Relaxed);
     } else if !block.is_null() {
@@ -195,13 +201,18 @@ pub fn take(size: usize) -> (*mut u8, bool) {
 
 fn chill(block: *mut u8, lot: usize, bytes: usize) -> bool {
     let dropped = unsafe { madvise(block, bytes, DROP_PAGES) } == 0;
-    let piles = enter(lot);
-    if dropped {
-        piles.push_cold(block);
+    if let Some(piles) = enter(lot) {
+        if dropped {
+            piles.push_cold(block);
+        } else {
+            piles.push_warm(block);
+        }
+        leave(lot);
     } else {
-        piles.push_warm(block);
+        unsafe { munmap(block, bytes) };
+        HELD.fetch_sub(bytes, Ordering::Relaxed);
+        return true;
     }
-    leave(lot);
     if dropped {
         HELD.fetch_sub(bytes, Ordering::Relaxed);
         RETURNED.fetch_add(bytes, Ordering::Relaxed);
@@ -224,8 +235,14 @@ pub fn give(block: *mut u8, size: usize) {
         }
         return;
     }
-    enter(lot).push_warm(block);
-    leave(lot);
+    if let Some(piles) = enter(lot) {
+        piles.push_warm(block);
+        leave(lot);
+    } else {
+        IDLE.fetch_sub(bytes, Ordering::Relaxed);
+        unsafe { munmap(block, bytes) };
+        HELD.fetch_sub(bytes, Ordering::Relaxed);
+    }
 }
 
 pub fn resize(block: *mut u8, size: usize, wanted: usize) -> *mut u8 {
@@ -245,19 +262,20 @@ pub fn resize(block: *mut u8, size: usize, wanted: usize) -> *mut u8 {
 pub fn tidy() -> usize {
     let mut returned: usize = 0;
     let mut blocks = [null_mut(); HANDFUL];
-    for lot in 0..LOTS {
+    for (lot, slot) in YARD.iter().enumerate() {
         let bytes = bytes_of(CLASSES + lot);
         loop {
-            let piles = enter(lot);
+            lock(&slot.locked);
+            let piles = unsafe { &mut *slot.piles.get() };
             let count = piles.unwanted(&mut blocks);
             if count == 0 {
                 piles.least = piles.warm;
             }
-            leave(lot);
+            slot.locked.store(false, Ordering::Release);
             if count == 0 {
                 break;
             }
-            for block in &blocks[..count] {
+            for block in blocks.iter().take(count) {
                 if chill(*block, lot, bytes) {
                     IDLE.fetch_sub(bytes, Ordering::Relaxed);
                     returned += bytes;

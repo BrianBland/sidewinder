@@ -4,8 +4,9 @@ use std::time::{Duration, Instant};
 use beaconchain::walker::Walker;
 use beaconchain::Root;
 use beaconstate::place::blob;
+use beaconstate::BeaconState;
 use gossiprules::epochs::{committees_of_state, sync_members, Committees, SyncMembers};
-use statetransition::Checks;
+use statetransition::{access, Checks, Context};
 
 use crate::beacon_door::{Client, Reply};
 use crate::beacon_routes::{refusal, Api, Found};
@@ -145,6 +146,18 @@ fn kept_slots(folder: &str, below: u64) -> Vec<u64> {
     slots
 }
 
+fn committees_at(context: &mut Context, state: &BeaconState, slot: u64) -> Result<Vec<Arc<Committees>>, Reply> {
+    let now = slot / context.preset().slots_per_epoch;
+    let epochs = [now.checked_sub(1), Some(now), now.checked_add(1)];
+    let mut committees = Vec::with_capacity(epochs.len());
+    for epoch in epochs.into_iter().flatten() {
+        committees.push(committees_of_state(context, state, epoch, &[0; 32], None).map_err(|why| {
+            refusal(500, &format!("beacon state at slot {slot}: committees of epoch {epoch}: {}", why.reason))
+        })?);
+    }
+    Ok(committees)
+}
+
 impl Api {
     fn way_to(&self, picture: &Picture, slot: u64) -> Option<(Kept, Vec<Found>)> {
         for from in kept_slots(&self.hub.folder, slot).into_iter().rev() {
@@ -190,17 +203,15 @@ impl Api {
 
     fn seats_of(&self, kept: &Kept) -> Result<Seats, Reply> {
         let broken = || refusal(500, &format!("beacon state at slot {}: the state could not be read", kept.slot));
-        let read = kept.with(|bytes| beaconchain::anchor::read(&self.hub.network, bytes, THREADS));
-        let anchor = read.and_then(|read| read.ok()).ok_or_else(broken)?;
-        let mut seed = [0u8; 32];
-        let _ = sys::file::fill_random(&mut seed);
-        let mut walker = Walker::new(anchor, &self.hub.config, &seed);
-        let (state, context) = walker.parts();
-        let now = kept.slot / self.hub.network.preset.slots_per_epoch;
-        let epochs = [now.checked_sub(1), Some(now), now.checked_add(1)];
-        let committees = epochs.into_iter().flatten().filter_map(|epoch| committees_of_state(context, state, epoch, &[0; 32], None).ok()).collect();
-        let sync_current = Arc::new(sync_members(state, blob::CURRENT_SYNC_COMMITTEE));
-        let sync_next = Arc::new(sync_members(state, blob::NEXT_SYNC_COMMITTEE));
+        let forms = &self.hub.shapes_at(kept.slot).forms;
+        let mut state = kept.with(|bytes| BeaconState::decode(forms, bytes, THREADS)).flatten().ok_or_else(broken)?;
+        if access::slot(&state) != kept.slot || state.blob(blob::GENESIS_VALIDATORS_ROOT) != self.hub.network.genesis_validators_root {
+            return Err(broken());
+        }
+        let mut context = Context::new(&self.hub.config);
+        let committees = committees_at(&mut context, &state, kept.slot)?;
+        let sync_current = Arc::new(sync_members(&mut state, blob::CURRENT_SYNC_COMMITTEE));
+        let sync_next = Arc::new(sync_members(&mut state, blob::NEXT_SYNC_COMMITTEE));
         Ok(Seats { slot: kept.slot, root: kept.root, committees, sync_current, sync_next })
     }
 
@@ -298,7 +309,7 @@ mod tests {
     #[test]
     fn a_state_between_the_kept_ones_is_the_one_the_chain_had_and_the_limit_of_blocks_holds() {
         const LAST: u64 = 24;
-        const EMPTY: u64 = 13;
+        const EMPTY: u64 = 16;
         let mut setup = Setup::minimal(64);
         setup.slot_ms = 3_600_000;
         setup.genesis_time = crate::beacon_chain::unix_ms() / 1_000 - LAST * 3_600 - 600;
@@ -358,6 +369,11 @@ mod tests {
         assert!(data_of("/eth/v1/beacon/states/0/committees").len() > 200, "the kept state has committees as well");
         let members = data_of("/eth/v1/beacon/states/17/sync_committees");
         assert!(members.len() > 200 && members == data_of("/eth/v1/beacon/states/head/sync_committees"), "{members}");
+        assert_eq!(data_of(&format!("/eth/v1/beacon/states/{EMPTY}/committees?slot={EMPTY}")), data_of(&format!("/eth/v1/beacon/states/17/committees?slot={EMPTY}")));
+        assert_eq!(data_of(&format!("/eth/v1/beacon/states/{EMPTY}/sync_committees")), members);
+        for part in ["committees", "sync_committees"] {
+            assert_eq!(ask(port, &format!("/eth/v1/beacon/states/{}/{part}", LAST + 40), JSON).expect("an answer").0, 404);
+        }
         for (path, wanted) in [("17/committees?epoch=4", 400), ("17/committees?epoch=0", 404), ("17/sync_committees?epoch=4000", 400)] {
             assert_eq!(ask(port, &format!("/eth/v1/beacon/states/{path}"), JSON).expect("an answer").0, wanted, "{path}");
         }
@@ -367,6 +383,19 @@ mod tests {
         assert_eq!(state_of(LAST + 40).0, 404);
         full.stop();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_failure_to_compute_committees_is_reported() {
+        let maker = Maker::new(&Setup::minimal(64)).expect("a maker");
+        let mut config = beaconstate::Config::of(&maker.network).expect("a config");
+        let anchor = beaconchain::anchor::read(&maker.network, maker.genesis(), THREADS).expect("a state");
+        config.preset.target_committee_size = 0;
+        let reply = committees_at(&mut Context::new(&config), &anchor.state, 0).err().expect("committee computation must fail");
+        assert_eq!(reply.status, 500);
+        let crate::beacon_door::Body::Whole(body) = reply.body else { panic!("a JSON error") };
+        let message = String::from_utf8_lossy(&body);
+        assert!(message.contains("committees of epoch 0") && message.contains("division by zero"), "{message}");
     }
 
     #[test]

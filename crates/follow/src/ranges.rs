@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use annals::ACCOUNTS;
@@ -16,34 +16,33 @@ pub type Span = (B256, Option<B256>);
 pub(crate) const TWIGS_KEPT: usize = 4;
 
 pub struct Twigs {
-    kept: Vec<(B256, usize, usize, Twig)>,
+    kept: VecDeque<(B256, usize, usize, Twig)>,
     pub built: u64,
     pub found: u64,
 }
 
 impl Twigs {
     pub fn new() -> Twigs {
-        Twigs { kept: Vec::new(), built: 0, found: 0 }
+        Twigs { kept: VecDeque::new(), built: 0, found: 0 }
     }
 
     pub(crate) fn kept(&self) -> usize {
         self.kept.len()
     }
 
-    pub(crate) fn find(&mut self, trie: &B256, hang: &Hang) -> Option<usize> {
-        let at = self.kept.iter().position(|(other, depth, prefix, twig)| other == trie && *depth == hang.depth && *prefix == hang.prefix && hang.holds(twig))?;
+    pub(crate) fn find(&mut self, trie: &B256, hang: &Hang) -> Option<&Twig> {
+        let found = self.kept.iter().find(|(other, depth, prefix, twig)| other == trie && *depth == hang.depth && *prefix == hang.prefix && hang.holds(twig))?;
         self.found += 1;
-        Some(at)
+        Some(&found.3)
     }
 
-    pub(crate) fn keep(&mut self, trie: &B256, hang: &Hang, twig: Twig) -> usize {
+    pub(crate) fn keep(&mut self, trie: &B256, hang: &Hang, twig: Twig) {
         self.built += 1;
         self.kept.retain(|(other, depth, prefix, _)| !(other == trie && *depth == hang.depth && *prefix == hang.prefix));
         if self.kept.len() >= TWIGS_KEPT {
-            self.kept.remove(0);
+            self.kept.pop_front();
         }
-        self.kept.push((*trie, hang.depth, hang.prefix, twig));
-        self.kept.len() - 1
+        self.kept.push_back((*trie, hang.depth, hang.prefix, twig));
     }
 }
 
@@ -75,20 +74,19 @@ impl TailReader {
         };
         let mut nodes = trunk.nodes;
         let Some(hang) = trunk.hang else { return Ok(nodes) };
-        let at = match twigs.find(&ACCOUNTS, &hang) {
-            Some(at) => at,
-            None => {
-                let accounts = self.accounts_spanning(view, lookout, then, &range_of(&hang), latest, rest)?;
-                let Some(twig) = account_twig(&accounts, &hang) else {
-                    if let Some(then) = then {
-                        then.settled(lookout)?;
-                    }
-                    return Err(Fault::Moved);
-                };
-                twigs.keep(&ACCOUNTS, &hang, twig)
-            }
-        };
-        twigs.kept[at].3.collect(key, &mut nodes);
+        if let Some(twig) = twigs.find(&ACCOUNTS, &hang) {
+            twig.collect(key, &mut nodes);
+        } else {
+            let accounts = self.accounts_spanning(view, lookout, then, &range_of(&hang), latest, rest)?;
+            let Some(twig) = account_twig(&accounts, &hang) else {
+                if let Some(then) = then {
+                    then.settled(lookout)?;
+                }
+                return Err(Fault::Moved);
+            };
+            twig.collect(key, &mut nodes);
+            twigs.keep(&ACCOUNTS, &hang, twig);
+        }
         Ok(nodes)
     }
 
@@ -134,22 +132,21 @@ impl TailReader {
         };
         let mut nodes = climb.nodes;
         let Some(hang) = climb.hang else { return Ok(nodes) };
-        let at = match twigs.find(account_key, &hang) {
-            Some(at) => at,
-            None => {
-                let slots = self.slots_spanning(view, then, account_key, &range_of(&hang), latest, rest)?;
-                rest();
-                let twig = Twig::grow(slot_leaves(slots), hang.from);
-                if !hang.holds(&twig) {
-                    if let Some(then) = then {
-                        then.settled(lookout)?;
-                    }
-                    return Err(Fault::Moved);
+        if let Some(twig) = twigs.find(account_key, &hang) {
+            twig.collect(key, &mut nodes);
+        } else {
+            let slots = self.slots_spanning(view, then, account_key, &range_of(&hang), latest, rest)?;
+            rest();
+            let twig = Twig::grow(slot_leaves(slots), hang.from);
+            if !hang.holds(&twig) {
+                if let Some(then) = then {
+                    then.settled(lookout)?;
                 }
-                twigs.keep(account_key, &hang, twig)
+                return Err(Fault::Moved);
             }
-        };
-        twigs.kept[at].3.collect(key, &mut nodes);
+            twig.collect(key, &mut nodes);
+            twigs.keep(account_key, &hang, twig);
+        }
         Ok(nodes)
     }
 }

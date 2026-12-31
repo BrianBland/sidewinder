@@ -8,7 +8,8 @@ const LONGEST_GAP: u64 = 200_000_000;
 const CANDIDATES: usize = 4;
 const REMEMBERED: usize = 64;
 const QUIET_NS: u64 = 4 * SECOND;
-const STALL_NS: u64 = 20 * SECOND;
+const STALL_NS: u64 = 4 * SECOND;
+const ABANDON_NS: u64 = 20 * SECOND;
 const HOPELESS_NS: u64 = 30 * SECOND;
 const FIRM_RANGES: usize = 3;
 
@@ -194,6 +195,7 @@ pub struct Guide {
     attempts: u64,
     mark: (u64, usize),
     moved_at: u64,
+    retried: bool,
     proven: u64,
     signed: u64,
     first_word: u64,
@@ -205,7 +207,7 @@ pub struct Guide {
 
 impl Guide {
     pub fn new(milestones: Vec<(u64, B256)>, listens: bool, undo: u64, first_word_s: u64, head: u64, now: u64) -> Guide {
-        Guide { milestones, state: State::Idle, listens, undo, rest_until: 0, began: now, heard_at: 0, attempts: 0, mark: (0, 0), moved_at: now, proven: head, signed: head, first_word: first_word_s * SECOND, waiting_said_at: 0, refused: VecDeque::new(), refused_at: None, doubtful: None }
+        Guide { milestones, state: State::Idle, listens, undo, rest_until: 0, began: now, heard_at: 0, attempts: 0, mark: (0, 0), moved_at: now, retried: false, proven: head, signed: head, first_word: first_word_s * SECOND, waiting_said_at: 0, refused: VecDeque::new(), refused_at: None, doubtful: None }
     }
 
     pub fn signed(&self) -> u64 {
@@ -347,6 +349,7 @@ impl Guide {
                     }
                 } else {
                     self.moved_at = view.now;
+                    self.retried = false;
                 }
                 None
             }
@@ -376,11 +379,22 @@ impl Guide {
         if mark != self.mark {
             self.mark = mark;
             self.moved_at = view.now;
-        } else if view.now - self.moved_at > STALL_NS {
+            self.retried = false;
+        } else if view.now - self.moved_at > ABANDON_NS {
             println!("I\tcatch_up_stalled\t{}..{}\tasking again", view.next, self.last());
             self.attempts += 1;
             self.doubtful = Some(self.last() + 1).filter(|_| self.vouched());
             self.rest(net, view.now, 1);
+        } else if !self.retried && view.now - self.moved_at >= STALL_NS {
+            if let State::Fetch(goal) = self.state {
+                if goal.vouched && !goal.milestone && goal.last.saturating_sub(goal.first) < LONG_GAP
+                    && net.sched_stats().is_some_and(every_request_failed)
+                {
+                    println!("I\tcatch_up_idle\t{}..{}\tasking again", view.next, goal.last);
+                    net.start_backfill_known(view.next, goal.last, Some(goal.anchor), goal.last);
+                    self.retried = true;
+                }
+            }
         }
     }
 
@@ -451,6 +465,51 @@ impl Guide {
         }
         self.mark = (view.next, 0);
         self.moved_at = view.now;
+        self.retried = false;
         println!("I\tgap\t{}..{}\tvouched\t{}", goal.first, goal.last, goal.vouched as u8);
+    }
+}
+
+fn every_request_failed(stats: elnet::sched::SchedStats) -> bool {
+    stats.requests.iter().zip(&stats.timeouts).zip(&stats.empty).zip(&stats.invalid).all(|(((sent, timed_out), empty), invalid)| {
+        *sent == timed_out.saturating_add(*empty).saturating_add(*invalid)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elnet::sched::{SchedConfig, Scheduler};
+
+    #[test]
+    fn an_idle_fetch_retries_after_four_seconds_and_a_request_in_progress_is_left_alone() {
+        let mut config = elnet::Config::base_mainnet(&[1; 32], &[2; 32]);
+        config.tcp_port = None;
+        config.udp_port = None;
+        let mut net = elnet::Node::new(config).expect("a node");
+        let mut guide = Guide::new(Vec::new(), true, 64, 0, 10, SECOND);
+        let mut view = View { now: SECOND, next: 11, parent: [1; 32], lead: Some((12, [2; 32])), held: false, tip: 12, estimate: 0, limit: 12 };
+        guide.step(&mut net, &view);
+        assert!(guide.busy());
+        view.now = 5 * SECOND - 1;
+        guide.step(&mut net, &view);
+        assert!(!guide.retried);
+        view.now += 1;
+        guide.step(&mut net, &view);
+        assert!(guide.retried);
+        assert!(guide.busy() && guide.take_doubtful().is_none());
+        view.now = 21 * SECOND + 1;
+        guide.step(&mut net, &view);
+        assert!(!guide.busy() && guide.take_doubtful() == Some(12));
+
+        let config = SchedConfig::new();
+        let mut scheduler = Scheduler::new(11, 11, Some([2; 32]), config);
+        scheduler.add_peer(1, 0, 12);
+        scheduler.add_peer(2, 0, 12);
+        scheduler.poll(0, &mut Vec::new());
+        scheduler.poll(4_000, &mut Vec::new());
+        assert!(!every_request_failed(scheduler.stats()));
+        assert_eq!(scheduler.stats().seconded, 1);
+        assert_eq!(scheduler.stats().timeouts, [0; 2]);
     }
 }

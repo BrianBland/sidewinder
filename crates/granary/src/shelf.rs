@@ -46,10 +46,10 @@ fn furnished() -> *mut Cache {
         return parked;
     }
     let cache: *mut Cache = unsafe { System.alloc_zeroed(Layout::new::<Cache>()) }.cast();
-    let mut class: usize = 0;
-    while !cache.is_null() && class < CLASSES {
-        unsafe { (*cache).shelves[class].batch = batch_of(class) };
-        class += 1;
+    if !cache.is_null() {
+        for (class, shelf) in unsafe { (*cache).shelves.iter_mut().enumerate() } {
+            shelf.batch = batch_of(class);
+        }
     }
     cache
 }
@@ -118,14 +118,17 @@ fn take(class: usize) -> *mut u8 {
     if cache.is_null() {
         return first(class, null_mut());
     }
-    let shelf = unsafe { &mut (*cache).shelves[class] };
-    let node = shelf.free;
-    if node.is_null() {
-        return restock(shelf, class);
+    if let Some(shelf) = unsafe { (*cache).shelves.get_mut(class) } {
+        let node = shelf.free;
+        if node.is_null() {
+            return restock(shelf, class);
+        }
+        shelf.free = unsafe { (*node).next };
+        shelf.count -= 1;
+        node.cast()
+    } else {
+        null_mut()
     }
-    shelf.free = unsafe { (*node).next };
-    shelf.count -= 1;
-    node.cast()
 }
 
 #[inline(always)]
@@ -135,13 +138,14 @@ fn give(at: *mut u8, class: usize) -> *mut u8 {
     if cache.is_null() {
         return first(class, node);
     }
-    let shelf = unsafe { &mut (*cache).shelves[class] };
-    if shelf.count >= shelf.batch {
-        unload(shelf, class);
+    if let Some(shelf) = unsafe { (*cache).shelves.get_mut(class) } {
+        if shelf.count >= shelf.batch {
+            unload(shelf, class);
+        }
+        unsafe { (*node).next = shelf.free };
+        shelf.free = node;
+        shelf.count += 1;
     }
-    unsafe { (*node).next = shelf.free };
-    shelf.free = node;
-    shelf.count += 1;
     null_mut()
 }
 

@@ -2,9 +2,12 @@
 #![never_panics]
 
 pub mod cell;
+pub mod lanes;
+pub mod lookout;
 pub mod memo;
 pub mod sheets;
 pub mod spill;
+pub mod state;
 pub mod strip;
 pub mod subtrie;
 pub mod table;

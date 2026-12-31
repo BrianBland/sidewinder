@@ -42,20 +42,21 @@ pub fn next_depth(current: usize, count: u64, leaves_per_slot: u64) -> usize {
 }
 
 #[inline]
-pub fn nibble_at(key: &[u8; 32], position: usize) -> u8 {
-    if position >= 64 {
-        return 0;
-    }
+pub fn nibble_at(key: &[u8; 32], position: usize) -> u8
+    requires { position < 64 }
+    ensures { result < 16 }
+{
     let byte = key[position / 2];
     if position % 2 == 0 { byte >> 4 } else { byte & 0x0f }
 }
 
 #[inline]
-pub fn prefix_of(key: &[u8; 32], depth: usize) -> usize {
-    let limit = if depth < 64 { depth } else { 64 };
+pub fn prefix_of(key: &[u8; 32], depth: usize) -> usize
+    requires { depth ≤ 64 }
+{
     let mut prefix = 0usize;
     let mut position = 0usize;
-    while position < limit {
+    while position < depth {
         prefix = (prefix << 4) | nibble_at(key, position) as usize;
         position += 1;
     }
@@ -63,13 +64,14 @@ pub fn prefix_of(key: &[u8; 32], depth: usize) -> usize {
 }
 
 #[inline]
-pub fn prefix_start(prefix: usize, depth: usize) -> [u8; 32] {
-    let limit = if depth < 64 { depth } else { 64 };
+pub fn prefix_start(prefix: usize, depth: usize) -> [u8; 32]
+    requires { depth ≤ 64 }
+{
     let mut key = [0u8; 32];
     let prefix = prefix as u64;
     let mut position = 0usize;
-    while position < limit {
-        let shift = (limit - 1 - position) * 4;
+    while position < depth {
+        let shift = (depth - 1 - position) * 4;
         let nibble = if shift < 64 { ((prefix >> shift as u32) & 0x0f) as u8 } else { 0 };
         if position % 2 == 0 {
             key[position / 2] |= nibble << 4;
@@ -158,6 +160,7 @@ pub struct Fold {
     total: u64,
     error: Option<trie::Error>,
     ghost ready: { trie_specs.Ready builder },
+    ghost depth_ok: { depth < 64 },
 }
 
 impl Fold {
@@ -175,7 +178,9 @@ impl Fold {
         }
     }
 
-    pub fn begin(&mut self, depth: usize) {
+    pub fn begin(&mut self, depth: usize)
+        requires { depth < 64 }
+    {
         self.builder.reset();
         self.depth = depth;
         self.open = false;
@@ -247,7 +252,9 @@ impl Fold {
     }
 }
 
-pub fn subtrie_ref(fold: &mut Fold, depth: usize, keys: &[[u8; 32]], values: &[&[u8]]) -> Result<Option<Sub>, trie::Error> {
+pub fn subtrie_ref(fold: &mut Fold, depth: usize, keys: &[[u8; 32]], values: &[&[u8]]) -> Result<Option<Sub>, trie::Error>
+    requires { depth < 64 }
+{
     if keys.len() != values.len() {
         return Err(trie::Error::KeyPrefix);
     }
@@ -267,7 +274,9 @@ pub fn subtrie_ref(fold: &mut Fold, depth: usize, keys: &[[u8; 32]], values: &[&
 }
 
 #[inline]
-pub fn combine(tags: &[u8; 16], refs: &[u8; 512], out: &mut Vec<u8>) -> (u8, usize) {
+pub fn combine(tags: &[u8; 16], refs: &[u8; 512], out: &mut Vec<u8>) -> (u8, usize)
+    ensures { result.1 < 16 }
+{
     let mut present = 0usize;
     let mut last = 0usize;
     let mut payload = 1usize;
@@ -278,7 +287,7 @@ pub fn combine(tags: &[u8; 16], refs: &[u8; 512], out: &mut Vec<u8>) -> (u8, usi
             payload = payload.saturating_add(1);
         } else {
             present = present.saturating_add(1);
-            last = index;
+            last = index & 15;
             payload = payload.saturating_add(if tag >= TAG_HASH { 33 } else { tag as usize });
         }
         index += 1;
@@ -287,9 +296,7 @@ pub fn combine(tags: &[u8; 16], refs: &[u8; 512], out: &mut Vec<u8>) -> (u8, usi
         return (NODE_EMPTY, 0);
     }
     if present == 1 {
-        if last >= 16 {
-            return (NODE_EMPTY, 0);
-        }
+        let last = last & 15;
         if tags[last] != TAG_BRANCH {
             return (NODE_CHAIN, last);
         }
@@ -324,4 +331,32 @@ pub fn combine(tags: &[u8; 16], refs: &[u8; 512], out: &mut Vec<u8>) -> (u8, usi
     }
     out.push(0x80);
     (NODE_BRANCH, 0)
+}
+
+#[inline]
+pub fn ref_entry(node: &NodeRef, branch: bool) -> (u8, [u8; 32]) {
+    let mut bytes = [0u8; 32];
+    if node.is_empty() {
+        return (TAG_EMPTY, bytes);
+    }
+    match node.as_hash() {
+        Some(hash) => {
+            let mut i = 0usize;
+            while i < 32 {
+                bytes[i] = hash[i];
+                i += 1;
+            }
+            (if branch { TAG_BRANCH } else { TAG_HASH }, bytes)
+        }
+        None => {
+            let inline = node.inline_node();
+            let len = inline.len();
+            let mut i = 0usize;
+            while i < len {
+                bytes[i] = inline[i];
+                i += 1;
+            }
+            (len as u8, bytes)
+        }
+    }
 }

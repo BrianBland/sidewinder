@@ -1,27 +1,33 @@
-"""Counts possible panic sites in the node and unproved store code, file by file, and silent defaults in coil and rootd.
+"""Counts possible panic sites in the node and unproved store code, file by file, and silent defaults across the store.
 
 A file missing from its allowance has none. Use --write to lower existing allowances.
 Needs the workspace left by tools/rustc_check.py in SW_RUSTC_DIR and a toolchain with clippy
 (which SW_CLIPPY_TOOLCHAIN can select)."""
-import collections, glob, json, os, re, subprocess, sys
+import bisect, collections, glob, json, os, re, subprocess, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORK = os.environ.get("SW_RUSTC_DIR", os.path.join(ROOT, "target", "rustc"))
 STORE = ("coil", "rootd", "uring", "sysraw", "import", "follow", "granary")
+PROVED_STORE = ("roots", "record", "page", "pagemap")
 TARGETS = ("tool_node", *STORE)
 NODE_PREFIX = "tools/node/"
 LISTS = {"node": os.path.join(ROOT, "tools", "node", "panic_sites.txt"),
          "store": os.path.join(ROOT, "tools", "store_panic_sites.txt")}
-SILENT_CRATES = ("coil", "rootd")
+SILENT_CRATES = (*STORE, *PROVED_STORE)
 SILENT_LIST = os.path.join(ROOT, "tools", "store_silent_sites.txt")
 SILENT_PATTERNS = (
-    ("else_return", re.compile(r"\belse\s*\{\s*return\b[^}]*\}")),
+    ("else_return", re.compile(r"\belse\s*\{\s*return\b(?!\s+Err\b)[^}]*\}")),
     ("else_continue", re.compile(r"\belse\s*\{\s*continue\s*;?\s*\}")),
     ("else_break", re.compile(r"\belse\s*\{\s*break\b[^}]*\}")),
-    ("unwrap_or", re.compile(r"\bunwrap_or\s*\(")),
-    ("map_or", re.compile(r"\bmap_or\s*\(")),
+    ("unwrap_or", re.compile(r"\bunwrap_or(?:_default|_else)?\s*\(")),
+    ("map_or", re.compile(r"\bmap_or(?:_else)?\s*\(")),
     ("let_discard", re.compile(r"\blet\s+_\s*=")),
+    ("none_arm", re.compile(r"\bNone\s*=>\s*(?!return\s+Err\b|Err\s*\(|(?:self\.)?(?:[a-z_]+\.)*(?:fault\.trip|trip_fault)\b|\{\s*(?:self\.)?(?:[a-z_]+\.)*(?:fault\.trip|trip_fault)\b)(?:\{\s*(?:return\b(?!\s+Err\b)|continue\b|break\b)|&\[\s*\]|&mut\s*\[\s*\]|0(?:[uif](?:8|16|32|64|128|size))?\b|false\b|true\b|return\b(?!\s+Err\b)|continue\b|break\b|\(\s*\)|\"\"|Vec::new\(\)|Place::new\(|EMPTY_|ZERO_|None\b|Ok\s*\(|usize::MAX\b|u\d+::MAX\b)")),
+    ("err_arm", re.compile(r"\bErr\s*\(\s*_\s*\)\s*=>\s*(?!return\s+Err\b|Err\s*\(|(?:self\.)?(?:[a-z_]+\.)*(?:fault\.trip|trip_fault)\b|\{\s*(?:self\.)?(?:[a-z_]+\.)*(?:fault\.trip|trip_fault)\b)")),
+    ("dot_min", re.compile(r"\.min\s*\(")),
 )
+IF_LET_GET = re.compile(r"\bif\s+let\s+Some\s*\([^)]*\)\s*=\s*[^;{]*\.get(?:_mut)?\s*\(")
+ELSE_AFTER = re.compile(r"\s*else\b")
 LINTS = ["indexing_slicing", "unwrap_used", "expect_used", "panic", "unreachable", "todo", "unimplemented", "string_slice", "disallowed_methods"]
 
 
@@ -70,18 +76,55 @@ def counted(chain):
     return sites
 
 
+def has_else_after_block(text, start):
+    brace = text.find("{", start)
+    if brace < 0:
+        return False
+    depth = 0
+    i = brace
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return bool(ELSE_AFTER.match(text, i + 1))
+        i += 1
+    return False
+
+
 def counted_silent():
     sites = set()
     for crate in SILENT_CRATES:
-        for path in sorted(glob.glob(os.path.join(ROOT, "crates", crate, "src", "*.rs"))):
-            if os.path.basename(path) == "tests.rs":
+        paths = sorted(glob.glob(os.path.join(ROOT, "crates", crate, "src", "*.rs")) + glob.glob(os.path.join(ROOT, "crates", crate, "src", "*.rt")))
+        for path in paths:
+            base = os.path.basename(path)
+            if base == "tests.rs" or base == "vectors.rs" or base.endswith("_tests.rs"):
                 continue
             source = os.path.relpath(path, ROOT)
             with open(path) as handle:
-                for lineno, line in enumerate(handle, 1):
-                    for kind, pattern in SILENT_PATTERNS:
-                        for match in pattern.finditer(line):
-                            sites.add((source, lineno, match.start() + 1, "silent::" + kind, line.strip()))
+                text = handle.read()
+            lines = text.splitlines()
+            starts = [0]
+            for line in text.splitlines(True):
+                starts.append(starts[-1] + len(line))
+            for kind, pattern in SILENT_PATTERNS:
+                for match in pattern.finditer(text):
+                    pos = match.start()
+                    idx = bisect.bisect_right(starts, pos) - 1
+                    col = pos - starts[idx] + 1
+                    snippet = lines[idx].strip() if idx < len(lines) else ""
+                    sites.add((source, idx + 1, col, "silent::" + kind, snippet))
+            for match in IF_LET_GET.finditer(text):
+                if has_else_after_block(text, match.end()):
+                    continue
+                pos = match.start()
+                idx = bisect.bisect_right(starts, pos) - 1
+                col = pos - starts[idx] + 1
+                snippet = lines[idx].strip() if idx < len(lines) else ""
+                sites.add((source, idx + 1, col, "silent::if_let_get", snippet))
     return sites
 
 
@@ -136,7 +179,7 @@ def main():
     if write:
         with open(SILENT_LIST, "w") as allowance:
             allowance.writelines(f"{name} {count}\n" for name, count in sorted(silent_counts.items()))
-    print(f"panic_sites: {sum(silent_counts.values())} silent-default places in {len(silent_counts)} files of coil/rootd")
+    print(f"panic_sites: {sum(silent_counts.values())} silent-default places in {len(silent_counts)} files of the store")
 
 
 main()

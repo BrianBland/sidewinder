@@ -16,7 +16,7 @@ jobs:
   unit:
     name: rustc build and unit tests, x86-64-v3
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     env:
       SW_TARGET_CPU: x86-64-v3
       SW_RUSTC_PASSES: release

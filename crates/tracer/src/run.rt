@@ -55,6 +55,7 @@ pub enum Trouble {
     Missing,
     Late,
     TooLarge,
+    BadFrame,
     Refused(TxError),
 }
 
@@ -208,7 +209,7 @@ panics_only_if { specs.Unmarked }
     }
 }
 
-fn parity<R: StateReader>(writer: &mut Writer, reader: &R, families: &Families, shown: &mut Shown, location: &Location, most: usize) -> bool {
+fn parity<R: StateReader>(writer: &mut Writer, reader: &R, families: &Families, shown: &mut Shown, location: &Location, most: usize) -> Result<bool, Trouble> {
     let mut known = true;
     if let Some((hash, _)) = &location.transaction {
         if location.block.is_none() {
@@ -220,7 +221,7 @@ fn parity<R: StateReader>(writer: &mut Writer, reader: &R, families: &Families, 
     let nowhere = Location { block: None, transaction: None };
     if let Some(frames) = &shown.parts.frames {
         match frames.all.first() {
-            Some(root) => writer.hex_bytes(frames.slice(root.output)),
+            Some(root) => writer.hex_bytes(frames.slice(root.output)?),
             None => writer.hex_bytes(&[]),
         }
     }
@@ -233,7 +234,7 @@ fn parity<R: StateReader>(writer: &mut Writer, reader: &R, families: &Families, 
     writer.key(b"trace");
     writer.begin_array();
     if let (true, Some(frames)) = (families.trace, &shown.parts.frames) {
-        write_frames(writer, frames, &Wanted::all(), &shown.settled, &nowhere, &mut Vec::new());
+        write_frames(writer, frames, &Wanted::all(), &shown.settled, &nowhere, &mut Vec::new())?;
     }
     writer.end_array();
     writer.key(b"vmTrace");
@@ -241,36 +242,36 @@ fn parity<R: StateReader>(writer: &mut Writer, reader: &R, families: &Families, 
         Some(ops) if !ops.text.is_empty() => writer.raw(ops.text.as_slice()),
         _ => writer.null(),
     }
-    known
+    Ok(known)
 }
 
-fn show<R: StateReader>(writer: &mut Writer, reader: &R, tracer: &Tracer, shown: &mut Shown, location: &Location, most: usize) -> bool {
+fn show<R: StateReader>(writer: &mut Writer, reader: &R, tracer: &Tracer, shown: &mut Shown, location: &Location, most: usize) -> Result<bool, Trouble> {
     match tracer {
         Tracer::Calls { with_log, top_only } => {
             if let Some(frames) = &shown.parts.frames {
-                write_calls(writer, frames, shown.logs, *with_log, *top_only, &shown.settled);
+                write_calls(writer, frames, shown.logs, *with_log, *top_only, &shown.settled)?;
             }
         }
         Tracer::Flat { natives, convert } => {
             if let Some(frames) = &shown.parts.frames {
-                write_flat(writer, frames, *natives, *convert, &shown.settled, location);
+                write_flat(writer, frames, *natives, *convert, &shown.settled, location)?;
             }
         }
         Tracer::Selectors => {
             if let Some(frames) = &shown.parts.frames {
-                write_selectors(writer, frames);
+                write_selectors(writer, frames)?;
             }
         }
         Tracer::Prestate(options) => {
             if let Some(lookups) = &shown.parts.lookups {
-                return write_prestate(writer, reader, &shown.outcome, lookups, options, most);
+                return Ok(write_prestate(writer, reader, &shown.outcome, lookups, options, most));
             }
         }
         Tracer::Parity(families) => {
             writer.begin_object();
-            let known = parity(writer, reader, families, shown, location, most);
+            let known = parity(writer, reader, families, shown, location, most)?;
             writer.end_object();
-            return known;
+            return Ok(known);
         }
         Tracer::Noop | Tracer::Steps(_) => {
             writer.begin_object();
@@ -281,13 +282,13 @@ fn show<R: StateReader>(writer: &mut Writer, reader: &R, tracer: &Tracer, shown:
             let mut known = true;
             for (name, part) in parts.iter() {
                 writer.key(name.as_slice());
-                known &= show(writer, reader, part, shown, location, most);
+                known &= show(writer, reader, part, shown, location, most)?;
             }
             writer.end_object();
-            return known;
+            return Ok(known);
         }
     }
-    true
+    Ok(true)
 }
 
 fn text_of<R: StateReader>(reader: &R, tracer: &Tracer, mut shown: Shown, location: &Location, most: usize) -> Result<Vec<u8>, Trouble> {
@@ -298,7 +299,7 @@ fn text_of<R: StateReader>(reader: &R, tracer: &Tracer, mut shown: Shown, locati
         (Tracer::Steps(_), Some(steps)) => steps.finish(&shown.settled),
         _ => {
             let mut writer = Writer::with_capacity(1024);
-            if !show(&mut writer, reader, tracer, &mut shown, location, most) {
+            if !show(&mut writer, reader, tracer, &mut shown, location, most)? {
                 return Err(Trouble::Missing);
             }
             writer.into_bytes()
@@ -411,7 +412,7 @@ impl<'b, N: NativeSet, P: Pulse> Bench<'b, N, P> {
         let (ran, parts, settled) = self.watch(reader, unit, &tracer)?;
         let mut writer = Writer::new();
         if let Some(frames) = &parts.frames {
-            write_frames(&mut writer, frames, wanted, &settled, location, ends);
+            write_frames(&mut writer, frames, wanted, &settled, location, ends)?;
         }
         if writer.buf.len() > self.most_bytes { Err(Trouble::TooLarge) } else { Ok((ran, writer.into_bytes())) }
     }

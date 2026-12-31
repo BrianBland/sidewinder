@@ -7,6 +7,7 @@ use crate::frames::End;
 use crate::frames::Frame;
 use crate::frames::Frames;
 use crate::run::Settled;
+use crate::run::Trouble;
 use crate::texts::low_kind_name;
 use crate::texts::parity_text;
 use crate::texts::put_converted;
@@ -20,32 +21,31 @@ pub struct Location {
     pub transaction: Option<(B256, u64)>,
 }
 
-struct Walk {
-    subtraces: Vec<u32>,
-    places: Vec<u32>,
-    hidden: Vec<bool>,
+struct Place {
+    subtraces: u32,
+    sibling: u32,
+    hidden: bool,
 }
 
-fn walk<F: Fn(&Frame) -> bool>(frames: &Frames, hides: F) -> Walk {
-    let count = frames.all.len();
-    let mut walk = Walk { subtraces: vec![0; count], places: vec![0; count], hidden: vec![false; count] };
-    for (at, frame) in frames.all.iter().enumerate() {
-        if at == 0 {
+fn walk<F: Fn(&Frame) -> bool>(frames: &Frames, hides: F) -> Result<Vec<Place>, Trouble> {
+    let mut places: Vec<Place> = Vec::with_capacity(frames.all.len());
+    for frame in frames.all.iter() {
+        if places.is_empty() {
+            if frame.parent != 0 {
+                return Err(Trouble::BadFrame);
+            }
+            places.push(Place { subtraces: 0, sibling: 0, hidden: false });
             continue;
         }
-        let parent_count = walk.subtraces.get(frame.parent).copied().unwrap_or(0);
-        if let Some(slot) = walk.places.get_mut(at) {
-            *slot = parent_count;
+        let parent = places.get_mut(frame.parent).ok_or(Trouble::BadFrame)?;
+        let sibling = parent.subtraces;
+        let hidden = hides(frame);
+        if !hidden {
+            parent.subtraces = sibling.saturating_add(1);
         }
-        if hides(frame) {
-            if let Some(slot) = walk.hidden.get_mut(at) {
-                *slot = true;
-            }
-        } else if let Some(slot) = walk.subtraces.get_mut(frame.parent) {
-            *slot = slot.saturating_add(1);
-        }
+        places.push(Place { subtraces: 0, sibling, hidden });
     }
-    walk
+    Ok(places)
 }
 
 fn write_path(writer: &mut Writer, path: &[u32]) {
@@ -56,7 +56,7 @@ fn write_path(writer: &mut Writer, path: &[u32]) {
     writer.end_array();
 }
 
-fn write_action(writer: &mut Writer, frames: &Frames, frame: &Frame, gas: u64, amsterdam: bool) {
+fn write_action(writer: &mut Writer, frames: &Frames, frame: &Frame, gas: u64, amsterdam: bool) -> Result<(), Trouble> {
     writer.begin_object();
     if frame.kind == FrameKind::SelfDestruct {
         writer.key(b"address");
@@ -66,7 +66,7 @@ fn write_action(writer: &mut Writer, frames: &Frames, frame: &Frame, gas: u64, a
         writer.key(b"refundAddress");
         writer.hex_bytes(&frame.to);
         writer.end_object();
-        return;
+        return Ok(());
     }
     writer.key(if frame.creates() { b"creationMethod" } else { b"callType" });
     writer.string(low_kind_name(frame.kind));
@@ -79,7 +79,7 @@ fn write_action(writer: &mut Writer, frames: &Frames, frame: &Frame, gas: u64, a
         writer.quantity_u64(frame.reservoir);
     }
     writer.key(if frame.creates() { b"init" } else { b"input" });
-    writer.hex_bytes(frames.slice(frame.input));
+    writer.hex_bytes(frames.slice(frame.input)?);
     if !frame.creates() {
         writer.key(b"to");
         writer.hex_bytes(&frame.to);
@@ -87,9 +87,11 @@ fn write_action(writer: &mut Writer, frames: &Frames, frame: &Frame, gas: u64, a
     writer.key(b"value");
     quantity(writer, &frame.value);
     writer.end_object();
+    Ok(())
 }
 
-fn write_output(writer: &mut Writer, frames: &Frames, frame: &Frame, used: u64, state: Option<i64>, address: Option<&Address>, creates: bool) {
+fn write_output(writer: &mut Writer, frames: &Frames, frame: &Frame, used: u64, state: Option<i64>, address: Option<&Address>, creates: bool) -> Result<(), Trouble> {
+    let output = frames.slice(frame.output)?;
     writer.begin_object();
     if let Some(address) = address {
         writer.key(b"address");
@@ -97,7 +99,7 @@ fn write_output(writer: &mut Writer, frames: &Frames, frame: &Frame, used: u64, 
     }
     if creates {
         writer.key(b"code");
-        writer.hex_bytes(frames.slice(frame.output));
+        writer.hex_bytes(output);
     }
     writer.key(b"gasUsed");
     writer.quantity_u64(used);
@@ -107,9 +109,10 @@ fn write_output(writer: &mut Writer, frames: &Frames, frame: &Frame, used: u64, 
     }
     if !creates {
         writer.key(b"output");
-        writer.hex_bytes(frames.slice(frame.output));
+        writer.hex_bytes(output);
     }
     writer.end_object();
+    Ok(())
 }
 
 fn type_name(frame: &Frame) -> &'static [u8] {
@@ -140,22 +143,22 @@ fn write_transaction(writer: &mut Writer, location: &Location) {
     }
 }
 
-pub fn write_flat(writer: &mut Writer, frames: &Frames, natives: bool, convert: bool, settled: &Settled, location: &Location) {
-    let walk = walk(frames, |frame| !natives && frame.native && matches!(frame.kind, FrameKind::Call | FrameKind::StaticCall));
+pub fn write_flat(writer: &mut Writer, frames: &Frames, natives: bool, convert: bool, settled: &Settled, location: &Location) -> Result<(), Trouble> {
+    let places = walk(frames, |frame| !natives && frame.native && matches!(frame.kind, FrameKind::Call | FrameKind::StaticCall))?;
     let mut path: Vec<u32> = Vec::new();
     writer.begin_array();
-    for (at, frame) in frames.all.iter().enumerate() {
-        if walk.hidden.get(at).copied().unwrap_or(false) {
+    for (at, (frame, place)) in frames.all.iter().zip(places.iter()).enumerate() {
+        if place.hidden {
             continue;
         }
         path.truncate(frame.depth.saturating_sub(1));
         if at != 0 {
-            path.push(walk.places.get(at).copied().unwrap_or(0));
+            path.push(place.sibling);
         }
         let (gas, used) = if at == 0 { (settled.gas_limit, settled.gas_used) } else { (frame.gas, frame.used) };
         writer.begin_object();
         writer.key(b"action");
-        write_action(writer, frames, frame, gas, false);
+        write_action(writer, frames, frame, gas, false)?;
         match &location.block {
             Some(_) => write_block(writer, location),
             None => {
@@ -178,10 +181,10 @@ pub fn write_flat(writer: &mut Writer, frames: &Frames, natives: bool, convert: 
         if frame.kind != FrameKind::SelfDestruct && !matches!(frame.end, End::Halt(_)) {
             writer.key(b"result");
             let address = if frame.creates() && frame.end == End::Success { Some(&frame.to) } else { None };
-            write_output(writer, frames, frame, used, None, address, frame.creates());
+            write_output(writer, frames, frame, used, None, address, frame.creates())?;
         }
         writer.key(b"subtraces");
-        writer.number_u64(walk.subtraces.get(at).copied().unwrap_or(0) as u64);
+        writer.number_u64(place.subtraces as u64);
         writer.key(b"traceAddress");
         write_path(writer, path.as_slice());
         match &location.transaction {
@@ -197,10 +200,11 @@ pub fn write_flat(writer: &mut Writer, frames: &Frames, natives: bool, convert: 
         writer.string(type_name(frame));
         writer.end_object();
         if writer.buf.len() > frames.most_bytes {
-            return;
+            return Ok(());
         }
     }
     writer.end_array();
+    Ok(())
 }
 
 pub struct Wanted<'a> {
@@ -231,23 +235,23 @@ impl Wanted<'_> {
     }
 }
 
-pub fn write_frames(writer: &mut Writer, frames: &Frames, wanted: &Wanted, settled: &Settled, location: &Location, ends: &mut Vec<usize>) {
-    let walk = walk(frames, |frame| frame.native && frame.value.is_zero());
+pub fn write_frames(writer: &mut Writer, frames: &Frames, wanted: &Wanted, settled: &Settled, location: &Location, ends: &mut Vec<usize>) -> Result<(), Trouble> {
+    let places = walk(frames, |frame| frame.native && frame.value.is_zero())?;
     let mut path: Vec<u32> = Vec::new();
-    for (at, frame) in frames.all.iter().enumerate() {
-        if walk.hidden.get(at).copied().unwrap_or(false) {
+    for (at, (frame, place)) in frames.all.iter().zip(places.iter()).enumerate() {
+        if place.hidden {
             continue;
         }
         path.truncate(frame.depth.saturating_sub(1));
         if at != 0 {
-            path.push(walk.places.get(at).copied().unwrap_or(0));
+            path.push(place.sibling);
         }
         if !wanted.takes(frame, path.as_slice()) {
             continue;
         }
         writer.begin_object();
         writer.key(b"action");
-        write_action(writer, frames, frame, frame.gas, settled.amsterdam);
+        write_action(writer, frames, frame, frame.gas, settled.amsterdam)?;
         write_block(writer, location);
         let failed = frame.end != End::Success;
         if failed {
@@ -261,10 +265,10 @@ pub fn write_frames(writer: &mut Writer, frames: &Frames, wanted: &Wanted, settl
             let creates = frame.creates() && !failed;
             let address = if creates { Some(&frame.to) } else { None };
             let (used, state) = if settled.amsterdam { (frame.execution, Some(frame.state)) } else { (frame.used, None) };
-            write_output(writer, frames, frame, used, state, address, creates);
+            write_output(writer, frames, frame, used, state, address, creates)?;
         }
         writer.key(b"subtraces");
-        writer.number_u64(walk.subtraces.get(at).copied().unwrap_or(0) as u64);
+        writer.number_u64(place.subtraces as u64);
         writer.key(b"traceAddress");
         write_path(writer, path.as_slice());
         write_transaction(writer, location);
@@ -273,7 +277,8 @@ pub fn write_frames(writer: &mut Writer, frames: &Frames, wanted: &Wanted, settl
         writer.end_object();
         ends.push(writer.buf.len());
         if writer.buf.len() > frames.most_bytes {
-            return;
+            return Ok(());
         }
     }
+    Ok(())
 }

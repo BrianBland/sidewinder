@@ -16,7 +16,10 @@ use coil::changes::{AccountChange, SlotChange};
 use coil::codec::{checksum, compare, get_u64, put_u64};
 use coil::io::{path, read_full, write_all};
 use coil::{AccountValue, ChangeSet, Frontier, Leaves, Lull, Reach, Store, EMPTY_STORAGE_ROOT};
-use keccak::keccak256_batch;
+use roots::state::{
+    encode_sidecar_fixed, hash_job_batch, parse_journal_layout, parse_resume_layout, parse_sidecar_len, rotate_left_one, sidecar_meta_tail, successor,
+    swap_remove_at, tail_bytes_of, Growth, HashJob,
+};
 use std::cmp::Ordering;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8};
@@ -30,7 +33,6 @@ const SIDECAR_FIXED: usize = 120;
 const SIDECAR2_MAGIC: u64 = 0x3244_544f_4f52_5753;
 const SIDECAR3_MAGIC: u64 = 0x3344_544f_4f52_5753;
 const SIDECAR4_MAGIC: u64 = 0x3444_544f_4f52_5753;
-const PATCH_TAIL: usize = 16;
 const PATCH_FILE: &[u8] = b".fpatch";
 const PATCH_FRAME: usize = 1 << 20;
 pub const SAVE_JOURNAL_BYTES: usize = 1 << 30;
@@ -41,11 +43,9 @@ const SIDECAR_SLOTTED: u8 = 3;
 const SIDECAR_PATCHED: u8 = 4;
 const STATE_FILES: [&[u8]; 2] = [b".fstate", b".fstate1"];
 const PAGE_FILES: [&[u8]; 2] = [b".fpages", b".fpages1"];
-const JOURNAL_MAGIC: u64 = 0x4c4e_524a_4454_4f52;
 const JOURNAL_HEADER: usize = 40;
 const TABLE_ENTRY: usize = LINE;
 const FREE_ENTRY: usize = 8;
-const HASH_LANES: usize = 64;
 const SCAN_WEIGHT: usize = 48;
 const CELL_WEIGHT: usize = 8;
 const ACCOUNT_TOP: usize = 1;
@@ -163,14 +163,19 @@ struct Side {
 }
 
 impl Side {
-    fn sealed(&self, frontier_sum: u64) -> Vec<u8> {
+    fn sealed(&self, frontier_sum: u64) -> Result<Vec<u8>, Error> {
         let mut out: Vec<u8> = Vec::with_capacity(SIDECAR_FIXED + self.table.len() + self.free.len() + 16 + self.shapes.len() + self.slots.len() * 8 + SIDECAR_TAIL);
         out.extend_from_slice(self.fixed.as_slice());
-        self.table.append_to(&mut out);
+        if !self.table.append_to(&mut out) {
+            return Err(Error::Corrupt);
+        }
         out.extend_from_slice(self.free.as_slice());
         if self.kind != SIDECAR_PLAIN {
-            out.extend_from_slice(&self.fixed[104..120]);
-            self.shapes.append_to(&mut out);
+            let tail = sidecar_meta_tail(&self.fixed);
+            out.extend_from_slice(tail.as_slice());
+            if !self.shapes.append_to(&mut out) {
+                return Err(Error::Corrupt);
+            }
         }
         if self.kind >= SIDECAR_SLOTTED {
             for word in self.slots.iter() {
@@ -188,7 +193,7 @@ impl Side {
         }
         let sum = checksum(out.as_slice());
         out.extend_from_slice(&sum.to_le_bytes());
-        out
+        Ok(out)
     }
 }
 
@@ -340,26 +345,18 @@ impl<'a> Source<'a> {
         }
     }
 
-    fn key(&self, index: usize) -> [u8; 32] {
+    fn key(&self, index: usize) -> Option<[u8; 32]> {
         match self {
-            Source::Accounts(overlay) => overlay[index].key,
-            Source::Storage(_, slots) => slots[index].slot_key,
+            Source::Accounts(overlay) => overlay.get(index).map(|entry| entry.key),
+            Source::Storage(_, slots) => slots.get(index).map(|slot| slot.slot_key),
         }
     }
 
     fn lower_bound(&self, key: &[u8; 32]) -> usize {
-        let mut low = 0usize;
-        let mut high = self.len();
-        while low < high {
-            let middle = low + (high - low) / 2;
-            let probe = self.key(middle);
-            if compare(probe.as_slice(), key.as_slice()) < 0 {
-                low = middle + 1;
-            } else {
-                high = middle;
-            }
+        match self {
+            Source::Accounts(overlay) => overlay.partition_point(|entry| compare(entry.key.as_slice(), key.as_slice()) < 0),
+            Source::Storage(_, slots) => slots.partition_point(|slot| compare(slot.slot_key.as_slice(), key.as_slice()) < 0),
         }
-        low
     }
 }
 
@@ -371,7 +368,7 @@ fn merged_scan<F: FnMut(&[u8; 32], &[u8]) -> bool>(
     leaf: &mut Vec<u8>,
     mut sink: F,
 ) -> Result<u64, Error> {
-    let mut at = source.lower_bound(start);
+    let at = source.lower_bound(start);
     let stop = match end {
         Some(end) => source.lower_bound(end),
         None => source.len(),
@@ -380,23 +377,28 @@ fn merged_scan<F: FnMut(&[u8; 32], &[u8]) -> bool>(
     let mut live = true;
     match source {
         Source::Accounts(overlay) => {
+            let slice = overlay.get_mut(at..stop).ok_or(Error::Corrupt)?;
+            let mut cursor = slice.iter_mut().peekable();
             stored(store.scan_accounts(start, end, &mut |key, value| {
                 before += 1;
-                while at < stop && compare(overlay[at].key.as_slice(), key.as_slice()) < 0 {
-                    if let Some(fresh) = resolve(&mut overlay[at], None) {
+                while let Some(entry) = cursor.peek_mut() {
+                    if compare(entry.key.as_slice(), key.as_slice()) >= 0 {
+                        break;
+                    }
+                    if let Some(fresh) = resolve(entry, None) {
                         leaf.clear();
                         encode_account_leaf(leaf, &fresh);
-                        if !sink(&overlay[at].key, leaf.as_slice()) {
+                        if !sink(&entry.key, leaf.as_slice()) {
                             live = false;
+                            cursor.next();
                             return false;
                         }
                     }
-                    at += 1;
+                    cursor.next();
                 }
                 leaf.clear();
-                if at < stop && overlay[at].key == *key {
-                    let merged = resolve(&mut overlay[at], Some(value));
-                    at += 1;
+                if cursor.peek().is_some_and(|entry| entry.key == *key) {
+                    let merged = cursor.next().and_then(|entry| resolve(entry, Some(value)));
                     match merged {
                         Some(fresh) => encode_account_leaf(leaf, &fresh),
                         None => return true,
@@ -407,33 +409,41 @@ fn merged_scan<F: FnMut(&[u8; 32], &[u8]) -> bool>(
                 live = sink(key, leaf.as_slice());
                 live
             }))?;
-            while live && at < stop {
-                if let Some(fresh) = resolve(&mut overlay[at], None) {
+            for entry in cursor {
+                if !live {
+                    break;
+                }
+                if let Some(fresh) = resolve(entry, None) {
                     leaf.clear();
                     encode_account_leaf(leaf, &fresh);
-                    live = sink(&overlay[at].key, leaf.as_slice());
+                    live = sink(&entry.key, leaf.as_slice());
                 }
-                at += 1;
             }
         }
         Source::Storage(account_key, slots) => {
+            let slice = slots.get(at..stop).ok_or(Error::Corrupt)?;
+            let mut cursor = slice.iter().peekable();
             stored(store.scan_storage(account_key, start, end, &mut |key, value| {
                 before += 1;
-                while at < stop && compare(slots[at].slot_key.as_slice(), key.as_slice()) < 0 {
-                    if !slots[at].value.is_zero() {
+                while let Some(&slot) = cursor.peek() {
+                    if compare(slot.slot_key.as_slice(), key.as_slice()) >= 0 {
+                        break;
+                    }
+                    if !slot.value.is_zero() {
                         leaf.clear();
-                        encode_slot_leaf(leaf, slots[at].value);
-                        if !sink(&slots[at].slot_key, leaf.as_slice()) {
+                        encode_slot_leaf(leaf, slot.value);
+                        if !sink(&slot.slot_key, leaf.as_slice()) {
                             live = false;
+                            cursor.next();
                             return false;
                         }
                     }
-                    at += 1;
+                    cursor.next();
                 }
                 leaf.clear();
-                if at < stop && slots[at].slot_key == *key {
-                    let fresh = slots[at].value;
-                    at += 1;
+                if let Some(&slot) = cursor.peek().filter(|slot| slot.slot_key == *key) {
+                    cursor.next();
+                    let fresh = slot.value;
                     if fresh.is_zero() {
                         return true;
                     }
@@ -444,25 +454,19 @@ fn merged_scan<F: FnMut(&[u8; 32], &[u8]) -> bool>(
                 live = sink(key, leaf.as_slice());
                 live
             }))?;
-            while live && at < stop {
-                if !slots[at].value.is_zero() {
-                    leaf.clear();
-                    encode_slot_leaf(leaf, slots[at].value);
-                    live = sink(&slots[at].slot_key, leaf.as_slice());
+            for slot in cursor {
+                if !live {
+                    break;
                 }
-                at += 1;
+                if !slot.value.is_zero() {
+                    leaf.clear();
+                    encode_slot_leaf(leaf, slot.value);
+                    live = sink(&slot.slot_key, leaf.as_slice());
+                }
             }
         }
     }
     Ok(before)
-}
-
-#[derive(Clone, Copy)]
-struct Job {
-    index: usize,
-    tag: u8,
-    start: usize,
-    len: usize,
 }
 
 fn store_ref(frontier: &mut Frontier, id: u32, depth: usize, index: usize, node: &NodeRef, branch: bool) {
@@ -498,68 +502,13 @@ pub fn is_kept(level: usize, depth: usize) -> bool {
     level % 2 == 1 && level < depth
 }
 
-struct Growth {
-    owner: Option<[u8; 32]>,
-    from: u32,
-    to: u32,
-    depth: usize,
-    done: Vec<u64>,
-    left: usize,
-    cursor: usize,
-    level: usize,
-    index: usize,
-}
-
-impl Growth {
-    fn cells(&self) -> usize {
-        1usize << (4 * self.depth) as u32
-    }
-
-    fn peek(&self, from: usize, per: usize) -> Option<(usize, usize)> {
-        let cells = self.cells();
-        let mut at = from;
-        while at < cells {
-            let open = !self.done[at / 64] >> (at % 64) as u32;
-            if open == 0 {
-                at = (at / 64 + 1) * 64;
-                continue;
-            }
-            at += open.trailing_zeros() as usize;
-            if at >= cells {
-                return None;
-            }
-            let mut end = at + 1;
-            while end < cells && end - at < per && self.done[end / 64] & (1u64 << (end % 64) as u32) == 0 {
-                end += 1;
-            }
-            return Some((at, end));
-        }
-        None
-    }
-
-    fn next(&mut self, per: usize, wrap: bool) -> Option<(usize, usize)> {
-        let found = match self.peek(self.cursor, per) {
-            Some(found) => Some(found),
-            None if wrap => self.peek(0, per),
-            None => None,
-        };
-        if let Some((_, high)) = found {
-            self.cursor = high;
-        }
-        found
-    }
-
-    fn copied(&self) -> bool {
-        self.level > self.depth
-    }
-}
-
 struct Core {
     frontier: Frontier,
     fold: Fold,
     leaf: Vec<u8>,
     nodes: Vec<u8>,
-    jobs: Vec<Job>,
+    jobs: Vec<HashJob>,
+    hashed: Vec<(usize, u8, [u8; 32], usize)>,
     ready: Vec<(usize, NodeRef)>,
     dirty: Vec<usize>,
     scratch: Vec<usize>,
@@ -584,8 +533,13 @@ impl Core {
     fn keep_old(&mut self, source: Option<&[u8; 32]>, id: u32, level: usize, index: usize) {
         let Some(olds) = self.olds.as_mut() else { return };
         let (tag, reference) = self.frontier.get(id, level, index);
-        let mut bytes = [0u8; 32];
-        bytes.copy_from_slice(reference);
+        let bytes = match reference.first_chunk::<32>() {
+            Some(arr) => *arr,
+            None => {
+                self.frontier.trip_fault();
+                return;
+            }
+        };
         olds.push(Old { trie: source.copied().unwrap_or(ZERO_KEY), level: level as u8, prefix: index as u32, tag, bytes });
     }
 
@@ -604,27 +558,37 @@ impl Core {
 
     fn begin_growth(&mut self, owner: Option<[u8; 32]>, state: TrieState) -> Result<(), Error> {
         let to = self.alloc(state.depth + 1)?;
-        let cells = 1usize << (4 * state.depth) as u32;
+        let growth = Growth::new(owner, state.id, to, state.depth).ok_or(Error::Corrupt)?;
         self.frontier.watch(state.id, true);
-        self.growths.push(Growth { owner, from: state.id, to, depth: state.depth, done: vec![0u64; (cells + 63) / 64], left: cells, cursor: 0, level: 0, index: 0 });
+        self.growths.push(growth);
         Ok(())
     }
 
     fn drop_growth(&mut self, id: u32) {
         if let Some(at) = self.growing(id) {
-            let growth = self.growths.swap_remove(at);
+            let Some(growth) = swap_remove_at(&mut self.growths, at) else {
+                self.frontier.trip_fault();
+                return;
+            };
             self.frontier.watch(growth.from, false);
             self.renew(growth.to);
-            self.free[growth.depth + 1].push(growth.to);
+            match self.free.get_mut(growth.depth + 1) {
+                Some(list) => list.push(growth.to),
+                None => self.frontier.trip_fault(),
+            }
         }
     }
 
     fn mirror(&mut self, from: u32, to: u32, level: usize, index: usize) {
-        let mut reference = [0u8; 32];
-        let tag = {
+        let (tag, reference) = {
             let (tag, bytes) = self.frontier.get(from, level, index);
-            reference.copy_from_slice(bytes);
-            tag
+            match bytes.first_chunk::<32>() {
+                Some(arr) => (tag, *arr),
+                None => {
+                    self.frontier.trip_fault();
+                    return;
+                }
+            }
         };
         self.frontier.put(to, level, index, tag, reference.as_slice());
     }
@@ -642,17 +606,8 @@ impl Core {
             if level > growth.depth {
                 continue;
             }
-            let bit = 1u64 << (index % 64) as u32;
-            if level == growth.depth {
-                match growth.done.get_mut(index / 64) {
-                    Some(word) => {
-                        if *word & bit != 0 {
-                            *word &= !bit;
-                            growth.left += 1;
-                        }
-                    }
-                    None => self.frontier.trip_fault(),
-                }
+            if level == growth.depth && !growth.unmark(index) {
+                self.frontier.trip_fault();
             }
             let (from, to) = (growth.from, growth.to);
             self.mirror(from, to, level, index);
@@ -694,7 +649,8 @@ impl Core {
     }
 
     fn alloc(&mut self, depth: usize) -> Result<u32, Error> {
-        let id = match self.free[depth].pop() {
+        let list = self.free.get_mut(depth).ok_or(Error::Corrupt)?;
+        let id = match list.pop() {
             Some(id) => id,
             None => stored(self.frontier.create(depth))?,
         };
@@ -703,7 +659,7 @@ impl Core {
     }
 
     fn fits(&self, depth: usize) -> bool {
-        depth == 0 || self.free[depth].len() > 0 || self.frontier.room(depth)
+        depth == 0 || self.free.get(depth).is_some_and(|list| !list.is_empty()) || self.frontier.room(depth)
     }
 
     fn reach(&self, wanted: usize, least: usize) -> usize {
@@ -718,7 +674,10 @@ impl Core {
         if state.depth > 0 {
             self.drop_growth(state.id);
             self.renew(state.id);
-            self.free[state.depth].push(state.id);
+            match self.free.get_mut(state.depth) {
+                Some(list) => list.push(state.id),
+                None => self.frontier.trip_fault(),
+            }
         }
     }
 
@@ -727,7 +686,10 @@ impl Core {
         while self.generations.len() <= at {
             self.generations.push(0);
         }
-        self.generations[at] = self.generations[at].wrapping_add(1);
+        match self.generations.get_mut(at) {
+            Some(slot) => *slot = slot.wrapping_add(1),
+            None => self.frontier.trip_fault(),
+        }
     }
 
     fn memo_key(&self, id: u32, depth: usize, prefix: usize) -> MemoKey {
@@ -774,48 +736,54 @@ impl Core {
         let (before, after, scan, cell) = match source {
             Source::Accounts(overlay) => match self.account_shelf.take(&key) {
                 Some(old) => {
-                    let merged = merge_accounts(old.as_slice(), overlay, low, high);
-                    let (fresh, cell, _) = self.lane.fold_cell(merged, depth);
+                    let merged = merge_accounts(old.as_slice(), overlay, low, high).ok_or(Error::Corrupt)?;
+                    let (fresh, cell, _) = self.lane.fold_cell(merged, depth)?;
                     let after = fresh.len() as u64;
                     self.account_shelf.put(key, fresh);
                     (old.len() as u64, after, false, cell)
                 }
                 None => {
                     self.lane.accounts.clear();
-                    let mut merge = AccountMerge::new(&mut self.lane.accounts, &mut overlay[low..high]);
+                    let slice = overlay.get_mut(low..high).ok_or(Error::Corrupt)?;
+                    let mut merge = AccountMerge::new(&mut self.lane.accounts, slice);
                     stored(store.scan_accounts(&start, end.as_ref(), &mut |key, value| {
                         merge.leaf(key, value);
                         true
                     }))?;
                     let (before, after) = merge.finish(depth);
-                    self.lane.accounts.hash();
-                    if self.account_shelf.worth_keeping(&key) {
-                        self.account_shelf.put(key, self.lane.accounts.leaves(0));
+                    if !self.lane.accounts.hash() {
+                        return Err(Error::Corrupt);
                     }
-                    (before, after, true, self.lane.accounts.root(0))
+                    if self.account_shelf.worth_keeping(&key) {
+                        self.account_shelf.put(key, self.lane.accounts.leaves(0).ok_or(Error::Corrupt)?);
+                    }
+                    (before, after, true, self.lane.accounts.root(0).ok_or(Error::Corrupt)?)
                 }
             },
             Source::Storage(account_key, slots) => match self.storage_shelf.take(&key) {
                 Some(old) => {
-                    let merged = merge_storage(old.as_slice(), slots, low, high);
-                    let (fresh, cell, _) = self.lane.fold_cell(merged, depth);
+                    let merged = merge_storage(old.as_slice(), slots, low, high).ok_or(Error::Corrupt)?;
+                    let (fresh, cell, _) = self.lane.fold_cell(merged, depth)?;
                     let after = fresh.len() as u64;
                     self.storage_shelf.put(key, fresh);
                     (old.len() as u64, after, false, cell)
                 }
                 None => {
                     self.lane.slots.clear();
-                    let mut merge = SlotMerge::new(&mut self.lane.slots, &slots[low..high]);
+                    let slice = slots.get(low..high).ok_or(Error::Corrupt)?;
+                    let mut merge = SlotMerge::new(&mut self.lane.slots, slice);
                     stored(store.scan_storage(account_key, &start, end.as_ref(), &mut |key, value| {
                         merge.leaf(key, value);
                         true
                     }))?;
                     let (before, after) = merge.finish(depth);
-                    self.lane.slots.hash();
-                    if self.storage_shelf.worth_keeping(&key) {
-                        self.storage_shelf.put(key, self.lane.slots.leaves(0));
+                    if !self.lane.slots.hash() {
+                        return Err(Error::Corrupt);
                     }
-                    (before, after, true, self.lane.slots.root(0))
+                    if self.storage_shelf.worth_keeping(&key) {
+                        self.storage_shelf.put(key, self.lane.slots.leaves(0).ok_or(Error::Corrupt)?);
+                    }
+                    (before, after, true, self.lane.slots.root(0).ok_or(Error::Corrupt)?)
                 }
             },
         };
@@ -929,37 +897,29 @@ impl Core {
         index: usize,
         nibble: usize,
     ) -> Result<NodeRef, Error> {
-        let mut path = [0u8; MAX_DEPTH];
-        path[0] = nibble as u8;
-        let mut path_len = 1usize;
+        let mut path = roots::lookout::Path::new();
+        if !path.push(nibble as u8) {
+            return Err(Error::Corrupt);
+        }
         let mut at_depth = level + 1;
-        let mut at = index * 16 + nibble;
+        let mut at = index.checked_mul(16).and_then(|v| v.checked_add(nibble)).ok_or(Error::Corrupt)?;
         loop {
-            let mut reference = [0u8; 32];
-            let tag = {
+            let (tag, reference) = {
                 let (tag, bytes) = self.frontier.get(id, at_depth, at);
-                reference.copy_from_slice(bytes);
-                tag
+                let arr = *bytes.first_chunk::<32>().ok_or(Error::Corrupt)?;
+                (tag, arr)
             };
             if tag == TAG_BRANCH {
-                return Ok(self.extension(&path[0..path_len], &NodeRef::hash(&reference)));
+                return Ok(self.extension(path.as_slice(), &NodeRef::hash(&reference)));
             }
             if at_depth == depth {
                 return self.recompute(store, source, depth, at, level);
             }
-            let mut present = 0usize;
-            let mut last = 0usize;
-            {
+            let (present, last) = {
                 let (tags, _) = self.frontier.children(id, at_depth, at);
-                let mut child = 0usize;
-                while child < 16 {
-                    if tags[child] != TAG_EMPTY {
-                        present += 1;
-                        last = child;
-                    }
-                    child += 1;
-                }
-            }
+                let tags = tags.first_chunk::<16>().ok_or(Error::Corrupt)?;
+                roots::lookout::rung_only_child(tags)
+            };
             if present == 0 {
                 return Err(Error::Corrupt);
             }
@@ -967,46 +927,28 @@ impl Core {
                 if tag >= TAG_HASH {
                     return Err(Error::Corrupt);
                 }
-                let inline = NodeRef::of_node(&reference[0..tag as usize]);
-                return Ok(self.extension(&path[0..path_len], &inline));
+                let slice = reference.get(0..tag as usize).ok_or(Error::Corrupt)?;
+                let inline = NodeRef::of_node(slice);
+                return Ok(self.extension(path.as_slice(), &inline));
             }
-            path[path_len] = last as u8;
-            path_len += 1;
-            at = at * 16 + last;
+            if !path.push(last) {
+                return Err(Error::Corrupt);
+            }
+            at = at.checked_mul(16).and_then(|v| v.checked_add(last as usize)).ok_or(Error::Corrupt)?;
             at_depth += 1;
         }
     }
 
-    fn hash_jobs(&mut self, id: u32, level: usize) {
-        let nodes = &self.nodes;
-        let jobs = &self.jobs;
-        let frontier = &mut self.frontier;
-        let nothing: &[u8] = &[];
-        let mut at = 0usize;
-        while at < jobs.len() {
-            let count = if jobs.len() - at < HASH_LANES { jobs.len() - at } else { HASH_LANES };
-            let mut inputs: [&[u8]; HASH_LANES] = [nothing; HASH_LANES];
-            let mut hashes = [[0u8; 32]; HASH_LANES];
-            let mut lane = 0usize;
-            while lane < count {
-                let job = jobs[at + lane];
-                inputs[lane] = &nodes[job.start..job.start + job.len];
-                lane += 1;
-            }
-            keccak256_batch(&inputs[0..count], &mut hashes[0..count]);
-            lane = 0;
-            while lane < count {
-                let job = jobs[at + lane];
-                if job.len < 32 {
-                    frontier.set(id, level, job.index, job.len as u8, inputs[lane]);
-                } else {
-                    frontier.set(id, level, job.index, job.tag, hashes[lane].as_slice());
-                }
-                lane += 1;
-            }
-            at += count;
+    fn hash_jobs(&mut self, id: u32, level: usize) -> Result<(), Error> {
+        if !hash_job_batch(self.nodes.as_slice(), self.jobs.as_slice(), &mut self.hashed) {
+            return Err(Error::Corrupt);
         }
-        self.stats.nodes_hashed += jobs.len() as u64;
+        for &(index, tag, bytes, len) in self.hashed.iter() {
+            let slice = bytes.get(0..len).ok_or(Error::Corrupt)?;
+            self.frontier.set(id, level, index, tag, slice);
+        }
+        self.stats.nodes_hashed += self.jobs.len() as u64;
+        Ok(())
     }
 
     fn propagate(&mut self, store: &mut dyn Leaves, source: &mut Source, id: u32, depth: usize, fresh: bool) -> Result<(), Error> {
@@ -1016,15 +958,16 @@ impl Core {
             self.nodes.clear();
             self.jobs.clear();
             self.ready.clear();
-            self.frontier.dirty_nodes(id, level, &mut self.dirty, &mut self.scratch);
-            let mut visit = 0usize;
-            while visit < self.dirty.len() {
-                let index = self.dirty[visit];
-                visit += 1;
+            let mut dirty = std::mem::take(&mut self.dirty);
+            let mut scratch = std::mem::take(&mut self.scratch);
+            self.frontier.dirty_nodes(id, level, &mut dirty, &mut scratch);
+            self.scratch = scratch;
+            for &index in dirty.iter() {
                 let start = self.nodes.len();
                 let (kind, nibble) = {
                     let (tags, refs) = self.frontier.children(id, level, index);
                     let (Some(tags), Some(refs)) = (tags.first_chunk::<16>(), refs.first_chunk::<512>()) else {
+                        self.dirty = dirty;
                         return Err(Error::Corrupt);
                     };
                     combine(tags, refs, &mut self.nodes)
@@ -1033,26 +976,36 @@ impl Core {
                 if kind == NODE_EMPTY {
                     self.ready.push((index, NodeRef::empty()));
                 } else if kind == NODE_CHAIN {
-                    let node = self.chain(store, source, id, depth, level, index, nibble)?;
+                    let node = match self.chain(store, source, id, depth, level, index, nibble) {
+                        Ok(node) => node,
+                        Err(err) => {
+                            self.dirty = dirty;
+                            return Err(err);
+                        }
+                    };
                     self.ready.push((index, node));
                 } else {
-                    self.jobs.push(Job { index, tag: if kind == NODE_BRANCH { TAG_BRANCH } else { TAG_HASH }, start, len });
+                    self.jobs.push(HashJob { index, tag: if kind == NODE_BRANCH { TAG_BRANCH } else { TAG_HASH }, start, len });
                 }
             }
             if !fresh && self.olds.is_some() && is_kept(level, depth) {
                 let owner = source.owner();
-                for at in 0..self.dirty.len() {
-                    self.keep_old(owner, id, level, self.dirty[at]);
+                for &index in dirty.iter() {
+                    self.keep_old(owner, id, level, index);
                 }
             }
-            self.hash_jobs(id, level);
-            let mut at = 0usize;
-            while at < self.ready.len() {
-                let (index, node) = self.ready[at];
-                store_ref(&mut self.frontier, id, level, index, &node, false);
-                at += 1;
+            let hashed = self.hash_jobs(id, level);
+            if hashed.is_err() {
+                self.dirty = dirty;
+                return hashed;
             }
-            self.frontier.clear_nodes(id, level, self.dirty.as_slice());
+            let ready = std::mem::take(&mut self.ready);
+            for &(index, node) in ready.iter() {
+                store_ref(&mut self.frontier, id, level, index, &node, false);
+            }
+            self.ready = ready;
+            self.frontier.clear_nodes(id, level, dirty.as_slice());
+            self.dirty = dirty;
         }
         Ok(())
     }
@@ -1063,11 +1016,15 @@ impl Core {
             let nodes = 1usize << (4 * level) as u32;
             let mut index = 0usize;
             while index < nodes {
-                let mut reference = [0u8; 32];
-                let tag = {
+                let (tag, reference) = {
                     let (tag, bytes) = self.frontier.get(from, level, index);
-                    reference.copy_from_slice(bytes);
-                    tag
+                    match bytes.first_chunk::<32>() {
+                        Some(arr) => (tag, *arr),
+                        None => {
+                            self.frontier.trip_fault();
+                            return;
+                        }
+                    }
                 };
                 self.frontier.set(to, level, index, tag, reference.as_slice());
                 index += 1;
@@ -1160,25 +1117,25 @@ impl Core {
         let depth = state.depth;
         let mut items: Vec<SlotWork<U256>> = Vec::new();
         let mut weight = 0usize;
-        let mut at = 0usize;
-        let mut probe = 0usize;
-        while at < slots.len() {
-            let prefix = prefix_of(&slots[at].slot_key, depth);
-            let low = at;
-            at += 1;
-            while at < slots.len() && prefix_of(&slots[at].slot_key, depth) == prefix {
-                at += 1;
+        let mut iter = slots.iter().enumerate().peekable();
+        let mut probe = filter.map(|keys| keys.iter().peekable());
+        while let Some((low, first)) = iter.next() {
+            let prefix = prefix_of(&first.slot_key, depth);
+            let mut end = low + 1;
+            while iter.peek().is_some_and(|(_, next)| prefix_of(&next.slot_key, depth) == prefix) {
+                iter.next();
+                end += 1;
             }
-            if let Some(keys) = filter {
-                while probe < keys.len() && prefix_of(&keys[probe], depth) < prefix {
-                    probe += 1;
+            if let Some(keys) = probe.as_mut() {
+                while keys.peek().is_some_and(|key| prefix_of(key, depth) < prefix) {
+                    keys.next();
                 }
-                if probe >= keys.len() || prefix_of(&keys[probe], depth) != prefix {
+                if !keys.peek().is_some_and(|key| prefix_of(key, depth) == prefix) {
                     continue;
                 }
             }
             let key = self.memo_key(state.id, depth, prefix);
-            let item = SlotWork::ask(prefix, key, CELL_WEIGHT, base + low, base + at);
+            let item = SlotWork::ask(prefix, key, CELL_WEIGHT, base + low, base + end);
             weight += item.weight;
             items.push(item);
         }
@@ -1230,9 +1187,14 @@ impl Core {
         let total = source.len();
         let mut at = 0usize;
         while at < total {
-            let prefix = prefix_of(&source.key(at), state.depth);
+            let key = source.key(at).ok_or(Error::Corrupt)?;
+            let prefix = prefix_of(&key, state.depth);
             at += 1;
-            while at < total && prefix_of(&source.key(at), state.depth) == prefix {
+            while at < total {
+                let next = source.key(at).ok_or(Error::Corrupt)?;
+                if prefix_of(&next, state.depth) != prefix {
+                    break;
+                }
                 at += 1;
             }
             let (before, after) = self.refresh_slot(store, source, state.id, state.depth, prefix)?;
@@ -1256,36 +1218,32 @@ fn split_storage(work: &mut [TrieWork], lanes: usize) -> (Vec<TrieWork>, Vec<usi
     let mut parts: Vec<TrieWork> = Vec::new();
     let mut origin: Vec<usize> = Vec::new();
     let mut split: Vec<bool> = Vec::new();
-    let mut index = 0usize;
-    while index < work.len() {
-        let task = &mut work[index];
+    for (index, task) in work.iter_mut().enumerate() {
         let items = std::mem::take(&mut task.items);
         if lanes < 2 || task.depth <= STORAGE_TOP || items.len() < STORAGE_SPLIT_MIN {
             parts.push(TrieWork { entry: task.entry, account: task.account, id: task.id, depth: task.depth, top: 0, count: task.count, weight: task.weight, items });
             origin.push(index);
             split.push(false);
-            index += 1;
             continue;
         }
         let shift = 4 * (task.depth - STORAGE_TOP) as u32;
         let target = items.len().div_ceil(lanes * PARTS_PER_LANE);
-        let groups: Vec<usize> = items.iter().map(|item| item.prefix >> shift).collect();
         let mut current: Vec<SlotWork<U256>> = Vec::new();
         let mut weight = 0usize;
-        let mut at = 0usize;
-        for item in items.into_iter() {
+        let mut iter = items.into_iter().peekable();
+        while let Some(item) = iter.next() {
+            let group = item.prefix >> shift;
             weight += item.weight;
             current.push(item);
-            at += 1;
-            let boundary = at == groups.len() || groups[at] != groups[at - 1];
-            if boundary && (current.len() >= target || at == groups.len()) {
+            let next_group = iter.peek().map(|next| next.prefix >> shift);
+            let boundary = next_group != Some(group);
+            if boundary && (current.len() >= target || next_group.is_none()) {
                 parts.push(TrieWork { entry: task.entry, account: task.account, id: task.id, depth: task.depth, top: STORAGE_TOP, count: task.count, weight, items: std::mem::take(&mut current) });
                 origin.push(index);
                 weight = 0;
             }
         }
         split.push(true);
-        index += 1;
     }
     (parts, origin, split)
 }
@@ -1300,13 +1258,12 @@ fn pack_storage(parts: &[TrieWork], lanes: usize) -> Vec<(usize, usize)> {
     let mut packs: Vec<(usize, usize)> = Vec::new();
     let mut start = 0usize;
     let mut weight = 0usize;
-    let mut index = 0usize;
-    while index < parts.len() {
-        weight += parts[index].weight;
-        index += 1;
-        if weight >= target || index - start >= PACK_TRIES || index == parts.len() {
-            packs.push((start, index));
-            start = index;
+    for (idx, part) in parts.iter().enumerate() {
+        weight += part.weight;
+        let end = idx + 1;
+        if weight >= target || end - start >= PACK_TRIES || end == parts.len() {
+            packs.push((start, end));
+            start = end;
             weight = 0;
         }
     }
@@ -1314,20 +1271,17 @@ fn pack_storage(parts: &[TrieWork], lanes: usize) -> Vec<(usize, usize)> {
 }
 
 fn run_batch(pool: &mut Option<Pool>, lane: &mut Lane, store: &dyn Leaves, batch: &Batch, tasks: usize, count: usize) -> Result<Vec<(usize, Done)>, Error> {
-    let mut outcome = None;
+    let mut outcome: Result<Vec<(usize, Done)>, Error> = Err(Error::Corrupt);
     stored(store.read(&mut |reader| {
         outcome = match pool {
             Some(pool) if tasks > 1 => pool.run(lane, reader, batch),
             _ => {
                 let next = std::sync::atomic::AtomicUsize::new(0);
-                Some(crate::lanes::drain(lane, reader, batch, &next))
+                crate::lanes::drain(lane, reader, batch, &next)
             }
         };
     }))?;
-    let mut results = match outcome {
-        Some(results) => results,
-        None => return Err(Error::Corrupt),
-    };
+    let mut results = outcome?;
     if results.len() != count {
         return Err(Error::Corrupt);
     }
@@ -1428,10 +1382,11 @@ impl PersistJob {
             return Ok(self.pages);
         }
         before_it_counts();
-        let side = self.side.sealed(sum);
+        let side = self.side.sealed(sum)?;
         let side = side.as_slice();
         let head = side.len().min(page);
-        spilled(self.prefix.as_slice(), STATE_FILES[self.file], &mut spill, |spill, fd| {
+        let state_file = *STATE_FILES.get(self.file).ok_or(Error::Corrupt)?;
+        spilled(self.prefix.as_slice(), state_file, &mut spill, |spill, fd| {
             os(sys::file::ftruncate(fd, 0))?;
             spill.stream(fd, side, head)?;
             os(sys::file::ftruncate(fd, side.len() as u64))?;
@@ -1439,7 +1394,8 @@ impl PersistJob {
             if fault == 3 {
                 return Ok(());
             }
-            spill.stream(fd, &side[..head], 0)?;
+            let head_slice = side.get(..head).ok_or(Error::Corrupt)?;
+            spill.stream(fd, head_slice, 0)?;
             os(sys::file::ftruncate(fd, side.len() as u64))
         })?;
         if fault == 0 {
@@ -1467,9 +1423,11 @@ impl PersistJob {
                 None => return Err(if self.fault.is_tripped() { Error::Corrupt } else { Error::Poisoned }),
             };
             let take = kept.pages.len().min(limit - self.sums.len());
-            for (index, id) in kept.pages[..take].iter().enumerate() {
-                let page = kept.bytes[index * PAGE..].first_chunk::<PAGE>().ok_or(Error::Corrupt)?;
-                let mask = kept.masks[index];
+            let taken_pages = kept.pages.get(..take).ok_or(Error::Corrupt)?;
+            for (index, id) in taken_pages.iter().enumerate() {
+                let page_at = index.checked_mul(PAGE).ok_or(Error::Corrupt)?;
+                let page = kept.bytes.get(page_at..).and_then(|s| s.first_chunk::<PAGE>()).ok_or(Error::Corrupt)?;
+                let mask = *kept.masks.get(index).ok_or(Error::Corrupt)?;
                 let len = patch::PATCH_HEADER + mask.count_ones() as usize * patch::PATCH_BYTES;
                 if frame.len() + len > PATCH_FRAME {
                     end += write_patch_frame(spill, fd, frame.as_mut_slice(), end, fault == 4)?;
@@ -1504,16 +1462,28 @@ impl PersistJob {
             let Some(kept) = self.basket.take() else { break };
             let take = kept.pages.len().min(limit - self.sums.len());
             targets.clear();
-            for (index, id) in kept.pages[0..take].iter().enumerate() {
-                let fresh = coil::frontier::page_hash(*id as usize, &kept.bytes[index * page..index * page + page]);
-                sum ^= fresh;
-                self.sums.push((*id, fresh));
-                targets.push(match self.side.slots.get(*id as usize / 64) {
-                    Some(word) => ((word >> (*id % 64)) & 1) as u8,
-                    None => 0,
-                });
-            }
-            result = spill.runs(fds, &kept.bytes[0..take * page], &kept.pages[0..take], targets.as_slice());
+            let step = (|| -> Result<(), Error> {
+                let taken_pages = kept.pages.get(0..take).ok_or(Error::Corrupt)?;
+                for (index, id) in taken_pages.iter().enumerate() {
+                    let start = index.checked_mul(page).ok_or(Error::Corrupt)?;
+                    let end = start.checked_add(page).ok_or(Error::Corrupt)?;
+                    let slice = kept.bytes.get(start..end).ok_or(Error::Corrupt)?;
+                    let fresh = coil::frontier::page_hash(*id as usize, slice);
+                    sum ^= fresh;
+                    self.sums.push((*id, fresh));
+                    let target = if self.side.kind < SIDECAR_SLOTTED {
+                        0
+                    } else {
+                        let word = self.side.slots.get(*id as usize / 64).ok_or(Error::Corrupt)?;
+                        ((word >> (*id % 64)) & 1) as u8
+                    };
+                    targets.push(target);
+                }
+                let byte_len = take.checked_mul(page).ok_or(Error::Corrupt)?;
+                let body = kept.bytes.get(0..byte_len).ok_or(Error::Corrupt)?;
+                spill.runs(fds, body, taken_pages, targets.as_slice())
+            })();
+            result = step;
             self.basket.give_back(kept);
         }
         if result.is_ok() && self.sums.len() != limit {
@@ -1532,9 +1502,9 @@ impl PersistJob {
 }
 
 fn write_patch_frame(spill: &mut Spill, fd: i32, frame: &mut [u8], at: u64, torn: bool) -> Result<u64, Error> {
-    let (head, data) = frame.split_at_mut(patch::FRAME_HEADER);
+    let (head, data) = frame.split_at_mut_checked(patch::FRAME_HEADER).ok_or(Error::Corrupt)?;
     patch::seal(head.first_chunk_mut::<{patch::FRAME_HEADER}>().ok_or(Error::Corrupt)?, data);
-    let data = if torn { &frame[..patch::FRAME_HEADER] } else { frame };
+    let data = if torn { frame.get(..patch::FRAME_HEADER).ok_or(Error::Corrupt)? } else { frame };
     Ok(spill.block(fd, data, at)? as u64)
 }
 
@@ -1588,7 +1558,7 @@ pub(crate) fn open_slots(prefix: &[u8]) -> Result<[i32; 2], Error> {
 fn sync_parent(prefix: &[u8]) -> Result<(), Error> {
     let mut name: Vec<u8> = match prefix.iter().rposition(|byte| *byte == b'/') {
         Some(0) => b"/".to_vec(),
-        Some(at) => prefix[0..at].to_vec(),
+        Some(at) => prefix.get(0..at).ok_or(Error::Corrupt)?.to_vec(),
         None => b".".to_vec(),
     };
     name.push(0);
@@ -1637,44 +1607,46 @@ fn write_journal(prefix: &[u8], image: &[u8], headless: bool, spill: &mut Spill)
 }
 
 fn apply_journal(prefix: &[u8], bytes: &[u8], spill: &mut Spill) -> Result<bool, Error> {
-    if bytes.len() < JOURNAL_HEADER || get_u64(bytes, 0) != JOURNAL_MAGIC {
-        return Ok(false);
+    if let Some(layout) = parse_journal_layout(bytes) {
+        let page = coil::frontier::PAGE;
+        let mut page_sums = 0u64;
+        let mut index = 0usize;
+        while index < layout.count {
+            let at = get_u64(bytes, JOURNAL_HEADER + index * 8) as usize;
+            let start = layout.data_at.checked_add(index.checked_mul(page).ok_or(Error::Corrupt)?).ok_or(Error::Corrupt)?;
+            let end = start.checked_add(page).ok_or(Error::Corrupt)?;
+            let slice = bytes.get(start..end).ok_or(Error::Corrupt)?;
+            page_sums ^= coil::frontier::page_hash(at, slice);
+            index += 1;
+        }
+        let header = bytes.get(0..JOURNAL_HEADER).ok_or(Error::Corrupt)?;
+        let indices = bytes.get(JOURNAL_HEADER..layout.data_at).ok_or(Error::Corrupt)?;
+        let data = bytes.get(layout.data_at..layout.side_at).ok_or(Error::Corrupt)?;
+        let side = bytes.get(layout.side_at..layout.side_at + layout.side_len).ok_or(Error::Corrupt)?;
+        let sum = journal_sum(header, indices, side, page_sums)?;
+        if sum != layout.expected_sum {
+            return Ok(false);
+        }
+        spilled(prefix, PAGE_FILES[0], spill, |spill, fd| {
+            spill.scatter(fd, data, |index| get_u64(bytes, JOURNAL_HEADER + index * 8) as usize)
+        })?;
+        spilled(prefix, STATE_FILES[0], spill, |spill, fd| {
+            spill.stream(fd, side, 0)?;
+            os(sys::file::ftruncate(fd, layout.side_len as u64))
+        })?;
+        replace_file(prefix, b".fjournal".as_slice(), &[])?;
+        Ok(true)
+    } else {
+        Ok(false)
     }
-    let count = get_u64(bytes, 16) as usize;
-    let side_len = get_u64(bytes, 24) as usize;
-    let page = coil::frontier::PAGE;
-    if count > bytes.len() / page || side_len > bytes.len() {
-        return Ok(false);
-    }
-    let data_at = JOURNAL_HEADER + count * 8;
-    let side_at = data_at + count * page;
-    if side_at + side_len != bytes.len() {
-        return Ok(false);
-    }
-    let mut page_sums = 0u64;
-    let mut index = 0usize;
-    while index < count {
-        let at = get_u64(bytes, JOURNAL_HEADER + index * 8) as usize;
-        page_sums ^= coil::frontier::page_hash(at, &bytes[data_at + index * page..data_at + index * page + page]);
-        index += 1;
-    }
-    let sum = journal_sum(&bytes[0..JOURNAL_HEADER], &bytes[JOURNAL_HEADER..data_at], &bytes[side_at..side_at + side_len], page_sums)?;
-    if sum != get_u64(bytes, 32) {
-        return Ok(false);
-    }
-    spilled(prefix, PAGE_FILES[0], spill, |spill, fd| {
-        spill.scatter(fd, &bytes[data_at..side_at], |index| get_u64(bytes, JOURNAL_HEADER + index * 8) as usize)
-    })?;
-    spilled(prefix, STATE_FILES[0], spill, |spill, fd| {
-        spill.stream(fd, &bytes[side_at..side_at + side_len], 0)?;
-        os(sys::file::ftruncate(fd, side_len as u64))
-    })?;
-    replace_file(prefix, b".fjournal".as_slice(), &[])?;
-    Ok(true)
 }
 
 fn valid_state(bytes: &[u8], file: usize) -> Option<u64> {
-    if bytes.len() < SIDECAR_FIXED + 16 || checksum(&bytes[0..bytes.len() - 8]) != get_u64(bytes, bytes.len() - 8) {
+    if bytes.len() < SIDECAR_FIXED + 16 {
+        return None;
+    }
+    let (body, _) = bytes.split_at_checked(bytes.len() - 8)?;
+    if checksum(body) != get_u64(bytes, bytes.len() - 8) {
         return None;
     }
     let magic = get_u64(bytes, 0);
@@ -1688,11 +1660,7 @@ fn valid_state(bytes: &[u8], file: usize) -> Option<u64> {
 }
 
 fn tail_bytes(bytes: &[u8]) -> usize {
-    match get_u64(bytes, 0) {
-        SIDECAR4_MAGIC => SIDECAR_TAIL + PATCH_TAIL,
-        SIDECAR3_MAGIC => SIDECAR_TAIL,
-        _ => 16,
-    }
+    tail_bytes_of(get_u64(bytes, 0))
 }
 
 fn newest_state(prefix: &[u8]) -> Result<Option<(Vec<u8>, usize, u64)>, Error> {
@@ -1773,20 +1741,6 @@ pub struct RootState {
     saving: Option<Arc<AtomicU8>>,
 }
 
-fn successor(key: &[u8; 32]) -> Option<[u8; 32]> {
-    let mut out = *key;
-    let mut index = 32usize;
-    while index > 0 {
-        index -= 1;
-        if out[index] != 0xff {
-            out[index] += 1;
-            return Some(out);
-        }
-        out[index] = 0;
-    }
-    None
-}
-
 impl RootState {
     pub fn empty(config: Config) -> Result<RootState, Error> {
         let frontier = stored(Frontier::new(config.arena_bytes, config.backing))?;
@@ -1808,6 +1762,7 @@ impl RootState {
                 leaf: Vec::new(),
                 nodes: Vec::new(),
                 jobs: Vec::new(),
+                hashed: Vec::new(),
                 ready: Vec::new(),
                 dirty: Vec::new(),
                 scratch: Vec::new(),
@@ -1860,7 +1815,7 @@ impl RootState {
     }
 
     fn check_fault(&self) -> Result<(), Error> {
-        if self.core.frontier.is_faulted() {
+        if self.core.frontier.is_faulted() || self.storage.is_broken() || self.shapes.is_broken() || self.core.lane.is_broken() {
             return Err(Error::Corrupt);
         }
         Ok(())
@@ -1874,6 +1829,21 @@ impl RootState {
     #[cfg(test)]
     pub(crate) fn frontier_mut(&mut self) -> &mut Frontier {
         &mut self.core.frontier
+    }
+
+    #[cfg(test)]
+    pub(crate) fn account_shelf(&self) -> &Shelf<AccountValue> {
+        &self.core.account_shelf
+    }
+
+    #[cfg(test)]
+    pub(crate) fn memo_key_for(&self, id: u32, depth: usize, prefix: usize) -> MemoKey {
+        self.core.memo_key(id, depth, prefix)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lane_mut(&mut self) -> &mut Lane {
+        &mut self.core.lane
     }
 
     pub fn build_accounts(&mut self, store: &mut dyn Leaves, block: u64) -> Result<[u8; 32], Error> {
@@ -1911,9 +1881,7 @@ impl RootState {
                 seen += 1;
                 seen < ACCOUNT_BATCH
             }))?;
-            let mut index = 0usize;
-            while index < batch.len() {
-                let (key, expected) = batch[index];
+            for &(key, expected) in batch.iter() {
                 let mut source = Source::Storage(&key, nothing.as_slice());
                 let (root, state) = self.core.build_trie(store, &mut source, self.config.storage_leaves, 0)?;
                 if root != expected {
@@ -1924,9 +1892,10 @@ impl RootState {
                 if state.depth > 0 {
                     out.tracked += 1;
                     self.core.small_memo.remove(&key);
-                    self.storage.put(&key, state, self.core.frontier.place(state.id));
+                    if !self.storage.put(&key, state, self.core.frontier.place(state.id)) {
+                        return Err(Error::Corrupt);
+                    }
                 }
-                index += 1;
             }
             if seen < ACCOUNT_BATCH {
                 break;
@@ -1976,7 +1945,9 @@ impl RootState {
                     self.core.release(old);
                 }
                 self.core.small_memo.remove(&key);
-                self.storage.put(&key, TrieState { depth: state.depth, id, count: state.count }, self.core.frontier.place(id));
+                if !self.storage.put(&key, TrieState { depth: state.depth, id, count: state.count }, self.core.frontier.place(id)) {
+                    return Err(Error::Corrupt);
+                }
             }
             slot += 1;
         }
@@ -2044,7 +2015,9 @@ impl RootState {
         }
         self.core.small_memo.remove(account_key);
         let state = TrieState { depth: planting.depth, id: planting.id, count: planting.leaves };
-        self.storage.put(account_key, state, self.core.frontier.place(state.id));
+        if !self.storage.put(account_key, state, self.core.frontier.place(state.id)) {
+            return Err(Error::Corrupt);
+        }
         Ok(root)
     }
 
@@ -2152,11 +2125,12 @@ impl RootState {
 
     fn split_chunk(&mut self, store: &mut dyn Leaves, at: usize, low: usize, high: usize) -> Result<Split, Error> {
         let core = &mut self.core;
-        let growth = &core.growths[at];
+        let growth = core.growths.get(at).ok_or(Error::Corrupt)?;
         let depth = growth.depth;
         let reader = core.frontier.reader(growth.from);
+        let last = high.checked_sub(1).ok_or(Error::Corrupt)?;
         let start = prefix_start(low, depth);
-        let end = prefix_end(high - 1, depth);
+        let end = prefix_end(last, depth);
         let mut open = low * 16;
         let mut scanned = 0u64;
         match growth.owner.as_ref() {
@@ -2184,9 +2158,10 @@ impl RootState {
     }
 
     fn chunk_resident(&mut self, store: &mut dyn Leaves, at: usize, chunk: (usize, usize), ask: bool) -> Result<bool, Error> {
-        let growth = &self.core.growths[at];
+        let growth = self.core.growths.get(at).ok_or(Error::Corrupt)?;
+        let last = chunk.1.checked_sub(1).ok_or(Error::Corrupt)?;
         let start = prefix_start(chunk.0, growth.depth);
-        let end = prefix_end(chunk.1 - 1, growth.depth);
+        let end = prefix_end(last, growth.depth);
         let owner = growth.owner.as_ref();
         if !ask {
             return stored(store.range_resident(owner, &start, end.as_ref(), SPLIT_PAGES));
@@ -2195,10 +2170,11 @@ impl RootState {
     }
 
     fn read_ahead(&mut self, store: &mut dyn Leaves, at: usize, per: usize, chunks: usize) -> Result<(), Error> {
-        let mut from = self.core.growths[at].cursor;
+        let mut from = self.core.growths.get(at).ok_or(Error::Corrupt)?.cursor;
         let mut asked = 0usize;
         while asked < chunks {
-            let Some(chunk) = self.core.growths[at].peek(from, per) else { break };
+            let growth = self.core.growths.get(at).ok_or(Error::Corrupt)?;
+            let Some(chunk) = growth.peek(from, per) else { break };
             self.chunk_resident(store, at, chunk, true)?;
             from = chunk.1;
             asked += 1;
@@ -2234,9 +2210,14 @@ impl RootState {
         let patient = budget == UNLIMITED;
         let lanes = if self.config.root_lanes > 1 { self.config.root_lanes } else { 1 };
         let width = if patient { lanes * 4 } else { lanes };
-        let depth = self.core.growths[at].depth;
-        let cells = self.core.growths[at].cells() as u64;
-        let count = match self.core.growths[at].owner.as_ref() {
+        let (depth, cells, owner) = {
+            let growth = self.core.growths.get(at).ok_or(Error::Corrupt)?;
+            (growth.depth, growth.cells() as u64, growth.owner)
+        };
+        if cells == 0 {
+            return Err(Error::Corrupt);
+        }
+        let count = match owner.as_ref() {
             Some(key) => self.storage.get(key).map_or(0, |state| state.count),
             None => self.accounts.count,
         };
@@ -2248,7 +2229,8 @@ impl RootState {
             self.core.copy_slice(at, COPY_SLICE);
             chunks.clear();
             while chunks.len() < width {
-                match self.core.growths[at].next(per, chunks.len() == 0) {
+                let growth = self.core.growths.get_mut(at).ok_or(Error::Corrupt)?;
+                match growth.next(per, chunks.len() == 0) {
                     Some(chunk) => chunks.push(chunk),
                     None => break,
                 }
@@ -2259,11 +2241,14 @@ impl RootState {
                 self.settle_chunks(store, at, chunks.as_slice())?;
             } else {
                 let mut warm = 0usize;
-                while warm < chunks.len() && self.chunk_resident(store, at, chunks[warm], false)? {
+                for &chunk in chunks.iter() {
+                    if !self.chunk_resident(store, at, chunk, false)? {
+                        break;
+                    }
                     warm += 1;
                 }
-                if warm < chunks.len() {
-                    self.core.growths[at].cursor = chunks[warm].0;
+                if let Some(&(first, _)) = chunks.get(warm) {
+                    self.core.growths.get_mut(at).ok_or(Error::Corrupt)?.cursor = first;
                     chunks.truncate(warm);
                     stalled = true;
                 }
@@ -2273,7 +2258,7 @@ impl RootState {
             }
             if chunks.len() > 0 {
                 let outcome = {
-                    let growth = &self.core.growths[at];
+                    let growth = self.core.growths.get(at).ok_or(Error::Corrupt)?;
                     let batch = Batch::Split { reader: self.core.frontier.reader(growth.from), owner: growth.owner.as_ref(), depth, chunks: chunks.as_slice() };
                     run_batch(&mut self.core.pool, &mut self.core.lane, store, &batch, chunks.len(), chunks.len())
                 };
@@ -2291,26 +2276,20 @@ impl RootState {
                     if split.wrong {
                         return Err(Error::RootMismatch);
                     }
-                    let to = self.core.growths[at].to;
+                    let to = self.core.growths.get(at).ok_or(Error::Corrupt)?.to;
                     for write in split.writes.iter() {
                         self.core.frontier.put(to, write.level, write.index, write.tag, write.bytes.as_slice());
                     }
-                    let growth = &mut self.core.growths[at];
-                    let mut cell = split.low;
-                    while cell < split.high {
-                        let bit = 1u64 << (cell % 64) as u32;
-                        if growth.done[cell / 64] & bit == 0 {
-                            growth.done[cell / 64] |= bit;
-                            growth.left -= 1;
-                        }
-                        cell += 1;
+                    let growth = self.core.growths.get_mut(at).ok_or(Error::Corrupt)?;
+                    if !growth.mark_range(split.low, split.high) {
+                        return Err(Error::Corrupt);
                     }
                     self.core.stats.leaves_scanned += split.scanned;
                     self.core.stats.leaves_hashed += split.hashed;
                     self.core.stats.nodes_hashed += split.nodes;
                 }
             }
-            let growth = &self.core.growths[at];
+            let growth = self.core.growths.get(at).ok_or(Error::Corrupt)?;
             if growth.left == 0 && growth.copied() {
                 return Ok(true);
             }
@@ -2325,7 +2304,10 @@ impl RootState {
     }
 
     fn finish_growth(&mut self, at: usize) {
-        let growth = self.core.growths.swap_remove(at);
+        let Some(growth) = swap_remove_at(&mut self.core.growths, at) else {
+            self.core.frontier.trip_fault();
+            return;
+        };
         self.core.frontier.watch(growth.from, false);
         let held = match growth.owner.as_ref() {
             Some(key) => self.storage.get(key),
@@ -2335,7 +2317,11 @@ impl RootState {
             Some(state) if state.depth == growth.depth && state.id == growth.from => {
                 let fresh = TrieState { depth: growth.depth + 1, id: growth.to, count: state.count };
                 match growth.owner.as_ref() {
-                    Some(key) => self.storage.put(key, fresh, self.core.frontier.place(growth.to)),
+                    Some(key) => {
+                        if !self.storage.put(key, fresh, self.core.frontier.place(growth.to)) {
+                            self.core.frontier.trip_fault();
+                        }
+                    }
                     None => self.track_accounts(fresh),
                 }
                 self.core.release(state);
@@ -2343,7 +2329,10 @@ impl RootState {
             }
             _ => {
                 self.core.renew(growth.to);
-                self.core.free[growth.depth + 1].push(growth.to);
+                match self.core.free.get_mut(growth.depth + 1) {
+                    Some(list) => list.push(growth.to),
+                    None => self.core.frontier.trip_fault(),
+                }
             }
         }
     }
@@ -2363,9 +2352,7 @@ impl RootState {
                 break;
             }
         }
-        if self.core.growths.len() > 1 {
-            self.core.growths.rotate_left(1);
-        }
+        rotate_left_one(&mut self.core.growths);
         Ok(())
     }
 
@@ -2415,7 +2402,9 @@ impl RootState {
         self.check_fault()?;
         if fresh.depth > 0 {
             self.core.small_memo.remove(account_key);
-            self.storage.put(account_key, fresh, self.core.frontier.place(fresh.id));
+            if !self.storage.put(account_key, fresh, self.core.frontier.place(fresh.id)) {
+                return Err(Error::Corrupt);
+            }
         }
         self.check_fault()?;
         Ok(root)
@@ -2462,14 +2451,21 @@ impl RootState {
 
     fn apply_inner(&mut self, store: &mut dyn Leaves, changes: &mut ChangeSet, overlay: &mut Vec<AccountOverlay>) -> Result<[u8; 32], Error> {
         overlay.clear();
-        let account_count = changes.accounts.len();
-        let slot_count = changes.slots.len();
-        let mut a = 0usize;
-        let mut s = 0usize;
-        while a < account_count || s < slot_count {
-            let from_account = a < account_count
-                && (s >= slot_count || compare(changes.accounts[a].key.as_slice(), changes.slots[s].account_key.as_slice()) <= 0);
-            let key = if from_account { changes.accounts[a].key } else { changes.slots[s].account_key };
+        let mut accounts = changes.accounts.iter().enumerate().peekable();
+        let mut slots = changes.slots.iter().enumerate().peekable();
+        loop {
+            let key = match (accounts.peek(), slots.peek()) {
+                (None, None) => break,
+                (Some((_, acct)), None) => acct.key,
+                (None, Some((_, slot))) => slot.account_key,
+                (Some((_, acct)), Some((_, slot))) => {
+                    if compare(acct.key.as_slice(), slot.account_key.as_slice()) <= 0 { acct.key } else { slot.account_key }
+                }
+            };
+            let slot_start = match slots.peek() {
+                Some(&(idx, _)) => idx,
+                None => changes.slots.len(),
+            };
             let mut entry = AccountOverlay {
                 key,
                 mode: MODE_INHERIT,
@@ -2480,37 +2476,36 @@ impl RootState {
                 changed: false,
                 orphan: false,
                 change: NO_CHANGE,
-                slot_start: s,
-                slot_end: s,
+                slot_start,
+                slot_end: slot_start,
             };
-            if a < account_count && changes.accounts[a].key == key {
+            if let Some(&(a, acct)) = accounts.peek().filter(|(_, acct)| acct.key == key) {
                 entry.change = a;
-                match changes.accounts[a].value {
+                match acct.value {
                     Some(value) => {
                         entry.mode = MODE_SET;
                         entry.value = value;
                     }
                     None => entry.mode = MODE_DELETE,
                 }
-                a += 1;
+                accounts.next();
             }
-            while s < slot_count && changes.slots[s].account_key == key {
-                s += 1;
+            let mut slot_end = slot_start;
+            while slots.peek().is_some_and(|(_, slot)| slot.account_key == key) {
+                slots.next();
+                slot_end += 1;
             }
-            entry.slot_end = s;
+            entry.slot_end = slot_end;
             overlay.push(entry);
         }
         let root = self.fold_core(store, changes.slots.as_slice(), overlay.as_mut_slice(), None, true)?;
         let mut added = false;
-        let mut index = 0usize;
-        while index < overlay.len() {
-            let entry = overlay[index];
-            index += 1;
+        for entry in overlay.iter() {
             if entry.mode == MODE_SET {
-                changes.accounts[entry.change].value = entry.result;
+                changes.accounts.get_mut(entry.change).ok_or(Error::Corrupt)?.value = entry.result;
             } else if entry.mode == MODE_INHERIT && entry.changed {
                 if let Some(value) = entry.result {
-                    let first = changes.slots[entry.slot_start];
+                    let first = *changes.slots.get(entry.slot_start).ok_or(Error::Corrupt)?;
                     changes.accounts.push(AccountChange { key: entry.key, address: first.address, plain: first.plain, value: Some(value) });
                     added = true;
                 }
@@ -2541,15 +2536,15 @@ impl RootState {
         let mut work: Vec<TrieWork> = Vec::new();
         let mut index = 0usize;
         while index < overlay.len() {
-            let entry = overlay[index];
+            let entry = *overlay.get(index).ok_or(Error::Corrupt)?;
+            let entry_idx = index;
             index += 1;
+            let entry_slots = slots.get(entry.slot_start..entry.slot_end).ok_or(Error::Corrupt)?;
             if entry.mode == MODE_DELETE {
-                let mut at = entry.slot_start;
-                while at < entry.slot_end {
-                    if !slots[at].value.is_zero() {
+                for slot in entry_slots.iter() {
+                    if !slot.value.is_zero() {
                         return Err(Error::InvalidChange);
                     }
-                    at += 1;
                 }
                 if let Some(state) = self.storage.remove(&entry.key) {
                     self.core.release(state);
@@ -2557,7 +2552,7 @@ impl RootState {
                 self.core.small_memo.remove(&entry.key);
                 continue;
             }
-            if entry.slot_end == entry.slot_start {
+            if entry_slots.is_empty() {
                 continue;
             }
             let state = match self.storage.get(&entry.key) {
@@ -2565,24 +2560,27 @@ impl RootState {
                 None => TrieState::untracked(),
             };
             if state.depth == 0 {
-                let task = self.core.gather_small(&entry.key, &slots[entry.slot_start..entry.slot_end], entry.slot_start, index - 1);
+                let task = self.core.gather_small(&entry.key, entry_slots, entry.slot_start, entry_idx);
                 work.push(task);
                 continue;
             }
             let filter = match dirty {
-                Some((ranges, keys)) => Some(&keys[ranges[index - 1].0..ranges[index - 1].1]),
+                Some((ranges, keys)) => {
+                    let &(low, high) = ranges.get(entry_idx).ok_or(Error::Corrupt)?;
+                    Some(keys.get(low..high).ok_or(Error::Corrupt)?)
+                }
                 None => None,
             };
             if self.config.root_lanes > 0 {
-                let task = self.core.gather(&entry.key, &slots[entry.slot_start..entry.slot_end], entry.slot_start, index - 1, state, filter)?;
+                let task = self.core.gather(&entry.key, entry_slots, entry.slot_start, entry_idx, state, filter)?;
                 if task.items.len() > 0 {
                     work.push(task);
                 }
                 continue;
             }
-            let mut source = Source::Storage(&entry.key, &slots[entry.slot_start..entry.slot_end]);
+            let mut source = Source::Storage(&entry.key, entry_slots);
             let (root, fresh) = self.core.update_trie(store, &mut source, state, self.config.storage_leaves)?;
-            self.settle_storage(overlay, index - 1, state, root, fresh);
+            self.settle_storage(overlay, entry_idx, state, root, fresh)?;
         }
         let mut plan = if planned { Some(self.plan_accounts(overlay)) } else { None };
         if work.len() > 0 {
@@ -2593,27 +2591,29 @@ impl RootState {
         let (root, fresh) = self.update_accounts(store, overlay, plan)?;
         self.core.stats.account_nanos += sys::time::monotonic_nanos() - stored_at;
         self.track_accounts(fresh);
-        index = 0;
-        while index < overlay.len() {
-            if overlay[index].orphan {
+        for entry in overlay.iter() {
+            if entry.orphan {
                 return Err(Error::OrphanStorage);
             }
-            index += 1;
         }
         Ok(root)
     }
 
-    fn settle_storage(&mut self, overlay: &mut [AccountOverlay], at: usize, state: TrieState, root: [u8; 32], fresh: TrieState) {
-        let key = overlay[at].key;
+    fn settle_storage(&mut self, overlay: &mut [AccountOverlay], at: usize, state: TrieState, root: [u8; 32], fresh: TrieState) -> Result<(), Error> {
+        let entry = overlay.get_mut(at).ok_or(Error::Corrupt)?;
+        let key = entry.key;
         if fresh.depth > 0 {
             self.core.small_memo.remove(&key);
-            self.storage.put(&key, fresh, self.core.frontier.place(fresh.id));
+            if !self.storage.put(&key, fresh, self.core.frontier.place(fresh.id)) {
+                return Err(Error::Corrupt);
+            }
         } else if state.depth > 0 {
             self.storage.remove(&key);
         }
         self.core.stats.storage_tries += 1;
-        overlay[at].root = root;
-        overlay[at].has_root = true;
+        entry.root = root;
+        entry.has_root = true;
+        Ok(())
     }
 
     fn lanes_fit(&self, overlay: &[AccountOverlay]) -> bool {
@@ -2641,26 +2641,27 @@ impl RootState {
         let shift = 4 * (depth - ACCOUNT_TOP) as u32;
         let lanes = self.config.root_lanes;
         let mut slots: Vec<(usize, usize, usize, bool)> = Vec::new();
-        let mut at = 0usize;
-        while at < overlay.len() {
-            let prefix = prefix_of(&overlay[at].key, depth);
-            let low = at;
-            let mut waits = false;
-            while at < overlay.len() && prefix_of(&overlay[at].key, depth) == prefix {
-                waits |= overlay[at].slot_end > overlay[at].slot_start && overlay[at].mode != MODE_DELETE;
-                at += 1;
+        let mut iter = overlay.iter().enumerate().peekable();
+        while let Some((low, first)) = iter.next() {
+            let prefix = prefix_of(&first.key, depth);
+            let mut waits = first.slot_end > first.slot_start && first.mode != MODE_DELETE;
+            let mut end = low + 1;
+            while let Some(&(_, next)) = iter.peek().filter(|(_, next)| prefix_of(&next.key, depth) == prefix) {
+                waits |= next.slot_end > next.slot_start && next.mode != MODE_DELETE;
+                iter.next();
+                end += 1;
             }
-            slots.push((prefix, low, at, waits));
+            slots.push((prefix, low, end, waits));
         }
         let target = slots.len().div_ceil(lanes * 2);
         let mut work: Vec<AccountWork> = Vec::new();
-        let mut index = 0usize;
-        while index < slots.len() {
-            let start = index;
-            let first = slots[index].1;
-            let mut task = AccountWork { first, last: first, items: Vec::new(), early: Vec::new(), ready: Vec::new() };
+        let mut slot_iter = slots.into_iter().peekable();
+        while let Some((first_prefix, first, first_high, first_waits)) = slot_iter.next() {
+            let mut task = AccountWork { first, last: first_high, items: Vec::new(), early: Vec::new(), ready: Vec::new() };
+            let mut count = 0usize;
+            let mut cur = (first_prefix, first, first_high, first_waits);
             loop {
-                let (prefix, low, high, waits) = slots[index];
+                let (prefix, low, high, waits) = cur;
                 let key = self.core.memo_key(state.id, depth, prefix);
                 let item = SlotWork::ask(prefix, key, CELL_WEIGHT, low - first, high - first);
                 if waits {
@@ -2668,19 +2669,23 @@ impl RootState {
                 } else {
                     task.early.push(item);
                 }
-                index += 1;
-                if index >= slots.len() || (index - start >= target && slots[index].0 >> shift != prefix >> shift) {
-                    break;
+                task.last = high;
+                count += 1;
+                if slot_iter.peek().is_some_and(|next| count < target || next.0 >> shift == prefix >> shift) {
+                    if let Some(next) = slot_iter.next() {
+                        cur = next;
+                        continue;
+                    }
                 }
+                break;
             }
-            task.last = slots[index - 1].2;
             work.push(task);
         }
         AccountPlan { state, parts: work.iter().map(|_| None).collect(), work, met: false }
     }
 
     fn take_early(&mut self, overlay: &mut [AccountOverlay], plan: &mut AccountPlan, at: usize, mut done: TrieDone<AccountValue>) -> Result<bool, Error> {
-        let task = &mut plan.work[at];
+        let task = plan.work.get_mut(at).ok_or(Error::Corrupt)?;
         if let Some(miss) = done.miss {
             if miss == Miss::Corrupt {
                 return Err(Error::Corrupt);
@@ -2688,15 +2693,22 @@ impl RootState {
             self.core.account_shelf.restore(std::iter::empty(), std::mem::take(&mut done.lent).into_iter());
             return Ok(false);
         }
-        let entries = &mut overlay[task.first..task.last];
+        let entries = overlay.get_mut(task.first..task.last).ok_or(Error::Corrupt)?;
         for item in task.early.iter() {
-            entries[item.low..item.high].copy_from_slice(&done.overlay[item.low..item.high]);
+            let dst = entries.get_mut(item.low..item.high).ok_or(Error::Corrupt)?;
+            let src = done.overlay.get(item.low..item.high).ok_or(Error::Corrupt)?;
+            if dst.len() != src.len() {
+                return Err(Error::Corrupt);
+            }
+            for (slot, &val) in dst.iter_mut().zip(src.iter()) {
+                *slot = val;
+            }
         }
         done.overlay = Vec::new();
         if !task.items.is_empty() {
             task.ready = std::mem::take(&mut done.writes);
         }
-        plan.parts[at] = Some(done);
+        *plan.parts.get_mut(at).ok_or(Error::Corrupt)? = Some(done);
         Ok(true)
     }
 
@@ -2709,7 +2721,7 @@ impl RootState {
             }
         }
         let mut parts: Vec<TrieDone<AccountValue>> = parts.into_iter().map(|done| done.unwrap_or_else(TrieDone::new)).collect();
-        let mut turn: Vec<usize> = (0..work.len()).filter(|at| !work[*at].items.is_empty()).collect();
+        let mut turn: Vec<usize> = work.iter().enumerate().filter(|(_, task)| !task.items.is_empty()).map(|(at, _)| at).collect();
         if turn.len() > 1 {
             self.core.ensure_pool(self.config.root_lanes);
         }
@@ -2733,15 +2745,21 @@ impl RootState {
                     missed.push(at);
                     continue;
                 }
-                let early = std::mem::replace(&mut parts[at], done);
-                parts[at].absorb(early);
+                let slot = parts.get_mut(at).ok_or(Error::Corrupt)?;
+                let early = std::mem::replace(slot, done);
+                slot.absorb(early);
             }
             if tries < LAST_TRY {
-                let needs = missed.iter().flat_map(|at| self.core.account_needs(&work[*at], depth)).collect();
+                let mut needs: Vec<Need> = Vec::new();
+                for &at in missed.iter() {
+                    let task = work.get(at).ok_or(Error::Corrupt)?;
+                    needs.extend(self.core.account_needs(task, depth));
+                }
                 self.settle_ranges(store, needs)?;
             } else {
-                for at in missed.iter() {
-                    for item in work[*at].items.iter_mut() {
+                for &at in missed.iter() {
+                    let task = work.get_mut(at).ok_or(Error::Corrupt)?;
+                    for item in task.items.iter_mut() {
                         if self.core.account_shelf.held(&item.key).is_some() {
                             continue;
                         }
@@ -2786,7 +2804,13 @@ impl RootState {
         for (task, done) in work.iter().zip(parts.iter_mut()) {
             self.core.spent.0.push(std::mem::take(&mut done.lent));
             if !done.overlay.is_empty() {
-                overlay[task.first..task.last].copy_from_slice(done.overlay.as_slice());
+                let dst = overlay.get_mut(task.first..task.last).ok_or(Error::Corrupt)?;
+                if dst.len() != done.overlay.len() {
+                    return Err(Error::Corrupt);
+                }
+                for (slot, &val) in dst.iter_mut().zip(done.overlay.iter()) {
+                    *slot = val;
+                }
             }
             self.core.stats.leaves_scanned += done.scanned;
             self.core.stats.leaves_hashed += done.hashed;
@@ -2878,13 +2902,13 @@ impl RootState {
             note_landed(store, open.as_mut_slice())?;
             let mut moved = false;
             let mut index = 0usize;
-            while index < open.len() {
-                if open[index].landed || fruitless > 0 {
-                    moved |= open[index].landed;
-                    match stored(open[index].need.reach(store))?.waits_for() {
-                        Some(page) => open[index].page = page,
+            while let Some(entry) = open.get_mut(index) {
+                if entry.landed || fruitless > 0 {
+                    moved |= entry.landed;
+                    match stored(entry.need.reach(store))?.waits_for() {
+                        Some(page) => entry.page = page,
                         None => {
-                            open.swap_remove(index);
+                            swap_remove_at(&mut open, index);
                             continue;
                         }
                     }
@@ -2905,7 +2929,7 @@ impl RootState {
             self.core.ensure_pool(lanes);
         }
         let mut packs = pack_storage(parts.as_slice(), lanes);
-        let mut turn: Vec<usize> = plan.as_deref().map_or_else(Vec::new, |plan| (0..plan.work.len()).filter(|at| !plan.work[*at].early.is_empty()).collect());
+        let mut turn: Vec<usize> = plan.as_deref().map_or_else(Vec::new, |plan| plan.work.iter().enumerate().filter(|(_, task)| !task.early.is_empty()).map(|(at, _)| at).collect());
         let mut results: Vec<Option<TrieDone<U256>>> = parts.iter().map(|_| None).collect();
         for tries in 0..=LAST_TRY {
             let count = packs.iter().map(|pack| pack.1 - pack.0).sum::<usize>() + turn.len();
@@ -2925,12 +2949,13 @@ impl RootState {
                             self.core.storage_shelf.restore(std::iter::empty(), std::mem::take(&mut done.lent).into_iter());
                             packs.push((at, at + 1));
                         }
-                        results[at] = Some(done);
+                        *results.get_mut(at).ok_or(Error::Corrupt)? = Some(done);
                     }
                     Done::Accounts(done) => match plan.as_deref_mut() {
                         Some(plan) => {
-                            if !self.take_early(overlay, plan, at - parts.len(), done)? {
-                                turn.push(at - parts.len());
+                            let early_at = at.checked_sub(parts.len()).ok_or(Error::Corrupt)?;
+                            if !self.take_early(overlay, plan, early_at, done)? {
+                                turn.push(early_at);
                             }
                         }
                         None => return Err(Error::Corrupt),
@@ -2942,7 +2967,8 @@ impl RootState {
                 break;
             }
             let mut needs: Vec<Need> = Vec::new();
-            for task in packs.iter().map(|pack| &parts[pack.0]) {
+            for pack in packs.iter() {
+                let task = parts.get(pack.0).ok_or(Error::Corrupt)?;
                 for item in task.items.iter().filter(|item| item.source != Held::Hand && (item.source == Held::Store || self.core.storage_shelf.held(&item.key).is_none())) {
                     needs.push(Need { account: Some(task.account), prefix: item.prefix, depth: task.depth });
                 }
@@ -2958,53 +2984,51 @@ impl RootState {
             gathered.push(Vec::new());
         }
         for (at, done) in results.into_iter().enumerate() {
-            gathered[origin[at]].push(done.ok_or(Error::Corrupt)?);
+            let &orig = origin.get(at).ok_or(Error::Corrupt)?;
+            gathered.get_mut(orig).ok_or(Error::Corrupt)?.push(done.ok_or(Error::Corrupt)?);
         }
-        for (part, index) in parts.into_iter().zip(origin.iter()) {
-            work[*index].items.extend(part.items);
+        for (part, &index) in parts.into_iter().zip(origin.iter()) {
+            work.get_mut(index).ok_or(Error::Corrupt)?.items.extend(part.items);
         }
         let mut results: Vec<(usize, TrieDone<U256>)> = Vec::with_capacity(work.len());
         for (index, mut pieces) in gathered.into_iter().enumerate() {
-            if !split[index] {
+            if !*split.get(index).ok_or(Error::Corrupt)? {
                 match pieces.pop() {
                     Some(done) => results.push((index, done)),
                     None => return Err(Error::Corrupt),
                 }
                 continue;
             }
-            let joined = self.join_storage(&work[index], pieces);
+            let task = work.get(index).ok_or(Error::Corrupt)?;
+            let joined = self.join_storage(task, pieces);
             results.push((index, joined));
         }
-        let mut position = 0usize;
-        while position < results.len() {
-            let (at, done) = &mut results[position];
-            position += 1;
-            let task = &mut work[*at];
+        for (at, done) in results.iter_mut() {
+            let task = work.get_mut(*at).ok_or(Error::Corrupt)?;
             if let Some(miss) = done.miss {
                 if miss == Miss::Corrupt {
                     return Err(Error::Corrupt);
                 }
                 self.core.storage_shelf.restore(task.items.iter().filter(|item| item.source == Held::Ask).map(|item| item.key), std::mem::take(&mut done.lent).into_iter());
-                let mut item = 0usize;
-                while item < task.items.len() {
-                    if task.items[item].source == Held::Store || task.items[item].source == Held::Ask && self.core.storage_shelf.held(&task.items[item].key).is_none() {
-                        let prefix = task.items[item].prefix;
+                for item in task.items.iter_mut() {
+                    if item.source == Held::Store || item.source == Held::Ask && self.core.storage_shelf.held(&item.key).is_none() {
+                        let prefix = item.prefix;
                         let end = prefix_end(prefix, task.depth);
                         let mut old: Vec<Leaf<U256>> = Vec::new();
                         stored(store.scan_storage(&task.account, &prefix_start(prefix, task.depth), end.as_ref(), &mut |key, value| {
                             old.push(Leaf::fresh(*key, value));
                             true
                         }))?;
-                        task.items[item].old = old;
-                        task.items[item].source = Held::Hand;
-                        self.core.stats.leaves_scanned += task.items[item].old.len() as u64;
+                        self.core.stats.leaves_scanned += old.len() as u64;
+                        item.old = old;
+                        item.source = Held::Hand;
                     }
-                    item += 1;
                 }
                 let view = if task.depth > 0 { Some(self.core.frontier.reader(task.id)) } else { None };
                 let (lane, shelf) = (&mut self.core.lane, &self.core.storage_shelf);
-                let mut single = Vec::new();
+                let mut single: Result<Vec<(usize, Done)>, Error> = Err(Error::Corrupt);
                 stored(store.read(&mut |reader| single = run_storage(lane, &[view], reader, shelf, slots, std::slice::from_ref(&*task), 0, 1)))?;
+                let mut single = single?;
                 *done = match single.pop() {
                     Some((_, Done::Storage(fresh))) if fresh.miss.is_none() => fresh,
                     _ => return Err(Error::Corrupt),
@@ -3014,9 +3038,9 @@ impl RootState {
                 return Err(Error::Trie(error));
             }
             self.core.stats.leaves_scanned += done.scanned;
-            let entry = overlay[task.entry];
+            let entry = *overlay.get(task.entry).ok_or(Error::Corrupt)?;
             let state = TrieState { depth: task.depth, id: task.id, count: task.count };
-            let entry_slots = &slots[entry.slot_start..entry.slot_end];
+            let entry_slots = slots.get(entry.slot_start..entry.slot_end).ok_or(Error::Corrupt)?;
             if task.depth == 0 {
                 self.core.stats.leaves_hashed += done.hashed;
                 self.core.stats.nodes_hashed += done.nodes;
@@ -3035,16 +3059,16 @@ impl RootState {
                     if wanted > 0 {
                         self.core.stats.refused += 1;
                     }
-                    let (tag, bytes) = done.root_ref();
+                    let (tag, bytes) = done.root_ref()?;
                     let root = root_of_ref(tag, &bytes);
                     if keep {
                         self.core.small_memo.put(entry.key, fresh_leaves);
                     }
-                    self.settle_storage(overlay, task.entry, state, root, TrieState { depth: 0, id: 0, count });
+                    self.settle_storage(overlay, task.entry, state, root, TrieState { depth: 0, id: 0, count })?;
                 } else {
                     let mut source = Source::Storage(&entry.key, entry_slots);
                     let (root, fresh) = self.core.update_trie(store, &mut source, state, self.config.storage_leaves)?;
-                    self.settle_storage(overlay, task.entry, state, root, fresh);
+                    self.settle_storage(overlay, task.entry, state, root, fresh)?;
                 }
                 continue;
             }
@@ -3052,7 +3076,7 @@ impl RootState {
                 self.core.storage_shelf.restore(std::mem::take(&mut task.items).into_iter().map(|item| item.key), std::mem::take(&mut done.lent).into_iter());
                 let mut source = Source::Storage(&entry.key, entry_slots);
                 let (root, fresh) = self.core.update_trie(store, &mut source, state, self.config.storage_leaves)?;
-                self.settle_storage(overlay, task.entry, state, root, fresh);
+                self.settle_storage(overlay, task.entry, state, root, fresh)?;
                 continue;
             }
             self.core.put_all(Some(&task.account), task.id, task.depth, done.writes.as_slice());
@@ -3075,7 +3099,7 @@ impl RootState {
                 let mut source = Source::Storage(&entry.key, entry_slots);
                 fresh = self.core.resize(store, &mut source, fresh, target)?;
             }
-            self.settle_storage(overlay, task.entry, state, root, fresh);
+            self.settle_storage(overlay, task.entry, state, root, fresh)?;
         }
         Ok(())
     }
@@ -3126,12 +3150,15 @@ impl RootState {
             return;
         }
         let mut index = 0usize;
-        while index < self.unreached.len() {
-            if self.unreached[index].landed {
-                match self.unreached[index].need.reach(store).map(Reach::waits_for) {
-                    Ok(Some(page)) => (self.unreached[index].page, self.unreached[index].landed) = (page, false),
+        while let Some(entry) = self.unreached.get_mut(index) {
+            if entry.landed {
+                match entry.need.reach(store).map(Reach::waits_for) {
+                    Ok(Some(page)) => {
+                        entry.page = page;
+                        entry.landed = false;
+                    }
                     _ => {
-                        self.unreached.swap_remove(index);
+                        swap_remove_at(&mut self.unreached, index);
                         continue;
                     }
                 }
@@ -3168,12 +3195,15 @@ impl RootState {
             Some(state) => (state.depth, state.id),
             None => (0, 0),
         };
-        let mut at = entry.slot_start;
-        while at < entry.slot_end {
-            let prefix = prefix_of(&slots[at].slot_key, depth);
-            at += 1;
-            while at < entry.slot_end && prefix_of(&slots[at].slot_key, depth) == prefix {
-                at += 1;
+        let Some(slice) = slots.get(entry.slot_start..entry.slot_end) else {
+            self.core.frontier.trip_fault();
+            return true;
+        };
+        let mut iter = slice.iter().peekable();
+        while let Some(first) = iter.next() {
+            let prefix = prefix_of(&first.slot_key, depth);
+            while iter.peek().is_some_and(|next| prefix_of(&next.slot_key, depth) == prefix) {
+                iter.next();
             }
             if self.slots_held(&entry.key, id, depth, prefix) {
                 continue;
@@ -3187,25 +3217,21 @@ impl RootState {
 
     fn prefetch_refreshes(&mut self, store: &mut dyn Leaves, slots: &[SlotChange], overlay: &[AccountOverlay]) {
         let mut behind: Vec<usize> = Vec::new();
-        let mut index = 0usize;
-        while index < overlay.len() {
-            let entry = overlay[index];
-            if entry.mode != MODE_DELETE && entry.slot_end > entry.slot_start && !self.prefetch_entry(store, slots, &entry) {
+        for (index, entry) in overlay.iter().enumerate() {
+            if entry.mode != MODE_DELETE && entry.slot_end > entry.slot_start && !self.prefetch_entry(store, slots, entry) {
                 behind.push(index);
             }
-            index += 1;
         }
         let depth = self.accounts.depth;
         if depth == 0 {
             self.prefetch_behind(store, slots, overlay, behind);
             return;
         }
-        index = 0;
-        while index < overlay.len() {
-            let prefix = prefix_of(&overlay[index].key, depth);
-            index += 1;
-            while index < overlay.len() && prefix_of(&overlay[index].key, depth) == prefix {
-                index += 1;
+        let mut iter = overlay.iter().peekable();
+        while let Some(first) = iter.next() {
+            let prefix = prefix_of(&first.key, depth);
+            while iter.peek().is_some_and(|next| prefix_of(&next.key, depth) == prefix) {
+                iter.next();
             }
             if self.core.account_shelf.held(&self.core.memo_key(self.accounts.id, depth, prefix)).is_some() {
                 continue;
@@ -3219,7 +3245,7 @@ impl RootState {
         while behind.len() > 0 {
             match store.prefetch_poll(true) {
                 Ok(left) => {
-                    behind.retain(|index| !self.prefetch_entry(store, slots, &overlay[*index]));
+                    behind.retain(|index| overlay.get(*index).is_some_and(|entry| !self.prefetch_entry(store, slots, entry)));
                     if left == 0 && store.reads_inflight() == 0 {
                         return;
                     }
@@ -3234,21 +3260,24 @@ impl RootState {
         if self.poisoned {
             return Err(Error::Poisoned);
         }
-        let out = self.sidecar(SIDECAR_PLAIN, 0);
+        let out = self.sidecar(SIDECAR_PLAIN, 0)?;
         self.check_fault()?;
         let name = path(prefix, b".frontier".as_slice());
         stored(self.core.frontier.save(name.as_slice(), self.block))?;
         replace_file(prefix, b".rootd".as_slice(), out.as_slice())
     }
 
-    fn sidecar(&mut self, kind: u8, frontier_sum: u64) -> Vec<u8> {
+    fn sidecar(&mut self, kind: u8, frontier_sum: u64) -> Result<Vec<u8>, Error> {
         self.side(kind).sealed(frontier_sum)
     }
 
     fn note_shapes(&mut self) {
         while self.shapes.rows() < self.core.frontier.tries() {
             let trie = self.shapes.rows();
-            self.shapes.write(trie, &self.core.frontier.shape_line(trie));
+            if !self.shapes.write(trie, &self.core.frontier.shape_line(trie)) {
+                self.core.frontier.trip_fault();
+                break;
+            }
         }
     }
 
@@ -3256,35 +3285,34 @@ impl RootState {
         self.note_shapes();
         let table = self.storage.lines();
         let mut free: Vec<u8> = Vec::with_capacity(self.core.free_tops() * FREE_ENTRY);
-        let mut depth = 0usize;
-        while depth <= MAX_DEPTH {
-            for id in self.core.free[depth].iter() {
+        for (depth, list) in self.core.free.iter().enumerate() {
+            for id in list.iter() {
                 free.extend_from_slice(&((depth as u64) << 32 | *id as u64).to_le_bytes());
             }
-            depth += 1;
         }
         for growth in self.core.growths.iter() {
             free.extend_from_slice(&((growth.depth as u64 + 1) << 32 | growth.to as u64).to_le_bytes());
         }
-        let mut fixed = [0u8; SIDECAR_FIXED];
-        let bytes = fixed.as_mut_slice();
-        put_u64(bytes, 0, match kind {
+        let magic = match kind {
             SIDECAR_PLAIN => SIDECAR_MAGIC,
             SIDECAR_JOURNALED => SIDECAR2_MAGIC,
             SIDECAR_PATCHED => SIDECAR4_MAGIC,
             _ => SIDECAR3_MAGIC,
-        });
-        put_u64(bytes, 8, self.block);
-        bytes[16..48].copy_from_slice(self.root.as_slice());
-        put_u64(bytes, 48, self.config.account_leaves);
-        put_u64(bytes, 56, self.config.storage_leaves);
-        put_u64(bytes, 64, self.accounts.depth as u64);
-        put_u64(bytes, 72, self.accounts.id as u64);
-        put_u64(bytes, 80, self.accounts.count);
-        put_u64(bytes, 88, table.rows() as u64);
-        put_u64(bytes, 96, (free.len() / FREE_ENTRY) as u64);
-        put_u64(bytes, 104, self.core.frontier.used() as u64);
-        put_u64(bytes, 112, self.core.frontier.tries() as u64);
+        };
+        let fixed = encode_sidecar_fixed(
+            magic,
+            self.block,
+            &self.root,
+            self.config.account_leaves,
+            self.config.storage_leaves,
+            self.accounts.depth as u64,
+            self.accounts.id as u64,
+            self.accounts.count,
+            table.rows() as u64,
+            (free.len() / FREE_ENTRY) as u64,
+            self.core.frontier.used() as u64,
+            self.core.frontier.tries() as u64,
+        );
         let slots = if kind >= SIDECAR_SLOTTED { self.core.frontier.slots_now() } else { Vec::new() };
         Side { kind, fixed, table, free, shapes: self.shapes.clone(), slots, epoch: self.epoch, patch_end: self.patch_end, base_pages: self.base_pages }
     }
@@ -3308,7 +3336,10 @@ impl RootState {
         let hurry = AtomicBool::new(false);
         let lull = Lull::new();
         let result = std::thread::scope(|scope| {
-            let writer = scope.spawn(|| job.run_with(fault, 0, &hurry, &lull, || {}));
+            let writer = match std::thread::Builder::new().name("rootd-persist".into()).spawn_scoped(scope, || job.run_with(fault, 0, &hurry, &lull, || {})) {
+                Ok(handle) => handle,
+                Err(_) => return Err(Error::Poisoned),
+            };
             self.core.frontier.keep_some(0, 0, true);
             writer.join().unwrap_or(Err(Error::Poisoned))
         });
@@ -3376,12 +3407,17 @@ impl RootState {
             RootState::redo_journal(prefix)?;
             match newest_state(prefix)? {
                 Some((bytes, file, epoch)) => {
-                    let end = bytes.len() - tail_bytes(&bytes);
-                    let words = if epoch > 0 { get_u64(bytes.as_slice(), bytes.len() - 24) as usize } else { 0 };
-                    if words > end / 8 {
-                        return Err(Error::Corrupt);
-                    }
-                    self.core.frontier.adopt_slots(&bytes[end - words * 8..end]);
+                    let end = bytes.len().checked_sub(tail_bytes(&bytes)).ok_or(Error::Corrupt)?;
+                    let words = if epoch > 0 {
+                        let at = bytes.len().checked_sub(24).ok_or(Error::Corrupt)?;
+                        usize::try_from(get_u64(bytes.as_slice(), at)).map_err(|_| Error::Corrupt)?
+                    } else {
+                        0
+                    };
+                    let slot_bytes = words.checked_mul(8).ok_or(Error::Corrupt)?;
+                    let start = end.checked_sub(slot_bytes).ok_or(Error::Corrupt)?;
+                    let slots = bytes.get(start..end).ok_or(Error::Corrupt)?;
+                    self.core.frontier.adopt_slots(slots);
                     self.epoch = epoch;
                     self.state_file = file;
                 }
@@ -3446,7 +3482,7 @@ impl RootState {
         } else {
             self.core.frontier.reseal(pages.as_slice())
         };
-        let side = self.sidecar(SIDECAR_JOURNALED, frontier_sum);
+        let side = self.sidecar(SIDECAR_JOURNALED, frontier_sum)?;
         let mut image: Vec<u8> = Vec::new();
         image.resize(JOURNAL_HEADER + pages.len() * 8, 0u8);
         let mut page_sums = 0u64;
@@ -3457,7 +3493,7 @@ impl RootState {
         }
         let data_at = JOURNAL_HEADER + pages.len() * 8;
         image.extend_from_slice(side.as_slice());
-        put_u64(image.as_mut_slice(), 0, JOURNAL_MAGIC);
+        put_u64(image.as_mut_slice(), 0, roots::state::JOURNAL_MAGIC);
         put_u64(image.as_mut_slice(), 8, self.block);
         put_u64(image.as_mut_slice(), 16, pages.len() as u64);
         put_u64(image.as_mut_slice(), 24, side.len() as u64);
@@ -3509,28 +3545,9 @@ impl RootState {
             Some(held) => held,
             None => return Err(Error::Corrupt),
         };
-        let table_count = get_u64(bytes.as_slice(), 88) as usize;
-        let free_count = get_u64(bytes.as_slice(), 96) as usize;
-        let tries = get_u64(bytes.as_slice(), 112) as usize;
-        if table_count > bytes.len() / TABLE_ENTRY || free_count > bytes.len() / FREE_ENTRY || tries > bytes.len() / 16 {
-            return Err(Error::Corrupt);
-        }
-        let meta_at = SIDECAR_FIXED + table_count * TABLE_ENTRY + free_count * FREE_ENTRY;
-        let meta_len = 16 + tries * 16;
-        let tail = tail_bytes(&bytes);
-        let words = if tail >= SIDECAR_TAIL { get_u64(bytes.as_slice(), bytes.len() - 24) as usize } else { 0 };
-        if words > bytes.len() / 8 || meta_at + meta_len + words * 8 + tail != bytes.len() {
-            return Err(Error::Corrupt);
-        }
-        let frontier_sum = get_u64(bytes.as_slice(), bytes.len() - 16);
-        let (base_pages, patch_end) = if tail > SIDECAR_TAIL {
-            (get_u64(&bytes, bytes.len() - tail + 8) as usize, get_u64(&bytes, bytes.len() - tail))
-        } else {
-            ((get_u64(&bytes, 104) as usize).div_ceil(PAGE), 0)
-        };
-        if patch_end > SAVE_JOURNAL_BYTES as u64 || patch_end % PAGE as u64 != 0 {
-            return Err(Error::Corrupt);
-        }
+        let layout = parse_resume_layout(bytes.as_slice()).ok_or(Error::Corrupt)?;
+        let meta = bytes.get(layout.meta_at..layout.slots_at).ok_or(Error::Corrupt)?;
+        let slots = bytes.get(layout.slots_at..layout.slots_end).ok_or(Error::Corrupt)?;
         let first = open_file(prefix, PAGE_FILES[0], O_RDONLY)?;
         let second = match open_existing(prefix, PAGE_FILES[1]) {
             Ok(Some(fd)) => fd,
@@ -3540,21 +3557,20 @@ impl RootState {
                 return Err(error);
             }
         };
-        let slots = &bytes[meta_at + meta_len..meta_at + meta_len + words * 8];
-        let frontier = Frontier::from_base(&bytes[meta_at..meta_at + meta_len], [first, second], slots, config.arena_bytes, config.backing, Some(base_pages));
+        let frontier = Frontier::from_base(meta, [first, second], slots, config.arena_bytes, config.backing, Some(layout.base_pages));
         let _ = sys::file::close(first);
         if second != first {
             let _ = sys::file::close(second);
         }
         let mut frontier = stored(frontier)?;
-        replay_patches(prefix, &mut frontier, patch_end)?;
-        stored(frontier.verify_patches(frontier_sum))?;
+        replay_patches(prefix, &mut frontier, layout.patch_end)?;
+        stored(frontier.verify_patches(layout.frontier_sum))?;
         if config.save_journal_bytes > 0 {
             frontier.track_patches();
         }
         let mut state = RootState::from_sidecar(bytes.as_slice(), frontier, config)?;
-        state.patch_end = patch_end;
-        state.base_pages = base_pages;
+        state.patch_end = layout.patch_end;
+        state.base_pages = layout.base_pages;
         state.home = prefix.to_vec();
         state.epoch = epoch;
         state.state_file = file;
@@ -3579,13 +3595,16 @@ impl RootState {
     }
 
     fn from_sidecar(bytes: &[u8], frontier: Frontier, config: Config) -> Result<RootState, Error> {
+        if bytes.len() < SIDECAR_FIXED {
+            return Err(Error::Corrupt);
+        }
         let block = get_u64(bytes, 8);
         if frontier.used() as u64 != get_u64(bytes, 104) || frontier.tries() as u64 != get_u64(bytes, 112) {
             return Err(Error::Corrupt);
         }
         let mut state = RootState::around(config, frontier);
         state.block = block;
-        state.root.copy_from_slice(&bytes[16..48]);
+        state.root = *bytes.get(16..48).and_then(|s| s.first_chunk::<32>()).ok_or(Error::Corrupt)?;
         let tries = state.core.frontier.tries() as u64;
         state.accounts = TrieState {
             depth: get_u64(bytes, 64) as usize,
@@ -3596,13 +3615,18 @@ impl RootState {
             return Err(Error::Corrupt);
         }
         state.track_accounts(state.accounts);
-        let table_count = get_u64(bytes, 88) as usize;
-        let free_count = get_u64(bytes, 96) as usize;
+        let table_count = usize::try_from(get_u64(bytes, 88)).map_err(|_| Error::Corrupt)?;
+        let free_count = usize::try_from(get_u64(bytes, 96)).map_err(|_| Error::Corrupt)?;
+        let table_bytes = table_count.checked_mul(TABLE_ENTRY).ok_or(Error::Corrupt)?;
+        let free_bytes = free_count.checked_mul(FREE_ENTRY).ok_or(Error::Corrupt)?;
+        let end = SIDECAR_FIXED.checked_add(table_bytes).and_then(|n| n.checked_add(free_bytes)).ok_or(Error::Corrupt)?;
+        if end > bytes.len() {
+            return Err(Error::Corrupt);
+        }
         let mut at = SIDECAR_FIXED;
         let mut index = 0usize;
         while index < table_count {
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&bytes[at..at + 32]);
+            let key = *bytes.get(at..at + 32).and_then(|s| s.first_chunk::<32>()).ok_or(Error::Corrupt)?;
             let packed = get_u64(bytes, at + 32);
             let depth = (packed >> 32) as usize;
             let id = packed & 0xffff_ffff;
@@ -3614,7 +3638,9 @@ impl RootState {
             if depth == 0 || !state.owns(depth, id, tries) {
                 return Err(Error::Corrupt);
             }
-            state.storage.put(&key, TrieState { depth, id: id as u32, count: get_u64(bytes, at + 40) }, state.core.frontier.place(id as u32));
+            if !state.storage.put(&key, TrieState { depth, id: id as u32, count: get_u64(bytes, at + 40) }, state.core.frontier.place(id as u32)) {
+                return Err(Error::Corrupt);
+            }
             at += TABLE_ENTRY;
             index += 1;
         }
@@ -3626,7 +3652,7 @@ impl RootState {
             if depth == 0 || !state.owns(depth, id, tries) {
                 return Err(Error::Corrupt);
             }
-            state.core.free[depth].push(id as u32);
+            state.core.free.get_mut(depth).ok_or(Error::Corrupt)?.push(id as u32);
             at += FREE_ENTRY;
             index += 1;
         }
@@ -3639,22 +3665,19 @@ impl RootState {
     }
 
     fn read_sidecar(fd: i32) -> Result<Vec<u8>, Error> {
+        let file_size = sysraw::file::size(fd).map_err(|errno| Error::Store(coil::Error::Io(errno.0)))?;
         let mut fixed = [0u8; SIDECAR_FIXED];
-        if stored(read_full(fd, fixed.as_mut_slice(), 0))? != SIDECAR_FIXED || get_u64(fixed.as_slice(), 0) != SIDECAR_MAGIC {
+        if stored(read_full(fd, fixed.as_mut_slice(), 0))? != SIDECAR_FIXED {
             return Err(Error::Corrupt);
         }
-        let table_count = get_u64(fixed.as_slice(), 88);
-        let free_count = get_u64(fixed.as_slice(), 96);
-        if table_count > 1 << 32 || free_count > 1 << 32 {
-            return Err(Error::Corrupt);
-        }
-        let len = SIDECAR_FIXED + table_count as usize * TABLE_ENTRY + free_count as usize * FREE_ENTRY + 8;
+        let len = parse_sidecar_len(&fixed, file_size).ok_or(Error::Corrupt)?;
         let mut bytes = Vec::new();
         bytes.resize(len, 0u8);
         if stored(read_full(fd, bytes.as_mut_slice(), 0))? != len {
             return Err(Error::Corrupt);
         }
-        if checksum(&bytes[0..len - 8]) != get_u64(bytes.as_slice(), len - 8) {
+        let (body, _) = bytes.split_at_checked(len - 8).ok_or(Error::Corrupt)?;
+        if checksum(body) != get_u64(bytes.as_slice(), len - 8) {
             return Err(Error::Corrupt);
         }
         Ok(bytes)

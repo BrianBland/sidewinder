@@ -37,17 +37,17 @@ impl Route {
 }
 
 pub fn node_path(level: usize, prefix: usize) -> B256 {
-    let mut path = [0u8; 32];
-    path[0..8].copy_from_slice(&((level as u64) << 56 | prefix as u64).to_be_bytes());
-    path
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = ((level as u64) << 56 | prefix as u64).to_be_bytes();
+    [b0, b1, b2, b3, b4, b5, b6, b7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 }
 
 fn step_of(bytes: &[u8]) -> Option<Step> {
-    if bytes.is_empty() || record::kind(bytes) != record::KIND_APPLY || record::block(bytes) == 0 {
+    if bytes.len() < record::RECORD_HEADER + record::BODY_FIXED || record::kind(bytes) != record::KIND_APPLY || record::block(bytes) == 0 {
         return None;
     }
-    let word = |field: &[u8]| -> B256 { field.try_into().expect("32 bytes") };
-    Some(Step::new(record::block(bytes), record::skipped(bytes) as u64, word(record::hash(bytes)), word(record::parent(bytes))))
+    let hash = *record::hash(bytes).first_chunk::<32>()?;
+    let parent = *record::parent(bytes).first_chunk::<32>()?;
+    Some(Step::new(record::block(bytes), record::skipped(bytes) as u64, hash, parent))
 }
 
 pub fn state_step(bytes: &[u8]) -> Option<Step> {
@@ -61,8 +61,12 @@ pub fn reference_step(bytes: &[u8], olds: &[Old]) -> Option<Step> {
     let mut value = [0u8; 33];
     for old in olds.iter() {
         value[0] = old.tag;
-        value[1..].copy_from_slice(&old.bytes);
-        step.keep(&old.trie, &node_path(old.level as usize, old.prefix as usize), &value[..1 + (old.tag as usize).min(32)]);
+        for (dst, &src) in value.iter_mut().skip(1).zip(old.bytes.iter()) {
+            *dst = src;
+        }
+        let len = 1 + (old.tag as usize).min(32);
+        let slice = value.get(..len)?;
+        step.keep(&old.trie, &node_path(old.level as usize, old.prefix as usize), slice);
     }
     Some(step)
 }
@@ -86,16 +90,28 @@ impl Then<'_> {
     }
 
     pub(crate) fn references_of(&self, trie: &B256, level: usize, first: usize, count: usize) -> Result<Vec<(usize, u8, [u8; 32])>, Fault> {
-        let (from, to) = (node_path(level, first), node_path(level, first + count - 1));
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let last = first.checked_add(count - 1).ok_or(Fault::Damaged)?;
+        let (from, to) = (node_path(level, first), node_path(level, last));
         let found = self.references.range(trie, &from, &to, self.number, count).map_err(|_| Fault::Damaged)?;
         let mut out = Vec::with_capacity(found.len());
         for (path, value) in found.iter() {
+            let tail = path.get(1..8).ok_or(Fault::Damaged)?;
             let mut prefix = [0u8; 8];
-            prefix[1..].copy_from_slice(&path[1..8]);
+            for (dst, &src) in prefix.iter_mut().skip(1).zip(tail.iter()) {
+                *dst = src;
+            }
+            let (&tag, rest) = value.split_first().ok_or(Fault::Damaged)?;
+            if rest.len() > 32 {
+                return Err(Fault::Damaged);
+            }
             let mut reference = [0u8; 32];
-            let (Some(tag), true) = (value.first(), value.len() <= 33) else { return Err(Fault::Damaged) };
-            reference[..value.len() - 1].copy_from_slice(&value[1..]);
-            out.push((u64::from_be_bytes(prefix) as usize, *tag, reference));
+            for (dst, &src) in reference.iter_mut().zip(rest.iter()) {
+                *dst = src;
+            }
+            out.push((u64::from_be_bytes(prefix) as usize, tag, reference));
         }
         Ok(out)
     }

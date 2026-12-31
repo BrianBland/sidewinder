@@ -15,20 +15,13 @@ pub enum CommitError {
 
 pub fn changes_from_diff(diff: &StateDiff, changes: &mut ChangeSet) {
     changes.clear();
-    let mut index = 0usize;
-    while index < diff.code.len() {
-        let (hash, code) = &diff.code[index];
+    for (hash, code) in diff.code.iter() {
         changes.add_code(hash, code.bytes());
-        index += 1;
     }
-    index = 0;
-    while index < diff.destroyed.len() {
-        changes.delete_account(&diff.destroyed[index]);
-        index += 1;
+    for address in diff.destroyed.iter() {
+        changes.delete_account(address);
     }
-    index = 0;
-    while index < diff.accounts.len() {
-        let account = &diff.accounts[index];
+    for account in diff.accounts.iter() {
         let value = AccountValue {
             nonce: account.info.nonce,
             balance: account.info.balance,
@@ -40,13 +33,9 @@ pub fn changes_from_diff(diff: &StateDiff, changes: &mut ChangeSet) {
         } else {
             changes.set_account(&account.address, &value);
         }
-        let mut at = 0usize;
-        while at < account.storage.len() {
-            let (slot, word) = account.storage[at];
+        for &(slot, word) in account.storage.iter() {
             changes.set_slot(&account.address, &slot.to_be_bytes(), word);
-            at += 1;
         }
-        index += 1;
     }
 }
 

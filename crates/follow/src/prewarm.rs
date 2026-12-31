@@ -201,26 +201,23 @@ fn worker<N: NativeSet>(chain: &ChainConfig, read: &StoreRead, mirror: &CodeMirr
         Err(_) => return done,
     };
     let mut runs = 0u64;
-    loop {
-        let index = next.fetch_add(1, Ordering::Relaxed);
-        if index >= jobs.len() {
-            break;
+    while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+        if let (Some(&raw), Some(&from)) = (transactions.get(job.at), senders.get(job.at)) {
+            let tx = match types::decode(raw) {
+                Ok(tx) => tx,
+                Err(_) => continue,
+            };
+            if tx.is_deposit() || (tx.to.is_some() && tx.input().is_empty()) {
+                continue;
+            }
+            let call = Simulation { from, to: tx.to, value: tx.value, input: tx.input().to_vec(), gas_price: U256::ZERO };
+            let mut writes = Vec::new();
+            let _ = simulator.run_assuming(&call, tx.gas_limit, job.assume.as_slice(), &mut writes);
+            if !writes.is_empty() {
+                done.writes.push((job.at, writes));
+            }
+            runs += 1;
         }
-        let job = &jobs[index];
-        let tx = match types::decode(transactions[job.at]) {
-            Ok(tx) => tx,
-            Err(_) => continue,
-        };
-        if tx.is_deposit() || (tx.to.is_some() && tx.input().is_empty()) {
-            continue;
-        }
-        let call = Simulation { from: senders[job.at], to: tx.to, value: tx.value, input: tx.input().to_vec(), gas_price: U256::ZERO };
-        let mut writes = Vec::new();
-        let _ = simulator.run_assuming(&call, tx.gas_limit, job.assume.as_slice(), &mut writes);
-        if !writes.is_empty() {
-            done.writes.push((job.at, writes));
-        }
-        runs += 1;
     }
     let mut overlay = simulator.into_db();
     let backing = overlay.backing_mut();
@@ -235,7 +232,9 @@ fn spread<N: NativeSet + Sync>(chain: &ChainConfig, read: &StoreRead, mirror: &C
         let mut handles = Vec::new();
         let mut spawned = 1usize;
         while spawned < workers && spawned < jobs.len() {
-            handles.push(scope.spawn(|| worker(chain, read, mirror, hashes, natives, block, transactions, senders, jobs, &next)));
+            if let Ok(handle) = std::thread::Builder::new().name("prewarm".into()).spawn_scoped(scope, || worker(chain, read, mirror, hashes, natives, block, transactions, senders, jobs, &next)) {
+                handles.push(handle);
+            }
             spawned += 1;
         }
         let mut parts = vec![worker(chain, read, mirror, hashes, natives, block, transactions, senders, jobs, &next)];

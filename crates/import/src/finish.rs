@@ -119,12 +119,14 @@ impl CodeLog {
         }
         let total = (CODE_HEADER + code.len() + 7) & !7;
         self.scratch.clear();
+        self.scratch.reserve(total);
+        self.scratch.extend_from_slice(hash.as_slice());
+        self.scratch.extend_from_slice((code.len() as u32).to_le_bytes().as_slice());
+        let sum = checksum(self.scratch.as_slice());
+        self.scratch.extend_from_slice(&0u32.to_le_bytes());
+        self.scratch.extend_from_slice(sum.to_le_bytes().as_slice());
+        self.scratch.extend_from_slice(code);
         self.scratch.resize(total, 0);
-        self.scratch[0..32].copy_from_slice(hash.as_slice());
-        self.scratch[32..36].copy_from_slice((code.len() as u32).to_le_bytes().as_slice());
-        let sum = checksum(&self.scratch[0..36]);
-        self.scratch[40..48].copy_from_slice(sum.to_le_bytes().as_slice());
-        self.scratch[CODE_HEADER..CODE_HEADER + code.len()].copy_from_slice(code);
         from_coil(write_all(self.fd, self.scratch.as_slice(), self.len))?;
         self.len += total as u64;
         Ok(())
@@ -146,9 +148,7 @@ impl CodeLog {
 pub fn allocator_for(next_page: u64, spare: &[(u64, u64)]) -> Option<Allocator> {
     let mut allocator = Allocator::new();
     allocator.next_page = next_page;
-    let mut index = 0usize;
-    while index < spare.len() {
-        let (mut base, mut pages) = spare[index];
+    for &(mut base, mut pages) in spare.iter() {
         while pages > 0 {
             let mut order = 0u8;
             while order < 40 && (2u64 << order) <= pages {
@@ -158,7 +158,6 @@ pub fn allocator_for(next_page: u64, spare: &[(u64, u64)]) -> Option<Allocator> 
             base += 1u64 << order;
             pages -= 1u64 << order;
         }
-        index += 1;
     }
     allocator.release_all()?;
     Some(allocator)

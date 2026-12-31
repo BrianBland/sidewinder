@@ -7,12 +7,23 @@ pub struct Sheets {
     sheets: Vec<Arc<Vec<u8>>>,
     width: usize,
     rows: usize,
+    broken: bool,
+    ghost width_pos: { 0 < width },
+    ghost width_max: { width ≤ 4096 },
 }
 
 impl Sheets {
     #[inline]
-    pub fn new(width: usize) -> Sheets {
-        Sheets { sheets: Vec::new(), width, rows: 0 }
+    pub fn new(width: usize) -> Sheets
+        requires { 0 < width }
+        requires { width ≤ 4096 }
+    {
+        Sheets { sheets: Vec::new(), width, rows: 0, broken: false }
+    }
+
+    #[inline]
+    pub fn is_broken(&self) -> bool {
+        self.broken
     }
 
     #[inline]
@@ -27,15 +38,8 @@ impl Sheets {
 
     #[inline]
     pub fn row(&self, row: usize) -> &[u8] {
-        if self.width == 0 {
-            return &[];
-        }
-        let Some(at) = (row % ROWS).checked_mul(self.width) else {
-            return &[];
-        };
-        let Some(end) = at.checked_add(self.width) else {
-            return &[];
-        };
+        let at = (row % ROWS) * self.width;
+        let end = at + self.width;
         match self.sheets.get(row / ROWS).and_then(|sheet| sheet.get(at..end)) {
             Some(bytes) => bytes,
             None => &[],
@@ -43,19 +47,14 @@ impl Sheets {
     }
 
     #[inline]
-    pub fn write(&mut self, row: usize, bytes: &[u8]) {
-        if self.width == 0 || bytes.len() != self.width {
-            return;
+    pub fn write(&mut self, row: usize, bytes: &[u8]) -> bool {
+        if bytes.len() != self.width {
+            self.broken = true;
+            return false;
         }
-        let Some(sheet_bytes) = ROWS.checked_mul(self.width) else {
-            return;
-        };
-        let Some(at) = (row % ROWS).checked_mul(self.width) else {
-            return;
-        };
-        let Some(end) = at.checked_add(self.width) else {
-            return;
-        };
+        let sheet_bytes = ROWS * self.width;
+        let at = (row % ROWS) * self.width;
+        let end = at + self.width;
         let sheet_index = row / ROWS;
         while self.sheets.len() <= sheet_index {
             let mut blank: Vec<u8> = Vec::new();
@@ -65,31 +64,41 @@ impl Sheets {
         if row >= self.rows {
             self.rows = row.saturating_add(1);
         }
-        let Some(sheet) = self.sheets.get_mut(sheet_index) else {
-            return;
-        };
+        let sheet = &mut self.sheets[sheet_index];
         if Arc::get_mut(sheet).is_none() {
             let copy: Vec<u8> = sheet.as_slice().to_vec();
             *sheet = Arc::new(copy);
         }
-        if let Some(own) = Arc::get_mut(sheet) {
-            if let Some(dst) = own.as_mut_slice().get_mut(at..end) {
-                for (to, from) in dst.iter_mut().zip(bytes.iter()) {
-                    *to = *from;
-                }
-            }
+        let Some(own) = Arc::get_mut(sheet) else {
+            self.broken = true;
+            return false;
+        };
+        let Some(dst) = own.as_mut_slice().get_mut(at..end) else {
+            self.broken = true;
+            return false;
+        };
+        for (to, from) in dst.iter_mut().zip(bytes.iter()) {
+            *to = *from;
         }
+        true
     }
 
     #[inline]
-    pub fn append_to(&self, out: &mut Vec<u8>) {
-        let mut left = self.len();
-        for sheet in self.sheets.iter() {
-            let take = left.min(sheet.len());
-            if let Some(part) = sheet.as_slice().get(0..take) {
-                out.extend_from_slice(part);
-            }
-            left = left.saturating_sub(take);
+    pub fn append_to(&self, out: &mut Vec<u8>) -> bool {
+        if self.broken {
+            return false;
         }
+        let Some(mut left) = self.rows.checked_mul(self.width) else {
+            return false;
+        };
+        for sheet in self.sheets.iter() {
+            if left == 0 {
+                break;
+            }
+            let take = if left < sheet.len() { left } else { sheet.len() };
+            out.extend_from_slice(&sheet.as_slice()[0..take]);
+            left -= take;
+        }
+        left == 0
     }
 }

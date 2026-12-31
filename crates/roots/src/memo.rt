@@ -8,21 +8,19 @@ pub const UNSETTLED: u8 = 0xff;
 
 pub trait LeafValue: Copy + PartialEq {
     fn place(&self, row: &mut [u8], at: usize) -> usize
+        requires { at + 140 ≤ length row.old }
+        ensures { 1 ≤ result }
         ensures { result ≤ 140 };
 }
 
 #[inline]
 fn place_number(row: &mut [u8], at: usize, value: &U256) -> usize
+    requires { at + 33 ≤ length row.old }
+    ensures { 1 ≤ result }
     ensures { result ≤ 33 }
 {
     let bits = value.bit_len() as usize;
     let count = if bits == 0 { 0 } else { (bits - 1) / 8 + 1 };
-    let Some(limit) = at.checked_add(33) else {
-        return 0;
-    };
-    if count > 32 || limit > row.len() {
-        return 0;
-    }
     if count == 0 {
         row[at] = 0x80;
         return 1;
@@ -44,12 +42,6 @@ fn place_number(row: &mut [u8], at: usize, value: &U256) -> usize
 impl LeafValue for AccountValue {
     #[inline]
     fn place(&self, row: &mut [u8], at: usize) -> usize {
-        let Some(limit) = at.checked_add(140) else {
-            return 0;
-        };
-        if limit > row.len() {
-            return 0;
-        }
         let nonce = at + 4;
         let nonce_len = place_number(row, nonce, &U256::from_u64(self.nonce));
         let balance = nonce + nonce_len;
@@ -79,9 +71,6 @@ impl LeafValue for AccountValue {
 impl LeafValue for U256 {
     #[inline]
     fn place(&self, row: &mut [u8], at: usize) -> usize {
-        if at.saturating_add(34) > row.len() {
-            return 0;
-        }
         let count = place_number(row, at + 1, self);
         if count == 1 && row[at + 1] < 0x80 {
             row[at] = row[at + 1];
@@ -189,10 +178,7 @@ impl<V: LeafValue> Memo<V> {
             return;
         }
         stamps.sort_unstable();
-        let Some(&cutoff) = stamps.get(stamps.len() / 2) else {
-            self.bytes = 0;
-            return;
-        };
+        let cutoff = stamps[stamps.len() / 2];
         let before = self.entries.len();
         self.entries.retain(|_, entry| entry.1 > cutoff);
         if self.entries.len() == before {
@@ -296,10 +282,7 @@ impl<V: LeafValue> SmallMemo<V> {
             return;
         }
         stamps.sort_unstable();
-        let Some(&cutoff) = stamps.get(stamps.len() / 2) else {
-            self.bytes = 0;
-            return;
-        };
+        let cutoff = stamps[stamps.len() / 2];
         let before = self.entries.len();
         self.entries.retain(|_, entry| entry.1 > cutoff);
         if self.entries.len() == before {
@@ -351,7 +334,7 @@ pub fn shared_nibbles(a: &[u8; 32], b: &[u8; 32]) -> usize
         let right = u64::from_be_bytes([b[base], b[base + 1], b[base + 2], b[base + 3], b[base + 4], b[base + 5], b[base + 6], b[base + 7]]);
         let differ = left ^ right;
         if differ != 0 {
-            let leading = ((differ.leading_zeros() as usize) / 4).min(16);
+            let leading = (differ.leading_zeros() as usize) / 4;
             return i * 16 + leading;
         }
         i += 1;
@@ -363,16 +346,15 @@ const SEEN_BITS: u32 = 16;
 
 pub struct Seen {
     marks: Vec<AtomicU32>,
+    ghost ok: { 65536 ≤ length marks },
 }
 
 impl Seen {
     pub fn new() -> Seen {
         let count = 1usize << SEEN_BITS;
         let mut marks = Vec::with_capacity(count);
-        let mut i = 0usize;
-        while i < count {
+        while marks.len() < count {
             marks.push(AtomicU32::new(0));
-            i += 1;
         }
         Seen { marks }
     }
@@ -381,9 +363,7 @@ impl Seen {
     pub fn again(&self, id: u64) -> bool {
         let mixed = (id ^ (id >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let mark = mixed as u32 | 1;
-        let Some(slot) = self.marks.get((mixed >> (64 - SEEN_BITS)) as usize) else {
-            return false;
-        };
+        let slot = &self.marks[(mixed >> (64 - SEEN_BITS)) as usize];
         if slot.load(Ordering::Relaxed) == mark {
             return true;
         }

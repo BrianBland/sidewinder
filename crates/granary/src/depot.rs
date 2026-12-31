@@ -80,28 +80,38 @@ pub fn reserved_bytes() -> usize {
 }
 
 pub fn store(class: usize, chain: *mut Node) {
-    DEPOTS[class].push(chain);
+    if let Some(depot) = DEPOTS.get(class) {
+        depot.push(chain);
+    }
 }
 
 pub fn fetch(class: usize) -> *mut Node {
-    DEPOTS[class].pop()
+    if let Some(depot) = DEPOTS.get(class) {
+        depot.pop()
+    } else {
+        null_mut()
+    }
 }
 
 pub fn piece(class: usize) -> *mut u8 {
     let bytes = piece_of(class);
     let size = (bytes / piece_of(0)).ilog2() as usize;
     lock(&QUARRY.locked);
-    let ground = unsafe { &mut (*QUARRY.grounds.get())[size] };
-    if ground.left < bytes {
-        ground.at = map_aligned(CHUNK);
-        ground.left = if ground.at.is_null() { 0 } else { CHUNK };
-        RESERVED.fetch_add(ground.left, Ordering::Relaxed);
-    }
-    let taken = ground.at;
-    if !taken.is_null() {
-        ground.at = unsafe { taken.add(bytes) };
-        ground.left -= bytes;
-    }
+    let taken = if let Some(ground) = unsafe { (*QUARRY.grounds.get()).get_mut(size) } {
+        if ground.left < bytes {
+            ground.at = map_aligned(CHUNK);
+            ground.left = if ground.at.is_null() { 0 } else { CHUNK };
+            RESERVED.fetch_add(ground.left, Ordering::Relaxed);
+        }
+        let at = ground.at;
+        if !at.is_null() {
+            ground.at = unsafe { at.add(bytes) };
+            ground.left -= bytes;
+        }
+        at
+    } else {
+        null_mut()
+    };
     QUARRY.locked.store(false, Ordering::Release);
     taken
 }

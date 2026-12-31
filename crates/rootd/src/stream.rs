@@ -5,6 +5,7 @@ use crate::table::TrieState;
 use coil::changes::{AccountChange, SlotChange};
 use coil::{AccountValue, ChangeSet, Leaves, EMPTY_STORAGE_ROOT};
 use keyed::{HashMap, Keyed};
+use std::collections::hash_map::Entry;
 use std::hash::{BuildHasher, Hasher};
 use u256::U256;
 
@@ -132,15 +133,15 @@ fn pending_account_digest(key: &[u8; 32], pending: &Pending) -> u64 {
 
 fn changes_digest(changes: &ChangeSet) -> u64 {
     let mut digest = 0u64;
-    let mut account = 0usize;
     for change in changes.accounts.iter() {
         digest = digest.wrapping_add(account_digest(&change.key, change.value.as_ref()));
     }
+    let mut accounts = changes.accounts.iter().peekable();
     for change in changes.slots.iter() {
-        while account < changes.accounts.len() && changes.accounts[account].key < change.account_key {
-            account += 1;
+        while accounts.peek().is_some_and(|item| item.key < change.account_key) {
+            accounts.next();
         }
-        let deleted = account < changes.accounts.len() && changes.accounts[account].key == change.account_key && changes.accounts[account].value.is_none();
+        let deleted = accounts.peek().is_some_and(|item| item.key == change.account_key && item.value.is_none());
         if !deleted {
             digest = digest.wrapping_add(slot_digest(&change.account_key, &change.slot_key, &change.value));
         }
@@ -154,46 +155,52 @@ fn live(value: &U256) -> i64 {
 
 fn merge_inbox(pending: &mut Pending, dirty: &mut Vec<[u8; 32]>, digest: &mut u64, account: &[u8; 32]) {
     let slots = &mut pending.slots;
-    let inbox = &mut pending.inbox;
+    let mut inbox = std::mem::take(&mut pending.inbox);
     let base = &pending.base;
     let delta = &mut pending.slot_delta;
     inbox.sort_by(|left, right| left.slot_key.cmp(&right.slot_key));
-    let mut kept = 0usize;
-    let mut index = 0usize;
-    while index < inbox.len() {
-        if kept > 0 && inbox[kept - 1].slot_key == inbox[index].slot_key {
-            inbox[kept - 1] = inbox[index];
-        } else {
-            inbox[kept] = inbox[index];
-            kept += 1;
-        }
-        index += 1;
-    }
-    inbox.truncate(kept);
     let mut merged: Vec<SlotChange> = Vec::with_capacity(slots.len() + inbox.len());
-    let mut i = 0usize;
-    let mut j = 0usize;
-    while i < slots.len() || j < inbox.len() {
-        if j >= inbox.len() || (i < slots.len() && slots[i].slot_key < inbox[j].slot_key) {
-            merged.push(slots[i]);
-            i += 1;
-            continue;
+    let mut old = slots.iter().copied().peekable();
+    let mut incoming = inbox.into_iter().peekable();
+    loop {
+        match (old.peek().copied(), incoming.peek().copied()) {
+            (None, None) => break,
+            (Some(prev), None) => {
+                old.next();
+                merged.push(prev);
+            }
+            (Some(prev), Some(next)) if prev.slot_key < next.slot_key => {
+                old.next();
+                merged.push(prev);
+            }
+            (prev, Some(mut item)) => {
+                incoming.next();
+                while let Some(&ahead) = incoming.peek() {
+                    if ahead.slot_key != item.slot_key {
+                        break;
+                    }
+                    item = ahead;
+                    incoming.next();
+                }
+                if let Some(prev) = prev {
+                    if prev.slot_key == item.slot_key {
+                        old.next();
+                        *digest = digest.wrapping_sub(slot_digest(account, &prev.slot_key, &prev.value));
+                        *delta -= live(&prev.value);
+                    } else if let Some(true) = base.get(&item.slot_key) {
+                        *delta -= 1;
+                    }
+                } else if let Some(true) = base.get(&item.slot_key) {
+                    *delta -= 1;
+                }
+                *delta += live(&item.value);
+                *digest = digest.wrapping_add(slot_digest(account, &item.slot_key, &item.value));
+                dirty.push(item.slot_key);
+                merged.push(item);
+            }
         }
-        if i < slots.len() && slots[i].slot_key == inbox[j].slot_key {
-            *digest = digest.wrapping_sub(slot_digest(account, &slots[i].slot_key, &slots[i].value));
-            *delta -= live(&slots[i].value);
-            i += 1;
-        } else if let Some(true) = base.get(&inbox[j].slot_key) {
-            *delta -= 1;
-        }
-        *delta += live(&inbox[j].value);
-        *digest = digest.wrapping_add(slot_digest(account, &inbox[j].slot_key, &inbox[j].value));
-        dirty.push(inbox[j].slot_key);
-        merged.push(inbox[j]);
-        j += 1;
     }
     *slots = merged;
-    inbox.clear();
 }
 
 impl Stream {
@@ -241,25 +248,23 @@ impl Stream {
     }
 
     fn entry(&mut self, store: &mut dyn Leaves, key: &[u8; 32], address: [u8; 20], plain: bool) -> Result<&mut Pending, Error> {
-        if !self.accounts.contains_key(key) {
-            let existed = match store.account_hashed(key) {
-                Ok(value) => value.is_some(),
-                Err(error) => return Err(Error::Store(error)),
-            };
-            self.accounts.insert(*key, Pending::inherit(address, plain, existed));
-            if self.cell_depth != usize::MAX {
-                let prefix = prefix_of(key, self.cell_depth);
-                self.cells.entry(prefix).or_insert_with(Vec::new).push(*key);
+        let pending = match self.accounts.entry(*key) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let existed = match store.account_hashed(key) {
+                    Ok(value) => value.is_some(),
+                    Err(error) => return Err(Error::Store(error)),
+                };
+                if self.cell_depth != usize::MAX {
+                    let prefix = prefix_of(key, self.cell_depth);
+                    self.cells.entry(prefix).or_insert_with(Vec::new).push(*key);
+                }
+                entry.insert(Pending::inherit(address, plain, existed))
             }
-        }
-        let queue = &mut self.queue;
-        let pending = match self.accounts.get_mut(key) {
-            Some(pending) => pending,
-            None => unreachable!(),
         };
         if !pending.queued {
             pending.queued = true;
-            queue.push(*key);
+            self.queue.push(*key);
         }
         Ok(pending)
     }
@@ -594,27 +599,27 @@ impl RootState {
 
     fn reconcile(&mut self, store: &mut dyn Leaves, changes: &ChangeSet) -> Result<(), Error> {
         let mut fix = ChangeSet::new();
-        let mut account = 0usize;
-        let mut slot = 0usize;
-        let mut wanted: HashMap<[u8; 32], (Option<Option<AccountValue>>, usize, usize, usize)> = HashMap::default();
-        while account < changes.accounts.len() || slot < changes.slots.len() {
-            let key = if slot >= changes.slots.len() || (account < changes.accounts.len() && changes.accounts[account].key <= changes.slots[slot].account_key) {
-                changes.accounts[account].key
-            } else {
-                changes.slots[slot].account_key
+        let mut accounts = changes.accounts.iter().peekable();
+        let mut rest_slots = changes.slots.as_slice();
+        let mut wanted: HashMap<[u8; 32], (Option<AccountChange>, &[SlotChange])> = HashMap::default();
+        loop {
+            let key = match (accounts.peek(), rest_slots.first()) {
+                (None, None) => break,
+                (Some(acct), None) => acct.key,
+                (None, Some(slot)) => slot.account_key,
+                (Some(acct), Some(slot)) => if acct.key <= slot.account_key { acct.key } else { slot.account_key },
             };
-            let mut value: Option<Option<AccountValue>> = None;
-            let mut origin = NO_CHANGE;
-            if account < changes.accounts.len() && changes.accounts[account].key == key {
-                value = Some(changes.accounts[account].value);
-                origin = account;
-                account += 1;
-            }
-            let low = slot;
-            while slot < changes.slots.len() && changes.slots[slot].account_key == key {
-                slot += 1;
-            }
-            wanted.insert(key, (value, low, slot, origin));
+            let account = if accounts.peek().is_some_and(|item| item.key == key) {
+                accounts.next().copied()
+            } else {
+                None
+            };
+            let take = rest_slots.iter().take_while(|item| item.account_key == key).count();
+            let Some((group, tail)) = rest_slots.split_at_checked(take) else {
+                return Err(Error::Corrupt);
+            };
+            rest_slots = tail;
+            wanted.insert(key, (account, group));
         }
         let keys: Vec<[u8; 32]> = self.stream.accounts.keys().copied().collect();
         for key in keys.iter() {
@@ -622,11 +627,11 @@ impl RootState {
                 Some(pending) => pending.clone(),
                 None => continue,
             };
-            let target = wanted.get(key).copied();
-            let (want_value, low, high, origin) = match target {
+            let (account, group) = match wanted.get(key).copied() {
                 Some(found) => found,
-                None => (None, 0usize, 0usize, NO_CHANGE),
+                None => (None, &[][..]),
             };
+            let want_value = account.map(|change| change.value);
             if pending.mode == MODE_DELETE && want_value != Some(None) {
                 let before = match store.account_hashed(key) {
                     Ok(value) => value,
@@ -637,20 +642,22 @@ impl RootState {
                     None => EMPTY_STORAGE_ROOT,
                 };
                 if let Some(entry) = self.stream.accounts.get_mut(key) {
-                    entry.root = if high > low { None } else { Some(root) };
+                    entry.root = if !group.is_empty() { None } else { Some(root) };
                 }
             }
-            match want_value {
-                Some(Some(value)) => {
-                    if pending.mode != MODE_SET || pending.value != value {
-                        fix.accounts.push(changes.accounts[origin]);
+            match account {
+                Some(change) => match change.value {
+                    Some(value) => {
+                        if pending.mode != MODE_SET || pending.value != value {
+                            fix.accounts.push(change);
+                        }
                     }
-                }
-                Some(None) => {
-                    if pending.mode != MODE_DELETE {
-                        fix.accounts.push(changes.accounts[origin]);
+                    None => {
+                        if pending.mode != MODE_DELETE {
+                            fix.accounts.push(change);
+                        }
                     }
-                }
+                },
                 None => {
                     if pending.mode != MODE_INHERIT {
                         match store.account_hashed(key) {
@@ -664,16 +671,14 @@ impl RootState {
             if want_value == Some(None) {
                 continue;
             }
-            let mut index = 0usize;
-            let mut cursor = low;
-            while index < pending.slots.len() {
-                let have = pending.slots[index];
-                while cursor < high && changes.slots[cursor].slot_key < have.slot_key {
-                    cursor += 1;
+            let mut cursor = group.iter().peekable();
+            for &have in pending.slots.iter() {
+                while cursor.peek().is_some_and(|item| item.slot_key < have.slot_key) {
+                    cursor.next();
                 }
-                if cursor < high && changes.slots[cursor].slot_key == have.slot_key {
-                    if changes.slots[cursor].value != have.value {
-                        fix.slots.push(changes.slots[cursor]);
+                if let Some(&&want) = cursor.peek().filter(|item| item.slot_key == have.slot_key) {
+                    if want.value != have.value {
+                        fix.slots.push(want);
                     }
                 } else {
                     let before = match store.storage_hashed(key, &have.slot_key) {
@@ -684,20 +689,19 @@ impl RootState {
                         fix.set_slot_hashed(key, &have.slot_key, before);
                     }
                 }
-                index += 1;
             }
         }
-        for (key, (value, low, high, origin)) in wanted.iter() {
+        for (key, (account, group)) in wanted.iter() {
             let pending = self.stream.accounts.get(key);
-            if pending.is_none() && *origin != NO_CHANGE {
-                fix.accounts.push(changes.accounts[*origin]);
+            if pending.is_none() {
+                if let Some(change) = account {
+                    fix.accounts.push(*change);
+                }
             }
-            if *value == Some(None) {
+            if account.map(|change| change.value) == Some(None) {
                 continue;
             }
-            let mut at = *low;
-            while at < *high {
-                let change = changes.slots[at];
+            for &change in group.iter() {
                 let present = match pending {
                     Some(pending) => pending.slots.binary_search_by(|probe| probe.slot_key.cmp(&change.slot_key)).is_ok(),
                     None => false,
@@ -705,7 +709,6 @@ impl RootState {
                 if !present {
                     fix.slots.push(change);
                 }
-                at += 1;
             }
         }
         fix.seal().ok_or(Error::InvalidChange)?;

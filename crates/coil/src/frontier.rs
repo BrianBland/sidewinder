@@ -63,6 +63,10 @@ impl<'a> TrieRead<'a> {
         self.fault.is_tripped()
     }
 
+    pub fn trip_fault(&self) {
+        self.fault.trip();
+    }
+
     pub fn get(&self, depth: usize, index: usize) -> (u8, &'a [u8]) {
         let (Some(at), Some(tag_at)) = (self.shape.ref_offset(depth, index), self.shape.tag_offset(depth, index)) else {
             self.fault.trip();

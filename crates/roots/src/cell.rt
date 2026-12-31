@@ -1,5 +1,6 @@
 use crate::memo::{shared_nibbles, Leaf, LeafValue};
 use crate::strip::{encode_node, ROW};
+use crate::subtrie::nibble_at;
 use keccak::keccak256_batch;
 use trie::{encode_branch, encode_extension, NodeRef};
 
@@ -45,27 +46,17 @@ pub struct CellHasher {
     roots: Vec<(Child, bool)>,
     dirty: Vec<u32>,
     pending: Vec<u32>,
+    broken: bool,
     pub window: usize,
     pub leaves_hashed: u64,
     pub nodes_hashed: u64,
 }
 
-#[inline]
-fn nibble_of(key: &[u8; 32], position: usize) -> u8 {
-    if position >= 64 {
-        return 0;
-    }
-    let byte = key[position / 2];
-    if position % 2 == 0 { byte >> 4 } else { byte & 0x0f }
-}
-
 impl CellHasher {
     pub fn new() -> CellHasher {
         let mut levels = Vec::with_capacity(LEVELS);
-        let mut index = 0usize;
-        while index < LEVELS {
+        while levels.len() < LEVELS {
             levels.push(Vec::new());
-            index += 1;
         }
         CellHasher {
             nodes: Vec::new(),
@@ -77,10 +68,16 @@ impl CellHasher {
             roots: Vec::new(),
             dirty: Vec::new(),
             pending: Vec::new(),
+            broken: false,
             window: WINDOW_LEAVES,
             leaves_hashed: 0,
             nodes_hashed: 0,
         }
+    }
+
+    #[inline]
+    pub fn is_broken(&self) -> bool {
+        self.broken
     }
 
     fn reset(&mut self) {
@@ -96,25 +93,25 @@ impl CellHasher {
     }
 
     #[inline]
-    fn resolve(&self, child: &Child) -> NodeRef {
+    fn resolve(&self, child: &Child) -> Option<NodeRef> {
         match child {
-            Child::Ready(node) => *node,
-            Child::Job(at) => self.jobs.get(*at as usize).map_or(NodeRef::empty(), |job| job.result),
+            Child::Ready(node) => Some(*node),
+            Child::Job(at) => self.jobs.get(*at as usize).map(|job| job.result),
         }
     }
 
     fn leaf<V: LeafValue>(&mut self, leaves: &mut [Leaf<V>], cell: usize, at: usize, hang: usize) -> Child {
-        let Some(leaf) = leaves.get_mut(at) else {
+        if at >= leaves.len() || hang > 64 {
+            self.broken = true;
             return Child::Ready(NodeRef::empty());
-        };
+        }
+        let leaf = &mut leaves[at];
         if leaf.hang as usize == hang {
             return Child::Ready(leaf.node);
         }
         let mut row = [0u8; ROW];
         let (low, high) = encode_node(&mut row, &leaf.key, hang, &leaf.value);
-        let Some(encoded) = row.get(low..high) else {
-            return Child::Ready(NodeRef::empty());
-        };
+        let encoded = &row[low..high];
         let len = encoded.len();
         if len < 32 {
             let node = NodeRef::of_node(encoded);
@@ -131,78 +128,109 @@ impl CellHasher {
     }
 
     fn subtree<V: LeafValue>(&mut self, leaves: &mut [Leaf<V>], cell: usize, low: usize, high: usize, hang: usize) -> Child {
-        if low >= high || high >= leaves.len() {
+        if low > high || high >= leaves.len() || hang > 64 {
+            self.broken = true;
+            return Child::Ready(NodeRef::empty());
+        }
+        if low == high {
             return self.leaf(leaves, cell, low, hang);
         }
         let depth = shared_nibbles(&leaves[low].key, &leaves[high].key);
-        if depth >= 64 || depth < hang {
+        if depth >= 64 {
             return self.leaf(leaves, cell, low, hang);
         }
-        let first = nibble_of(&leaves[low].key, depth);
+        if depth < hang {
+            self.broken = true;
+            return Child::Ready(NodeRef::empty());
+        }
+        let first = nibble_at(&leaves[low].key, depth);
         let mut owner = low;
-        while owner < high && nibble_of(&leaves[owner + 1].key, depth) == first {
+        while owner < high && nibble_at(&leaves[owner + 1].key, depth) == first {
             owner += 1;
         }
-        let dirty_hi = self.dirty.get(high.saturating_add(1)).copied().unwrap_or(1);
-        let dirty_lo = self.dirty.get(low).copied().unwrap_or(0);
-        let dirty = dirty_hi.saturating_sub(dirty_lo);
-        if let Some(owner_leaf) = leaves.get(owner) {
-            if dirty == 0 && owner_leaf.split_hang as usize == hang {
-                return Child::Ready(owner_leaf.split);
-            }
+        if owner >= leaves.len() {
+            self.broken = true;
+            return Child::Ready(NodeRef::empty());
+        }
+        let Some(next_high) = high.checked_add(1) else {
+            self.broken = true;
+            return Child::Ready(NodeRef::empty());
+        };
+        if next_high >= self.dirty.len() {
+            self.broken = true;
+            return Child::Ready(NodeRef::empty());
+        }
+        let dirty = self.dirty[next_high].saturating_sub(self.dirty[low]);
+        if dirty == 0 && leaves[owner].split_hang as usize == hang {
+            return Child::Ready(leaves[owner].split);
         }
         let mut resolved: [(u8, Child); 16] = [(0u8, Child::Ready(NodeRef::empty())); 16];
         let mut count = 0usize;
         let mut start = low;
         while start <= high {
-            let nibble = nibble_of(&leaves[start].key, depth);
+            let nibble = nibble_at(&leaves[start].key, depth);
             let mut end = start;
-            while end < high && nibble_of(&leaves[end + 1].key, depth) == nibble {
+            while end < high && nibble_at(&leaves[end + 1].key, depth) == nibble {
                 end += 1;
             }
             if start == low && end == high {
                 return self.leaf(leaves, cell, low, hang);
             }
             let child = self.subtree(leaves, cell, start, end, depth + 1);
-            if count < 16 {
-                resolved[count] = (nibble, child);
-                count += 1;
+            if self.broken || count >= 16 {
+                self.broken = true;
+                return Child::Ready(NodeRef::empty());
             }
-            if end == usize::MAX {
+            resolved[count] = (nibble, child);
+            count += 1;
+            if end >= high {
                 break;
             }
             start = end + 1;
         }
+        if count > 16 {
+            self.broken = true;
+            return Child::Ready(NodeRef::empty());
+        }
         let children_at = self.children.len() as u32;
-        let limit = count.min(16);
         let mut index = 0usize;
-        while index < limit {
+        while index < count {
             self.children.push(resolved[index]);
             index += 1;
         }
         let branch = self.jobs.len() as u32;
         self.jobs.push(Job { kind: KIND_BRANCH, cell: cell as u32, owner: owner as u32, hang: hang as u8, top: depth == hang, start: children_at, count: count as u32, inner: 0, result: NodeRef::empty() });
-        if let Some(level) = self.levels.get_mut(2 * depth + 1) {
-            level.push(branch);
+        let branch_level = 2 * depth + 1;
+        if branch_level >= self.levels.len() {
+            self.broken = true;
+            return Child::Ready(NodeRef::empty());
         }
+        self.levels[branch_level].push(branch);
         if depth == hang {
             return Child::Job(branch);
         }
         let path_at = self.paths.len() as u32;
         let mut position = hang;
         while position < depth {
-            self.paths.push(nibble_of(&leaves[low].key, position));
+            self.paths.push(nibble_at(&leaves[low].key, position));
             position += 1;
         }
         let extension = self.jobs.len() as u32;
         self.jobs.push(Job { kind: KIND_EXTENSION, cell: cell as u32, owner: owner as u32, hang: hang as u8, top: true, start: path_at, count: (depth - hang) as u32, inner: branch, result: NodeRef::empty() });
-        if let Some(level) = self.levels.get_mut(2 * depth) {
-            level.push(extension);
+        let ext_level = 2 * depth;
+        if ext_level >= self.levels.len() {
+            self.broken = true;
+            return Child::Ready(NodeRef::empty());
         }
+        self.levels[ext_level].push(extension);
         Child::Job(extension)
     }
 
     fn plan<V: LeafValue>(&mut self, leaves: &mut [Leaf<V>], cell: usize, depth: usize) {
+        if depth > 64 {
+            self.broken = true;
+            return;
+        }
         if leaves.is_empty() {
             self.roots.push((Child::Ready(NodeRef::empty()), false));
             return;
@@ -220,51 +248,86 @@ impl CellHasher {
         let last_index = leaves.len() - 1;
         let branch = leaves.len() > 1 && shared_nibbles(&leaves[0].key, &leaves[last_index].key) == depth;
         let root = self.subtree(leaves, cell, 0, last_index, depth);
-        self.roots.push((root, branch));
+        if !self.broken {
+            self.roots.push((root, branch));
+        }
     }
 
-    fn encode_job(&mut self, at: usize) -> (usize, usize) {
+    fn encode_job(&mut self, at: usize) -> Option<(usize, usize)> {
         let Some(&job) = self.jobs.get(at) else {
-            return (self.nodes.len(), 0);
+            self.broken = true;
+            return None;
         };
         let start = self.nodes.len();
         if job.kind == KIND_BRANCH {
             let mut refs = [NodeRef::empty(); 16];
+            let count = job.count as usize;
+            if count > 16 {
+                self.broken = true;
+                return None;
+            }
             let mut index = 0usize;
-            while index < job.count as usize {
-                let child_at = (job.start as usize).saturating_add(index);
-                if let Some(&(nibble, child)) = self.children.get(child_at) {
-                    refs[(nibble & 0x0f) as usize] = self.resolve(&child);
-                }
+            while index < count {
+                let Some(child_at) = (job.start as usize).checked_add(index) else {
+                    self.broken = true;
+                    return None;
+                };
+                let Some(&(nibble, child)) = self.children.get(child_at) else {
+                    self.broken = true;
+                    return None;
+                };
+                let Some(resolved) = self.resolve(&child) else {
+                    self.broken = true;
+                    return None;
+                };
+                refs[(nibble & 0x0f) as usize] = resolved;
                 index += 1;
             }
             let nothing: &[u8] = &[];
             encode_branch(&mut self.nodes, &refs, nothing);
         } else {
-            let child = self.jobs.get(job.inner as usize).map_or(NodeRef::empty(), |inner| inner.result);
-            let mut path = [0u8; 64];
-            let count = (job.count as usize).min(64);
-            let path_start = job.start as usize;
-            let path_end = path_start.saturating_add(count);
-            if let Some(src) = self.paths.get(path_start..path_end) {
-                let mut i = 0usize;
-                while i < src.len() && i < 64 {
-                    path[i] = src[i];
-                    i += 1;
-                }
-                let take = src.len().min(64);
-                encode_extension(&mut self.nodes, &path[0..take], &child);
-            } else {
-                encode_extension(&mut self.nodes, &[], &child);
+            let Some(inner) = self.jobs.get(job.inner as usize) else {
+                self.broken = true;
+                return None;
+            };
+            let child = inner.result;
+            let count = job.count as usize;
+            if count > 64 {
+                self.broken = true;
+                return None;
             }
+            let path_start = job.start as usize;
+            let Some(path_end) = path_start.checked_add(count) else {
+                self.broken = true;
+                return None;
+            };
+            let Some(src) = self.paths.get(path_start..path_end) else {
+                self.broken = true;
+                return None;
+            };
+            let mut path = [0u8; 64];
+            let mut i = 0usize;
+            while i < count && i < src.len() {
+                path[i] = src[i];
+                i += 1;
+            }
+            if i != count {
+                self.broken = true;
+                return None;
+            }
+            encode_extension(&mut self.nodes, &path[0..count], &child);
         }
-        (start, self.nodes.len().saturating_sub(start))
+        Some((start, self.nodes.len().saturating_sub(start)))
     }
 
     fn hash_pending(&mut self, spans: &[(usize, usize)]) -> u64 {
+        if self.pending.len() != spans.len() {
+            self.broken = true;
+            return 0;
+        }
         let nothing: &[u8] = &[];
         let mut hashed = 0u64;
-        let limit = self.pending.len().min(spans.len());
+        let limit = self.pending.len();
         let mut at = 0usize;
         while at < limit {
             let mut inputs: [&[u8]; HASH_LANES] = [nothing; HASH_LANES];
@@ -273,28 +336,40 @@ impl CellHasher {
             while at < limit && count < HASH_LANES {
                 let job = self.pending[at] as usize;
                 let (start, len) = spans[at];
-                let end = start.saturating_add(len);
-                if let Some(bytes) = self.nodes.get(start..end) {
-                    if len < 32 {
-                        if let Some(slot) = self.jobs.get_mut(job) {
-                            slot.result = NodeRef::of_node(bytes);
-                        }
-                    } else {
-                        inputs[count] = bytes;
-                        targets[count] = job;
-                        count += 1;
-                    }
+                let Some(end) = start.checked_add(len) else {
+                    self.broken = true;
+                    return hashed;
+                };
+                let Some(bytes) = self.nodes.get(start..end) else {
+                    self.broken = true;
+                    return hashed;
+                };
+                if len < 32 {
+                    let Some(slot) = self.jobs.get_mut(job) else {
+                        self.broken = true;
+                        return hashed;
+                    };
+                    slot.result = NodeRef::of_node(bytes);
+                } else {
+                    inputs[count] = bytes;
+                    targets[count] = job;
+                    count += 1;
                 }
                 at += 1;
             }
-            let count = count.min(HASH_LANES);
+            if count > HASH_LANES {
+                self.broken = true;
+                return hashed;
+            }
             let mut hashes = [[0u8; 32]; HASH_LANES];
             keccak256_batch(&inputs[0..count], &mut hashes[0..count]);
             let mut lane = 0usize;
             while lane < count {
-                if let Some(slot) = self.jobs.get_mut(targets[lane]) {
-                    slot.result = NodeRef::hash(&hashes[lane]);
-                }
+                let Some(slot) = self.jobs.get_mut(targets[lane]) else {
+                    self.broken = true;
+                    return hashed;
+                };
+                slot.result = NodeRef::hash(&hashes[lane]);
                 lane += 1;
             }
             hashed = hashed.saturating_add(count as u64);
@@ -302,10 +377,16 @@ impl CellHasher {
         hashed
     }
 
-    pub fn hash_cells<V: LeafValue>(&mut self, cells: &mut [Vec<Leaf<V>>], depths: &[usize], out: &mut Vec<CellRef>) {
+    pub fn hash_cells<V: LeafValue>(&mut self, cells: &mut [Vec<Leaf<V>>], depths: &[usize], out: &mut Vec<CellRef>) -> bool
+        requires { length cells.old ≡ length depths.now }
+        ensures { result ≡ true → length out.new ≡ length cells.old }
+    {
         out.clear();
-        let total = cells.len().min(depths.len());
-        let window = self.window.max(1);
+        if self.broken {
+            return false;
+        }
+        let total = cells.len();
+        let window = if self.window > 0 { self.window } else { 1 };
         let mut low = 0usize;
         while low < total {
             let mut high = low;
@@ -317,20 +398,30 @@ impl CellHasher {
             if high <= low {
                 high = low + 1;
             }
-            let end = high.min(total);
-            if low < end {
-                self.hash_window(&mut cells[low..end], &depths[low..end], out);
+            let end = if high < total { high } else { total };
+            if !self.hash_window(&mut cells[low..end], &depths[low..end], out) {
+                return false;
             }
             low = end;
         }
+        if self.broken || out.len() != cells.len() {
+            self.broken = true;
+            return false;
+        }
+        true
     }
 
-    fn hash_window<V: LeafValue>(&mut self, cells: &mut [Vec<Leaf<V>>], depths: &[usize], out: &mut Vec<CellRef>) {
+    fn hash_window<V: LeafValue>(&mut self, cells: &mut [Vec<Leaf<V>>], depths: &[usize], out: &mut Vec<CellRef>) -> bool
+        requires { length cells.old ≡ length depths.now }
+    {
         self.reset();
-        let count = cells.len().min(depths.len());
+        let count = cells.len();
         let mut cell = 0usize;
         while cell < count {
             self.plan(cells[cell].as_mut_slice(), cell, depths[cell]);
+            if self.broken {
+                return false;
+            }
             cell += 1;
         }
         let mut spans: Vec<(usize, usize)> = Vec::new();
@@ -338,59 +429,89 @@ impl CellHasher {
         let mut index = 0usize;
         while index < self.leaf_jobs.len() {
             let job_id = self.leaf_jobs[index];
-            if let Some(&job) = self.jobs.get(job_id as usize) {
-                self.pending.push(job_id);
-                spans.push((job.start as usize, job.count as usize));
-            }
+            let Some(&job) = self.jobs.get(job_id as usize) else {
+                self.broken = true;
+                return false;
+            };
+            self.pending.push(job_id);
+            spans.push((job.start as usize, job.count as usize));
             index += 1;
         }
-        self.leaves_hashed = self.leaves_hashed.saturating_add(self.hash_pending(spans.as_slice()));
+        let hashed = self.hash_pending(spans.as_slice());
+        self.leaves_hashed = self.leaves_hashed.saturating_add(hashed);
+        if self.broken {
+            return false;
+        }
         let mut level = self.levels.len();
         while level > 0 {
             level -= 1;
-            if self.levels.get(level).is_none_or(|list| list.is_empty()) {
+            if level >= self.levels.len() {
+                self.broken = true;
+                return false;
+            }
+            if self.levels[level].is_empty() {
                 continue;
             }
-            let Some(slot) = self.levels.get_mut(level) else {
-                continue;
-            };
-            let list = std::mem::take(slot);
+            let list = std::mem::take(&mut self.levels[level]);
             spans.clear();
             self.pending.clear();
             index = 0;
             while index < list.len() {
                 let job_id = list[index];
-                let span = self.encode_job(job_id as usize);
+                let Some(span) = self.encode_job(job_id as usize) else {
+                    if level < self.levels.len() {
+                        self.levels[level] = list;
+                    }
+                    return false;
+                };
                 spans.push(span);
                 self.pending.push(job_id);
                 index += 1;
             }
-            self.nodes_hashed = self.nodes_hashed.saturating_add(self.hash_pending(spans.as_slice()));
-            if let Some(slot) = self.levels.get_mut(level) {
-                *slot = list;
+            let hashed = self.hash_pending(spans.as_slice());
+            self.nodes_hashed = self.nodes_hashed.saturating_add(hashed);
+            if level < self.levels.len() {
+                self.levels[level] = list;
+            } else {
+                self.broken = true;
+                return false;
+            }
+            if self.broken {
+                return false;
             }
         }
         index = 0;
         while index < self.jobs.len() {
             let job = self.jobs[index];
-            if let Some(leaves) = cells.get_mut(job.cell as usize) {
-                if let Some(owner) = leaves.get_mut(job.owner as usize) {
-                    if job.kind == KIND_LEAF {
-                        owner.node = job.result;
-                        owner.hang = job.hang;
-                    } else if job.top {
-                        owner.split = job.result;
-                        owner.split_hang = job.hang;
-                    }
-                }
+            let Some(leaves) = cells.get_mut(job.cell as usize) else {
+                self.broken = true;
+                return false;
+            };
+            let Some(owner) = leaves.get_mut(job.owner as usize) else {
+                self.broken = true;
+                return false;
+            };
+            if job.kind == KIND_LEAF {
+                owner.node = job.result;
+                owner.hang = job.hang;
+            } else if job.top {
+                owner.split = job.result;
+                owner.split_hang = job.hang;
             }
             index += 1;
         }
+        if self.roots.len() != count {
+            self.broken = true;
+            return false;
+        }
         cell = 0;
         while cell < count {
-            if let Some(&(root, branch)) = self.roots.get(cell) {
-                out.push(CellRef { node: self.resolve(&root), branch });
-            }
+            let (root, branch) = self.roots[cell];
+            let Some(node) = self.resolve(&root) else {
+                self.broken = true;
+                return false;
+            };
+            out.push(CellRef { node, branch });
             let leaves = &mut cells[cell];
             index = 0;
             while index < leaves.len() {
@@ -399,5 +520,6 @@ impl CellHasher {
             }
             cell += 1;
         }
+        true
     }
 }
