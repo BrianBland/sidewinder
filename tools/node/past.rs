@@ -166,7 +166,7 @@ impl Past {
     }
 
     fn quiet(&self) -> Quiet<'_> {
-        Quiet::new(&self.lull, &self.hurry, &self.hurry)
+        Quiet::new(&self.lull, &self.hurry, &[])
     }
 
     fn write(&self, keeper: &mut Keeper) -> Result<(), annals::Error> {

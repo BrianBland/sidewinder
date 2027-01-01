@@ -1149,7 +1149,7 @@ impl SyncNode {
             return false;
         }
         let inputs = stride::candidates(&self.pending, self.chain, self.head, self.above.as_ref(), self.end);
-        if inputs.len() < 2 {
+        if inputs.len() < stride::LEAST_BLOCKS {
             return false;
         }
         let last = self.head.number + inputs.len() as u64;

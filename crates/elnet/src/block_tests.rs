@@ -319,7 +319,7 @@ fn serve(world: &[Made], kind: u8, eth: u64, code: u64, payload: &[u8]) -> Optio
         assert!(request.reverse && request.skip == 0 && request.limit <= 1024);
         let mut cursor = match request.start {
             wire::BlockId::Hash(hash) => hash,
-            wire::BlockId::Number(_) => panic!("asked by number"),
+            wire::BlockId::Number(number) => world.iter().find(|made| made.number == number).map_or([0; 32], |made| made.hash),
         };
         let limit = if kind == SHORT && request.limit > 40 { 40 } else { request.limit };
         let mut items: Vec<Vec<u8>> = Vec::new();
@@ -694,6 +694,31 @@ fn a_long_way_back_is_walked_once_and_filled_window_by_window() {
     turn(&mut bench, &world, &mocks, is_over);
     assert!(bench.fetch.fate() == Fate::Done && bench.drops.is_empty());
     assert_blocks(&world, &bench.blocks, Want::Bodies, 101, 9500);
+}
+
+#[test]
+fn headers_far_ahead_are_asked_for_by_number_at_once_and_believed_only_when_the_hashes_meet() {
+    let (world, other) = (bare(1, 9500), bare(0, 9501));
+    let walk = |strange: u64, ours: &[usize]| {
+        let hashes = ours.iter().map(|at| world[*at].hash).collect();
+        let mut bench = bench(Want::Bodies, ROOMY, at(&world[9499]), Floor::Known { hashes, lowest: 101 });
+        join(&mut bench, &[fair(1, 69), fair(2, 70), fair(3, 71)]);
+        let mut walked = 0;
+        run_with(&mut bench, is_over, |bench, peer, code, payload| {
+            walked = if bench.fetch.top().is_none() { bench.now } else { walked };
+            let by_number = code == wire::GET_BLOCK_HEADERS && matches!(wire::decode_get_block_headers(payload).unwrap().start, wire::BlockId::Number(_));
+            let chain = if by_number && peer <= strange { &other } else { &world };
+            serve(chain, FAIR, 69, code, payload).map(|(code, data)| (code, data, 100))
+        });
+        assert_eq!((bench.fetch.fate(), bench.drops), (Fate::Done, Vec::new()), "{} {:?}", strange, ours);
+        assert_blocks(&world, &bench.blocks, Want::Bodies, ours[ours.len() - 1] as u64 + 2, 9500);
+        walked
+    };
+    let (fast, mixed, slow) = (walk(0, &[99]), walk(1, &[99]), walk(3, &[99]));
+    assert!(fast < 300 && fast < mixed && mixed < slow && slow > 900, "{} {} {}", fast, mixed, slow);
+    for ours in [[99, 4000], [99, 8475], [99, 8474], [99, 8000]] {
+        walk(0, &ours);
+    }
 }
 
 #[test]

@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 pub use crate::aides::Input;
 
+pub const LEAST_BLOCKS: usize = 32;
 const MOST_BLOCKS: u64 = 512;
 const MOST_SLOTS: usize = 1 << 18;
 const MOST_BYTES: usize = 64 << 20;

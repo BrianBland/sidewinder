@@ -16,6 +16,7 @@ pub const MOST_PIECE_BYTES: usize = 67_108_864;
 pub const MOST_PIECES: u32 = 128;
 pub const TIMEOUT_MS: u64 = 8_000;
 const HEADERS_AT_FIRST: u64 = 16;
+const MOST_LEAPS: usize = 256;
 const BLOCKS_WHEN_FULL: usize = 32;
 const LEAST_PATIENCE_MS: u64 = 200;
 const PACE_AT_FIRST_MS: u64 = 500;
@@ -141,6 +142,18 @@ struct Strand {
     asked: Option<u64>,
 }
 
+enum Ahead {
+    Open,
+    Asked(u64),
+    Here { hash: [u8; 32], parent: [u8; 32], count: u64 },
+    Lands,
+}
+
+struct Leap {
+    top: u64,
+    ahead: Ahead,
+}
+
 struct Walk {
     cursor: [u8; 32],
     above: Option<u64>,
@@ -149,6 +162,7 @@ struct Walk {
     marks: Vec<(u64, [u8; 32])>,
     kept: Vec<Slot>,
     asked: Option<u64>,
+    leaps: VecDeque<Leap>,
 }
 
 enum Step {
@@ -159,6 +173,7 @@ enum Step {
 
 enum Cargo {
     Headers([u8; 32]),
+    Leap(u64),
     Blocks(Side, Vec<u64>),
     Pieces(Pieces),
 }
@@ -179,6 +194,7 @@ struct Flight {
     cargo: Cargo,
 }
 
+#[derive(Clone, Copy)]
 struct Peer {
     id: u64,
     version: u64,
@@ -223,7 +239,7 @@ fn walk_to(target: Target, floor: Floor) -> Walk {
         Some(number) => Some(number.saturating_add(1)),
         None => None,
     };
-    Walk { cursor: target.hash, above: above, floor: floor, count: 0, marks: Vec::new(), kept: Vec::new(), asked: None }
+    Walk { cursor: target.hash, above: above, floor: floor, count: 0, marks: Vec::new(), kept: Vec::new(), asked: None, leaps: VecDeque::new() }
 }
 
 impl Walk {
@@ -233,7 +249,53 @@ impl Walk {
             (Floor::Known { lowest, .. }, Some(above)) => above.saturating_sub(*lowest),
             (Floor::Known { .. }, None) => HEADERS_AT_FIRST,
         };
-        left.max(1).min(HEADERS_AT_ONCE)
+        let free = match (self.above, self.leaps.front()) {
+            (Some(above), Some(leap)) => above.saturating_sub(leap.top).saturating_sub(1),
+            (None, _) | (_, None) => HEADERS_AT_ONCE,
+        };
+        left.min(free).max(1).min(HEADERS_AT_ONCE)
+    }
+
+    fn leap(&mut self) -> bool {
+        while let (Some(above), Some(leap)) = (self.above, self.leaps.front()) {
+            let next = leap.top.saturating_add(1);
+            if next < above {
+                return false;
+            }
+            match leap.ahead {
+                Ahead::Asked(_) if next == above => return true,
+                Ahead::Here { hash, parent, count } if next == above && hash == self.cursor => {
+                    self.marks.push((leap.top, hash));
+                    self.kept = Vec::new();
+                    self.count = self.count.saturating_add(count);
+                    self.cursor = parent;
+                    self.above = Some(next.saturating_sub(count));
+                }
+                Ahead::Asked(_) | Ahead::Here { .. } | Ahead::Open | Ahead::Lands => {}
+            }
+            self.leaps.pop_front();
+        }
+        false
+    }
+
+    fn look_ahead(&mut self, id: u64, peer: Peer) -> Option<u64> {
+        for leap in self.leaps.iter_mut() {
+            if matches!(leap.ahead, Ahead::Open) && leap.top <= peer.latest && leap.top >= peer.earliest.saturating_add(HEADERS_AT_ONCE) {
+                leap.ahead = Ahead::Asked(id);
+                return Some(leap.top);
+            }
+        }
+        let (last, lowest) = match (&self.floor, self.above, self.leaps.back()) {
+            (Floor::Known { lowest, .. }, Some(_), Some(leap)) => (leap.top, *lowest),
+            (Floor::Known { lowest, .. }, Some(above), None) if above.saturating_sub(*lowest) > WINDOW as u64 => (above.saturating_sub(1), *lowest),
+            (Floor::Known { .. } | Floor::Count(_), _, _) => return None,
+        };
+        let top = last.saturating_sub(HEADERS_AT_ONCE);
+        let free = self.leaps.len() < MOST_LEAPS && top <= peer.latest && top >= lowest.max(peer.earliest).saturating_add(HEADERS_AT_ONCE);
+        if free {
+            self.leaps.push_back(Leap { top: top, ahead: Ahead::Asked(id) });
+        }
+        free.then_some(top)
     }
 
     fn step(&mut self, slot: Slot, want: Want) -> Step {
@@ -269,7 +331,7 @@ impl Walk {
 
 fn highest_of(cargo: &Cargo) -> Option<u64> {
     match cargo {
-        Cargo::Headers(_) => None,
+        Cargo::Headers(_) | Cargo::Leap(_) => None,
         Cargo::Blocks(_, numbers) => numbers.last().copied(),
         Cargo::Pieces(pieces) => Some(pieces.number),
     }
@@ -442,6 +504,15 @@ impl BlockFetch {
         }
     }
 
+    fn leap_mut(&mut self, top: u64) -> Option<&mut Leap> {
+        for leap in self.walk.as_mut()?.leaps.iter_mut() {
+            if leap.top == top {
+                return Some(leap);
+            }
+        }
+        None
+    }
+
     fn release(&mut self, flight: &Flight) {
         let id = flight.id;
         match &flight.cargo {
@@ -455,6 +526,12 @@ impl BlockFetch {
                     if strand.asked == Some(id) {
                         strand.asked = None;
                     }
+                }
+            }
+            Cargo::Leap(top) => {
+                match self.leap_mut(*top) {
+                    Some(leap) if matches!(leap.ahead, Ahead::Asked(asked) if asked == id) => leap.ahead = Ahead::Open,
+                    Some(_) | None => {}
                 }
             }
             Cargo::Blocks(side, numbers) => {
@@ -559,12 +636,12 @@ impl BlockFetch {
         self.turn = self.turn.wrapping_add(1) % count.max(1);
         for step in 0..count {
             let at = self.turn.wrapping_add(step) % count.max(1);
-            let (id, version, earliest) = match self.peers.get(at) {
-                Some(peer) if now >= peer.rest_until => (peer.id, peer.version, peer.earliest),
+            let peer = match self.peers.get(at) {
+                Some(peer) if now >= peer.rest_until => *peer,
                 Some(_) | None => continue,
             };
-            let mut room = self.room_of(id);
-            while room > 0 && self.ask(id, version, earliest, &mut scan, now) {
+            let mut room = self.room_of(peer.id);
+            while room > 0 && self.ask(peer, &mut scan, now) {
                 room -= 1;
             }
         }
@@ -593,41 +670,46 @@ impl BlockFetch {
         self.orders.push(Order::Send { peer: peer, code: code, payload: payload });
     }
 
-    fn ask_headers(&mut self, peer: u64, start: [u8; 32], limit: u64, now: u64) {
+    fn ask_headers(&mut self, peer: u64, start: wire::BlockId, limit: u64, now: u64, cargo: Cargo) {
         let mut payload: Vec<u8> = Vec::new();
-        let request = wire::GetBlockHeaders { request_id: self.next_id, start: wire::BlockId::Hash(start), limit: limit, skip: 0, reverse: true };
+        let request = wire::GetBlockHeaders { request_id: self.next_id, start: start, limit: limit.min(HEADERS_AT_ONCE), skip: 0, reverse: true };
         wire::encode_get_block_headers(&request, &mut payload);
-        self.fly(peer, now, now, wire::GET_BLOCK_HEADERS, payload, Cargo::Headers(start));
+        self.fly(peer, now, now, wire::GET_BLOCK_HEADERS, payload, cargo);
     }
 
-    fn ask(&mut self, peer: u64, version: u64, earliest: u64, scan: &mut Scan, now: u64) -> bool {
+    fn ask(&mut self, peer: Peer, scan: &mut Scan, now: u64) -> bool {
         let id = self.next_id;
         let mut start: Option<([u8; 32], u64)> = None;
         if let Some(walk) = self.walk.as_mut() {
-            if walk.asked.is_none() {
+            if !walk.leap() && walk.asked.is_none() {
                 walk.asked = Some(id);
                 start = Some((walk.cursor, walk.limit()));
+            } else if self.want != Want::AccessLists {
+                if let Some(top) = walk.look_ahead(id, peer) {
+                    self.ask_headers(peer.id, wire::BlockId::Number(top), HEADERS_AT_ONCE, now, Cargo::Leap(top));
+                    return true;
+                }
             }
         }
         let end = self.next.saturating_add(self.slots.len() as u64);
         for strand in self.strands.iter_mut() {
-            if start.is_none() && strand.asked.is_none() && strand.lowest >= earliest && strand.number < end {
+            if start.is_none() && strand.asked.is_none() && strand.lowest >= peer.earliest && strand.number < end {
                 strand.asked = Some(id);
                 start = Some((strand.hash, strand.number.saturating_sub(strand.lowest).saturating_add(1)));
             }
         }
         if let Some((hash, limit)) = start {
-            self.ask_headers(peer, hash, limit, now);
+            self.ask_headers(peer.id, wire::BlockId::Hash(hash), limit, now, Cargo::Headers(hash));
             return true;
         }
         let lists = self.want == Want::AccessLists;
-        if self.ask_blocks(peer, Side::Body, earliest, scan, now, version) {
+        if self.ask_blocks(peer, Side::Body, scan, now) {
             return true;
         }
-        (!lists || version >= wire::ETH71) && self.ask_blocks(peer, Side::Extra, earliest, scan, now, version)
+        (!lists || peer.version >= wire::ETH71) && self.ask_blocks(peer, Side::Extra, scan, now)
     }
 
-    fn ask_blocks(&mut self, peer: u64, side: Side, earliest: u64, scan: &mut Scan, now: u64, version: u64) -> bool {
+    fn ask_blocks(&mut self, peer: Peer, side: Side, scan: &mut Scan, now: u64) -> bool {
         let id = self.next_id;
         let most: usize = match (side, self.want) {
             (Side::Body, Want::Bodies) => 64,
@@ -644,7 +726,7 @@ impl BlockFetch {
         let mut at = *from;
         while at < reach && numbers.len() < most {
             let wanted = match self.slots.get_mut(at) {
-                Some(Some(slot)) if slot.info.number >= earliest => {
+                Some(Some(slot)) if slot.info.number >= peer.earliest => {
                     let (number, hash) = (slot.info.number, slot.info.hash);
                     let part = slot.side(side);
                     if part.is_missing() {
@@ -674,12 +756,12 @@ impl BlockFetch {
             (Side::Extra, Want::AccessLists) => wire::GET_BLOCK_ACCESS_LISTS,
             (Side::Extra, Want::Bodies) | (Side::Extra, Want::Receipts) => wire::GET_RECEIPTS,
         };
-        if code == wire::GET_RECEIPTS && version >= wire::ETH70 {
+        if code == wire::GET_RECEIPTS && peer.version >= wire::ETH70 {
             wire::encode_get_receipts70(id, 0, hashes.as_slice(), &mut payload);
         } else {
             wire::encode_hash_request(id, hashes.as_slice(), &mut payload);
         }
-        self.fly(peer, now, now, code, payload, Cargo::Blocks(side, numbers));
+        self.fly(peer.id, now, now, code, payload, Cargo::Blocks(side, numbers));
         true
     }
 
@@ -696,7 +778,7 @@ impl BlockFetch {
 
     fn code_of(&self, cargo: &Cargo) -> u64 {
         match (cargo, self.want) {
-            (Cargo::Headers(_), _) => wire::BLOCK_HEADERS,
+            (Cargo::Headers(_), _) | (Cargo::Leap(_), _) => wire::BLOCK_HEADERS,
             (Cargo::Blocks(Side::Body, _), _) => wire::BLOCK_BODIES,
             (Cargo::Blocks(Side::Extra, _), Want::AccessLists) => wire::BLOCK_ACCESS_LISTS,
             (Cargo::Blocks(Side::Extra, _), Want::Bodies) | (Cargo::Blocks(Side::Extra, _), Want::Receipts) | (Cargo::Pieces(_), _) => wire::RECEIPTS,
@@ -725,6 +807,7 @@ impl BlockFetch {
         self.release(&flight);
         let taken = match flight.cargo {
             Cargo::Headers(cursor) => self.take_headers(peer, &cursor, response.blocks),
+            Cargo::Leap(top) => self.take_leap(top, response.blocks),
             Cargo::Blocks(Side::Extra, numbers) if self.want == Want::AccessLists => self.take_lists(numbers.as_slice(), response.blocks),
             Cargo::Blocks(side, numbers) => match (response.last_incomplete, response.blocks.count(), numbers.first()) {
                 (true, Ok(1), Some(number)) => {
@@ -786,6 +869,34 @@ impl BlockFetch {
             }
         }
         Ok(count)
+    }
+
+    fn take_leap<'a>(&mut self, top: u64, mut items: wire::ItemCursor<'a>) -> Result<usize, Fault> {
+        let mut ahead = Ahead::Open;
+        let mut read: usize = 0;
+        let mut below: Option<[u8; 32]> = None;
+        let mut lands = false;
+        while let Some(item) = items.next() {
+            let info = chain::read_header(item?.raw())?;
+            if read >= HEADERS_AT_ONCE as usize {
+                return Err(Fault::TooManyItems);
+            }
+            if info.number != top.saturating_sub(read as u64) || below.is_some_and(|hash| hash != info.hash) {
+                return Err(Fault::Header);
+            }
+            below = Some(info.parent);
+            read += 1;
+            lands = lands || matches!(&self.walk, Some(Walk { floor: Floor::Known { hashes, .. }, .. }) if hashes.contains(&info.parent));
+            ahead = match ahead {
+                Ahead::Here { .. } | Ahead::Lands if lands => ahead,
+                Ahead::Here { hash, count, .. } => Ahead::Here { hash: hash, parent: info.parent, count: count.saturating_add(1) },
+                Ahead::Open | Ahead::Asked(_) | Ahead::Lands => if lands { Ahead::Lands } else { Ahead::Here { hash: info.hash, parent: info.parent, count: 1 } },
+            };
+        }
+        if let (Some(leap), true) = (self.leap_mut(top), read > 0) {
+            leap.ahead = ahead;
+        }
+        Ok(read)
     }
 
     fn walk_on(&mut self, mut walk: Walk, found: Vec<Slot>) {

@@ -26,14 +26,14 @@ impl Lull {
         self.readers.load(Ordering::Acquire) == 0 || hurry.load(Ordering::Acquire)
     }
 
-    pub fn wait_either(&self, hurry: &AtomicBool, pressed: &AtomicBool) {
-        while !pressed.load(Ordering::Acquire) && !self.open(hurry) {
+    pub fn wait_unless(&self, hurry: &AtomicBool, pressed: &[&AtomicBool]) {
+        while !self.open(hurry) && !pressed.iter().any(|flag| flag.load(Ordering::Acquire)) {
             std::thread::sleep(LOOK_AGAIN);
         }
     }
 
     pub fn wait(&self, hurry: &AtomicBool) {
-        self.wait_either(hurry, hurry);
+        self.wait_unless(hurry, &[]);
     }
 }
 

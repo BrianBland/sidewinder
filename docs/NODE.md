@@ -30,7 +30,7 @@ Machine-oriented. Status of the sync pipeline (`crates/node`, `tools/node`).
 
 ## Strides: catching up
 
-When at least two blocks wait that fit on the head, the driver takes up to 512 of them as one stride, with one state root and one commit. It does so on every store and in every mode: from genesis, from a snapshot, while following, and with RPC. It never waits for a stride to fill. A block that waits alone, as they do at the tip, is run and committed alone.
+When at least 32 blocks wait that fit on the head, the driver takes up to 512 of them as one stride, with one state root and one commit. It does so on every store and in every mode: from genesis, from a snapshot, while following, and with RPC. It never waits for a stride to fill. With fewer waiting, as at the tip, each block is run and committed alone, so its state can be asked for later.
 
 A stride runs in groups of at most 2,048 transactions, cut at block boundaries. Each group has one scheduler and reads the writes of the groups before it from memory. The main thread commits transactions in order, block after block, while the workers run the later ones; threads of their own encode the receipts of finished blocks, prepare the next group and collect its writes ([SCHED.md](SCHED.md)). A stride takes no further group once its writes pass 262,144 accounts and slots, counted again for every block that writes them, or once its changes, receipts and logs pass 64 MB; the blocks behind it start the next stride. It is offered no further block once the bodies pass 64 MB. A block with more transactions than a group holds runs alone. The time in the `E` line of a block is a share of its group's time.
 
