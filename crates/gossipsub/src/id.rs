@@ -1,7 +1,7 @@
 #[cfg(feature = "rattle")]
 use std::lang::rust::native::{Eq, Hash, PartialEq};
 
-pub const MAX_MESSAGE_ID_BYTES: usize = 32;
+const MAX_MESSAGE_ID_BYTES: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct MessageId {
@@ -14,28 +14,18 @@ impl MessageId {
         if bytes.is_empty() || bytes.len() > MAX_MESSAGE_ID_BYTES {
             return None;
         }
-        let mut stored = [0u8; MAX_MESSAGE_ID_BYTES];
-        for index in 0..bytes.len() {
-            stored[index] = bytes[index];
-        }
-        Some(MessageId { length: bytes.len() as u8, bytes: stored })
+        Some(MessageId::leading(bytes, bytes.len() as u8))
     }
 
-    pub fn truncated(bytes: &[u8]) -> MessageId {
-        let length = if bytes.len() < MAX_MESSAGE_ID_BYTES { bytes.len() } else { MAX_MESSAGE_ID_BYTES };
+    pub(crate) fn leading(bytes: &[u8], length: u8) -> MessageId {
         let mut stored = [0u8; MAX_MESSAGE_ID_BYTES];
-        for index in 0..length {
-            stored[index] = bytes[index];
+        for (to, from) in stored.iter_mut().zip(bytes.iter().take(length as usize)) {
+            *to = *from;
         }
-        MessageId { length: length as u8, bytes: stored }
+        MessageId { length, bytes: stored }
     }
 
     pub fn as_bytes(&self) -> &[u8] {
-        let length = self.length as usize;
-        if length <= MAX_MESSAGE_ID_BYTES {
-            &self.bytes[0..length]
-        } else {
-            &self.bytes
-        }
+        self.bytes.get(..self.length as usize).unwrap_or(&self.bytes)
     }
 }

@@ -12,17 +12,16 @@ from Rattle.evm.specs.Lemmas.Effects use held_there, loaded_place
 from Rattle.evm.specs.Lemmas.Filing use same_self, took_all
 from Rattle.evm.specs.Lemmas.Finishing use Underway
 from Rattle.evm.specs.Lemmas.Steps use same_numbers
-from Rattle.executor.types use fees-FeeCredits as FeeCredits, speculative-AccountWrite as AccountWrite, speculative-SlotDelta as SlotDelta
+from Rattle.executor.types use fees-FeeCredits as FeeCredits, speculative-AccountWrite as AccountWrite
 from Rattle.executor.crate.needs use
-    posting-apply_deltas_commit-loop-index-init-goal, posting-apply_deltas_commit-loop-index-preserved-goal, posting-apply_deltas_commit-returns-clause-posted-goal,
     posting-apply_writes_commit-loop-index-init-goal, posting-apply_writes_commit-loop-index-preserved-goal, posting-apply_writes_commit-returns-clause-posted-goal,
     posting-slots_commit-loop-at-init-goal, posting-slots_commit-loop-at-preserved-goal, posting-slots_commit-returns-clause-posted-goal,
     posting-write_commit-returns-clause-posted-goal, posting-commit_run-returns-clause-left-goal
 from Rattle.executor.specs use
-    Posted, Shared, SlotsTrue, add_deltas, all_left, changed_sheet, changed_word, credited, fees_paid, given_fees, named_in, vault_delta, vaults, born, eq_list, one_sheet, one_slots, one_words, write_sheets, write_words
+    Posted, Shared, SlotsTrue, all_left, changed_sheet, changed_word, credited, fees_paid, given_fees, named_in, vault_delta, vaults, born, eq_list, one_sheet, one_slots, one_words, write_sheets, write_words
 from Rattle.executor.specs.Lemmas.Leaving use all_posted, books_after, posted_shared, settled_after
 from Rattle.executor.specs.Lemmas.Writing use
-    Stage, blind_not, blind_one, delta_added, deltas_post, one_written, posted_both, posted_by, posted_loaded, posted_none, slot_put, slots_none, stage_balance, stage_code, stage_nonce,
+    Stage, blind_not, blind_one, one_written, posted_both, posted_by, posted_loaded, posted_none, slot_put, slots_none, stage_balance, stage_code, stage_nonce,
     stage_open, stage_touch, still_bare, writes_post
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, length, refl, take, true, ℕ, ◌&&◌, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
@@ -261,96 +260,6 @@ posting-apply_writes_commit-returns-clause-posted generics known _ it store stat
         (subst (λ j. Posted it.now store (write_sheets (take n writes)) (write_words (take n writes)) u j.world) (sym known.end-journal) past.0),
       ap (λ j. generics.D-Database.state j.db) known.end-journal ∙ past.1)
 
-pub posting-apply_deltas_commit-loop-index-init {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → posting-apply_deltas_commit-loop-index-init-goal {𝓁}
-posting-apply_deltas_commit-loop-index-init generics known =
-    (omega, refl, (λ under. under), λ it store state. (posted_none it.now store known.args.journal.old.world, state, λ c bad. absurd (grind only bad)))
-
-pub posting-apply_deltas_commit-loop-index-preserved {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → posting-apply_deltas_commit-loop-index-preserved-goal {𝓁}
-posting-apply_deltas_commit-loop-index-preserved generics known =
-    (omega only (known.index.is, known.check_bound.ensures.value),
-      known.commit_delta.ensures.empty ∙ held.0,
-      (λ under. known.commit_delta.ensures.kept (held.1 under)),
-      λ it store state.
-        let past = found it store state in
-        let step = known.commit_delta.ensures.value it past.1 in
-        let more = deltas_post it.now store n all d known.match-held.account u known.match-held.journal.world known.borrow-commit_delta.new.world known.element-deltas.is
-              past.2 past.0 step.0 in
-        let one = delta_added it.now store d known.match-held.account known.match-held.journal.world known.borrow-commit_delta.new.world past.2 step.0 in
-        (subst (λ m. Posted it.now store (λ _ s. s) (add_deltas (take m all)) u known.borrow-commit_delta.new.world) next more,
-          step.1,
-          λ c is. one.stays c.0 c.1 (past.3 c is)))
-  where
-    n : ℕ
-    n = known.loop-index.index
-    d : SlotDelta
-    d = known.element-deltas.value
-    all : List SlotDelta
-    all = known.args.deltas.now
-    u : World
-    u = known.args.journal.old.world
-    next : suc n ≡ known.index.result
-    next = omega only known.index.is
-    held : (known.match-held.journal.empty_code ≡ known.args.journal.old.empty_code)
-        × (Underway known.args.journal.old.commit_touched u → Underway known.match-held.journal.commit_touched known.match-held.journal.world)
-    held = elim known.match-held.branch [
-        inl way ↦ (ap (λ j. j.empty_code) way.journal-is ∙ known.loop-index.invariant.1, λ under. subst (λ j. Underway j.commit_touched j.world) (sym way.journal-is) (known.loop-index.invariant.2 under))
-        | inr way ↦
-          (ap (λ j. j.empty_code) way.journal-is ∙ way.load_account_commit-found.ensures.empty ∙ known.loop-index.invariant.1,
-            λ under. subst (λ j. Underway j.commit_touched j.world) (sym way.journal-is) (way.load_account_commit-found.ensures.kept (known.loop-index.invariant.2 under)))
-      ]
-    found : (it : Behind) (store : List ℕ → Bytecode) → generics.D-Database.state known.args.journal.old.db ≡ Some it
-        → Posted it.now store (λ _ s. s) (add_deltas (take n all)) u known.match-held.journal.world
-          × (generics.D-Database.state known.match-held.journal.db ≡ Some it)
-          × (account_place d.address known.match-held.journal.world ≡ Some known.match-held.account)
-          × ((c : _) → known.match-held.cached ≡ Some c → account_place c.0 known.match-held.journal.world ≡ Some c.1)
-    found it store state =
-        let past = known.loop-index.invariant.3 it store state in
-        elim known.match-held.branch [
-          inl way ↦
-            let mine : account_place d.address known.loop-index.journal.world ≡ Some way.in-Some-held.field-0 =
-              elim known.match-cached.branch [
-                inl one ↦ elim one.after-if-address-address.branch [
-                    inl two ↦
-                      let c = one.in-Some.field-0 in
-                      let same_one : c.0 ≡ d.address = only_same c.0 d.address (sym two.same_bytes.ensures.value ∙ two.if-same_bytes.is) in
-                      ap (λ a. account_place a known.loop-index.journal.world) (sym same_one) ∙ past.2 c one.in-Some.is
-                        ∙ sym two.held-is ∙ sym one.held-is ∙ way.in-Some-held.is
-                    | inr two ↦ absurd (grind only (two.held-is, one.held-is, way.in-Some-held.is))
-                  ]
-                | inr one ↦ absurd (grind only (one.held-is, way.in-Some-held.is))
-              ] in
-            (subst (λ j. Posted it.now store (λ _ s. s) (add_deltas (take n all)) u j.world) (sym way.journal-is) past.0,
-              ap (λ j. generics.D-Database.state j.db) way.journal-is ∙ past.1,
-              ap (λ j. account_place d.address j.world) way.journal-is ∙ mine ∙ ap Some (sym way.account-is),
-              λ c is. ap (λ j. account_place c.0 j.world) way.journal-is ∙ past.2 c (sym way.cached-is ∙ is))
-          | inr way ↦
-            let w = known.loop-index.journal.world in
-            let v = way.borrow-load_account_commit.new.world in
-            let i = way.load_account_commit-found.result in
-            let got = way.load_account_commit-found.ensures.value it past.1 (λ k bad. absurd (grind only bad)) in
-            let there : account_place d.address v ≡ Some i = loaded_place it.now d.address w v i got.0 in
-            let more : Posted it.now store (λ _ s. s) (add_deltas (take n all)) u v =
-              posted_both it.now store (λ _ s. s) (λ _ s. s) (add_deltas (take n all)) (λ _ _ n. n) u w v (λ _. blind_not) past.0
-                (posted_loaded it.now store d.address w v i got.0) in
-            (subst (λ j. Posted it.now store (λ _ s. s) (add_deltas (take n all)) u j.world) (sym way.journal-is) more,
-              ap (λ j. generics.D-Database.state j.db) way.journal-is ∙ got.1,
-              ap (λ j. account_place d.address j.world) way.journal-is ∙ there ∙ ap Some (sym way.account-is),
-              λ c is.
-                let new_one : (d.address, i) ≡ c = some-injective _ _ (sym way.cached-is ∙ is) in
-                ap (λ j. account_place c.0 j.world) way.journal-is ∙ ap (λ a. account_place a v) (sym (ap (λ x. x.0) new_one)) ∙ there ∙ ap (λ x. Some x.1) new_one)
-        ]
-
-pub posting-apply_deltas_commit-returns-clause-posted {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → posting-apply_deltas_commit-returns-clause-posted-goal {𝓁}
-posting-apply_deltas_commit-returns-clause-posted generics known _ it store state =
-    let n = known.loop-index.index in
-    let deltas = known.args.deltas.now in
-    let past = known.loop-index.invariant.3 it store state in
-    let u = known.args.journal.old.world in
-    let all : take n deltas ≡ deltas = took_all n deltas (omega only (known.loop-index-test.is, known.len.ensures.value)) in
-    (subst (λ l. Posted it.now store (λ _ s. s) (add_deltas l) u known.args.journal.new.world) all
-        (subst (λ j. Posted it.now store (λ _ s. s) (add_deltas (take n deltas)) u j.world) (sym known.end-journal) past.0),
-      ap (λ j. generics.D-Database.state j.db) known.end-journal ∙ past.1)
-
 pub posting-commit_run-returns-clause-left {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → posting-commit_run-returns-clause-left-goal {𝓁}
 posting-commit_run-returns-clause-left generics known _ it store state under start fits =
     let w = known.args.journal.old.world in
@@ -358,21 +267,20 @@ posting-commit_run-returns-clause-left generics known _ it store state under sta
     let coinbase = known.args.coinbase.now in
     let fees = given_fees left.fees in
     let one = known.apply_writes_commit.ensures.posted (grind only known.if-not-apply_writes_commit.is) it store state fits.known fits.right start.held fits.supplied fits.once fits.opens in
-    let two = known.apply_deltas_commit.ensures.posted (grind only known.if-not-apply_deltas_commit.is) it store one.1 in
-    let three = known.apply_credits_commit.ensures.shared (grind only known.if-not-apply_credits_commit.is) it two.1 (λ on. (fits.known on).0) in
+    let three = known.apply_credits_commit.ensures.shared (grind only known.if-not-apply_credits_commit.is) it one.1 (λ on. (fits.known on).0) in
     let four = known.close_commit.ensures.closed it three.1
-          (known.apply_credits_commit.ensures.kept (known.apply_deltas_commit.ensures.kept (known.apply_writes_commit.ensures.kept under))) in
+          (known.apply_credits_commit.ensures.kept (known.apply_writes_commit.ensures.kept under)) in
     let credits_mid = known.borrow-apply_credits_commit.new.world in
-    let all = all_left left.writes.now left.deltas.now left.credits.now coinbase fees in
+    let all = all_left left.writes.now left.credits.now coinbase fees in
     let posted : Posted it.now store (changed_sheet all) (changed_word all) w four.0.paid =
-      all_posted it.now store all w known.borrow-apply_writes_commit.new.world known.borrow-apply_deltas_commit.new.world credits_mid four.0.paid
-        one.0 two.0 (posted_shared it.now store (named_in left.credits.now) (credited left.credits.now) known.borrow-apply_deltas_commit.new.world credits_mid three.0)
+      all_posted it.now store all w known.borrow-apply_writes_commit.new.world credits_mid four.0.paid
+        one.0 (posted_shared it.now store (named_in left.credits.now) (credited left.credits.now) known.borrow-apply_writes_commit.new.world credits_mid three.0)
         (last it.now store coinbase fees credits_mid four.0.paid four.0.with_fees four.0.without) in
     let empty = known.args.journal.old.empty_code in
     (books_after it.now store all w four.0.paid known.args.journal.new.world empty start posted four.0.finished,
       settled_after it.now store all w four.0.paid known.args.journal.new.world empty start posted four.0.finished known.args.journal.new.empty_code
-        (known.close_commit.ensures.empty ∙ known.apply_credits_commit.ensures.empty ∙ known.apply_deltas_commit.ensures.empty ∙ known.apply_writes_commit.ensures.empty),
-      known.close_commit.ensures.rests (known.apply_credits_commit.ensures.kept (known.apply_deltas_commit.ensures.kept (known.apply_writes_commit.ensures.kept under))),
+        (known.close_commit.ensures.empty ∙ known.apply_credits_commit.ensures.empty ∙ known.apply_writes_commit.ensures.empty),
+      known.close_commit.ensures.rests (known.apply_credits_commit.ensures.kept (known.apply_writes_commit.ensures.kept under)),
       four.1)
   where
     last : (base : Base) (store : List ℕ → Bytecode) (coinbase : List ℕ) (fees : Option FeeCredits) (w v : World)

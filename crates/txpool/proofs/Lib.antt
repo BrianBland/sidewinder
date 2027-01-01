@@ -4,11 +4,7 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.txpool.crate.needs use
     order-funded-returns-goal,
-    sidecar-impl-KzgOps-for-kzg-Cells-blob-blob-allowed-goal,
-    sidecar-impl-KzgOps-for-kzg-Cells-blob_holds-blob_holds-allowed-goal,
-    sidecar-impl-KzgOps-for-kzg-Cells-extend-extend-allowed-goal,
-    sidecar-impl-KzgOps-for-kzg-Cells-grid_holds-grid_holds-allowed-goal,
-    sidecar-impl-KzgOps-for-kzg-Cells-recovery-recovery-allowed-goal,
+    sidecar-impl-KzgOps-for-kzg-Cells-extend-extend-allowed-goal, sidecar-impl-KzgOps-for-kzg-Cells-grid_holds-grid_holds-allowed-goal,
     sidecar-impl-KzgOps-for-kzg-Cells-versioned_hash-kzg_to_versioned_hash-allowed-goal,
     vetted-impl-SignerOps-for-NativeSigners-recover_many-recover_many-allowed-goal
 from Rattle.txpool.specs use unmarked
@@ -44,17 +40,8 @@ sidecar-impl-KzgOps-for-kzg-Cells-versioned_hash-kzg_to_versioned_hash-allowed _
 pub sidecar-impl-KzgOps-for-kzg-Cells-extend-extend-allowed {𝓁} : sidecar-impl-KzgOps-for-kzg-Cells-extend-extend-allowed-goal {𝓁}
 sidecar-impl-KzgOps-for-kzg-Cells-extend-extend-allowed _ = λ _. unmarked
 
-pub sidecar-impl-KzgOps-for-kzg-Cells-recovery-recovery-allowed {𝓁} : sidecar-impl-KzgOps-for-kzg-Cells-recovery-recovery-allowed-goal {𝓁}
-sidecar-impl-KzgOps-for-kzg-Cells-recovery-recovery-allowed _ = λ _. unmarked
-
-pub sidecar-impl-KzgOps-for-kzg-Cells-blob-blob-allowed {𝓁} : sidecar-impl-KzgOps-for-kzg-Cells-blob-blob-allowed-goal {𝓁}
-sidecar-impl-KzgOps-for-kzg-Cells-blob-blob-allowed _ = λ _. unmarked
-
 pub sidecar-impl-KzgOps-for-kzg-Cells-grid_holds-grid_holds-allowed {𝓁} : sidecar-impl-KzgOps-for-kzg-Cells-grid_holds-grid_holds-allowed-goal {𝓁}
 sidecar-impl-KzgOps-for-kzg-Cells-grid_holds-grid_holds-allowed _ = λ _. unmarked
-
-pub sidecar-impl-KzgOps-for-kzg-Cells-blob_holds-blob_holds-allowed {𝓁} : sidecar-impl-KzgOps-for-kzg-Cells-blob_holds-blob_holds-allowed-goal {𝓁}
-sidecar-impl-KzgOps-for-kzg-Cells-blob_holds-blob_holds-allowed _ = λ _. unmarked
 
 pub vetted-impl-SignerOps-for-NativeSigners-recover_many-recover_many-allowed {𝓁} : vetted-impl-SignerOps-for-NativeSigners-recover_many-recover_many-allowed-goal {𝓁}
 vetted-impl-SignerOps-for-NativeSigners-recover_many-recover_many-allowed _ = λ _. unmarked

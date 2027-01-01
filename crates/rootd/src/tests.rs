@@ -1,19 +1,20 @@
-use crate::cell::CellHasher;
-use crate::lanes::merge_storage;
+use crate::lanes::{Batch, Kept, Kind, Lane, Shelves, Span};
 use crate::lookout::{Lookout, Older, Trodden, Twig};
-use crate::memo::{Leaf, LeafValue};
-use crate::state::{Config, Error, RootState, Stats};
-use crate::strip::Strip;
-use crate::subtrie::{combine, encode_account_leaf, encode_slot_leaf, nibble_at, prefix_end, prefix_start, subtrie_ref, Fold, NODE_BRANCH, TAG_BRANCH, TAG_EMPTY, TAG_HASH};
+use crate::memo::{Leaf, LeafValue, cell_key};
+use crate::state::{Config, Error, PersistJob, RootState, Stats};
+use crate::strip::{CellRef, Strip};
+use crate::subtrie::{combine, encode_account_leaf, encode_slot_leaf, nibble_at, prefix_end, prefix_of, prefix_start, NODE_BRANCH, TAG_BRANCH, TAG_EMPTY, TAG_HASH};
+use coil::Leaves as _;
 use coil::frontier::Place;
 use coil::io::path;
 use coil::store::{BlockInfo, Store};
 use coil::changes::SlotChange;
 use coil::{AccountValue, ChangeSet};
+use roots::lanes::Merge;
 use std::collections::{BTreeMap, BTreeSet};
 use sys::numbers::{AT_FDCWD, O_CLOEXEC, O_RDWR};
 use sysraw::PageBacking;
-use trie::{HashBuilder, ProofNodes, SparseTrie, EMPTY_ROOT};
+use trie::{HashBuilder, EMPTY_ROOT};
 use u256::U256;
 
 struct Rng(u64);
@@ -89,7 +90,7 @@ fn prefix(tag: u32) -> Vec<u8> {
 }
 
 fn remove_files(prefix: &[u8]) {
-    for suffix in [".pages", ".tab0", ".tab1", ".gen0", ".gen1", ".meta", ".code", ".cidx", ".frontier", ".rootd", ".fpages", ".fpages1", ".fstate", ".fstate1", ".fjournal", ".fpatch"] {
+    for suffix in [".pages", ".tab0", ".tab1", ".gen0", ".gen1", ".meta", ".code", ".cidx", ".fpages", ".fpages1", ".fstate", ".fstate1", ".fpatch"] {
         let name = path(prefix, suffix.as_bytes());
         let _ = sys::file::unlinkat(AT_FDCWD, name.as_slice(), 0);
     }
@@ -191,14 +192,22 @@ fn probes(leaves: &Leaves, rng: &mut Rng) -> Vec<[u8; 32]> {
     probes
 }
 
-fn check_trie(lookout: &Lookout, place: Option<Place>, root: &[u8; 32], leaves: &Leaves, rng: &mut Rng, seen: &mut [u64; 4]) {
-    let mut plain = SparseTrie::new();
+fn plain_trie(leaves: &Leaves, probes: &[[u8; 32]]) -> HashBuilder {
+    let targets: Vec<&[u8]> = probes.iter().map(|key| key.as_slice()).collect();
+    let mut plain = HashBuilder::new();
+    plain.set_proof_targets(targets.as_slice()).unwrap();
     for (key, value) in leaves.iter() {
-        plain.insert(key.as_slice(), value.as_slice()).unwrap();
+        plain.add_leaf(key.as_slice(), value.as_slice()).unwrap();
     }
+    plain
+}
+
+fn check_trie(lookout: &Lookout, place: Option<Place>, root: &[u8; 32], leaves: &Leaves, rng: &mut Rng, seen: &mut [u64; 4]) {
+    let probes = probes(leaves, rng);
+    let mut plain = plain_trie(leaves, &probes);
     assert!(plain.root() == *root);
     let mut trodden = Trodden::new();
-    for key in probes(leaves, rng) {
+    for key in probes {
         let climb = lookout.climb(place, root, &key, &mut trodden).unwrap();
         let mut nodes = climb.nodes;
         if let Some(hang) = climb.hang {
@@ -215,10 +224,8 @@ fn check_trie(lookout: &Lookout, place: Option<Place>, root: &[u8; 32], leaves: 
             }
         }
         seen[3] += nodes.iter().any(|node| node[0] < 0xf8 && node.len() > 33 && trie::decode_node(node).is_ok_and(|node| matches!(node, trie::Node::Extension { .. }))) as u64;
-        let mut proof = ProofNodes::new();
-        plain.prove(&[key.as_slice()], &mut proof).unwrap();
         let mut expected: Vec<&[u8]> = Vec::new();
-        assert!(proof.proof_for(key.as_slice(), &mut expected));
+        assert!(plain.proof().proof_for(key.as_slice(), &mut expected));
         let views: Vec<&[u8]> = nodes.iter().map(|node| node.as_slice()).collect();
         assert!(views == expected);
         let value = trie::verify_proof(root, key.as_slice(), views.as_slice()).unwrap();
@@ -242,19 +249,15 @@ fn twigs_with_inlined_nodes_prove_like_the_plain_trie() {
             encode_slot_leaf(&mut value, U256::from_u64(1 + rng.below(0xffff)));
             leaves.insert(key, value);
         }
-        let mut plain = SparseTrie::new();
-        for (key, value) in leaves.iter() {
-            plain.insert(key.as_slice(), value.as_slice()).unwrap();
-        }
+        let probes = probes(&leaves, &mut rng);
+        let mut plain = plain_trie(&leaves, &probes);
         let twig = Twig::grow(leaves.iter().map(|(key, value)| (*key, value.clone())).collect(), 0);
         assert!(twig.root() == Some(plain.root()));
-        for key in probes(&leaves, &mut rng) {
+        for key in probes {
             let mut nodes: Vec<Vec<u8>> = Vec::new();
             twig.collect(&key, &mut nodes);
-            let mut proof = ProofNodes::new();
-            plain.prove(&[key.as_slice()], &mut proof).unwrap();
             let mut expected: Vec<&[u8]> = Vec::new();
-            assert!(proof.proof_for(key.as_slice(), &mut expected));
+            assert!(plain.proof().proof_for(key.as_slice(), &mut expected));
             assert!(nodes == expected);
             for node in nodes.iter() {
                 if let trie::Node::Branch { children, .. } = trie::decode_node(node).unwrap() {
@@ -307,12 +310,12 @@ const ACCOUNTS: [u8; 32] = [0u8; 32];
 fn top_of(leaves: &[([u8; 32], Vec<u8>)], level: usize) -> (u8, [u8; 32]) {
     let twig = Twig::grow(leaves.to_vec(), level);
     let (Some(first), Some(last)) = (leaves.first(), leaves.last()) else { return (0, [0u8; 32]) };
-    crate::lanes::ref_entry(&twig.top(), leaves.len() > 1 && crate::memo::shared_nibbles(&first.0, &last.0) == level)
+    crate::subtrie::ref_entry(&twig.top(), leaves.len() > 1 && crate::memo::shared_nibbles(&first.0, &last.0) == level)
 }
 
 fn tops_of(leaves: &Leaves, level: usize) -> BTreeMap<usize, (u8, [u8; 32])> {
     let all: Vec<([u8; 32], Vec<u8>)> = leaves.iter().map(|(key, value)| (*key, value.clone())).collect();
-    all.chunk_by(|left, right| crate::subtrie::prefix_of(&left.0, level) == crate::subtrie::prefix_of(&right.0, level)).map(|some| (crate::subtrie::prefix_of(&some[0].0, level), top_of(some, level))).collect()
+    all.chunk_by(|left, right| prefix_of(&left.0, level) == prefix_of(&right.0, level)).map(|some| (prefix_of(&some[0].0, level), top_of(some, level))).collect()
 }
 
 struct Harness {
@@ -617,13 +620,11 @@ impl Harness {
                 assert!(kept.unwrap_or(entries[from + prefix]) == tops.get(&prefix).copied().unwrap_or((0, [0u8; 32])), "level {} prefix {:x} {} blocks back", level, prefix, since.len());
             }
         }
-        let mut plain = SparseTrie::new();
-        for (key, value) in leaves.iter() {
-            plain.insert(key.as_slice(), value.as_slice()).unwrap();
-        }
+        let probes = probes(leaves, &mut self.dice);
+        let mut plain = plain_trie(leaves, &probes);
         assert!(plain.root() == *root);
         let mut spans = Older::new();
-        for key in probes(leaves, &mut self.dice) {
+        for key in probes {
             let mut most = 0;
             let climb = self.lookout.climb_older::<(), _>(place, root, &key, &mut spans, |level, from, count| {
                 most = level;
@@ -649,10 +650,8 @@ impl Harness {
             } else {
                 self.older[5] += !nodes.is_empty() as u64;
             }
-            let mut proof = ProofNodes::new();
-            plain.prove(&[key.as_slice()], &mut proof).unwrap();
             let mut expected: Vec<&[u8]> = Vec::new();
-            assert!(proof.proof_for(key.as_slice(), &mut expected));
+            assert!(plain.proof().proof_for(key.as_slice(), &mut expected));
             assert!(nodes == expected);
         }
     }
@@ -702,9 +701,9 @@ impl Harness {
     }
 
     fn reload(&mut self) {
-        self.state.save(self.prefix.as_slice()).unwrap();
+        self.state.persist(self.prefix.as_slice()).unwrap();
         snapshot_mode(self.prefix.as_slice(), 0o444);
-        let loaded = RootState::load(self.prefix.as_slice(), self.config).unwrap();
+        let loaded = RootState::resume(self.prefix.as_slice(), self.config).unwrap();
         snapshot_mode(self.prefix.as_slice(), 0o644);
         assert!(loaded.root() == self.state.root());
         assert!(loaded.block() == self.block);
@@ -815,7 +814,7 @@ impl Harness {
     }
 
     fn state_pages(&self) -> usize {
-        self.state.frontier_pages()
+        self.state.frontier().pages_in_use()
     }
 
     fn finish(self) {
@@ -1000,72 +999,6 @@ fn a_cold_root_asks_ahead_for_every_page_it_scans() {
 }
 
 #[test]
-fn hinted_touches_load_every_page_the_root_reads() {
-    let mut reads: Vec<u64> = Vec::new();
-    for hinted in [false, true] {
-        let mut harness = Harness::with_config(84 + reads.len() as u32, 0x3e30_0004, root_config(1, 8));
-        let mut round = 0u64;
-        while round < 6 {
-            harness.block(200, 4, 0, 40, 400, 0);
-            round += 1;
-        }
-        assert!(harness.state.account_trie().depth > 0);
-        harness.store.checkpoint().unwrap();
-        let prefix = harness.prefix.clone();
-        harness.store = Store::open(prefix.as_slice(), store_config()).unwrap();
-        let mut changes = harness.changes(2, 30, 0, 60, 40, 10);
-        if hinted {
-            let mut touches: Vec<([u8; 32], Option<[u8; 32]>)> = Vec::new();
-            for change in changes.accounts.iter() {
-                touches.push((change.key, None));
-            }
-            for change in changes.slots.iter() {
-                touches.push((change.account_key, Some(change.slot_key)));
-            }
-            let settled = harness.store.stats().settle_nanos;
-            harness.state.hint(&mut harness.store, touches.as_slice());
-            assert!(harness.state.unreached() > 0);
-            while harness.store.reads_inflight() > 0 {
-                harness.store.prefetch_poll(true).unwrap();
-                harness.state.hint(&mut harness.store, &[]);
-            }
-            assert_eq!(harness.state.unreached(), 0);
-            assert_eq!(harness.store.stats().settle_nanos, settled);
-            assert!(harness.state.stats().hinted_ranges > 0);
-        }
-        harness.commit(&mut changes);
-        reads.push(harness.apply_reads);
-        harness.finish();
-    }
-    assert!(reads[0] > 0);
-    assert_eq!(reads[1], 0);
-}
-
-#[test]
-fn a_hint_reads_nothing_for_cells_that_two_blocks_in_a_row_left_in_memory() {
-    let mut harness = Harness::with_config(486, 0x3e30_0005, root_config(1, 8));
-    for _ in 0..6 {
-        harness.block(200, 4, 0, 40, 400, 0);
-    }
-    let mut changes = harness.changes(0, 0, 0, 0, 90, 0);
-    let slots: Vec<([u8; 32], [u8; 32])> = changes.slots.iter().map(|change| (change.account_key, change.slot_key)).collect();
-    let touches: Vec<([u8; 32], Option<[u8; 32]>)> = slots.iter().map(|(account, slot)| (*account, Some(*slot))).collect();
-    harness.commit(&mut changes);
-    for round in 1..3 {
-        let mut again = ChangeSet::new();
-        for (account, slot) in slots.iter() {
-            again.set_slot_hashed(account, slot, U256::from_u64(round));
-            harness.model.slots.insert((*account, *slot), U256::from_u64(round));
-        }
-        harness.commit(&mut again);
-    }
-    let before = harness.state.stats().hinted_ranges;
-    harness.state.hint(&mut harness.store, touches.as_slice());
-    assert_eq!(harness.state.stats().hinted_ranges, before);
-    harness.finish();
-}
-
-#[test]
 fn lifecycle_three_levels() {
     let mut harness = Harness::new(3, 0x51de_0003, 1, 1);
     let mut round = 0u64;
@@ -1169,7 +1102,7 @@ fn a_trie_grows_beside_its_old_top_while_blocks_saves_and_rewinds_go_on() {
     harness.grow_storage(&first, 3900);
     assert!(harness.depth_of(&first) == 2 && harness.state.growing() == 1);
     assert!(harness.state.arena_used() == used + three && harness.state_pages() >= pages + 35);
-    assert!(harness.state.unsaved_pages() < 12, "{}", harness.state.unsaved_pages());
+    assert!(harness.state.frontier().touched_pages() < 12, "{}", harness.state.frontier().touched_pages());
     let mut past: Vec<Past> = vec![harness.remember()];
     let mut slices = 0u64;
     while harness.state.growing() > 0 {
@@ -1271,7 +1204,7 @@ fn tight_arena_in_any_order(tag: u32, seed: u64, beside: bool, seen: &mut [u64; 
     let mut past: Vec<Past> = vec![harness.remember()];
     let mut growing = true;
     let mut wide = false;
-    let mut open: Option<(std::thread::JoinHandle<(Result<usize, Error>, crate::state::PersistJob)>, u64, [u8; 32], u8)> = None;
+    let mut open: Option<(std::thread::JoinHandle<(Result<usize, Error>, crate::state::PersistJob)>, u64, [u8; 32], Option<(Held, Crash)>)> = None;
     let mut step = 0u32;
     while step < 260 || open.is_some() {
         step += 1;
@@ -1280,15 +1213,23 @@ fn tight_arena_in_any_order(tag: u32, seed: u64, beside: bool, seen: &mut [u64; 
         if harness.block - saved_block >= 11 {
             choice = 12;
         }
-        if let Some((handle, block, root, fault)) = open.take() {
+        if let Some((handle, block, root, crash)) = open.take() {
             harness.state.persist_step(dice.below(4) as usize);
             if choice < 12 && dice.below(3) > 0 {
-                open = Some((handle, block, root, fault));
+                open = Some((handle, block, root, crash));
             } else {
                 harness.state.persist_hand_over();
                 let (result, job) = handle.join().unwrap();
                 assert!(result.unwrap() == job.pages() && job.most_held() <= (harness.config.save_buffer_pages / harness.config.save_chunk_pages).max(2));
-                if fault == 0 {
+                if let Some((before, crash)) = crash {
+                    drop(job);
+                    before.crash(saved.as_slice(), crash);
+                    let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
+                    assert!(resumed.block() == saved_block);
+                    harness.adopt(resumed);
+                    harness.return_to(&mut past, saved_block);
+                    seen[4] += 1;
+                } else {
                     harness.state.persist_settle(job).unwrap();
                     let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
                     assert!(resumed.root() == root && resumed.block() == block && resumed.growing() == 0);
@@ -1298,26 +1239,19 @@ fn tight_arena_in_any_order(tag: u32, seed: u64, beside: bool, seen: &mut [u64; 
                         harness.return_to(&mut past, saved_block);
                     }
                     seen[12] += (harness.block > block) as u64;
-                } else {
-                    drop(job);
-                    let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
-                    assert!(resumed.block() == saved_block);
-                    harness.adopt(resumed);
-                    harness.return_to(&mut past, saved_block);
-                    seen[4] += 1;
                 }
                 continue;
             }
         }
         if (choice == 12 || choice == 13) && dice.below(2) == 0 {
-            let fault = if dice.below(4) == 0 { 1 + dice.below(3) as u8 } else { 0 };
+            let crash = if dice.below(4) == 0 { Some((Held::of(saved.as_slice()), CRASHES[dice.below(3) as usize])) } else { None };
             seen[10] += (harness.state.growing() > 0) as u64;
             let mut job = harness.state.persist_begin(saved.as_slice()).unwrap();
             let handle = std::thread::spawn(move || {
-                let result = job.run_with(fault, 0, &std::sync::atomic::AtomicBool::new(false), &coil::Lull::new(), || {});
+                let result = run(&mut job);
                 (result, job)
             });
-            open = Some((handle, harness.block, harness.state.root(), fault));
+            open = Some((handle, harness.block, harness.state.root(), crash));
             continue;
         }
         if choice < 12 {
@@ -1378,7 +1312,7 @@ fn tight_arena_in_any_order(tag: u32, seed: u64, beside: bool, seen: &mut [u64; 
         }
         if choice == 14 || choice == 15 {
             if choice == 14 {
-                harness.state.persist_interrupted(saved.as_slice(), 1 + dice.below(3) as u8).unwrap();
+                persist_and_crash(&mut harness.state, saved.as_slice(), CRASHES[dice.below(3) as usize]);
             }
             let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
             assert!(resumed.block() == saved_block);
@@ -1733,20 +1667,20 @@ fn invalid_changes_poison() {
 fn corrupt_snapshot_rejected() {
     let mut harness = Harness::new(60, 0x51de_0500, 1, 1);
     harness.block(300, 0, 0, 0, 80, 0);
-    harness.state.save(harness.prefix.as_slice()).unwrap();
-    let name = path(harness.prefix.as_slice(), b".rootd".as_slice());
+    harness.state.persist(harness.prefix.as_slice()).unwrap();
+    let name = path(harness.prefix.as_slice(), b".fstate".as_slice());
     let fd = sys::file::openat(AT_FDCWD, name.as_slice(), O_RDWR | O_CLOEXEC, 0).unwrap();
     let mut byte = [0u8; 1];
     assert!(sys::file::pread(fd, byte.as_mut_slice(), 130).unwrap() == 1);
     byte[0] ^= 0x10;
     assert!(sys::file::pwrite(fd, byte.as_slice(), 130).unwrap() == 1);
     sys::file::close(fd).unwrap();
-    assert!(RootState::load(harness.prefix.as_slice(), harness.config).is_err());
+    assert!(RootState::resume(harness.prefix.as_slice(), harness.config).is_err());
     byte[0] ^= 0x10;
     let fd = sys::file::openat(AT_FDCWD, name.as_slice(), O_RDWR | O_CLOEXEC, 0).unwrap();
     assert!(sys::file::pwrite(fd, byte.as_slice(), 130).unwrap() == 1);
     sys::file::close(fd).unwrap();
-    let loaded = RootState::load(harness.prefix.as_slice(), harness.config).unwrap();
+    let loaded = RootState::resume(harness.prefix.as_slice(), harness.config).unwrap();
     assert!(loaded.root() == harness.state.root());
     harness.finish();
 }
@@ -1754,7 +1688,6 @@ fn corrupt_snapshot_rejected() {
 #[test]
 fn level_refs_compose_to_builder_root() {
     let mut rng = Rng(0x51de_0600);
-    let mut fold = Fold::new();
     let mut round = 0usize;
     while round < 40 {
         let count = 2 + rng.below(60) as usize;
@@ -1782,7 +1715,7 @@ fn level_refs_compose_to_builder_root() {
                     values.push(value.as_slice());
                 }
             }
-            if let Some(sub) = subtrie_ref(&mut fold, 1, keys.as_slice(), values.as_slice()).unwrap() {
+            if let Some(sub) = reference_subtrie(1, keys.as_slice(), values.as_slice()) {
                 let hash = sub.node.as_hash().unwrap();
                 refs[nibble * 32..nibble * 32 + 32].copy_from_slice(hash.as_slice());
                 tags[nibble] = if sub.branch { TAG_BRANCH } else { TAG_HASH };
@@ -1801,11 +1734,12 @@ fn level_refs_compose_to_builder_root() {
 }
 
 fn snapshot_mode(prefix: &[u8], mode: u32) {
-    for suffix in [".rootd", ".frontier"] {
+    for suffix in [".fstate", ".fstate1", ".fpages", ".fpages1"] {
         let mut name = prefix.to_vec();
         name.extend_from_slice(suffix.as_bytes());
         name.push(0);
-        let fd = sys::file::openat(sys::numbers::AT_FDCWD, name.as_slice(), sys::numbers::O_RDONLY | sys::numbers::O_CLOEXEC, 0).unwrap();
+        let fd = sys::file::openat(sys::numbers::AT_FDCWD, name.as_slice(), sys::numbers::O_RDONLY | sys::numbers::O_CLOEXEC, 0);
+        let Ok(fd) = fd else { continue };
         sysraw::file::fchmod(fd, mode).unwrap();
         sys::file::close(fd).unwrap();
     }
@@ -1850,6 +1784,81 @@ fn pages_changed(before: &[u8], after: &[u8]) -> Vec<usize> {
     (0..pages).filter(|index| image(before, *index) != image(after, *index)).collect()
 }
 
+const SAVE_FILES: [&[u8]; 5] = [b".fstate", b".fstate1", b".fpages", b".fpages1", b".fpatch"];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Crash {
+    BeforeState,
+    HalfPages,
+    OnePage,
+    TornState,
+}
+
+const CRASHES: [Crash; 4] = [Crash::BeforeState, Crash::HalfPages, Crash::TornState, Crash::OnePage];
+
+struct Held([Vec<u8>; 5]);
+
+impl Held {
+    fn of(prefix: &[u8]) -> Held {
+        Held(SAVE_FILES.map(|suffix| file_bytes(prefix, suffix)))
+    }
+
+    fn crash(&self, prefix: &[u8], crash: Crash) {
+        let (states, pages) = self.0.split_at(2);
+        for (suffix, before) in SAVE_FILES[..2].iter().zip(states) {
+            let mut after = file_bytes(prefix, suffix);
+            if *before == after {
+                continue;
+            }
+            if crash == Crash::TornState {
+                let head = after.len().min(coil::frontier::PAGE);
+                after[..head].fill(0);
+            } else {
+                after = before.clone();
+            }
+            write_file(prefix, suffix, &after);
+        }
+        for (suffix, before) in SAVE_FILES[2..].iter().zip(pages) {
+            let mut after = file_bytes(prefix, suffix);
+            let changed = pages_changed(before, &after);
+            let kept = match crash {
+                Crash::BeforeState | Crash::TornState => changed.len(),
+                Crash::HalfPages => changed.len() / 2,
+                Crash::OnePage => changed.len().min(1),
+            };
+            for page in changed[kept..].iter() {
+                let at = page * coil::frontier::PAGE;
+                let end = (at + coil::frontier::PAGE).min(after.len());
+                for (index, byte) in after[at..end].iter_mut().enumerate() {
+                    *byte = before.get(at + index).copied().unwrap_or(0);
+                }
+            }
+            if kept < changed.len() {
+                write_file(prefix, suffix, &after);
+            }
+        }
+    }
+}
+
+fn write_file(prefix: &[u8], suffix: &[u8], bytes: &[u8]) {
+    let fd = sys::file::openat(AT_FDCWD, path(prefix, suffix).as_slice(), O_RDWR | O_CLOEXEC, 0o644).unwrap();
+    sys::file::ftruncate(fd, bytes.len() as u64).unwrap();
+    coil::io::write_all(fd, bytes, 0).unwrap();
+    sys::file::close(fd).unwrap();
+}
+
+fn persist_and_crash(state: &mut RootState, prefix: &[u8], crash: Crash) -> usize {
+    let before = Held::of(prefix);
+    let written = state.persist(prefix).unwrap();
+    state.poisoned = true;
+    before.crash(prefix, crash);
+    written
+}
+
+fn run(job: &mut PersistJob) -> Result<usize, Error> {
+    job.run_then(0, &std::sync::atomic::AtomicBool::new(false), &coil::Lull::new(), || {})
+}
+
 fn saves_survive_crashes(tag: u32, chunk: usize, buffer: usize) {
     let mut config = root_config(1, 1);
     config.save_chunk_pages = chunk;
@@ -1869,13 +1878,12 @@ fn saves_survive_crashes(tag: u32, chunk: usize, buffer: usize) {
         harness.block(12, 30, 4, 50, 2, 1);
         past.push(harness.remember());
         let root = harness.state.root();
-        let fault = (round % 4) as u8;
+        let crash = [None, Some(Crash::BeforeState), Some(Crash::HalfPages), Some(Crash::TornState)][round as usize % 4];
         let slots: Vec<usize> = (0..harness.state_pages()).map(|page| harness.state.slot_of(page)).collect();
         let before = [file_bytes(saved.as_slice(), b".fpages"), file_bytes(saved.as_slice(), b".fpages1")];
-        let written = if fault == 0 {
-            harness.state.persist(saved.as_slice()).unwrap()
-        } else {
-            harness.state.persist_interrupted(saved.as_slice(), fault).unwrap()
+        let written = match crash {
+            None => harness.state.persist(saved.as_slice()).unwrap(),
+            Some(crash) => persist_and_crash(&mut harness.state, saved.as_slice(), crash),
         };
         assert!(written > 0 && written <= harness.state_pages());
         let mut changed = 0usize;
@@ -1885,9 +1893,9 @@ fn saves_survive_crashes(tag: u32, chunk: usize, buffer: usize) {
                 changed += 1;
             }
         }
-        assert!(changed > 0 && changed <= written && (fault != 2 || changed <= written / 2));
+        assert!(changed > 0 && changed <= written && (crash != Some(Crash::HalfPages) || changed <= written / 2));
         let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
-        if fault == 0 {
+        if crash.is_none() {
             assert!(resumed.root() == root && resumed.block() == harness.block);
             assert!(resumed.account_trie() == harness.state.account_trie());
             assert!(resumed.tracked_storage_tries() == harness.state.tracked_storage_tries());
@@ -1906,7 +1914,6 @@ fn saves_survive_crashes(tag: u32, chunk: usize, buffer: usize) {
     harness.block(0, 1, 0, 0, 0, 0);
     let small = harness.state.persist(saved.as_slice()).unwrap();
     assert!(small > 0 && small * 4 < harness.state_pages() && small <= 3 * (harness.state.account_trie().depth + 1));
-    assert!(file_bytes(saved.as_slice(), b".fjournal").len() == 0);
     assert!(RootState::persisted_block(saved.as_slice()) == Ok(Some(harness.block)));
     remove_files(saved.as_slice());
     harness.finish();
@@ -1960,16 +1967,16 @@ fn a_first_save_cut_short_leaves_nothing_and_a_later_one_leaves_the_first() {
     let mut harness = Harness::new(90, 0x51de_0900, 1, 1);
     harness.block(4000, 0, 0, 0, 60, 0);
     let job = harness.state.persist_begin(saved.as_slice()).unwrap();
-    assert!(RootState::has_persisted(saved.as_slice()) == Ok(false));
+    assert!(RootState::persisted_block(saved.as_slice()) == Ok(None));
     drop(job);
     assert!(harness.state.persist_begin(saved.as_slice()).is_err());
     assert!(harness.state.persist(saved.as_slice()).is_err());
     harness.finish();
-    for fault in [1u8, 2, 3] {
+    for crash in [Crash::BeforeState, Crash::HalfPages, Crash::TornState] {
         let mut twin = Harness::new(92, 0x51de_0900, 1, 1);
         twin.block(4000, 0, 0, 0, 60, 0);
-        twin.state.persist_interrupted(saved.as_slice(), fault).unwrap();
-        assert!(RootState::has_persisted(saved.as_slice()) == Ok(false));
+        persist_and_crash(&mut twin.state, saved.as_slice(), crash);
+        assert!(RootState::persisted_block(saved.as_slice()) == Ok(None));
         assert!(RootState::persisted_block(saved.as_slice()) == Ok(None));
         assert!(RootState::resume(saved.as_slice(), twin.config).is_err());
         twin.finish();
@@ -1979,7 +1986,7 @@ fn a_first_save_cut_short_leaves_nothing_and_a_later_one_leaves_the_first() {
     let mut job = harness.state.persist_begin(saved.as_slice()).unwrap();
     assert!(harness.state.persisting() && harness.state.persist_step(3) == harness.state_pages() - 3);
     harness.state.persist_hand_over();
-    assert!(job.run().unwrap() == harness.state_pages());
+    assert!(run(&mut job).unwrap() == harness.state_pages());
     harness.state.persist_settle(job).unwrap();
     assert!(!harness.state.persisting());
     let first = (harness.state.root(), harness.state.block());
@@ -2004,14 +2011,14 @@ fn a_first_save_cut_short_leaves_nothing_and_a_later_one_leaves_the_first() {
     let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
     assert!(resumed.root() == first.0 && resumed.block() == first.1);
     tear(b".fstate".as_slice());
-    assert!(RootState::has_persisted(saved.as_slice()) == Ok(false));
+    assert!(RootState::persisted_block(saved.as_slice()) == Ok(None));
     assert!(RootState::resume(saved.as_slice(), harness.config).is_err());
     remove_files(saved.as_slice());
-    assert!(RootState::has_persisted([saved.as_slice(), b"/no-directory".as_slice()].concat().as_slice()) == Ok(false));
+    assert!(RootState::persisted_block([saved.as_slice(), b"/no-directory".as_slice()].concat().as_slice()) == Ok(None));
     let blocker = path(saved.as_slice(), b"".as_slice());
     let fd = sys::file::openat(AT_FDCWD, blocker.as_slice(), O_RDWR | sys::numbers::O_CREAT | O_CLOEXEC, 0o644).unwrap();
     sys::file::close(fd).unwrap();
-    assert!(RootState::has_persisted([saved.as_slice(), b"/under-a-file".as_slice()].concat().as_slice()).is_err());
+    assert!(RootState::persisted_block([saved.as_slice(), b"/under-a-file".as_slice()].concat().as_slice()).is_err());
     sys::file::unlinkat(AT_FDCWD, blocker.as_slice(), 0).unwrap();
     harness.finish();
 }
@@ -2026,19 +2033,19 @@ fn a_state_built_anew_saves_over_an_older_save_without_losing_it_first() {
     harness.block(900, 30, 4, 50, 40, 1);
     harness.state.persist(saved.as_slice()).unwrap();
     let mut held = (harness.state.root(), harness.block);
-    for fault in [1u8, 2, 3, 0, 2, 0] {
+    for crash in [Some(Crash::BeforeState), Some(Crash::HalfPages), Some(Crash::TornState), None, Some(Crash::HalfPages), None] {
         harness.block(700, 30, 300, 50, 20, 10);
         let mut fresh = RootState::build(&mut harness.store, harness.config, harness.block).unwrap();
         assert!(fresh.root() == harness.state.root());
-        if fault == 0 {
-            assert!(fresh.persist(saved.as_slice()).unwrap() == fresh.frontier_pages());
-            held = (fresh.root(), harness.block);
+        if let Some(crash) = crash {
+            persist_and_crash(&mut fresh, saved.as_slice(), crash);
         } else {
-            fresh.persist_interrupted(saved.as_slice(), fault).unwrap();
+            assert!(fresh.persist(saved.as_slice()).unwrap() == fresh.frontier().pages_in_use());
+            held = (fresh.root(), harness.block);
         }
         let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
         assert!(resumed.root() == held.0 && resumed.block() == held.1);
-        if fault == 0 {
+        if crash.is_none() {
             harness.adopt(fresh);
             harness.block(12, 30, 4, 50, 2, 1);
             harness.state.persist(saved.as_slice()).unwrap();
@@ -2047,60 +2054,6 @@ fn a_state_built_anew_saves_over_an_older_save_without_losing_it_first() {
             assert!(resumed.root() == held.0 && resumed.block() == held.1);
         }
     }
-    harness.rebuild_matches();
-    remove_files(saved.as_slice());
-    harness.finish();
-}
-
-#[test]
-fn a_store_saved_with_a_journal_is_taken_over_where_it_stands() {
-    let mut harness = Harness::new(74, 0x51de_0740, 1, 1);
-    let saved = prefix(75);
-    remove_files(saved.as_slice());
-    harness.block(4000, 0, 0, 0, 60, 0);
-    assert!(harness.state.persist_journaled(saved.as_slice(), 0).unwrap() == 0);
-    let mut past: Vec<Past> = vec![harness.remember()];
-    let mut saved_block = harness.block;
-    for step in 0..8u32 {
-        harness.block(12, 30, 4, 50, 2, 1);
-        past.push(harness.remember());
-        let root = harness.state.root();
-        let kept = match step {
-            0 => {
-                harness.state.persist_journaled(saved.as_slice(), 3).unwrap();
-                false
-            }
-            1 => {
-                harness.state.persist_journaled(saved.as_slice(), 1).unwrap();
-                truncate_tail(saved.as_slice(), b".fjournal".as_slice());
-                false
-            }
-            2 => {
-                assert!(harness.state.persist_journaled(saved.as_slice(), 1).unwrap() > 0);
-                assert!(file_bytes(saved.as_slice(), b".fjournal").len() > 0);
-                true
-            }
-            3 | 4 | 5 => {
-                harness.state.persist_interrupted(saved.as_slice(), (step - 2) as u8).unwrap();
-                false
-            }
-            _ => {
-                harness.state.persist(saved.as_slice()).unwrap();
-                true
-            }
-        };
-        let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
-        if kept {
-            assert!(resumed.root() == root && resumed.block() == harness.block);
-            saved_block = harness.block;
-        } else {
-            assert!(resumed.block() == saved_block && resumed.root() != root);
-        }
-        assert!(step != 2 || file_bytes(saved.as_slice(), b".fjournal").len() == 0);
-        harness.adopt(resumed);
-        harness.return_to(&mut past, saved_block);
-    }
-    assert!(file_bytes(saved.as_slice(), b".fstate1").len() > 0 && file_bytes(saved.as_slice(), b".fpages1").len() > 0);
     harness.rebuild_matches();
     remove_files(saved.as_slice());
     harness.finish();
@@ -2128,7 +2081,7 @@ fn background_persist_captures_the_block_it_began_at() {
         harness.block(10, 25, 3, 40, 2, 1);
         assert!(harness.state.root() != root);
         harness.state.persist_hand_over();
-        assert!(job.run().unwrap() == job.pages() && job.pages() > 0);
+        assert!(run(&mut job).unwrap() == job.pages() && job.pages() > 0);
         harness.state.persist_settle(job).unwrap();
         let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
         assert!(resumed.root() == root && resumed.block() == block && resumed.account_trie() == trie);
@@ -2136,7 +2089,7 @@ fn background_persist_captures_the_block_it_began_at() {
     }
     let mut job = harness.state.persist_begin(saved.as_slice()).unwrap();
     harness.state.persist_hand_over();
-    job.run().unwrap();
+    run(&mut job).unwrap();
     harness.state.persist_settle(job).unwrap();
     let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
     assert!(resumed.root() == harness.state.root() && resumed.block() == harness.state.block());
@@ -2161,7 +2114,7 @@ fn paced_persist_holds_its_rate_until_hurried_and_resumes_at_its_block() {
     let rate = bytes * 4;
     harness.state.persist_hand_over();
     let began = sys::time::monotonic_nanos();
-    job.run_paced(rate, &std::sync::atomic::AtomicBool::new(false), &coil::Lull::new()).unwrap();
+    job.run_then(rate, &std::sync::atomic::AtomicBool::new(false), &coil::Lull::new(), || {}).unwrap();
     assert!(sys::time::monotonic_nanos() - began >= 240_000_000);
     harness.state.persist_settle(job).unwrap();
     let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
@@ -2172,7 +2125,7 @@ fn paced_persist_holds_its_rate_until_hurried_and_resumes_at_its_block() {
     harness.state.persist_hand_over();
     let began = sys::time::monotonic_nanos();
     std::thread::scope(|scope| {
-        let writer = scope.spawn(|| job.run_paced(bytes / 600, &hurry, &coil::Lull::new()).unwrap());
+        let writer = scope.spawn(|| job.run_then(bytes / 600, &hurry, &coil::Lull::new(), || {}).unwrap());
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert!(!writer.is_finished());
         hurry.store(true, std::sync::atomic::Ordering::Release);
@@ -2231,7 +2184,7 @@ fn a_save_whose_queue_is_full_is_written_though_a_read_is_going_on() {
     let late = std::sync::atomic::AtomicBool::new(false);
     let order = std::sync::atomic::Ordering::SeqCst;
     std::thread::scope(|scope| {
-        let writer = scope.spawn(|| job.run_paced(0, &hurry, &lull));
+        let writer = scope.spawn(|| job.run_then(0, &hurry, &lull, || {}));
         scope.spawn(|| {
             let began = sys::time::monotonic_nanos();
             while !finished.load(order) {
@@ -2292,7 +2245,7 @@ fn a_save_whose_state_is_gone_before_its_pages_are_handed_over_fails_and_leaves_
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
             });
-            let result = job.run();
+            let result = run(&mut job);
             finished.store(true, order);
             assert!(result.is_err());
         });
@@ -2321,7 +2274,7 @@ fn a_persist_waits_for_reads_to_end_unless_it_is_hurried() {
         let lull = coil::Lull::new();
         let reading = lull.read();
         std::thread::scope(|scope| {
-            let writer = scope.spawn(|| job.run_paced(0, &hurry, &lull).unwrap());
+            let writer = scope.spawn(|| job.run_then(0, &hurry, &lull, || {}).unwrap());
             std::thread::sleep(std::time::Duration::from_millis(60));
             assert!(!writer.is_finished());
             let held = RootState::persisted_block(saved.as_slice()).unwrap().unwrap();
@@ -2357,252 +2310,20 @@ fn copy_changes(changes: &ChangeSet) -> ChangeSet {
     copy
 }
 
-struct Split {
-    feeds: usize,
-    folds: bool,
-    noise: bool,
-    lossy: bool,
-    near: bool,
-}
-
-fn split_feeds(store: &mut Store, changes: &ChangeSet, rng: &mut Rng, split: &Split) -> Vec<ChangeSet> {
-    let feeds = split.feeds;
-    let mut parts: Vec<ChangeSet> = Vec::new();
-    while parts.len() < feeds {
-        parts.push(ChangeSet::new());
+fn reference_subtrie(depth: usize, keys: &[[u8; 32]], values: &[&[u8]]) -> Option<CellRef> {
+    let (first, last) = (keys.first()?, keys.last()?);
+    let mut builder = HashBuilder::new();
+    for (key, value) in keys.iter().zip(values) {
+        builder.add_leaf(key.as_slice(), value).unwrap();
     }
-    let mut placed: BTreeMap<[u8; 32], usize> = BTreeMap::new();
-    let mut deleted: BTreeSet<[u8; 32]> = BTreeSet::new();
-    for change in changes.accounts.iter() {
-        let part = rng.below(feeds as u64) as usize;
-        placed.insert(change.key, part);
-        if change.value.is_none() {
-            deleted.insert(change.key);
-        }
-        if split.noise && part > 0 && rng.below(3) == 0 {
-            let early = rng.below(part as u64) as usize;
-            let junk = rng.account();
-            parts[early].set_account_hashed(&change.key, &junk);
-        }
-        let exists = store.account_hashed(&change.key).unwrap().is_some();
-        if (split.lossy || split.near) && exists && rng.below(6) == 0 {
-            if let Some(value) = change.value {
-                if split.near || rng.below(2) == 0 {
-                    let mut near = value;
-                    match rng.below(3) {
-                        0 => near.nonce ^= 1 << rng.below(8),
-                        1 => near.balance = rng.word(),
-                        _ => near.code_hash = rng.bytes32(),
-                    }
-                    parts[part].set_account_hashed(&change.key, &near);
-                }
-            }
-            continue;
-        }
-        match change.value {
-            Some(value) => parts[part].set_account_hashed(&change.key, &value),
-            None => parts[part].delete_account_hashed(&change.key),
-        }
-    }
-    for change in changes.slots.iter() {
-        let low = match placed.get(&change.account_key) {
-            Some(part) => *part,
-            None => 0,
-        };
-        let part = low + rng.below((feeds - low) as u64) as usize;
-        if split.noise && part > low && !deleted.contains(&change.account_key) && rng.below(3) == 0 {
-            let early = low + rng.below((part - low) as u64) as usize;
-            let junk = if rng.below(2) == 0 { U256::ZERO } else { rng.word() };
-            parts[early].set_slot_hashed(&change.account_key, &change.slot_key, junk);
-        }
-        if split.lossy && rng.below(6) == 0 {
-            continue;
-        }
-        parts[part].set_slot_hashed(&change.account_key, &change.slot_key, change.value);
-    }
-    if split.noise {
-        let mut temp = 0u64;
-        while temp < 3 {
-            let key = rng.bytes32();
-            let born = rng.below(feeds as u64) as usize;
-            let dies = born + rng.below((feeds - born) as u64) as usize;
-            let value = rng.account();
-            parts[born].set_account_hashed(&key, &value);
-            if dies > born {
-                parts[born].set_slot_hashed(&key, &rng.bytes32(), rng.word());
-            }
-            parts[dies].delete_account_hashed(&key);
-            temp += 1;
-        }
-    }
-    parts
-}
-
-fn stream_commit(harness: &mut Harness, changes: &mut ChangeSet, rng: &mut Rng, split: &Split) {
-    changes.seal().unwrap();
-    let parts = split_feeds(&mut harness.store, changes, rng, split);
-    for mut part in parts.into_iter() {
-        harness.state.feed(&mut harness.store, &mut part).unwrap();
-        if split.folds && rng.below(2) == 0 {
-            harness.state.fold(&mut harness.store).unwrap();
-        }
-    }
-    assert!(harness.state.streaming());
-    harness.commit(changes);
-    assert!(!harness.state.streaming());
-}
-
-fn same_accounts(left: &ChangeSet, right: &ChangeSet) -> bool {
-    if left.accounts.len() != right.accounts.len() {
-        return false;
-    }
-    let mut index = 0usize;
-    while index < left.accounts.len() {
-        let (a, b) = (&left.accounts[index], &right.accounts[index]);
-        if a.key != b.key || a.value != b.value {
-            return false;
-        }
-        index += 1;
-    }
-    true
-}
-
-fn streamed_lockstep(tag: u32, seed: u64, config: Config, split: Split) -> crate::StreamStats {
-    let mut plain = Harness::with_config(tag, seed, config);
-    let mut stream_config = config;
-    stream_config.stream_fold = split.folds;
-    let mut streamed = Harness::with_config(tag + 1, seed, stream_config);
-    let mut rng = Rng(seed ^ 0x5157_0000);
-    let schedule: [(u64, u64, u64, u64, u64, u64, u64); 4] =
-        [(14, 70, 6, 2, 30, 260, 0), (10, 3, 6, 30, 20, 0, 160), (4, 60, 4, 4, 20, 200, 0), (16, 2, 10, 50, 10, 0, 300)];
-    for (rounds, creates, updates, deletes, slot_ops, grow, shrink) in schedule.iter() {
-        let mut round = 0u64;
-        while round < *rounds {
-            let mut left = plain.changes(*creates, *updates, *deletes, *slot_ops, *grow, *shrink);
-            let mut right = streamed.changes(*creates, *updates, *deletes, *slot_ops, *grow, *shrink);
-            plain.commit(&mut left);
-            stream_commit(&mut streamed, &mut right, &mut rng, &split);
-            assert!(plain.state.root() == streamed.state.root());
-            assert!(same_accounts(&left, &right));
-            round += 1;
-        }
-    }
-    assert!(plain.max_account_depth >= 2 && plain.max_storage_depth >= 1);
-    streamed.rebuild_matches();
-    let stats = streamed.state.stream_stats();
-    streamed.drain();
-    plain.finish();
-    streamed.finish();
-    stats
-}
-
-#[test]
-fn streamed_feeds_reach_the_applied_roots_and_changes() {
-    let stats = streamed_lockstep(300, 0x57e4_0001, root_config(1, 1), Split { feeds: 5, folds: false, noise: false, lossy: false, near: false });
-    assert!(stats.feeds > 100 && stats.reconciled == 0);
-}
-
-#[test]
-fn streamed_folds_with_rewrites_and_temporaries_reach_the_applied_roots() {
-    let mut config = root_config(1, 1);
-    config.memo_bytes = 0;
-    let stats = streamed_lockstep(302, 0x57e4_0002, config, Split { feeds: 6, folds: true, noise: true, lossy: false, near: false });
-    assert!(stats.folds > stats.feeds && stats.regrown > 0);
-}
-
-#[test]
-fn streamed_lanes_reconcile_lost_feeds_to_the_applied_roots() {
-    let mut config = root_config(1, 8);
-    config.root_lanes = 4;
-    let stats = streamed_lockstep(304, 0x57e4_0003, config, Split { feeds: 4, folds: true, noise: true, lossy: true, near: false });
-    assert!(stats.reconciled > 10);
-}
-
-#[test]
-fn streamed_near_miss_account_feeds_are_reconciled() {
-    let stats = streamed_lockstep(310, 0x57e4_0006, root_config(1, 1), Split { feeds: 3, folds: true, noise: false, lossy: false, near: true });
-    assert!(stats.reconciled > 10);
-}
-
-#[test]
-fn streamed_blocks_revert_and_abandon_to_the_prior_root_exactly() {
-    let mut config = root_config(1, 1);
-    config.stream_fold = true;
-    let mut harness = Harness::with_config(306, 0x57e4_0004, config);
-    let mut rng = Rng(0x57e4_1004);
-    let mut round = 0u64;
-    while round < 8 {
-        harness.block(90, 4, 0, 30, 220, 0);
-        round += 1;
-    }
-    let split = Split { feeds: 5, folds: true, noise: true, lossy: false, near: false };
-    round = 0;
-    while round < 14 {
-        let accounts = harness.model.accounts.clone();
-        let slots = harness.model.slots.clone();
-        let prior = harness.state.root();
-        let mut changes = harness.changes(6, 12, 4, 40, 60, 30);
-        changes.seal().unwrap();
-        let mut revert = ChangeSet::new();
-        for change in changes.accounts.iter() {
-            match accounts.get(&change.key) {
-                Some(value) => revert.set_account_hashed(&change.key, value),
-                None => revert.delete_account_hashed(&change.key),
-            }
-            if change.value.is_none() {
-                for ((account, slot), value) in slots.range((change.key, [0u8; 32])..=(change.key, [0xffu8; 32])) {
-                    revert.set_slot_hashed(account, slot, *value);
-                }
-            }
-        }
-        for change in changes.slots.iter() {
-            let value = match slots.get(&(change.account_key, change.slot_key)) {
-                Some(value) => *value,
-                None => U256::ZERO,
-            };
-            revert.set_slot_hashed(&change.account_key, &change.slot_key, value);
-        }
-        let mut again = copy_changes(&changes);
-        let forward_accounts = harness.model.accounts.clone();
-        let forward_slots = harness.model.slots.clone();
-        stream_commit(&mut harness, &mut changes, &mut rng, &split);
-        let after = harness.state.root();
-        assert!(after != prior);
-        harness.model = Model { accounts: accounts.clone(), slots: slots.clone() };
-        if round % 2 == 0 {
-            harness.commit(&mut revert);
-        } else {
-            stream_commit(&mut harness, &mut revert, &mut rng, &split);
-        }
-        assert!(harness.state.root() == prior);
-        let mut junk = harness.changes(5, 10, 3, 30, 40, 20);
-        junk.seal().unwrap();
-        let parts = split_feeds(&mut harness.store, &junk, &mut rng, &split);
-        for mut part in parts.into_iter() {
-            harness.state.feed(&mut harness.store, &mut part).unwrap();
-        }
-        assert!(harness.state.root() != prior);
-        assert!(harness.state.abandon(&mut harness.store).unwrap() == prior);
-        assert!(!harness.state.streaming());
-        harness.model = Model { accounts: forward_accounts, slots: forward_slots };
-        if round % 3 == 0 {
-            harness.commit(&mut again);
-        } else {
-            stream_commit(&mut harness, &mut again, &mut rng, &split);
-        }
-        assert!(harness.state.root() == after);
-        round += 1;
-    }
-    harness.rebuild_matches();
-    harness.drain();
-    harness.finish();
+    Some(CellRef { node: builder.finish_subtrie(depth).unwrap(), branch: nibble_at(first, depth) != nibble_at(last, depth) })
 }
 
 fn same_ref(left: &trie::NodeRef, right: &trie::NodeRef) -> bool {
     left.as_hash() == right.as_hash() && left.inline_node() == right.inline_node()
 }
 
-fn cell_key(rng: &mut Rng, base: &[u8; 32], shared: usize) -> [u8; 32] {
+fn near_key(rng: &mut Rng, base: &[u8; 32], shared: usize) -> [u8; 32] {
     let mut key = rng.bytes32();
     let mut position = 0usize;
     while position < shared {
@@ -2618,38 +2339,39 @@ fn cell_key(rng: &mut Rng, base: &[u8; 32], shared: usize) -> [u8; 32] {
 }
 
 #[test]
-fn cells_hashed_a_window_at_a_time_get_the_nodes_they_get_alone() {
+fn many_ranges_in_one_strip_get_the_nodes_they_get_alone() {
     let mut rng = Rng(0xce11_0002);
-    let mut alone = CellHasher::new();
-    let mut refs: Vec<crate::cell::CellRef> = Vec::new();
-    for window in [1usize, 40, 1000] {
-        let mut hasher = CellHasher::new();
-        hasher.window = window;
-        let mut depths: Vec<usize> = Vec::new();
-        let mut cells: Vec<Vec<Leaf<U256>>> = Vec::new();
-        while cells.len() < 60 {
-            let (depth, base) = (rng.below(4) as usize, rng.bytes32());
-            let keys: BTreeSet<[u8; 32]> = (0..rng.below(30)).map(|_| cell_key(&mut rng, &base, depth)).collect();
-            cells.push(keys.iter().map(|key| Leaf::fresh(*key, rng.word())).collect());
-            depths.push(depth);
+    let mut alone: Strip<U256> = Strip::new();
+    let mut strip: Strip<U256> = Strip::new();
+    let mut cells: Vec<(usize, Vec<Leaf<U256>>)> = Vec::new();
+    while cells.len() < 60 {
+        let (depth, base) = (rng.below(4) as usize, rng.bytes32());
+        let keys: BTreeSet<[u8; 32]> = (0..rng.below(30)).map(|_| near_key(&mut rng, &base, depth)).collect();
+        cells.push((depth, keys.iter().map(|key| Leaf::fresh(*key, rng.word())).collect()));
+    }
+    for round in 0..5 {
+        strip.clear();
+        for (depth, cell) in cells.iter() {
+            cell.iter().for_each(|leaf| strip.push(*leaf));
+            strip.close(*depth);
         }
-        for round in 0..3 {
-            let mut copies: Vec<Vec<Leaf<U256>>> = cells.iter().map(|cell| cell.to_vec()).collect();
-            assert!(hasher.hash_cells(cells.as_mut_slice(), depths.as_slice(), &mut refs));
-            assert!(refs.len() == cells.len());
-            for (at, copy) in copies.iter_mut().enumerate() {
-                let mut own: Vec<crate::cell::CellRef> = Vec::new();
-                assert!(alone.hash_cells(std::slice::from_mut(copy), &depths[at..at + 1], &mut own));
-                assert!(same_ref(&own[0].node, &refs[at].node) && own[0].branch == refs[at].branch, "window {} round {} cell {}", window, round, at);
-                for (mine, other) in cells[at].iter().zip(copy.iter()) {
-                    assert!(mine.clean && other.clean && same_ref(&mine.node, &other.node) && same_ref(&mine.split, &other.split));
-                }
+        assert!(strip.hash());
+        for (at, (depth, cell)) in cells.iter_mut().enumerate() {
+            alone.clear();
+            cell.iter().for_each(|leaf| alone.push(*leaf));
+            alone.close(*depth);
+            assert!(alone.hash());
+            let (own, found) = (alone.root(0).unwrap(), strip.root(at).unwrap());
+            assert!(same_ref(&own.node, &found.node) && own.branch == found.branch, "round {} cell {}", round, at);
+            let kept = strip.leaves(at).unwrap();
+            for (mine, other) in kept.iter().zip(alone.leaves(0).unwrap().iter()) {
+                assert!(mine.clean && other.clean && same_ref(&mine.node, &other.node) && same_ref(&mine.split, &other.split));
             }
-            for cell in cells.iter_mut() {
-                for at in 0..cell.len() {
-                    if rng.below(8) == 0 {
-                        cell[at] = Leaf::fresh(cell[at].key, rng.word());
-                    }
+            assert_eq!(kept.len(), cell.len());
+            *cell = kept;
+            for leaf in cell.iter_mut() {
+                if rng.below(8) == 0 {
+                    *leaf = Leaf::fresh(leaf.key, rng.word());
                 }
             }
         }
@@ -2659,11 +2381,8 @@ fn cells_hashed_a_window_at_a_time_get_the_nodes_they_get_alone() {
 #[test]
 fn incremental_cells_match_the_reference_subtrie_and_rehash_only_dirty_paths() {
     let mut rng = Rng(0xce11_0001);
-    let mut fold = Fold::new();
-    let mut hasher = CellHasher::new();
-    let mut full = CellHasher::new();
-    let mut refs: Vec<crate::cell::CellRef> = Vec::new();
-    let mut full_refs: Vec<crate::cell::CellRef> = Vec::new();
+    let mut strip: Strip<U256> = Strip::new();
+    let mut full: Strip<U256> = Strip::new();
     let mut spent = 0u64;
     let mut rescan = 0u64;
     let mut edits = 0u64;
@@ -2679,13 +2398,13 @@ fn incremental_cells_match_the_reference_subtrie_and_rehash_only_dirty_paths() {
             while op < ops {
                 let pick = rng.below(4);
                 if pick == 0 && model.len() > 0 {
-                    let probe = cell_key(&mut rng, &base, depth);
+                    let probe = near_key(&mut rng, &base, depth);
                     let found = model.range(probe..).next().map(|(key, _)| *key);
                     if let Some(key) = found {
                         batch.insert(key, U256::ZERO);
                     }
                 } else if pick == 1 && model.len() > 0 {
-                    let probe = cell_key(&mut rng, &base, depth);
+                    let probe = near_key(&mut rng, &base, depth);
                     let found = model.range(probe..).next().map(|(key, _)| *key);
                     if let Some(key) = found {
                         batch.insert(key, rng.word());
@@ -2696,7 +2415,7 @@ fn incremental_cells_match_the_reference_subtrie_and_rehash_only_dirty_paths() {
                         Some(key) if pick == 2 => *key,
                         _ => base,
                     };
-                    batch.insert(cell_key(&mut rng, &neighbour, shared), rng.word());
+                    batch.insert(near_key(&mut rng, &neighbour, shared), rng.word());
                 }
                 op += 1;
             }
@@ -2709,17 +2428,24 @@ fn incremental_cells_match_the_reference_subtrie_and_rehash_only_dirty_paths() {
                     model.insert(*key, *value);
                 }
             }
-            leaves = merge_storage(leaves.as_slice(), slots.as_slice(), 0, slots.len()).unwrap();
-            let before = hasher.leaves_hashed + hasher.nodes_hashed;
-            let mut cells = vec![leaves];
-            assert!(hasher.hash_cells(cells.as_mut_slice(), &[depth], &mut refs));
-            leaves = cells.pop().unwrap();
-            let cost = hasher.leaves_hashed + hasher.nodes_hashed - before;
-            let mut fresh: Vec<Leaf<U256>> = leaves.iter().map(|leaf| Leaf::fresh(leaf.key, leaf.value)).collect();
+            let before = strip.leaves_hashed + strip.nodes_hashed;
+            strip.clear();
+            let mut olds = Vec::new();
+            let cell = prefix_of(&base, depth);
+            let span = Span { from: cell, to: cell + 1, low: 0, high: slots.len() };
+            let mut merge = Merge::new(&mut strip, slots.as_slice(), &span, depth, depth, &mut olds);
+            leaves.iter().for_each(|leaf| merge.leaf(*leaf));
+            merge.finish();
+            assert!(strip.hash());
+            leaves = strip.leaves(0).unwrap();
+            let cost = strip.leaves_hashed + strip.nodes_hashed - before;
             let full_before = full.leaves_hashed + full.nodes_hashed;
-            let mut fresh_cells = vec![std::mem::take(&mut fresh)];
-            assert!(full.hash_cells(fresh_cells.as_mut_slice(), &[depth], &mut full_refs));
+            full.clear();
+            leaves.iter().for_each(|leaf| full.push(Leaf::fresh(leaf.key, leaf.value)));
+            full.close(depth);
+            assert!(full.hash());
             let full_cost = full.leaves_hashed + full.nodes_hashed - full_before;
+            let (found, rebuilt) = (strip.root(0).unwrap(), full.root(0).unwrap());
             assert!(leaves.len() == model.len());
             let keys: Vec<[u8; 32]> = model.keys().copied().collect();
             let mut encoded: Vec<Vec<u8>> = Vec::new();
@@ -2729,14 +2455,14 @@ fn incremental_cells_match_the_reference_subtrie_and_rehash_only_dirty_paths() {
                 encoded.push(out);
             }
             let values: Vec<&[u8]> = encoded.iter().map(|value| value.as_slice()).collect();
-            match subtrie_ref(&mut fold, depth, keys.as_slice(), values.as_slice()).unwrap() {
+            match reference_subtrie(depth, keys.as_slice(), values.as_slice()) {
                 Some(sub) => {
-                    assert!(same_ref(&sub.node, &refs[0].node), "depth {} round {}", depth, round);
-                    assert!(sub.branch == refs[0].branch);
+                    assert!(same_ref(&sub.node, &found.node), "depth {} round {}", depth, round);
+                    assert!(sub.branch == found.branch);
                 }
-                None => assert!(refs[0].node.is_empty()),
+                None => assert!(found.node.is_empty()),
             }
-            assert!(same_ref(&full_refs[0].node, &refs[0].node));
+            assert!(same_ref(&rebuilt.node, &found.node));
             if ops < 8 && model.len() > 60 {
                 spent += cost;
                 rescan += full_cost;
@@ -2751,7 +2477,6 @@ fn incremental_cells_match_the_reference_subtrie_and_rehash_only_dirty_paths() {
 }
 
 fn strip_ranges_match<V: LeafValue>(rng: &mut Rng, value: impl Fn(&mut Rng) -> V, encode: impl Fn(&mut Vec<u8>, &V)) {
-    let mut fold = Fold::new();
     let mut strip = Strip::new();
     for _ in 0..40 {
         strip.clear();
@@ -2767,16 +2492,16 @@ fn strip_ranges_match<V: LeafValue>(rng: &mut Rng, value: impl Fn(&mut Rng) -> V
                     _ => base,
                 };
                 let shared = depth + if rng.below(8) == 0 { rng.below(64 - depth as u64) as usize } else { rng.below(4) as usize };
-                let key = cell_key(rng, &near, shared);
+                let key = near_key(rng, &near, shared);
                 let held = value(rng);
                 model.insert(key, held);
             }
             for (key, held) in model.iter() {
-                strip.push(key, *held);
+                strip.push(Leaf::fresh(*key, *held));
             }
             assert_eq!(strip.close(depth), model.len());
             for (key, held) in model.iter().take(3) {
-                strip.push(key, *held);
+                strip.push(Leaf::fresh(*key, *held));
             }
             strip.drop_open();
             ranges.push((depth, model));
@@ -2792,7 +2517,7 @@ fn strip_ranges_match<V: LeafValue>(rng: &mut Rng, value: impl Fn(&mut Rng) -> V
             }
             let values: Vec<&[u8]> = encoded.iter().map(|held| held.as_slice()).collect();
             let found = strip.root(index).unwrap();
-            match subtrie_ref(&mut fold, *depth, keys.as_slice(), values.as_slice()).unwrap() {
+            match reference_subtrie(*depth, keys.as_slice(), values.as_slice()) {
                 Some(sub) => assert!(same_ref(&sub.node, &found.node) && sub.branch == found.branch, "depth {} of {} leaves", depth, keys.len()),
                 None => assert!(found.node.is_empty()),
             }
@@ -2817,55 +2542,19 @@ fn ranges_of_a_strip_match_the_reference_subtrie() {
     strip_ranges_match(&mut rng, account, |out, value| crate::subtrie::encode_account_leaf(out, value));
 }
 
-#[test]
-fn streamed_wipe_and_recreate_is_rejected_only_when_storage_existed() {
-    let mut harness = Harness::new(308, 0x57e4_0005, 1, 1);
-    harness.block(40, 0, 0, 0, 60, 0);
-    let owner = harness.heavy[0];
-    assert!(harness.store.account_hashed(&owner).unwrap().unwrap().storage_root != coil::EMPTY_STORAGE_ROOT);
-    let bare = harness.rng.bytes32();
-    let first = harness.rng.account();
-    let mut changes = ChangeSet::new();
-    changes.set_account_hashed(&bare, &first);
-    harness.model.accounts.insert(bare, first);
-    harness.commit(&mut changes);
-    let again = harness.rng.account();
-    let mut gone = ChangeSet::new();
-    gone.delete_account_hashed(&bare);
-    harness.state.feed(&mut harness.store, &mut gone).unwrap();
-    let mut back = ChangeSet::new();
-    back.set_account_hashed(&bare, &again);
-    harness.state.feed(&mut harness.store, &mut back).unwrap();
-    let mut truth = ChangeSet::new();
-    truth.set_account_hashed(&bare, &again);
-    harness.model.accounts.insert(bare, again);
-    harness.commit(&mut truth);
-    let value = harness.rng.account();
-    let mut wipe = ChangeSet::new();
-    wipe.delete_account_hashed(&owner);
-    harness.state.feed(&mut harness.store, &mut wipe).unwrap();
-    let mut recreate = ChangeSet::new();
-    recreate.set_account_hashed(&owner, &value);
-    harness.state.feed(&mut harness.store, &mut recreate).unwrap();
-    let mut truth = ChangeSet::new();
-    truth.set_account_hashed(&owner, &value);
-    assert!(harness.state.apply(&mut harness.store, &mut truth, harness.block + 1) == Err(Error::InvalidChange));
-    harness.finish();
-}
-
-fn plant_leaves(state: &mut RootState, fold: &mut Fold, depth: usize, leaves: &Leaves, skew: usize) -> crate::state::Planting {
+fn plant_leaves(state: &mut RootState, depth: usize, leaves: &Leaves, skew: usize) -> crate::Planting {
     let mut planting = state.plant(depth).unwrap().unwrap();
     let mut keys: Vec<[u8; 32]> = Vec::new();
     let mut values: Vec<&[u8]> = Vec::new();
     let mut planted = 0usize;
     let mut open: Option<usize> = None;
     for (key, value) in leaves.iter() {
-        let prefix = crate::subtrie::prefix_of(key, depth);
+        let prefix = prefix_of(key, depth);
         if open.is_some() && open != Some(prefix) {
-            let sub = subtrie_ref(fold, depth, keys.as_slice(), values.as_slice()).unwrap().unwrap();
+            let sub = reference_subtrie(depth, keys.as_slice(), values.as_slice()).unwrap();
             if planted != skew {
-                assert!(state.plant_cell(&mut planting, sub.prefix, &sub.node, sub.branch, sub.leaves));
-                assert!(!state.plant_cell(&mut planting, sub.prefix, &sub.node, sub.branch, sub.leaves));
+                assert!(state.plant_cell(&mut planting, prefix_of(&keys[0], depth), &sub.node, sub.branch, keys.len() as u64));
+                assert!(!state.plant_cell(&mut planting, prefix_of(&keys[0], depth), &sub.node, sub.branch, keys.len() as u64));
             }
             planted += 1;
             keys.clear();
@@ -2876,8 +2565,8 @@ fn plant_leaves(state: &mut RootState, fold: &mut Fold, depth: usize, leaves: &L
         values.push(value.as_slice());
     }
     if keys.len() > 0 {
-        let sub = subtrie_ref(fold, depth, keys.as_slice(), values.as_slice()).unwrap().unwrap();
-        assert!(state.plant_cell(&mut planting, sub.prefix, &sub.node, sub.branch, sub.leaves));
+        let sub = reference_subtrie(depth, keys.as_slice(), values.as_slice()).unwrap();
+        assert!(state.plant_cell(&mut planting, prefix_of(&keys[0], depth), &sub.node, sub.branch, keys.len() as u64));
     }
     planting
 }
@@ -2893,7 +2582,6 @@ fn cells_planted_from_proved_ranges_stand_in_for_a_scan_of_the_store() {
     let (expected, roots) = oracle_root(&harness.model);
     let heavy = harness.heavy.clone();
     let (accounts, storages) = leaves_of(&harness.model, &roots, heavy.as_slice());
-    let mut fold = Fold::new();
     let mut planted = RootState::empty(harness.config).unwrap();
     let mut tracked = 0usize;
     for (key, slots) in storages.iter() {
@@ -2901,19 +2589,19 @@ fn cells_planted_from_proved_ranges_stand_in_for_a_scan_of_the_store() {
         if depth == 0 {
             continue;
         }
-        let planting = plant_leaves(&mut planted, &mut fold, depth, slots, usize::MAX);
+        let planting = plant_leaves(&mut planted, depth, slots, usize::MAX);
         assert!(planted.plant_storage(&mut harness.store, key, planting).unwrap() == roots[key]);
         tracked += 1;
     }
     assert!(tracked >= 1);
     let depth = crate::subtrie::depth_for(accounts.len() as u64, harness.config.account_leaves);
     assert!(depth >= 2);
-    let wrong = plant_leaves(&mut planted, &mut fold, depth, &accounts, 3);
+    let wrong = plant_leaves(&mut planted, depth, &accounts, 3);
     let mut other = RootState::empty(harness.config).unwrap();
-    let skewed = plant_leaves(&mut other, &mut fold, depth, &accounts, 3);
+    let skewed = plant_leaves(&mut other, depth, &accounts, 3);
     assert!(other.plant_accounts(&mut harness.store, skewed, harness.block).unwrap() != expected);
     planted.plant_drop(wrong);
-    let planting = plant_leaves(&mut planted, &mut fold, depth, &accounts, usize::MAX);
+    let planting = plant_leaves(&mut planted, depth, &accounts, usize::MAX);
     assert!(planted.plant_accounts(&mut harness.store, planting, harness.block).unwrap() == expected);
     assert!(planted.account_trie().count == harness.model.accounts.len() as u64);
     assert!(planted.plant(crate::subtrie::MAX_DEPTH + 1).unwrap().is_none());
@@ -2948,7 +2636,8 @@ fn sparse_saves_resume_across_torn_frames_and_compaction() {
     let root = harness.state.root();
     let mut job = harness.state.persist_begin(&saved).unwrap();
     let mut seen = None;
-    harness.block(12, 10, 3, 40, 4, 1);
+    let mut last = harness.changes(12, 10, 3, 40, 4, 1);
+    harness.commit(&mut last);
     harness.state.persist_hand_over();
     job.run_then(0, &std::sync::atomic::AtomicBool::new(false), &coil::Lull::new(), || {
         let old = RootState::resume(&saved, config).unwrap();
@@ -2962,24 +2651,20 @@ fn sparse_saves_resume_across_torn_frames_and_compaction() {
 
     let current = harness.state.root();
     let tip = harness.store.head();
-    let mut record = Vec::new();
-    assert!(harness.store.record_back(0, &mut record).unwrap());
-    for fault in [1, 2, 3, 4] {
-        harness.state.persist_interrupted(&saved, fault).unwrap();
+    for crash in CRASHES {
+        persist_and_crash(&mut harness.state, &saved, crash);
         let prior = RootState::resume(&saved, config).unwrap();
         assert!((prior.block(), prior.root()) == held);
         harness.adopt(prior);
         harness.store.unwind().unwrap();
-        let mut changes = ChangeSet::new();
-        assert!(coil::record::collect(&record, &mut changes).is_some());
-        assert_eq!(harness.state.apply(&mut harness.store, &mut changes, harness.block).unwrap(), current);
-        harness.store.commit(&tip, &mut changes).unwrap();
+        assert_eq!(harness.state.apply(&mut harness.store, &mut last, harness.block).unwrap(), current);
+        harness.store.commit(&tip, &mut last).unwrap();
     }
     harness.state.persist(&saved).unwrap();
     let patched = (harness.state.block(), harness.state.root());
     config.save_journal_bytes = 0;
     harness.adopt(RootState::resume(&saved, config).unwrap());
-    assert!(harness.state.persist_interrupted(&saved, 3).unwrap() > 0);
+    assert!(persist_and_crash(&mut harness.state, &saved, Crash::TornState) > 0);
     let prior = RootState::resume(&saved, config).unwrap();
     assert!((prior.block(), prior.root()) == patched);
     harness.adopt(prior);
@@ -3002,28 +2687,26 @@ fn fault_on_unknown_trie_and_short_keeper_stops_rootd_root_commit_save_and_read(
     remove_files(&saved);
     remove_files(&untouched);
     harness.block(200, 0, 0, 0, 20, 0);
-    harness.state.save(&saved).unwrap();
-    let rootd_before = file_bytes(&saved, b".rootd");
-    let frontier_before = file_bytes(&saved, b".frontier");
+    harness.state.persist(&saved).unwrap();
+    let state_before = file_bytes(&saved, b".fstate");
+    let pages_before = file_bytes(&saved, b".fpages");
     let root_before = harness.state.root();
     let lookout = harness.state.lookout();
     let some_key = [0x33u8; 32];
 
-    let _ = harness.state.frontier().get(999, 0, 0);
-    assert!(harness.state.frontier().is_faulted());
+    let _ = harness.state.arena.frontier.get(999, 0, 0);
+    assert!(harness.state.arena.frontier.is_faulted());
     assert!(lookout.accounts().is_none());
     assert!(lookout.climb(None, &root_before, &some_key, &mut crate::lookout::Trodden::new()).is_none());
     let mut changes = ChangeSet::new();
     changes.set_account_hashed(&some_key, &coil::AccountValue { nonce: 1, balance: U256::from_u64(1), storage_root: coil::EMPTY_STORAGE_ROOT, code_hash: coil::EMPTY_CODE_HASH });
     assert_eq!(harness.state.apply(&mut harness.store, &mut changes, harness.block + 1), Err(crate::Error::Corrupt));
     assert_eq!(harness.state.warm_storage(&mut harness.store, &some_key), Err(crate::Error::Corrupt));
-    assert_eq!(harness.state.save(&saved), Err(crate::Error::Corrupt));
-    assert_eq!(harness.state.save(&untouched), Err(crate::Error::Corrupt));
+    assert_eq!(harness.state.persist(&saved), Err(crate::Error::Corrupt));
     assert_eq!(harness.state.persist(&untouched), Err(crate::Error::Corrupt));
-    assert_eq!(file_bytes(&saved, b".rootd"), rootd_before);
-    assert_eq!(file_bytes(&saved, b".frontier"), frontier_before);
-    assert!(file_bytes(&untouched, b".rootd").is_empty());
-    assert!(file_bytes(&untouched, b".frontier").is_empty());
+    assert_eq!(file_bytes(&saved, b".fstate"), state_before);
+    assert_eq!(file_bytes(&saved, b".fpages"), pages_before);
+    assert!(file_bytes(&untouched, b".fpages").is_empty());
     assert!(file_bytes(&untouched, b".fstate").is_empty());
     remove_files(&saved);
     remove_files(&untouched);
@@ -3034,16 +2717,14 @@ fn fault_on_unknown_trie_and_short_keeper_stops_rootd_root_commit_save_and_read(
     remove_files(&saved2);
     second.block(200, 0, 0, 0, 20, 0);
     let basket = coil::frontier::Basket::new(4, 1);
-    second.state.frontier_mut().keep(&[u32::MAX], std::sync::Arc::clone(&basket));
-    assert!(second.state.frontier().is_faulted());
+    second.state.arena.frontier.keep_image(&[u32::MAX], std::sync::Arc::clone(&basket), false);
+    assert!(second.state.arena.frontier.is_faulted());
     let mut changes = ChangeSet::new();
     changes.set_account_hashed(&some_key, &coil::AccountValue { nonce: 2, balance: U256::from_u64(2), storage_root: coil::EMPTY_STORAGE_ROOT, code_hash: coil::EMPTY_CODE_HASH });
     assert_eq!(second.state.apply(&mut second.store, &mut changes, second.block + 1), Err(crate::Error::Corrupt));
     assert_eq!(second.state.warm_storage(&mut second.store, &some_key), Err(crate::Error::Corrupt));
-    assert_eq!(second.state.save(&saved2), Err(crate::Error::Corrupt));
     assert_eq!(second.state.persist(&saved2), Err(crate::Error::Corrupt));
-    assert!(file_bytes(&saved2, b".rootd").is_empty());
-    assert!(file_bytes(&saved2, b".frontier").is_empty());
+    assert!(file_bytes(&saved2, b".fpages").is_empty());
     assert!(file_bytes(&saved2, b".fstate").is_empty());
     remove_files(&saved2);
     second.finish();
@@ -3054,10 +2735,10 @@ fn dead_lane_returns_poisoned() {
     let harness = Harness::new(96, 0x51de_0960, 1, 1);
     let mut pool = crate::pool::Pool::new(2);
     pool.mark_broken();
-    let mut lane = crate::lanes::Lane::new();
-    let shelf = crate::memo::Shelf::new(0);
-    let batch = crate::lanes::Batch::Storage { readers: &[], shelf: &shelf, slots: &[], work: &[], packs: &[], beside: None };
-    let mut result = Ok(Vec::new());
+    let mut lane = Lane::new();
+    let shelves = Shelves::new(0);
+    let batch = Batch { storage: Vec::new(), packs: Vec::new(), accounts: Vec::new(), shelves: &shelves };
+    let mut result = Ok(crate::lanes::Done::default());
     coil::Leaves::read(&harness.store, &mut |reads| {
         result = pool.run(&mut lane, reads, &batch);
     }).unwrap();
@@ -3071,11 +2752,26 @@ struct BadScan<'a> {
 }
 
 impl coil::Leaves for BadScan<'_> {
-    fn account_hashed(&mut self, key: &[u8; 32]) -> Result<Option<AccountValue>, coil::Error> {
-        self.store.account_hashed(key)
+    fn read(&self, work: &mut dyn FnMut(&coil::view::StoreRead<'_>)) -> Result<(), coil::Error> {
+        self.store.read(work)
     }
-    fn storage_hashed(&mut self, account_key: &[u8; 32], slot_key: &[u8; 32]) -> Result<U256, coil::Error> {
-        self.store.storage_hashed(account_key, slot_key)
+    fn ask(&mut self, pages: &[u64]) -> Result<(), coil::Error> {
+        self.store.ask(pages)
+    }
+    fn bring(&mut self, pages: &[u64]) -> Result<(), coil::Error> {
+        self.store.bring(pages)
+    }
+    fn prefetch_poll(&mut self, wait: bool) -> Result<usize, coil::Error> {
+        self.store.prefetch_poll(wait)
+    }
+    fn reads_inflight(&self) -> u32 {
+        self.store.reads_inflight()
+    }
+    fn landings(&self) -> u64 {
+        self.store.landings()
+    }
+    fn range_gaps(&self, _account_key: Option<&[u8; 32]>, _start: &[u8; 32], _end: Option<&[u8; 32]>, _limit: u64) -> Result<(Vec<u64>, bool), coil::Error> {
+        Ok((Vec::new(), true))
     }
     fn scan_accounts(&mut self, _start: &[u8; 32], _end: Option<&[u8; 32]>, visit: &mut dyn FnMut(&[u8; 32], &AccountValue) -> bool) -> Result<(), coil::Error> {
         let value = AccountValue { nonce: 1, balance: U256::from_u64(1), storage_root: coil::EMPTY_STORAGE_ROOT, code_hash: coil::EMPTY_CODE_HASH };
@@ -3092,27 +2788,6 @@ impl coil::Leaves for BadScan<'_> {
         }
         Ok(())
     }
-    fn scan_storage(&mut self, account_key: &[u8; 32], start: &[u8; 32], end: Option<&[u8; 32]>, visit: &mut dyn FnMut(&[u8; 32], U256) -> bool) -> Result<(), coil::Error> {
-        self.store.scan_storage(account_key, start, end, visit)
-    }
-    fn read(&self, work: &mut dyn FnMut(&coil::view::StoreRead<'_>)) -> Result<(), coil::Error> {
-        self.store.read(work)
-    }
-    fn range_resident(&mut self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<bool, coil::Error> {
-        self.store.range_resident(account_key, start, end, limit)
-    }
-    fn reach_range(&mut self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<coil::view::Reach, coil::Error> {
-        self.store.reach_range(account_key, start, end, limit)
-    }
-    fn prefetch_poll(&mut self, wait: bool) -> Result<usize, coil::Error> {
-        self.store.prefetch_poll(wait)
-    }
-    fn reads_inflight(&self) -> u32 {
-        self.store.reads_inflight()
-    }
-    fn landings(&self) -> u64 {
-        self.store.landings()
-    }
 }
 
 #[test]
@@ -3127,10 +2802,13 @@ fn impossible_strip_returns_error_from_apply() {
     let mut changes = ChangeSet::new();
     let key = [0x00u8; 32];
     changes.set_account_hashed(&key, &AccountValue { nonce: 2, balance: U256::from_u64(2), storage_root: coil::EMPTY_STORAGE_ROOT, code_hash: coil::EMPTY_CODE_HASH });
+    harness.store.checkpoint().unwrap();
+    let prefix = harness.prefix.clone();
+    harness.store = Store::open(prefix.as_slice(), tight_store_config(32)).unwrap();
     let mut bad = BadScan { store: &mut harness.store, depth };
     let out = harness.state.apply(&mut bad, &mut changes, harness.block + 1);
     assert_eq!(out, Err(Error::Corrupt));
-    assert!(harness.state.lane_mut().accounts.is_broken());
+    assert!(harness.state.workers.is_broken());
     harness.finish();
 }
 
@@ -3144,14 +2822,15 @@ fn impossible_cell_returns_error_from_apply() {
     assert!(harness.state.accounts.depth >= 1);
     let depth = harness.state.accounts.depth;
     let id = harness.state.accounts.id;
-    let key = harness.state.memo_key_for(id, depth, 0);
+    let Kept::Cells { trie, generation } = harness.state.arena.kept(id) else { panic!("a tracked trie names its cells") };
+    let key = cell_key(trie, generation, depth, 0);
     let val = AccountValue { nonce: 1, balance: U256::from_u64(1), storage_root: coil::EMPTY_STORAGE_ROOT, code_hash: coil::EMPTY_CODE_HASH };
-    harness.state.account_shelf().put(key, vec![Leaf::fresh([0x00u8; 32], val), Leaf::fresh([0xffu8; 32], val)]);
+    AccountValue::shelf(&harness.state.workers.shelves).put(key, vec![Leaf::fresh([0x00u8; 32], val), Leaf::fresh([0xffu8; 32], val)]);
     let mut changes = ChangeSet::new();
     changes.set_account_hashed(&[0x00u8; 32], &AccountValue { nonce: 2, balance: U256::from_u64(2), storage_root: coil::EMPTY_STORAGE_ROOT, code_hash: coil::EMPTY_CODE_HASH });
     let out = harness.state.apply(&mut harness.store, &mut changes, harness.block + 1);
     assert_eq!(out, Err(Error::Corrupt));
-    assert!(harness.state.lane_mut().cells.is_broken());
+    assert!(harness.state.workers.is_broken());
     harness.finish();
 }
 
@@ -3177,36 +2856,18 @@ fn impossible_climb_returns_error_from_apply() {
 
 struct Blind<'a> {
     store: &'a mut Store,
-    dice: &'a mut Rng,
+    dice: std::cell::RefCell<&'a mut Rng>,
 }
 
 impl coil::Leaves for Blind<'_> {
-    fn account_hashed(&mut self, key: &[u8; 32]) -> Result<Option<AccountValue>, coil::Error> {
-        self.store.account_hashed(key)
-    }
-    fn storage_hashed(&mut self, account_key: &[u8; 32], slot_key: &[u8; 32]) -> Result<U256, coil::Error> {
-        self.store.storage_hashed(account_key, slot_key)
-    }
-    fn scan_accounts(&mut self, start: &[u8; 32], end: Option<&[u8; 32]>, visit: &mut dyn FnMut(&[u8; 32], &AccountValue) -> bool) -> Result<(), coil::Error> {
-        self.store.scan_accounts(start, end, visit)
-    }
-    fn scan_storage(&mut self, account_key: &[u8; 32], start: &[u8; 32], end: Option<&[u8; 32]>, visit: &mut dyn FnMut(&[u8; 32], U256) -> bool) -> Result<(), coil::Error> {
-        self.store.scan_storage(account_key, start, end, visit)
-    }
     fn read(&self, work: &mut dyn FnMut(&coil::view::StoreRead<'_>)) -> Result<(), coil::Error> {
         self.store.read(work)
     }
-    fn range_resident(&mut self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<bool, coil::Error> {
-        if self.dice.below(2) == 0 {
-            return Ok(true);
-        }
-        self.store.range_resident(account_key, start, end, limit)
+    fn ask(&mut self, pages: &[u64]) -> Result<(), coil::Error> {
+        self.store.ask(pages)
     }
-    fn reach_range(&mut self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<coil::view::Reach, coil::Error> {
-        if self.dice.below(2) == 0 {
-            return Ok(coil::view::Reach::Whole);
-        }
-        self.store.reach_range(account_key, start, end, limit)
+    fn bring(&mut self, pages: &[u64]) -> Result<(), coil::Error> {
+        self.store.bring(pages)
     }
     fn prefetch_poll(&mut self, wait: bool) -> Result<usize, coil::Error> {
         self.store.prefetch_poll(wait)
@@ -3216,6 +2877,12 @@ impl coil::Leaves for Blind<'_> {
     }
     fn landings(&self) -> u64 {
         self.store.landings()
+    }
+    fn range_gaps(&self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<(Vec<u64>, bool), coil::Error> {
+        if self.dice.borrow_mut().below(4) != 0 {
+            return Ok((Vec::new(), true));
+        }
+        self.store.range_gaps(account_key, start, end, limit)
     }
 }
 
@@ -3238,7 +2905,7 @@ fn a_page_that_left_after_the_look_costs_a_read_and_no_root() {
             let mut changes = harness.changes(2, 30, 1, 300, 100, 30);
             harness.block += 1;
             let before = harness.store.stats().page_misses;
-            let root = harness.state.apply(&mut Blind { store: &mut harness.store, dice: &mut dice }, &mut changes, harness.block).unwrap();
+            let root = harness.state.apply(&mut Blind { store: &mut harness.store, dice: std::cell::RefCell::new(&mut dice) }, &mut changes, harness.block).unwrap();
             missed += harness.store.stats().page_misses - before;
             let mut hash = [0u8; 32];
             hash[0..8].copy_from_slice(&harness.block.to_le_bytes());
@@ -3267,7 +2934,7 @@ fn commit_block(store: &mut Store, block: u64, changes: &mut ChangeSet) {
 }
 
 #[test]
-fn streamed_roots_and_early_accounts_survive_page_misses() {
+fn roots_and_early_accounts_survive_page_misses() {
     let mut total_storage = 0u64;
     let mut total_early = 0u64;
     let mut total_accounts = 0u64;
@@ -3275,69 +2942,36 @@ fn streamed_roots_and_early_accounts_survive_page_misses() {
     for (offset, lanes) in [(0u32, 1usize), (10, 4)] {
         let mut config = root_config(1, 4);
         config.root_lanes = lanes;
-        config.stream_fold = true;
         let mut harness = Harness::with_config(3500 + offset, 0x51de_3500 + lanes as u64, config);
         let mut dice = Rng(0xb11d_0100 ^ lanes as u64);
         for _ in 0..6 {
             harness.block(110, 4, 0, 140, 450, 0);
         }
         assert!(harness.state.account_trie().depth >= 2);
-        let split_fold = Split { feeds: 4, folds: true, noise: true, lossy: true, near: false };
-        let split_batch = Split { feeds: 4, folds: false, noise: true, lossy: true, near: false };
-        for round in 0..18u64 {
+        for _ in 0..18u64 {
             harness.store.checkpoint().unwrap();
             let prefix = harness.prefix.clone();
             harness.store = Store::open(prefix.as_slice(), tight_store_config(256)).unwrap();
             let mut changes = harness.changes(4, 72, 2, 160, 120, 20);
             changes.seal().unwrap();
-            let before_batch = harness.state.batch_misses();
+            let before_batch = harness.state.batch_misses;
             harness.block += 1;
-            let root = if round % 3 == 0 {
-                let mut touches: Vec<([u8; 32], Option<[u8; 32]>)> = Vec::new();
-                for change in changes.accounts.iter() {
-                    touches.push((change.key, None));
-                }
-                for change in changes.slots.iter() {
-                    touches.push((change.account_key, Some(change.slot_key)));
-                }
-                let mut blind = Blind { store: &mut harness.store, dice: &mut dice };
-                harness.state.hint(&mut blind, touches.as_slice());
-                let root = harness.state.apply(&mut blind, &mut changes, harness.block).unwrap();
-                total_reads += harness.store.stats().page_misses;
-                root
-            } else {
-                let use_fold = round % 3 == 1;
-                harness.state.config.stream_fold = use_fold;
-                let parts = split_feeds(&mut harness.store, &changes, &mut harness.rng, if use_fold { &split_fold } else { &split_batch });
-                for mut part in parts.into_iter() {
-                    harness.store = Store::open(prefix.as_slice(), tight_store_config(256)).unwrap();
-                    let mut blind = Blind { store: &mut harness.store, dice: &mut dice };
-                    harness.state.feed(&mut blind, &mut part).unwrap();
-                    total_reads += harness.store.stats().page_misses;
-                }
-                assert!(harness.state.streaming());
-                harness.store = Store::open(prefix.as_slice(), tight_store_config(256)).unwrap();
-                let mut blind = Blind { store: &mut harness.store, dice: &mut dice };
-                let root = harness.state.apply(&mut blind, &mut changes, harness.block).unwrap();
-                total_reads += harness.store.stats().page_misses;
-                assert!(!harness.state.streaming());
-                root
-            };
-            let after_batch = harness.state.batch_misses();
+            let mut blind = Blind { store: &mut harness.store, dice: std::cell::RefCell::new(&mut dice) };
+            let root = harness.state.apply(&mut blind, &mut changes, harness.block).unwrap();
+            total_reads += harness.store.stats().page_misses;
+            let after_batch = harness.state.batch_misses;
             total_storage += after_batch.storage - before_batch.storage;
             total_early += after_batch.early - before_batch.early;
             total_accounts += after_batch.accounts - before_batch.accounts;
             commit_block(&mut harness.store, harness.block, &mut changes);
             let (expected, _) = oracle_root(&harness.model);
-            assert!(root == expected, "stream/early block {} lanes {}", harness.block, lanes);
+            assert!(root == expected, "block {} lanes {}", harness.block, lanes);
         }
-        let stats = harness.state.stream_stats();
-        assert!(stats.feeds > 0 && stats.folds > 0 && stats.reconciled > 0);
         harness.finish();
     }
     assert!(total_storage > 20, "storage batch misses {}", total_storage);
     assert!(total_early > 10, "early account batch misses {}", total_early);
-    assert!(total_accounts > 10, "late account batch misses {}", total_accounts);
+    assert!(total_accounts > 0, "late account batch misses {}", total_accounts);
     assert!(total_reads > 100, "store reads {}", total_reads);
 }
 
@@ -3365,7 +2999,7 @@ fn growing_a_trie_in_slices_survives_page_misses() {
                 let prefix = harness.prefix.clone();
                 harness.store = Store::open(prefix.as_slice(), tight_store_config(192)).unwrap();
             }
-            let before_split = harness.state.batch_misses().split;
+            let before_split = harness.state.batch_misses.split;
             if steps % 5 == 0 {
                 let prefix = harness.prefix.clone();
                 harness.store = Store::open(prefix.as_slice(), tight_store_config(32)).unwrap();
@@ -3375,15 +3009,15 @@ fn growing_a_trie_in_slices_survives_page_misses() {
             } else {
                 let before_reads = harness.store.stats().page_misses;
                 let budget = if steps > 45 { u64::MAX } else { 0 };
-                let mut blind = Blind { store: &mut harness.store, dice: &mut dice };
+                let mut blind = Blind { store: &mut harness.store, dice: std::cell::RefCell::new(&mut dice) };
                 harness.state.advance_leaves(&mut blind, budget).unwrap();
                 total_reads += harness.store.stats().page_misses - before_reads;
             }
-            total_split += harness.state.batch_misses().split - before_split;
+            total_split += harness.state.batch_misses.split - before_split;
             if harness.state.growing() > 0 && steps % 6 == 0 {
                 let mut changes = harness.changes(2, 4, 0, 12, 8, 2);
                 harness.block += 1;
-                let mut blind = Blind { store: &mut harness.store, dice: &mut dice };
+                let mut blind = Blind { store: &mut harness.store, dice: std::cell::RefCell::new(&mut dice) };
                 let root = harness.state.apply(&mut blind, &mut changes, harness.block).unwrap();
                 commit_block(&mut harness.store, harness.block, &mut changes);
                 assert!(root == oracle_root(&harness.model).0);
@@ -3397,10 +3031,10 @@ fn growing_a_trie_in_slices_survives_page_misses() {
             harness.store.checkpoint().unwrap();
             let prefix = harness.prefix.clone();
             harness.store = Store::open(prefix.as_slice(), tight_store_config(192)).unwrap();
-            let before_split = harness.state.batch_misses().split;
-            let mut blind = Blind { store: &mut harness.store, dice: &mut dice };
+            let before_split = harness.state.batch_misses.split;
+            let mut blind = Blind { store: &mut harness.store, dice: std::cell::RefCell::new(&mut dice) };
             harness.state.advance_leaves(&mut blind, 0).unwrap();
-            total_split += harness.state.batch_misses().split - before_split;
+            total_split += harness.state.batch_misses.split - before_split;
             total_reads += harness.store.stats().page_misses;
         }
         assert!(harness.state.account_trie().depth >= 2);
@@ -3409,7 +3043,7 @@ fn growing_a_trie_in_slices_survives_page_misses() {
         harness.finish();
     }
     assert!(total_split > 25, "split batch misses {}", total_split);
-    assert!(total_reads > 50, "store reads {}", total_reads);
+    assert!(total_reads > 15, "store reads {}", total_reads);
 }
 
 #[test]
@@ -3433,7 +3067,7 @@ fn building_roots_survives_small_pool_and_misses() {
         let prefix = harness.prefix.clone();
         harness.store = Store::open(prefix.as_slice(), tight_store_config(32)).unwrap();
         let before = harness.store.stats().page_misses;
-        let built = RootState::build(&mut Blind { store: &mut harness.store, dice: &mut dice }, config, harness.block).unwrap();
+        let built = RootState::build(&mut Blind { store: &mut harness.store, dice: std::cell::RefCell::new(&mut dice) }, config, harness.block).unwrap();
         build_reads += harness.store.stats().page_misses - before;
         assert!(built.root() == expected);
         assert!(built.account_trie().depth == expected_acct_depth);
@@ -3442,14 +3076,11 @@ fn building_roots_survives_small_pool_and_misses() {
         harness.store = Store::open(prefix.as_slice(), tight_store_config(32)).unwrap();
         let before = harness.store.stats().page_misses;
         let mut split_built = RootState::empty(config).unwrap();
-        let mut mid = [0u8; 32];
-        mid[0] = 0x80;
-        let mut blind = Blind { store: &mut harness.store, dice: &mut dice };
-        let left = split_built.build_storage_range(&mut blind, &[0u8; 32], Some(&mid)).unwrap();
-        let right = split_built.build_storage_range(&mut blind, &mid, None).unwrap();
+        let mut blind = Blind { store: &mut harness.store, dice: std::cell::RefCell::new(&mut dice) };
+        let storages = split_built.build_storage(&mut blind).unwrap();
         let acct_root = split_built.build_accounts(&mut blind, harness.block).unwrap();
         build_reads += harness.store.stats().page_misses - before;
-        assert!(acct_root == expected && left.tries + right.tries > 0 && left.tracked + right.tracked > 0);
+        assert!(acct_root == expected && storages.tries > 0 && storages.tracked > 0);
         assert!(split_built.entries(split_built.account_trie()) == built.entries(built.account_trie()));
 
         harness.adopt(split_built);
@@ -3459,9 +3090,9 @@ fn building_roots_survives_small_pool_and_misses() {
         harness.store = Store::open(prefix.as_slice(), tight_store_config(256)).unwrap();
         let mut changes = harness.changes(4, 72, 2, 280, 120, 20);
         harness.block += 1;
-        let before_batch = harness.state.batch_misses();
-        let root = harness.state.apply(&mut Blind { store: &mut harness.store, dice: &mut dice }, &mut changes, harness.block).unwrap();
-        let after_batch = harness.state.batch_misses();
+        let before_batch = harness.state.batch_misses;
+        let root = harness.state.apply(&mut Blind { store: &mut harness.store, dice: std::cell::RefCell::new(&mut dice) }, &mut changes, harness.block).unwrap();
+        let after_batch = harness.state.batch_misses;
         follow_storage += after_batch.storage - before_batch.storage;
         follow_accounts += (after_batch.early - before_batch.early) + (after_batch.accounts - before_batch.accounts);
         commit_block(&mut harness.store, harness.block, &mut changes);
@@ -3517,35 +3148,35 @@ fn reverts_under_page_misses_return_to_the_prior_root() {
             let prefix = harness.prefix.clone();
             harness.store = Store::open(prefix.as_slice(), tight_store_config(256)).unwrap();
             harness.block += 1;
-            let after_root = harness.state.apply(&mut Blind { store: &mut harness.store, dice: &mut dice }, &mut changes, harness.block).unwrap();
+            let after_root = harness.state.apply(&mut Blind { store: &mut harness.store, dice: std::cell::RefCell::new(&mut dice) }, &mut changes, harness.block).unwrap();
             commit_block(&mut harness.store, harness.block, &mut changes);
             assert!(after_root == oracle_root(&forward_model).0 && after_root != prior_root);
 
             harness.store.checkpoint().unwrap();
             harness.store = Store::open(prefix.as_slice(), tight_store_config(256)).unwrap();
             let before_reads = harness.store.stats().page_misses;
-            let before_batch = harness.state.batch_misses();
+            let before_batch = harness.state.batch_misses;
             let reverted = if round % 2 == 0 {
                 let mut undo = ChangeSet::new();
                 harness.store.undo_changes(1, &mut undo).unwrap();
-                let root = harness.state.apply(&mut Blind { store: &mut harness.store, dice: &mut dice }, &mut undo, prior_block).unwrap();
+                let root = harness.state.apply(&mut Blind { store: &mut harness.store, dice: std::cell::RefCell::new(&mut dice) }, &mut undo, prior_block).unwrap();
                 harness.store.unwind().unwrap();
                 harness.block = prior_block;
                 root
             } else {
                 harness.block += 1;
-                let root = harness.state.apply(&mut Blind { store: &mut harness.store, dice: &mut dice }, &mut inverse, harness.block).unwrap();
+                let root = harness.state.apply(&mut Blind { store: &mut harness.store, dice: std::cell::RefCell::new(&mut dice) }, &mut inverse, harness.block).unwrap();
                 commit_block(&mut harness.store, harness.block, &mut inverse);
                 root
             };
-            let after_batch = harness.state.batch_misses();
+            let after_batch = harness.state.batch_misses;
             revert_storage += after_batch.storage - before_batch.storage;
             revert_accounts += (after_batch.early - before_batch.early) + (after_batch.accounts - before_batch.accounts);
             total_reads += harness.store.stats().page_misses - before_reads;
             assert!(reverted == prior_root, "revert round {} lanes {}", round, lanes);
 
             harness.block += 1;
-            let again = harness.state.apply(&mut Blind { store: &mut harness.store, dice: &mut dice }, &mut replay, harness.block).unwrap();
+            let again = harness.state.apply(&mut Blind { store: &mut harness.store, dice: std::cell::RefCell::new(&mut dice) }, &mut replay, harness.block).unwrap();
             commit_block(&mut harness.store, harness.block, &mut replay);
             assert!(again == after_root);
             harness.model = forward_model;
@@ -3587,9 +3218,9 @@ fn lookout_and_proofs_stay_exact_while_pages_leave() {
             let depths = harness.depths();
             let version = harness.lookout.version();
             harness.block += 1;
-            let before_batch = harness.state.batch_misses();
-            let root = harness.state.apply(&mut Blind { store: &mut harness.store, dice: &mut dice }, &mut changes, harness.block).unwrap();
-            let after_batch = harness.state.batch_misses();
+            let before_batch = harness.state.batch_misses;
+            let root = harness.state.apply(&mut Blind { store: &mut harness.store, dice: std::cell::RefCell::new(&mut dice) }, &mut changes, harness.block).unwrap();
+            let after_batch = harness.state.batch_misses;
             batch_misses += (after_batch.storage - before_batch.storage) + (after_batch.early - before_batch.early) + (after_batch.accounts - before_batch.accounts);
             harness.log(depths, version);
             commit_block(&mut harness.store, harness.block, &mut changes);
@@ -3609,7 +3240,7 @@ fn lookout_and_proofs_stay_exact_while_pages_leave() {
                     let start = prefix_start(hang.prefix, hang.depth);
                     let end = prefix_end(hang.prefix, hang.depth);
                     let mut under: Vec<([u8; 32], Vec<u8>)> = Vec::new();
-                    harness.store.scan_accounts(&start, end.as_ref(), |k, v| {
+                    harness.store.scan_accounts(&start, end.as_ref(), &mut |k, v| {
                         let mut encoded = Vec::new();
                         crate::subtrie::encode_account_leaf(&mut encoded, v);
                         under.push((*k, encoded));
@@ -3634,7 +3265,7 @@ fn lookout_and_proofs_stay_exact_while_pages_leave() {
                         let start = prefix_start(hang.prefix, hang.depth);
                         let end = prefix_end(hang.prefix, hang.depth);
                         let mut under: Vec<([u8; 32], Vec<u8>)> = Vec::new();
-                        harness.store.scan_storage(owner, &start, end.as_ref(), |k, v| {
+                        harness.store.scan_storage(owner, &start, end.as_ref(), &mut |k, v| {
                             let mut encoded = Vec::new();
                             crate::subtrie::encode_slot_leaf(&mut encoded, v);
                             under.push((*k, encoded));

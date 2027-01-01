@@ -10,13 +10,14 @@ use crate::blank::zero;
 use crate::bytes::put_u64;
 use crate::bytes::u64_at;
 use crate::config::Config;
-use crate::config::Fork;
+use beacon::config::Scheduled;
+use beacon::Fork;
 use crate::forms::Forms;
 use crate::forms::VALIDATOR_BYTES;
 use crate::journal::Journal;
 use crate::place;
 use crate::place::Place;
-use crate::preset::MINIMAL;
+use beacon::preset::MINIMAL;
 use crate::state::BeaconState;
 use crate::validators::FAR;
 use crate::validators::Validator;
@@ -46,8 +47,11 @@ impl Dice {
     }
 }
 
+const WIDTHS: [usize; place::records::PTC_WINDOW] = [72, 64, 192, 24, 16, 93, 52, 36];
+
 fn container(schema: &Schema, id: TypeId, parts: &[Vec<u8>]) -> Vec<u8> {
-    crate::blank::container(schema, id, parts).expect("as many parts as the container has fields")
+    let parts: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+    crate::blank::container(schema, id, &parts).expect("as many parts as the container has fields")
 }
 
 struct Model {
@@ -78,14 +82,14 @@ fn listed(schema: &Schema, id: TypeId) -> bool {
 impl Bench {
     fn new(fork: Fork, seed: u64) -> Bench {
         let forms = Arc::new(Forms::new(&MINIMAL, fork));
-        let kinds = fields_of(&forms.schema, forms.state);
+        let kinds = fields_of(&forms.types.schema, forms.state);
         let mut fields: Vec<Vec<u8>> = Vec::new();
         let mut at: usize = 0;
         while at < kinds.len() {
-            fields.push(zero(&forms.schema, kinds[at]));
+            fields.push(zero(&forms.types.schema, kinds[at]));
             at += 1;
         }
-        let bytes = container(&forms.schema, forms.state, fields.as_slice());
+        let bytes = container(&forms.types.schema, forms.state, fields.as_slice());
         let state = BeaconState::decode(&forms, bytes.as_slice(), 2).expect("the empty state decodes");
         Bench {
             layout: place::layout(fork),
@@ -99,9 +103,9 @@ impl Bench {
     }
 
     fn agree(&mut self) {
-        let bytes = container(&self.forms.schema, self.forms.state, self.model.fields.as_slice());
+        let bytes = container(&self.forms.types.schema, self.forms.state, self.model.fields.as_slice());
         assert!(self.state.encode() == bytes, "the state does not encode to the bytes of the model");
-        let root = self.forms.schema.root(self.forms.state, bytes.as_slice()).expect("the model has a root");
+        let root = self.forms.types.schema.root(self.forms.state, bytes.as_slice()).expect("the model has a root");
         assert_eq!(self.state.root(), root);
         let mut id: usize = 0;
         while id < place::side::COUNT {
@@ -112,7 +116,7 @@ impl Bench {
 
     fn step(&mut self) {
         let field = self.dice.below(self.layout.len());
-        let schema = &self.forms.schema;
+        let schema = &self.forms.types.schema;
         let is_list = listed(schema, self.kinds[field]);
         let choice = self.dice.below(8);
         match self.layout[field] {
@@ -202,17 +206,14 @@ impl Bench {
                 let count = self.model.fields[field].len() / 32;
                 let mut value = [0u8; 32];
                 value.copy_from_slice(self.dice.bytes(32).as_slice());
-                if is_list && (choice < 4 || count == 0) && count < 40 {
-                    assert!(self.state.push_root(id, value));
-                    self.model.fields[field].extend_from_slice(&value);
-                } else if count > 0 {
+                if count > 0 {
                     let at = self.dice.below(count);
                     self.state.set_root(id, at, value);
                     self.model.fields[field][at * 32..at * 32 + 32].copy_from_slice(&value);
                 }
             }
             Place::Records(id) => {
-                let width = self.state.record_width(id);
+                let width = if id == place::records::PTC_WINDOW { 8 * MINIMAL.ptc_size as usize } else { WIDTHS[id] };
                 let count = self.model.fields[field].len() / width;
                 if choice == 0 {
                     let fresh = if is_list { self.dice.below(12) } else { count };
@@ -302,15 +303,6 @@ impl Bench {
                 self.state.set_credentials(at, value);
                 self.model.fields[field][base + 48..base + 80].copy_from_slice(&value);
             }
-            6 => {
-                let mut values: Vec<u64> = Vec::with_capacity(count);
-                while values.len() < count {
-                    let value = if self.dice.below(2) == 0 { self.dice.next() } else { u64_at(self.model.fields[field].as_slice(), values.len() * VALIDATOR_BYTES + 80) };
-                    put_u64(self.model.fields[field].as_mut_slice(), values.len() * VALIDATOR_BYTES + 80, value);
-                    values.push(value);
-                }
-                assert!(self.state.swap_effective_balances(values));
-            }
             _ => {
                 let mut key = [0u8; 48];
                 key.copy_from_slice(&self.model.fields[field][base..base + 48]);
@@ -343,10 +335,9 @@ impl Bench {
                     if self.marks.len() > 1 {
                         let kept = self.dice.below(self.marks.len());
                         let floor = self.marks[kept].0;
-                        let old = self.state.oldest_mark();
                         self.state.forget_before(floor);
-                        assert_eq!(self.state.oldest_mark(), if floor > old { floor } else { old });
-                        if kept > 0 && self.marks[0].0 < self.state.oldest_mark() {
+                        assert!(self.state.undo_to(floor.max(self.state.mark())));
+                        if kept > 0 && self.marks[0].0 < floor {
                             let before = self.state.encode();
                             assert!(!self.state.undo_to(self.marks[0].0));
                             assert!(self.state.encode() == before);
@@ -388,9 +379,9 @@ fn a_wrong_model_is_noticed() {
     bench.walk(200);
     let slot = bench.layout.iter().position(|held| *held == Place::Scalar(place::scalar::SLOT)).expect("a slot");
     bench.model.fields[slot][0] ^= 1;
-    let bytes = container(&bench.forms.schema, bench.forms.state, bench.model.fields.as_slice());
+    let bytes = container(&bench.forms.types.schema, bench.forms.state, bench.model.fields.as_slice());
     assert!(bench.state.encode() != bytes);
-    assert_ne!(Some(bench.state.root()), bench.forms.schema.root(bench.forms.state, bytes.as_slice()));
+    assert_ne!(Some(bench.state.root()), bench.forms.types.schema.root(bench.forms.state, bytes.as_slice()));
 }
 
 #[test]
@@ -435,16 +426,8 @@ fn config_of_a_network_has_its_forks_and_the_same_preset() {
     while at < networks.len() {
         let network = &networks[at];
         let config = Config::of(network).expect("a known preset");
-        assert_eq!(config.preset.slots_per_epoch, network.preset.slots_per_epoch);
-        assert_eq!(config.preset.epochs_per_sync_committee_period, network.preset.epochs_per_period);
-        assert_eq!(config.preset.sync_committee_size, network.preset.committee_size as u64);
-        assert_eq!(config.preset.max_committees_per_slot, network.preset.committees_per_slot as u64);
-        assert_eq!(config.preset.max_withdrawals_per_payload, network.preset.withdrawals_per_payload);
-        assert_eq!(config.preset.ptc_size, network.preset.timeliness_committee_size as u64);
-        assert_eq!(config.genesis_fork_version, network.forks[0].version);
-        assert_eq!(config.fulu_fork_epoch, network.forks[6].epoch);
-        assert_eq!(config.gloas_fork_version, network.forks[7].version);
-        assert_eq!(config.gloas_fork_epoch, network.forks[7].epoch);
+        assert_eq!(config.preset, network.preset);
+        assert_eq!(config.forks, network.forks);
         assert_eq!(config.slot_duration_ms, network.slot_ms);
         let mut entry: usize = 0;
         while entry < network.blob_schedule.len() {
@@ -454,47 +437,26 @@ fn config_of_a_network_has_its_forks_and_the_same_preset() {
         at += 1;
     }
     let mut minimal = Network::mainnet();
-    minimal.preset = beacon::config::MINIMAL_PRESET;
+    minimal.preset = beacon::preset::MINIMAL;
     assert_eq!(Config::of(&minimal).expect("the minimal preset").preset, MINIMAL);
     let mut odd = Network::mainnet();
     odd.preset.slots_per_epoch = 16;
     assert!(Config::of(&odd).is_none());
-    let mut short = Network::mainnet();
-    short.forks.pop();
-    assert!(Config::of(&short).is_none());
 }
 
 #[test]
 fn the_testnets_have_their_own_fork_versions_epochs_and_blob_limits() {
     let sepolia = Config::of(&Network::sepolia()).expect("the mainnet preset");
-    assert_eq!(sepolia.genesis_fork_version, [0x90, 0, 0, 0x69]);
-    assert_eq!(sepolia.altair_fork_version, [0x90, 0, 0, 0x70]);
-    assert_eq!(sepolia.bellatrix_fork_version, [0x90, 0, 0, 0x71]);
-    assert_eq!(sepolia.capella_fork_version, [0x90, 0, 0, 0x72]);
-    assert_eq!(sepolia.deneb_fork_version, [0x90, 0, 0, 0x73]);
-    assert_eq!(sepolia.electra_fork_version, [0x90, 0, 0, 0x74]);
-    assert_eq!(sepolia.fulu_fork_version, [0x90, 0, 0, 0x75]);
-    assert_eq!(sepolia.gloas_fork_version, [0x90, 0, 0, 0x76]);
-    assert_eq!(
-        [sepolia.altair_fork_epoch, sepolia.bellatrix_fork_epoch, sepolia.capella_fork_epoch, sepolia.deneb_fork_epoch, sepolia.electra_fork_epoch, sepolia.fulu_fork_epoch, sepolia.gloas_fork_epoch],
-        [50, 100, 56_832, 132_608, 222_464, 272_640, 353_024]
-    );
+    assert_eq!((sepolia.forks.genesis, sepolia.forks.capella), ([0x90, 0, 0, 0x69], [0x90, 0, 0, 0x72]));
+    assert_eq!(sepolia.forks.fulu, Scheduled { epoch: 272_640, version: [0x90, 0, 0, 0x75] });
+    assert_eq!(sepolia.forks.gloas, Scheduled { epoch: 353_024, version: [0x90, 0, 0, 0x76] });
     assert_eq!(sepolia.max_blobs_per_block(274_175), 9);
     assert_eq!(sepolia.max_blobs_per_block(274_176), 15);
     assert_eq!(sepolia.max_blobs_per_block(275_712), 21);
     let hoodi = Config::of(&Network::hoodi()).expect("the mainnet preset");
-    assert_eq!(hoodi.genesis_fork_version, [0x10, 0, 0x09, 0x10]);
-    assert_eq!(hoodi.altair_fork_version, [0x20, 0, 0x09, 0x10]);
-    assert_eq!(hoodi.bellatrix_fork_version, [0x30, 0, 0x09, 0x10]);
-    assert_eq!(hoodi.capella_fork_version, [0x40, 0, 0x09, 0x10]);
-    assert_eq!(hoodi.deneb_fork_version, [0x50, 0, 0x09, 0x10]);
-    assert_eq!(hoodi.electra_fork_version, [0x60, 0, 0x09, 0x10]);
-    assert_eq!(hoodi.fulu_fork_version, [0x70, 0, 0x09, 0x10]);
-    assert_eq!(hoodi.gloas_fork_version, [0x80, 0, 0x09, 0x10]);
-    assert_eq!(
-        [hoodi.altair_fork_epoch, hoodi.bellatrix_fork_epoch, hoodi.capella_fork_epoch, hoodi.deneb_fork_epoch, hoodi.electra_fork_epoch, hoodi.fulu_fork_epoch, hoodi.gloas_fork_epoch],
-        [0, 0, 0, 0, 2_048, 50_688, 143_616]
-    );
+    assert_eq!((hoodi.forks.genesis, hoodi.forks.capella), ([0x10, 0, 0x09, 0x10], [0x40, 0, 0x09, 0x10]));
+    assert_eq!(hoodi.forks.fulu, Scheduled { epoch: 50_688, version: [0x70, 0, 0x09, 0x10] });
+    assert_eq!(hoodi.forks.gloas, Scheduled { epoch: 143_616, version: [0x80, 0, 0x09, 0x10] });
     assert_eq!(hoodi.max_blobs_per_block(52_479), 9);
     assert_eq!(hoodi.max_blobs_per_block(52_480), 15);
     assert_eq!(hoodi.max_blobs_per_block(54_016), 21);
@@ -509,10 +471,10 @@ fn a_blank_state_has_no_validators_and_the_root_of_its_zero_bytes() {
     for fork in [Fork::Fulu, Fork::Gloas] {
         let forms = Arc::new(Forms::new(&MINIMAL, fork));
         let mut state = crate::blank(&forms, 1).expect("a blank state");
-        let bytes = zero(&forms.schema, forms.state);
+        let bytes = zero(&forms.types.schema, forms.state);
         assert_eq!(state.validator_count(), 0);
         assert!(state.consistent());
         assert_eq!(state.encode(), bytes);
-        assert_eq!(Some(state.root()), forms.schema.root(forms.state, bytes.as_slice()));
+        assert_eq!(Some(state.root()), forms.types.schema.root(forms.state, bytes.as_slice()));
     }
 }

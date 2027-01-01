@@ -4,7 +4,7 @@ from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some
 from Rattle.evm.specs use
     Account, AllReach, Allowed, Base, HasAccount, HasSlot, Op, Reaches, World, account_at, adjust, cooled, create,
     destroy, emit, fresh_account, fresh_slot, fresh_transient, load_account, load_code, load_slot, load_transient,
-    next_tx, noted, on_account, on_slot, on_transient, or_else, rewind, set_balance, set_code, set_nonce, set_tag,
+    next_tx, noted, on_account, on_slot, on_transient, or_else, rewind, set_balance, set_code, set_nonce,
     slot_at, step, store, store_transient, stored, touch, transient_at, u32, undone, unless, unstamped, warm_account,
     warm_slot, warmed, with_balance, with_code, with_nonce, with_slot
 from Rattle.evm.specs.Lemmas.Alike use
@@ -360,20 +360,20 @@ warm_slot_back base i j w now small (a , found , below) =
       (warmed_alike (u32 w.tx) s)
       (cooled_alike (u32 w.tx) s now)
 
-pub store_back : (base : Base) (i j : ℕ) (word : U256) (tag : ℕ) (w : World)
+pub store_back : (base : Base) (i j : ℕ) (word : U256) (w : World)
     → Small w
     → HasSlot i j w
-    → Back base w (step (store i j word tag) w)
-store_back base i j word tag w small (a , found , below) =
+    → Back base w (step (store i j word) w)
+store_back base i j word w small (a , found , below) =
     let there = has_some a.slots j below in
     let s : Slot = there.0 in
-    noted_slot base i j (stored word tag) (stored s.present s.tag)
-      (λ t. unless (same t.present.field-0 word.field-0 && eqb t.tag tag) (Storage (u32 i) (u32 j) t.tag t.present))
-      (same s.present.field-0 word.field-0 && eqb s.tag tag) (Storage (u32 i) (u32 j) s.tag s.present) w a s found there.1
+    noted_slot base i j (stored word) (stored s.present)
+      (λ t. unless (same t.present.field-0 word.field-0) (Storage (u32 i) (u32 j) t.present))
+      (same s.present.field-0 word.field-0) (Storage (u32 i) (u32 j) s.present) w a s found there.1
       refl
-      (λ v. slot_place i j (stored s.present s.tag) w v a small found below)
-      (slot_still_there i j (stored word tag)
-        (λ t. unless (same t.present.field-0 word.field-0 && eqb t.tag tag) (Storage (u32 i) (u32 j) t.tag t.present)) w a small found below)
+      (λ v. slot_place i j (stored s.present) w v a small found below)
+      (slot_still_there i j (stored word)
+        (λ t. unless (same t.present.field-0 word.field-0) (Storage (u32 i) (u32 j) t.present)) w a small found below)
       (λ e. ap (λ it. slot_look (u32 w.tx) (record s { present = it })) (sym (same_words s.present word (grind only e))))
       (λ _. refl)
 
@@ -417,11 +417,6 @@ create_back base i w small allowed =
         refl, omega)
       (λ e. absurd (grind only e))
       (λ _. flagged base w.tx a _ refl (all_kept a.storage_cleared a.slots))
-
-pub set_tag_back : (base : Base) (i j tag : ℕ) (w : World) → Back base w (step (set_tag i j tag) w)
-set_tag_back base i j tag w =
-    silent_account base i (with_slot j (λ s. record s { tag = tag })) w
-      (λ a _. slots_self base w.tx j (λ s. record s { tag = tag }) a (λ _ _. refl))
 
 pub load_code_back : (base : Base) (i : ℕ) (code : Bytecode) (w : World)
     → Allowed base (load_code i code) w
@@ -481,7 +476,7 @@ step_back base (warm_account i) w now small allowed = warm_account_back base i w
     positive : (tx : ℕ) → 0 < u32 tx → 0 < tx
     positive tx now = grind
 step_back base (warm_slot i j) w now small allowed = warm_slot_back base i j w now small allowed
-step_back base (store i j word tag) w _ small allowed = store_back base i j word tag w small allowed
+step_back base (store i j word) w _ small allowed = store_back base i j word w small allowed
 step_back base (store_transient p word) w _ small allowed = transient_back base p word w small allowed
 step_back base (create i) w _ small allowed = create_back base i w small allowed
 step_back base (destroy i) w _ small allowed = destroy_back base i w small allowed
@@ -509,7 +504,6 @@ step_back base (load_transient address key) w _ _ _ =
       fleeting = grown_push _ _ w.fleeting w.fleeting (fresh_transient address key) (grown_refl _ _ (λ _. refl) w.fleeting) refl;
       tx = refl
     })
-step_back base (set_tag i j tag) w _ _ _ = set_tag_back base i j tag w
 
 pub smaller : (i : ℕ) (f : Account → Account) (w : World)
     → ((a : Account) → length (f a).slots ≤ length a.slots)
@@ -541,7 +535,7 @@ undone_small (SlotWarmed i j) w = smaller i _ w (same_count j _)
 undone_small (Balance i _) w = smaller i _ w (λ _. omega)
 undone_small (Nonce i _) w = smaller i _ w (λ _. omega)
 undone_small (Code i _) w = smaller i _ w (λ _. omega)
-undone_small (Storage i j _ _) w = smaller i _ w (same_count j _)
+undone_small (Storage i j _) w = smaller i _ w (same_count j _)
 undone_small (Transient p _) w = smaller_transient p _ w
 undone_small (Touched i) w = smaller i _ w (λ _. omega)
 undone_small (Created i _ cleared count) w = smaller i _ w (λ a. no_longer cleared count a.slots)
@@ -565,7 +559,7 @@ step_small _ (set_nonce i _) w small _ = again (account_at i _ w) _ refl refl (s
 step_small _ (set_code i _ _) w small _ = again (account_at i _ w) _ refl refl (smaller i _ w (λ _. omega) small)
 step_small _ (warm_account i) w small _ = again (account_at i _ w) _ refl refl (smaller i _ w (λ _. omega) small)
 step_small _ (warm_slot i j) w small _ = again (account_at i _ w) _ refl refl (smaller i _ w (same_count j _) small)
-step_small _ (store i j _ _) w small _ = again (account_at i _ w) _ refl refl (smaller i _ w (same_count j _) small)
+step_small _ (store i j _) w small _ = again (account_at i _ w) _ refl refl (smaller i _ w (same_count j _) small)
 step_small _ (store_transient p _) w small _ = again (transient_at p _ w) _ refl refl (smaller_transient p _ w small)
 step_small _ (create i) w small _ = again (account_at i _ w) _ refl refl (smaller i _ w (λ _. omega) small)
 step_small _ (destroy i) w small _ = again (account_at i _ w) _ refl refl (smaller i _ w (λ _. omega) small)
@@ -595,7 +589,6 @@ step_small _ (load_transient address key) w small allowed = record {
     slots = small.slots;
     fleeting = omega only (length-append w.fleeting [ fresh_transient address key ], allowed)
 }
-step_small _ (set_tag i j _) w small _ = smaller i _ w (same_count j _) small
 
 pub next_tx_small : (w : World) → Small w → Small (next_tx w)
 next_tx_small w small = go (ltb w.tx (2 ^ 32 - 1))

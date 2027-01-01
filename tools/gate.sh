@@ -21,11 +21,9 @@ else
   echo "gate: no rattle binary, stand-in mode" >&2
   mode=stand-in
 fi
-for t in tools/clauses_test.py tools/node/launch_test.py tools/node/preflight_test.py tools/node/status_test.py tools/release/pack_test.py; do
-  python3 -I "$t"
-done
+python3 -I tools/clauses_test.py
 python3 -I tools/rustc_check.py "${crates[@]}"
-if [ ${#crates[@]} -eq 0 ]; then python3 -I tools/panic_sites.py; fi
+if [ ${#crates[@]} -eq 0 ]; then python3 -I tools/simple.py; fi
 for t in tools/fixtures/*.sh; do
   [ -e "$t" ] && "$t"
 done

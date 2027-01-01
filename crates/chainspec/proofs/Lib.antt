@@ -8,8 +8,6 @@ from Rattle.chainspec.crate.needs use
     basefee-load_u32-returns-goal,
     basefee-load_u64-returns-goal,
     basefee-store_u32-returns-goal,
-    denim-base_time_source_hash_domain_preimage-loop-index-init-goal,
-    denim-base_time_source_hash_domain_preimage-loop-index-preserved-goal,
     denim-base_time_source_hash_preimage-loop-index-init-goal,
     denim-base_time_source_hash_preimage-loop-index-preserved-goal,
     denim-decode_base_time_calldata-loop-index-preserved-goal,
@@ -632,38 +630,6 @@ denim-base_time_source_hash_preimage-loop-index-preserved known =
   (omega only (known.index.is, known.loop-index-test.is),
    p_head,
    grind only (known.index.is, lhs, rhs, b_eq, known.loop-index.invariant.2))
-
-pub denim-base_time_source_hash_domain_preimage-loop-index-init {𝓁} : denim-base_time_source_hash_domain_preimage-loop-index-init-goal {𝓁}
-denim-base_time_source_hash_domain_preimage-loop-index-init known =
-  let r32 : List ℕ = replicate 32 0 in
-  let l_s : length (set r32 31 3) ≡ 31 + 1 = grind only lengths in
-  let p32 : take 32 (set (replicate 64 0) 31 (3 % 2 ^ 8)) ≡ replicate 31 0 ++ [ 3 ] =
-    take-set 32 (replicate 64 0) 31 3
-      ∙ ap (λ l. set l 31 3) (take-replicate 32 64 0)
-      ∙ sym (take-length (set r32 31 3))
-      ∙ ap (λ n. take n (set r32 31 3)) l_s
-      ∙ written_next r32 31 3 (grind only lengths)
-      ∙ ap (λ l. l ++ [ 3 ]) (take-replicate 31 32 0) in
-  (omega, p32, refl)
-
-pub denim-base_time_source_hash_domain_preimage-loop-index-preserved {𝓁} : denim-base_time_source_hash_domain_preimage-loop-index-preserved-goal {𝓁}
-denim-base_time_source_hash_domain_preimage-loop-index-preserved known =
-  let idx = known.loop-index.index in
-  let pre = known.loop-index.preimage in
-  let h = known.args.deposit_id_hash.now in
-  let bv = known.element-deposit_id_hash.value in
-  let pre' = set pre (32 + idx) bv in
-  let p_head : take 32 pre' ≡ replicate 31 0 ++ [ 3 ] =
-    take-set_of_le 32 pre (32 + idx) bv omega ∙ known.loop-index.invariant.1 in
-  let p_drop : drop 32 pre' ≡ set (drop 32 pre) idx bv = drop-set-add 32 pre idx bv in
-  let lhs : take (idx + 1) (drop 32 pre') ≡ take idx (drop 32 pre) ++ [ bv ] =
-    ap (take (idx + 1)) p_drop
-      ∙ written_next (drop 32 pre) idx bv (grind only (lengths, known.ranges-loop-index.preimage-length, known.loop-index-test.is)) in
-  let rhs : take (idx + 1) h ≡ take idx h ++ [ bv ] =
-    take_next h idx known.element-deposit_id_hash.is in
-  (omega only (known.index.is, known.loop-index-test.is),
-   p_head,
-   grind only (known.index.is, lhs, rhs, known.loop-index.invariant.2))
 
 pub ethereum-impl-EthereumConfig-blobs_at-loop-at-preserved {𝓁} : ethereum-impl-EthereumConfig-blobs_at-loop-at-preserved-goal {𝓁}
 ethereum-impl-EthereumConfig-blobs_at-loop-at-preserved known =

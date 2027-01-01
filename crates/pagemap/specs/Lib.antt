@@ -33,16 +33,3 @@ Assigned bits0 slots0 out0 done bits slots out =
         × (get_or out (length out0 + j) 0 < slots)
         × ((free_at bits0 (get_or out (length out0 + j) 0) ≡ true) ⊎ (slots0 ≤ get_or out (length out0 + j) 0)))
     × ((i j : ℕ) → i < j → j < done → get_or out (length out0 + i) 0 ≢ get_or out (length out0 + j) 0)
-
--- The slots from `first` up to `upto` left the free map, from `old` to `new`: each was free and is not, and no
--- other slot changed.
-abbrev pub Run : List ℕ → List ℕ → ℕ → ℕ → ℕ → Type 0
-Run old new slots first upto =
-    ((s : ℕ) → first ≤ s → s < upto → (free_at old s ≡ true) × (free_at new s ≡ false) × (s < slots))
-    × ((s : ℕ) → (s < first) ⊎ (upto ≤ s) → free_at new s ≡ free_at old s)
-
--- A run of `count` slots from `first` was granted: none is free now, and each was free before or lies past the
--- end of the file before (I1).
-abbrev pub Granted : List ℕ → ℕ → List ℕ → ℕ → ℕ → Type 0
-Granted old slots new first count =
-    (s : ℕ) → first ≤ s → s < first + count → (free_at new s ≡ false) × ((free_at old s ≡ true) ⊎ (slots ≤ s))

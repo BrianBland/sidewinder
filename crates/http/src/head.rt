@@ -14,8 +14,6 @@ pub enum Error {
     MissingContentLength,
     BodyTooLarge,
     UnsupportedTransferEncoding,
-    BadChunk,
-    CutShort,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -62,164 +60,46 @@ pub const DEFAULT_LIMITS: Limits = Limits {
     max_body_bytes: 256 * 1024 * 1024,
 };
 
-#[derive(Clone, Copy)]
-pub struct Headers {
-    count: usize,
-    entries: [Header; MAX_HEADERS],
-}
-
-fn lower(byte: u8) -> u8 {
-    if byte >= b'A' && byte <= b'Z' {
-        return byte + 32;
-    }
-    byte
-}
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Headers(pub(crate) Vec<Header>);
 
 pub fn equals_ignore_case(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut index: usize = 0;
-    while index < left.len() {
-        if lower(left[index]) != lower(right[index]) {
-            return false;
-        }
-        index += 1;
-    }
-    true
+    left.len() == right.len() && left.iter().zip(right.iter()).all(|(one, other)| one.to_ascii_lowercase() == other.to_ascii_lowercase())
 }
 
-fn is_space(byte: u8) -> bool {
-    byte == b' ' || byte == b'\t'
+const SPACES: &[u8] = b" \t";
+
+pub(crate) fn trim<'a>(text: &'a [u8], blanks: &[u8]) -> &'a [u8] {
+    let mut start: usize = 0;
+    let mut end = text.len();
+    while start < end && blanks.contains(&text[start]) {
+        start += 1;
+    }
+    while end > start && blanks.contains(&text[end - 1]) {
+        end -= 1;
+    }
+    &text[start..end]
 }
 
 pub fn has_token(list: &[u8], token: &[u8]) -> bool {
-    let mut position: usize = 0;
-    while position <= list.len() {
-        let mut end = position;
-        while end < list.len() && list[end] != b',' {
-            end += 1;
-        }
-        let mut start = position;
-        while start < end && is_space(list[start]) {
-            start += 1;
-        }
-        let mut stop = end;
-        while stop > start && is_space(list[stop - 1]) {
-            stop -= 1;
-        }
-        if equals_ignore_case(&list[start..stop], token) {
-            return true;
-        }
-        position = end + 1;
-    }
-    false
+    list.split(|byte| *byte == b',').any(|item| equals_ignore_case(trim(item, SPACES), token))
 }
 
-pub fn is_token_byte(byte: u8) -> bool {
-    if byte >= b'0' && byte <= b'9' {
-        return true;
-    }
-    if byte >= b'a' && byte <= b'z' {
-        return true;
-    }
-    if byte >= b'A' && byte <= b'Z' {
-        return true;
-    }
-    byte == b'!'
-        || byte == b'#'
-        || byte == b'$'
-        || byte == b'%'
-        || byte == b'&'
-        || byte == b'\''
-        || byte == b'*'
-        || byte == b'+'
-        || byte == b'-'
-        || byte == b'.'
-        || byte == b'^'
-        || byte == b'_'
-        || byte == b'`'
-        || byte == b'|'
-        || byte == b'~'
+pub(crate) fn is_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
 }
 
 impl Headers {
-    pub fn empty() -> Headers {
-        let blank = Header { name: Span { start: 0, end: 0 }, value: Span { start: 0, end: 0 } };
-        Headers { count: 0, entries: [blank; MAX_HEADERS] }
-    }
-
-    pub fn len(&self) -> usize {
-        self.count
-    }
-
-    pub fn get(&self, index: usize) -> Option<Header> {
-        if index >= self.count {
-            return None;
-        }
-        match self.entries.get(index) {
-            Some(entry) => Some(*entry),
-            None => None,
-        }
-    }
-
-    pub fn find(&self, input: &[u8], name: &[u8]) -> Option<Span> {
-        let mut index: usize = 0;
-        while index < self.count {
-            let Some(entry) = self.entries.get(index) else {
-                break;
-            };
-            if equals_ignore_case(entry.name.of(input), name) {
-                return Some(entry.value);
-            }
-            index += 1;
-        }
-        None
-    }
-
     pub fn value<'a>(&self, input: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
-        match self.find(input, name) {
-            Some(span) => Some(span.of(input)),
-            None => None,
-        }
+        self.0.iter().find(|header| equals_ignore_case(header.name.of(input), name)).map(|header| header.value.of(input))
     }
 
     pub fn count(&self, input: &[u8], name: &[u8]) -> usize {
-        let mut found: usize = 0;
-        let mut index: usize = 0;
-        while index < self.count {
-            let Some(entry) = self.entries.get(index) else {
-                break;
-            };
-            if equals_ignore_case(entry.name.of(input), name) {
-                found += 1;
-            }
-            index += 1;
-        }
-        found
+        self.0.iter().filter(|header| equals_ignore_case(header.name.of(input), name)).count()
     }
 
     pub fn any_has_token(&self, input: &[u8], name: &[u8], token: &[u8]) -> bool {
-        let mut index: usize = 0;
-        while index < self.count {
-            let Some(entry) = self.entries.get(index) else {
-                break;
-            };
-            if equals_ignore_case(entry.name.of(input), name) && has_token(entry.value.of(input), token) {
-                return true;
-            }
-            index += 1;
-        }
-        false
-    }
-
-    fn push(&mut self, header: Header, limit: usize) -> Result<(), Error> {
-        if self.count >= MAX_HEADERS || self.count >= limit {
-            return Err(Error::TooManyHeaders);
-        }
-        self.entries[self.count] = header;
-        self.count += 1;
-        Ok(())
+        self.0.iter().any(|header| equals_ignore_case(header.name.of(input), name) && has_token(header.value.of(input), token))
     }
 }
 
@@ -263,31 +143,18 @@ pub(crate) fn line_end(input: &[u8], start: usize, head_end: usize) -> usize
     head_end
 }
 
-pub fn parse_version(text: &[u8]) -> Result<Version, Error> {
-    if text.len() != 8 {
-        return Err(Error::BadVersion);
+pub(crate) fn parse_version(text: &[u8]) -> Result<Version, Error> {
+    match text {
+        b"HTTP/1.1" => Ok(Version::Http11),
+        b"HTTP/1.0" => Ok(Version::Http10),
+        _ => Err(Error::BadVersion),
     }
-    let prefix = b"HTTP/1.";
-    let mut index: usize = 0;
-    while index < 7 {
-        if text[index] != prefix[index] {
-            return Err(Error::BadVersion);
-        }
-        index += 1;
-    }
-    if text[7] == b'1' {
-        return Ok(Version::Http11);
-    }
-    if text[7] == b'0' {
-        return Ok(Version::Http10);
-    }
-    Err(Error::BadVersion)
 }
 
 pub(crate) fn parse_header_lines(input: &[u8], start: usize, head_end: usize, max_headers: usize) -> Result<Headers, Error>
     requires { (start ≤ head_end + 2) × (head_end ≤ length input.now) }
 {
-    let mut headers = Headers::empty();
+    let mut headers: Vec<Header> = Vec::new();
     let mut position = start;
     while position + 2 < head_end {
         let end = line_end(input, position, head_end);
@@ -299,58 +166,39 @@ pub(crate) fn parse_header_lines(input: &[u8], start: usize, head_end: usize, ma
             return Err(Error::BadHeader);
         }
         let mut value_start = colon + 1;
-        while value_start < end && is_space(input[value_start]) {
+        while value_start < end && SPACES.contains(&input[value_start]) {
             value_start += 1;
         }
         let mut value_end = end;
-        while value_end > value_start && is_space(input[value_end - 1]) {
+        while value_end > value_start && SPACES.contains(&input[value_end - 1]) {
             value_end -= 1;
         }
-        let mut index = value_start;
-        while index < value_end {
-            let byte = input[index];
-            if (byte < 0x20 && byte != b'\t') || byte == 0x7f {
-                return Err(Error::BadHeader);
-            }
-            index += 1;
+        if input[value_start..value_end].iter().any(|byte| (*byte < 0x20 && *byte != b'\t') || *byte == 0x7f) {
+            return Err(Error::BadHeader);
         }
-        let header = Header {
-            name: Span { start: position, end: colon },
-            value: Span { start: value_start, end: value_end },
-        };
-        headers.push(header, max_headers)?;
+        if headers.len() >= max_headers {
+            return Err(Error::TooManyHeaders);
+        }
+        headers.push(Header { name: Span { start: position, end: colon }, value: Span { start: value_start, end: value_end } });
         position = end + 2;
     }
-    Ok(headers)
+    Ok(Headers(headers))
 }
 
-pub struct Framing {
+pub(crate) struct Framing {
     pub content_length: Option<usize>,
     pub keep_alive: bool,
 }
 
 fn parse_decimal(text: &[u8]) -> Option<usize> {
-    if text.len() == 0 || text.len() > 18 {
+    if text.is_empty() || text.len() > 18 || !text.iter().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    let mut value: u64 = 0;
-    let mut index: usize = 0;
-    while index < text.len() {
-        let byte = text[index];
-        if byte < b'0' || byte > b'9' {
-            return None;
-        }
-        value = value.wrapping_mul(10).wrapping_add((byte - b'0') as u64);
-        index += 1;
-    }
-    if value > usize::MAX as u64 {
-        return None;
-    }
-    Some(value as usize)
+    Some(text.iter().fold(0usize, |value, byte| value.wrapping_mul(10).wrapping_add((*byte & 0x0f) as usize)))
 }
 
-pub fn framing(input: &[u8], headers: &Headers, version: Version) -> Result<Framing, Error> {
-    if headers.find(input, b"transfer-encoding").is_some() {
+pub(crate) fn framing(input: &[u8], headers: &Headers, version: Version) -> Result<Framing, Error> {
+    if headers.value(input, b"transfer-encoding").is_some() {
         return Err(Error::UnsupportedTransferEncoding);
     }
     let content_length = content_length(input, headers)?;
@@ -361,35 +209,31 @@ pub fn framing(input: &[u8], headers: &Headers, version: Version) -> Result<Fram
     Ok(Framing { content_length, keep_alive })
 }
 
-pub fn content_length(input: &[u8], headers: &Headers) -> Result<Option<usize>, Error> {
-    let mut content_length: Option<usize> = None;
-    let mut index: usize = 0;
-    while index < headers.len() {
-        let Some(entry) = headers.entries.get(index) else {
-            break;
-        };
-        let name = entry.name.of(input);
-        if equals_ignore_case(name, b"content-length") {
-            let parsed = match parse_decimal(entry.value.of(input)) {
-                Some(parsed) => parsed,
-                None => return Err(Error::BadContentLength),
-            };
-            match content_length {
-                Some(previous) => {
-                    if previous != parsed {
-                        return Err(Error::ConflictingContentLength);
-                    }
-                }
-                None => {}
-            }
-            content_length = Some(parsed);
+pub(crate) fn content_length(input: &[u8], headers: &Headers) -> Result<Option<usize>, Error> {
+    let mut found: Option<usize> = None;
+    for header in headers.0.iter() {
+        if !equals_ignore_case(header.name.of(input), b"content-length") {
+            continue;
         }
-        index += 1;
+        let length = parse_decimal(header.value.of(input)).ok_or(Error::BadContentLength)?;
+        if found.is_some_and(|previous| previous != length) {
+            return Err(Error::ConflictingContentLength);
+        }
+        found = Some(length);
     }
-    Ok(content_length)
+    Ok(found)
 }
 
-pub fn put_decimal(out: &mut Vec<u8>, value: usize) {
+pub(crate) fn put_headers(out: &mut Vec<u8>, headers: &[(&[u8], &[u8])]) {
+    for (name, value) in headers.iter() {
+        out.extend_from_slice(name);
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(value);
+        out.extend_from_slice(b"\r\n");
+    }
+}
+
+pub(crate) fn put_decimal(out: &mut Vec<u8>, value: usize) {
     let mut digits = [0u8; 20];
     let mut count: usize = 0;
     let mut rest = value;

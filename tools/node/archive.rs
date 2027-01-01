@@ -20,10 +20,10 @@ pub const KEPT_FREE: u64 = 8 << 30;
 pub const LEAST_FREE: u64 = 4 << 30;
 const UNCHECKED_BLOCKS: u64 = 1 << 14;
 pub const NICE: i32 = 10;
-pub const TO_THE_END: u64 = 0;
-const OPEN_FILE_TABLES: u64 = 128 << 20;
-const BYTES_PER_FILTER_BYTE: u64 = 400;
-const SUFFIX: &str = ".blocks";
+const TO_THE_END: u64 = 0;
+const BYTES_PER_FILTER_BYTE: u64 = 80;
+const SUFFIXES: [&str; 2] = [".blocks", ".chapter"];
+const PRESS_AGAIN: Duration = Duration::from_millis(200);
 const SIGNERS: usize = 6;
 
 enum Task {
@@ -56,11 +56,17 @@ pub struct Shelves {
     budget: u64,
 }
 
-struct Quiet<'a> {
+pub struct Quiet<'a> {
     lull: &'a coil::Lull,
     hurry: &'a AtomicBool,
     urgent: &'a AtomicBool,
-    unsent: &'a Cell<u64>,
+    unsent: Cell<u64>,
+}
+
+impl Quiet<'_> {
+    pub fn new<'a>(lull: &'a coil::Lull, hurry: &'a AtomicBool, urgent: &'a AtomicBool) -> Quiet<'a> {
+        Quiet { lull, hurry, urgent, unsent: Cell::new(0) }
+    }
 }
 
 impl ledger::Gate for Quiet<'_> {
@@ -77,8 +83,59 @@ impl ledger::Gate for Quiet<'_> {
     }
 }
 
-pub fn sequences(directory: &str, suffix: &str) -> Result<Vec<u64>, String> {
-    Ok(std::fs::read_dir(directory).map_err(|error| error.to_string())?.filter_map(|item| item.ok()?.file_name().to_str().and_then(|name| sequence(name, suffix))).collect())
+pub struct Behind<'a>(pub Quiet<'a>);
+
+impl ledger::Gate for Behind<'_> {
+    fn goes_on(&self) -> bool {
+        !self.0.hurry.load(Ordering::Acquire)
+    }
+
+    fn wait(&self) {
+        self.0.wait();
+    }
+
+    fn written(&self, fd: i32, offset: u64, len: u64) {
+        self.0.written(fd, offset, len);
+    }
+}
+
+pub struct Pressing {
+    pub kind: &'static str,
+    pub press: Box<dyn FnMut() -> Option<Result<bool, String>> + Send>,
+    pub resting: Option<Instant>,
+}
+
+impl Pressing {
+    fn turn(&mut self) -> bool {
+        if self.resting.is_some_and(|until| Instant::now() < until) {
+            return true;
+        }
+        let Some(pressed) = (self.press)() else { return false };
+        let trouble = pressed.err();
+        if let (Some(reason), None) = (&trouble, self.resting) {
+            crate::say::alarm(&format!("E\t{}\tnothing is made smaller for now: {}", self.kind, reason));
+        }
+        self.resting = trouble.map(|_| Instant::now() + REST_AFTER_TROUBLE);
+        true
+    }
+}
+
+pub fn run_presses(mut pressings: Vec<Pressing>) {
+    let _ = sysraw::thread::set_nice(0, NICE);
+    while !pressings.is_empty() {
+        pressings.retain_mut(Pressing::turn);
+        std::thread::sleep(PRESS_AGAIN);
+    }
+}
+
+pub fn sequences(directory: &str, suffixes: [&str; 2]) -> Result<Vec<u64>, String> {
+    let held = std::fs::read_dir(directory).map_err(|error| error.to_string())?;
+    Ok(held.filter_map(|item| item.ok()?.file_name().to_str().and_then(|name| suffixes.iter().find_map(|suffix| sequence(name, suffix)))).collect())
+}
+
+pub fn names_of(directory: &str, seq: u64, suffixes: [&str; 2]) -> Vec<String> {
+    let names = suffixes.map(|suffix| format!("{:010}{}", seq, suffix));
+    names.into_iter().filter(|name| std::path::Path::new(directory).join(name).exists()).collect()
 }
 
 fn sequence(name: &str, suffix: &str) -> Option<u64> {
@@ -86,17 +143,17 @@ fn sequence(name: &str, suffix: &str) -> Option<u64> {
     if digits.len() == 10 && digits.bytes().all(|byte| byte.is_ascii_digit()) { digits.parse().ok() } else { None }
 }
 
-fn meaning(flaw: Flaw) -> String {
+pub fn meaning(flaw: Flaw) -> String {
     match flaw {
         Flaw::Foreign => String::from("not a history file of this node"),
         Flaw::Version(version) => format!("written by another version of the node (format {})", version),
-        Flaw::Chain(chain) => format!("holds blocks of chain {}", chain),
+        Flaw::Chain(chain) => format!("belongs to chain {}", chain),
         Flaw::Damaged => String::from("its first page is damaged"),
         Flaw::Io(errno) => format!("cannot be read: Io({})", errno),
     }
 }
 
-pub fn explain_errno(errno: i32) -> String {
+fn explain_errno(errno: i32) -> String {
     match errno {
         28 => String::from("the disk is full"),
         5 => String::from("the disk reported an error"),
@@ -104,7 +161,7 @@ pub fn explain_errno(errno: i32) -> String {
     }
 }
 
-fn explain(error: ledger::Error) -> String {
+pub fn explain(error: ledger::Error) -> String {
     match error {
         ledger::Error::Io(errno) => explain_errno(errno),
         ledger::Error::Damaged => String::from("a file is damaged"),
@@ -116,15 +173,16 @@ pub fn set_aside(kind: &str, directory: &str, name: &str, meaning: &str) {
     let free = (0..1000).map(|copy| if copy == 0 { format!("{}/{}.set-aside", directory, name) } else { format!("{}/{}.set-aside-{}", directory, name, copy) }).find(|path| !std::path::Path::new(path).exists());
     let moved = free.is_some_and(|free| std::fs::rename(format!("{}/{}", directory, name), free).is_ok());
     let fate = if moved { "set aside, nothing in it is used" } else { "left alone, nothing in it is used" };
-    crate::halt::say(&format!("E\t{}\t{}/{}\t{}: {}", kind, directory, name, meaning, fate));
+    crate::say::alarm(&format!("E\t{}\t{}/{}\t{}: {}", kind, directory, name, meaning, fate));
 }
 
 fn refuse(directory: &str, seq: u64, flaw: Flaw) {
-    let name = format!("{:010}{}", seq, SUFFIX);
-    if let Flaw::Io(_) = flaw {
-        return crate::halt::say(&format!("E\trpc_history\t{}/{}\t{}: left alone", directory, name, meaning(flaw)));
+    for name in names_of(directory, seq, SUFFIXES) {
+        match flaw {
+            Flaw::Io(_) => crate::say::alarm(&format!("E\trpc_history\t{}/{}\t{}: left alone", directory, name, meaning(flaw))),
+            Flaw::Foreign | Flaw::Version(_) | Flaw::Chain(_) | Flaw::Damaged => set_aside("rpc_history", directory, &name, &meaning(flaw)),
+        }
     }
-    set_aside("rpc_history", directory, &name, &meaning(flaw));
 }
 
 fn agreed(ledger: &Ledger, head: u64, hashes: &HashMap<u64, B256>) -> u64 {
@@ -139,7 +197,7 @@ fn agreed(ledger: &Ledger, head: u64, hashes: &HashMap<u64, B256>) -> u64 {
 }
 
 pub fn most_memory(budget: u64) -> u64 {
-    if budget == 0 { 0 } else { MOST_WAITING as u64 + OPEN_FILE_TABLES + budget / BYTES_PER_FILTER_BYTE }
+    if budget == 0 { 0 } else { MOST_WAITING as u64 + Limits::of(budget).memory() + budget / BYTES_PER_FILTER_BYTE }
 }
 
 pub fn open_history(directory: &str, chain: u64, budget: u64, store: &coil::Store, hashes: &HashMap<u64, B256>) -> Option<(Arc<Archive>, Shelves)> {
@@ -147,25 +205,23 @@ pub fn open_history(directory: &str, chain: u64, budget: u64, store: &coil::Stor
         return None;
     }
     let opened = Archive::open(directory, chain, budget, store.lull(), store.head().number, hashes);
-    opened.map_err(|reason| crate::halt::say(&format!("E\trpc_history\t{} cannot be used, blocks are kept in memory only: {}", directory, reason))).ok()
+    opened.map_err(|reason| crate::say::alarm(&format!("E\trpc_history\t{} cannot be used, blocks are kept in memory only: {}", directory, reason))).ok()
 }
 
 impl Archive {
     pub fn open(directory: &str, chain: u64, budget: u64, lull: Arc<coil::Lull>, head: u64, hashes: &HashMap<u64, B256>) -> Result<(Arc<Archive>, Shelves), String> {
         std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
-        let present = sequences(directory, SUFFIX)?;
+        let present = sequences(directory, SUFFIXES)?;
         let handle = std::fs::File::open(directory).map_err(|error| error.to_string())?;
         let hurry = AtomicBool::new(true);
-        let unsent = Cell::new(0);
-        let gate = Quiet { lull: &lull, hurry: &hurry, urgent: &hurry, unsent: &unsent };
         let settings = Settings { prefix: format!("{}/", directory).into_bytes(), chain, limits: Limits::of(budget) };
-        let Opened { ledger, mut writer, refused, torn, scanned } = ledger::open(settings, &present, &gate).map_err(explain)?;
+        let Opened { ledger, mut writer, refused, torn, scanned } = ledger::open(settings, &present);
         for (seq, flaw) in refused {
             refuse(directory, seq, flaw);
         }
         let reached = ledger.reach();
         writer.cut(agreed(&ledger, head, hashes));
-        writer.flush(&gate).map_err(explain)?;
+        writer.flush(&Quiet::new(&lull, &hurry, &hurry)).map_err(explain)?;
         let (first, end) = (ledger.oldest(), ledger.reach());
         println!(
             "I\trpc_history\tfirst\t{}\tlast\t{}\tmissing_below_head\t{}\tdropped\t{}\tmb\t{}\tread_again\t{}\ttorn\t{}",
@@ -221,7 +277,7 @@ impl Archive {
             return;
         }
         desk.given = (ticket, entry.number());
-        desk.shedding = desk.waiting + bytes > if desk.shedding { MOST_WAITING / 2 } else { MOST_WAITING };
+        desk.shedding = desk.waiting + self.ledger.waiting() + bytes > if desk.shedding { MOST_WAITING / 2 } else { MOST_WAITING };
         if desk.shedding || !entry.is_whole() {
             drop(desk);
             return self.miss(ticket, entry.number());
@@ -251,7 +307,7 @@ impl Archive {
 
     pub fn settle(&self, number: u64, hash: &B256, patience: Duration) -> bool {
         self.press(true);
-        let kept = self.settles(number, hash, Instant::now() + patience);
+        let kept = self.settles(number, hash, Instant::now() + patience) && self.ledger.sync().is_ok();
         self.press(false);
         kept
     }
@@ -263,18 +319,31 @@ impl Archive {
         self.bell.notify_one();
     }
 
+    fn holds(&self, number: u64, hash: &B256) -> bool {
+        self.ledger.is_stored(number) && matches!(self.ledger.by_number(number), Ok(Some(place)) if place.hash == *hash)
+    }
+
     fn settles(&self, number: u64, hash: &B256, until: Instant) -> bool {
         loop {
-            if matches!(self.ledger.by_number(number), Ok(Some(place)) if place.hash == *hash) {
+            if self.holds(number, hash) {
                 return true;
             }
             let (ticket, newest) = self.hold().given;
             let left_out = newest >= number && self.settled.load(Ordering::Acquire) >= ticket;
             if left_out || self.lost.load(Ordering::Acquire) || Instant::now() >= until {
-                return matches!(self.ledger.by_number(number), Ok(Some(place)) if place.hash == *hash);
+                return self.holds(number, hash);
             }
             std::thread::sleep(LOOK_AGAIN);
         }
+    }
+
+    pub fn pressing(self: &Arc<Archive>) -> Pressing {
+        let (archive, presser) = (Arc::clone(self), self.ledger.presser());
+        let press = move || {
+            let gate = Behind(Quiet::new(&archive.lull, &archive.hurry, &archive.hurry));
+            if archive.hurry.load(Ordering::Acquire) { None } else { Some(presser.press(&gate).map_err(explain)) }
+        };
+        Pressing { kind: "rpc_history", press: Box::new(press), resting: None }
     }
 
     pub fn close(&self) {
@@ -316,7 +385,7 @@ impl Archive {
 
     pub fn run(&self, shelves: Shelves) {
         let _ = sysraw::thread::set_nice(0, NICE);
-        let mut scribe = Scribe { archive: self, shelves, staged_at: None, ticket: 0, bytes: 0, resting: None, hole: None, unsent: Cell::new(0) };
+        let mut scribe = Scribe { archive: self, shelves, staged_at: None, ticket: 0, resting: None, hole: None };
         loop {
             let patience = scribe.staged_at.map(|since| LONGEST_STAGED.saturating_sub(since.elapsed()));
             match self.next(patience) {
@@ -341,11 +410,11 @@ pub struct Past {
 
 pub fn fill(directory: &str, chain: u64, budget: u64, blocks: impl Iterator<Item = Option<Past>>) -> Result<u64, String> {
     std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
-    let present = sequences(directory, SUFFIX)?;
-    let (lull, hurry, unsent) = (coil::Lull::new(), AtomicBool::new(true), Cell::new(0));
-    let gate = Quiet { lull: &lull, hurry: &hurry, urgent: &hurry, unsent: &unsent };
+    let present = sequences(directory, SUFFIXES)?;
+    let (lull, hurry) = (coil::Lull::new(), AtomicBool::new(true));
+    let gate = Quiet::new(&lull, &hurry, &hurry);
     let settings = Settings { prefix: format!("{}/", directory).into_bytes(), chain, limits: Limits::of(budget) };
-    let Opened { mut writer, .. } = ledger::open(settings, &present, &gate).map_err(explain)?;
+    let Opened { ledger, mut writer, .. } = ledger::open(settings, &present);
     let mut kept = 0;
     for block in blocks {
         let block = block.ok_or("a block cannot be read")?;
@@ -355,8 +424,8 @@ pub fn fill(directory: &str, chain: u64, budget: u64, blocks: impl Iterator<Item
         let senders: Vec<evm::Address> = crate::chain::recover(&transactions, SIGNERS).ok_or("a signature cannot be read")?;
         let withdrawals = crate::history::withdrawals_of(&block.body);
         let draft = ledger::Draft { number: block.number, hash: &block.hash, header: &block.header, timestamp_millis: None, transactions, tx_hashes: &tx_hashes, senders: &senders, receipts: &block.receipts, withdrawals: &withdrawals, access_list: &[] };
-        kept += u64::from(writer.put(&draft, &gate).map_err(explain)?);
-        if writer.staged() >= CHUNK {
+        kept += u64::from(writer.put(&draft));
+        if ledger.waiting() >= CHUNK {
             writer.flush(&gate).map_err(explain)?;
         }
     }
@@ -375,20 +444,11 @@ struct Scribe<'a> {
     shelves: Shelves,
     staged_at: Option<Instant>,
     ticket: u64,
-    bytes: usize,
     resting: Option<Instant>,
     hole: Option<(u64, u64)>,
-    unsent: Cell<u64>,
 }
 
 impl Scribe<'_> {
-    fn trouble(&mut self, reason: String) {
-        if self.hole.is_none() {
-            crate::halt::say(&format!("E\trpc_history\tnothing is written for now: {}", reason));
-        }
-        self.resting = Some(Instant::now() + REST_AFTER_TROUBLE);
-    }
-
     fn missed(&mut self, first: u64, last: u64) {
         crate::metrics::RPC_HISTORY_DROPPED.add(last - first + 1);
         self.shelves.writer.cut(first);
@@ -404,54 +464,45 @@ impl Scribe<'_> {
             }
             Task::Keep { ticket, entry, bytes } => {
                 self.ticket = ticket;
-                self.bytes += bytes;
+                self.archive.hold().waiting -= bytes;
                 self.keep(&entry);
             }
         }
-        if self.shelves.writer.staged() >= CHUNK || self.bytes >= MOST_WAITING / 2 {
+        if self.archive.ledger.waiting() >= CHUNK {
             self.flush();
         }
     }
 
     fn keep(&mut self, entry: &Entry) {
         let number = entry.number();
-        if self.resting.is_some_and(|until| Instant::now() < until) {
+        if !self.shelves.writer.put(&entry.draft()) {
             return self.missed(number, number);
         }
-        let gate = Quiet { lull: &self.archive.lull, hurry: &self.archive.hurry, urgent: &self.archive.urgent, unsent: &self.unsent };
-        match self.shelves.writer.put(&entry.draft(), &gate) {
-            Ok(true) => {
-                self.resting = None;
-                if let Some((first, last)) = self.hole.take() {
-                    crate::halt::say(&format!("E\trpc_history\tblocks {} to {} are missing on the disk", first, last));
-                }
-            }
-            Ok(false) => self.missed(number, number),
-            Err(error) => {
-                self.trouble(explain(error));
-                self.missed(number, number);
-            }
+        if let Some((first, last)) = self.hole.take() {
+            crate::say::alarm(&format!("E\trpc_history\tblocks {} to {} are missing on the disk", first, last));
         }
     }
 
-    fn flush(&mut self) {
+    fn write(&mut self) -> Result<(), String> {
         let writer = &mut self.shelves.writer;
         if let Ok(free) = sysraw::file::free_bytes(self.shelves.directory.as_raw_fd()) {
             writer.set_budget(self.shelves.budget.min((self.archive.ledger.size() + free).saturating_sub(KEPT_FREE)));
-            if free < LEAST_FREE && self.resting.is_none_or(|until| Instant::now() >= until) {
-                self.trouble(format!("less than {} GB are free, and the state needs them", LEAST_FREE >> 30));
+            if free < LEAST_FREE {
+                return Err(format!("less than {} GB are free, and the state needs them", LEAST_FREE >> 30));
             }
         }
-        let gate = Quiet { lull: &self.archive.lull, hurry: &self.archive.hurry, urgent: &self.archive.urgent, unsent: &self.unsent };
-        if let Err(error) = self.shelves.writer.flush(&gate) {
-            self.trouble(explain(error));
-        }
-        if let Some((first, last)) = self.shelves.writer.take_lost() {
-            self.missed(first, last);
+        writer.flush(&Quiet::new(&self.archive.lull, &self.archive.hurry, &self.archive.urgent)).map_err(explain)
+    }
+
+    fn flush(&mut self) {
+        if self.resting.is_none_or(|until| Instant::now() >= until) {
+            let failed = self.write().err();
+            if let (Some(reason), None) = (&failed, self.resting) {
+                crate::say::alarm(&format!("E\trpc_history\tnothing is written for now: {}", reason));
+            }
+            self.resting = failed.map(|_| Instant::now() + REST_AFTER_TROUBLE);
         }
         self.archive.settled.store(self.ticket, Ordering::Release);
-        self.archive.hold().waiting -= self.bytes;
-        self.bytes = 0;
         self.staged_at = None;
         self.archive.count();
     }
@@ -460,7 +511,7 @@ impl Scribe<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::history::{Chronicle, Gathered, History, Marks};
+    use crate::history::{Chronicle, History, Marks};
     use crate::rpc_service::tests::test_entry;
 
     #[test]
@@ -543,10 +594,10 @@ mod tests {
         let history = std::sync::RwLock::new(history);
         let served = || {
             let chronicle = Chronicle { history: &history, disk: archive.disk(), marks: Marks { head: 7, safe: None, finalized: None } };
-            let finds = |request: rpc::Request| matches!(chronicle.gather(&request, 100), Some(Ok(Gathered::Block(_))));
+            let finds = |tag: rpc::BlockTag| matches!(chronicle.find_whole(tag), Ok(Some(_)));
             blocks.iter().map(|block| {
-                let named = finds(rpc::Request::BlockByHash { hash: block.hash(), full: false });
-                assert_eq!(named, finds(rpc::Request::BlockByNumber { tag: rpc::BlockTag::Number(block.number()), full: false }));
+                let named = finds(rpc::BlockTag::Hash(block.hash()));
+                assert_eq!(named, finds(rpc::BlockTag::Number(block.number())));
                 named
             }).filter(|named| *named).count()
         };
@@ -555,6 +606,32 @@ mod tests {
         assert_eq!(served(), 4);
         std::fs::remove_dir_all(&directory).unwrap();
     }
+
+    #[test]
+    fn a_full_file_far_behind_the_newest_block_is_made_smaller_and_still_answers() {
+        let directory = format!("{}/sw-archive-press-{}", std::env::temp_dir().display(), std::process::id());
+        let _ = std::fs::remove_dir_all(&directory);
+        let open = |head: u64, known: &HashMap<u64, B256>| Archive::open(&directory, 8453, 1 << 26, coil::Lull::new(), head, known).unwrap();
+        let blocks: Vec<Arc<Entry>> = (0..120).map(|number| test_entry(number * 10, 1000, 100)).collect();
+        let (archive, shelves) = open(0, &HashMap::default());
+        for (at, entry) in blocks.iter().enumerate() {
+            archive.keep(at as u64 + 1, Arc::clone(entry));
+        }
+        archive.close();
+        archive.run(shelves);
+        assert!((archive.pressing().press)().is_none());
+        let (archive, _) = open(1190, &[(1190, blocks[119].hash())].into_iter().collect());
+        let (before, mut pressing) = (archive.ledger.size(), archive.pressing());
+        while (pressing.press)().unwrap().unwrap() {}
+        assert!(archive.ledger.size() < before);
+        assert_eq!(names_of(&directory, 1, SUFFIXES), ["0000000001.chapter"]);
+        for block in blocks.iter() {
+            let place = archive.ledger.by_number(block.number()).unwrap().unwrap();
+            assert!(place.hash == block.hash() && archive.ledger.read(&place, ledger::Depth::Whole).unwrap().header == block.draft().header);
+        }
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
     #[test]
     fn an_indexed_range_can_extend_from_disk_into_memory() {
         let directory = format!("{}/sw-archive-range-{}", std::env::temp_dir().display(), std::process::id());
@@ -570,7 +647,7 @@ mod tests {
         let entry = test_entry(6, 2, 10);
         let draft = entry.draft();
         let txs = types::Bundle::gather(draft.transactions.iter().copied());
-        history.insert(6, *draft.hash, draft.header.to_vec(), txs, draft.tx_hashes.to_vec(), draft.receipts.to_vec(), Some(draft.senders.to_vec()), crate::history::Beyond::default());
+        history.insert(6, *draft.hash, draft.header.to_vec(), txs, draft.tx_hashes.to_vec(), Some(draft.receipts.to_vec()), Some(draft.senders.to_vec()), crate::history::Beyond::default());
         let history = std::sync::RwLock::new(history);
         let chronicle = Chronicle { history: &history, disk: archive.disk(), marks: Marks { head: 6, safe: None, finalized: None } };
         let mut filter = rpc::LogFilter {
@@ -580,12 +657,13 @@ mod tests {
             addresses: vec![[0xaa; 20]],
             topics: Vec::new(),
         };
-        let Some(Ok(Gathered::Range(places))) = chronicle.gather(&rpc::Request::GetLogs(filter.clone()), 2) else { panic!("indexed range") };
+        let places = chronicle.logs(&filter).unwrap();
         assert_eq!(places.iter().map(crate::history::Held::number).collect::<Vec<_>>(), (1..=6).collect::<Vec<_>>());
         assert!(matches!(places.last(), Some(crate::history::Held::Memory(_))));
         filter.addresses.clear();
-        let refusal = chronicle.gather(&rpc::Request::GetLogs(filter), 2);
-        assert!(matches!(refusal, Some(Err(error)) if error.code == crate::history::LIMIT_EXCEEDED));
+        let network = crate::network::Network::Base(&chainspec::BASE_MAINNET);
+        let refusal = crate::history::Reader { blocks: chronicle, network: &network, most_bytes: 2, rest: &mut || () }.logs(&filter).err();
+        assert!(refusal.is_some_and(|refusal| refusal.code == rpc::LIMIT_EXCEEDED));
         std::fs::remove_dir_all(&directory).unwrap();
     }
 

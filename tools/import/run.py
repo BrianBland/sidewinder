@@ -1,21 +1,20 @@
 import json
 import os
-import re
 import subprocess
 import sys
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import clauses
+import workspace
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-CRATES = os.path.join(ROOT, "crates")
 WORK = os.environ.get("SW_IMPORT_DIR", "/tmp/sw-import")
 RPC = os.environ.get("SW_BASE_RPC", "")
 DB = os.environ.get("SW_RETH_MDBX", "")
 STORES = os.environ.get("SW_COIL_DIR", "")
-FILES = [".pages", ".code", ".meta", ".tab0", ".gen0", ".wal.0000000000000001"]
-USAGE = """usage: tools/import/run.py [--db FILE] [--rpc URL] [--out DIR] [--name NAME] [--block N] [importer flags]
+HASHES = 256
+LARGE_STORAGE = str(1 << 20)
+USAGE = """usage: ./sidewinder import [--db FILE] [--rpc URL] [--out DIR] [--name NAME] [--block N] [--threads N]
 
 Reads the state out of a reth database and writes it as a sidewinder snapshot, DIR/NAME-N/coil.*,
 where N is the block the database stands at. The database is opened read-only and is not changed.
@@ -26,7 +25,6 @@ where N is the block the database stands at. The database is opened read-only an
   --name NAME    first part of the snapshot's directory name (default mainnet)
   --block N      the block to import, when it should not be asked of the node
   --threads N    importer threads (default: every core)
-  --mode M       all (default: import, then read everything back and check the state root), import, verify, spot
   --build-only   build the importer and print its path
   -h, --help     this text
 
@@ -35,64 +33,23 @@ What it needs:
     StorageHashing stage checkpoints must both be at block N, which is where a node that was shut down cleanly
     stands. The importer reads reth's hashed tables and checks at the end that they did not change meanwhile.
   * the node is asked for N (eth_syncing, or eth_blockNumber when it reports no sync) and for the state root,
-    hash and parent of block N (eth_getBlockByNumber). The importer itself checks that the database is at N.
-  * room in DIR for the whole state, a little under the size of reth's own state tables. Base mainnet in late
-    2026: about 1.5 TB. Fast NVMe on both sides; the pass is limited by reading the database.
-  * time: hours, not days, on a machine with many cores. The last part reads every entry back and recomputes
-    the state root, so a snapshot that ends with RESULT ok and a .READY file beside it is a checked one.
+    hash and parent of block N (eth_getBlockByNumber), for its header (debug_getRawHeader) and for the hashes
+    of the 256 blocks before it, which contracts can ask for. The importer itself checks that the database is at N.
+  * room in DIR for the whole state. Base mainnet in late 2026: about 0.75 TB.
+    Fast NVMe on both sides; the pass is limited by reading the database.
+  * time: hours, not days, on a machine with many cores. RESULT ok and a .READY file beside the snapshot mean
+    that it is whole and has the state root of block N.
 
-Then build the root frontier from it and start the node (docs/NODE.md, Snapshots):
-  tools/rootd/run.py frontier --store DIR/NAME-N/coil --out DIR/rootd-N/state
-  ./sidewinder run --coil DIR/NAME-N/coil --overlay NODE/coil --roots DIR/rootd-N/state --anchor N --rpc URL
+Then build the root frontier from it, which reads every entry back and checks the state root, and start the node
+(docs/NODE.md, Snapshots):
+  ./sidewinder frontier --store DIR/NAME-N/coil --out DIR/rootd-N/state
+  ./sidewinder run --coil DIR/NAME-N/coil --overlay NODE/coil --roots DIR/rootd-N/state
 
 Building uses cargo; SW_IMPORT_DIR is the build directory and SW_TARGET_CPU the -C target-cpu (default native)."""
 
 
-def deps_of(name):
-    text = open(os.path.join(CRATES, name, "BUILD.bazel")).read()
-    return sorted(set(re.findall(r'"//crates/([a-z0-9_]+)"', text)))
-
-
-def closure(names):
-    seen = []
-    todo = list(names)
-    while todo:
-        name = todo.pop()
-        if name in seen:
-            continue
-        seen.append(name)
-        todo.extend(deps_of(name))
-    return sorted(seen)
-
-
 def build():
-    direct = ["coil", "import", "keccak", "mdbx", "stateroot", "sys", "sysraw", "trie", "u256"]
-    members = closure(direct)
-    for name in members:
-        directory = os.path.join(WORK, name)
-        os.makedirs(directory, exist_ok=True)
-        lines = ["[package]", 'name = "%s"' % name, 'version = "0.0.0"', 'edition = "2024"', "", "[lib]",
-                 'path = "%s"' % clauses.root(name, WORK, CRATES), "", "[dependencies]"]
-        lines += ['%s = { path = "../%s" }' % (dep, dep) for dep in deps_of(name)]
-        lines += ["", "[lints.rust]", 'unexpected_cfgs = "allow"']
-        open(os.path.join(directory, "Cargo.toml"), "w").write("\n".join(lines) + "\n")
-    directory = os.path.join(WORK, "import_driver")
-    os.makedirs(directory, exist_ok=True)
-    lines = ["[package]", 'name = "import_driver"', 'version = "0.0.0"', 'edition = "2024"', "", "[[bin]]",
-             'name = "import_driver"', 'path = "%s"' % os.path.join(ROOT, "tools", "import", "driver.rs"), "",
-             "[dependencies]"]
-    lines += ['%s = { path = "../%s" }' % (dep, dep) for dep in direct]
-    open(os.path.join(directory, "Cargo.toml"), "w").write("\n".join(lines) + "\n")
-    workspace = ["[workspace]", 'resolver = "2"',
-                 "members = [" + ", ".join('"%s"' % member for member in members + ["import_driver"]) + "]", "",
-                 "[profile.release]", "opt-level = 3", "debug = 1", "codegen-units = 1", 'panic = "abort"', ""]
-    open(os.path.join(WORK, "Cargo.toml"), "w").write("\n".join(workspace))
-    env = dict(os.environ)
-    env.setdefault("RUSTUP_TOOLCHAIN", "stable")
-    env["PATH"] = os.path.expanduser("~/.cargo/bin") + os.pathsep + env.get("PATH", "")
-    env["RUSTFLAGS"] = "-C target-cpu=%s -A warnings" % os.environ.get("SW_TARGET_CPU", "native")
-    subprocess.run(["cargo", "build", "-q", "--release", "-p", "import_driver"], cwd=WORK, env=env, check=True)
-    return os.path.join(WORK, "target", "release", "import_driver")
+    return workspace.build(WORK, {"import_driver": os.path.join(ROOT, "tools", "import", "driver.rs")}, workspace.WHOLE)[0]
 
 
 def rpc(address, method, params):
@@ -136,18 +93,13 @@ def take(arguments, name, default):
     return default
 
 
-def sizes(prefix):
-    logical = 0
-    physical = 0
-    for suffix in FILES:
-        try:
-            status = os.stat(prefix + suffix)
-        except FileNotFoundError:
-            continue
-        logical += status.st_size
-        physical += status.st_blocks * 512
-        print("size %s logical %d on-disk %d" % (suffix, status.st_size, status.st_blocks * 512))
-    print("size total logical %d on-disk %d (%.1f GiB)" % (logical, physical, physical / 2**30))
+def write_hashes(address, prefix, block, header):
+    before = [(number, rpc(address, "eth_getBlockByNumber", [hex(number), False])["hash"]) for number in range(max(0, block - HASHES), block)]
+    lines = ["%d %s" % line for line in before] + ["%d %s %d" % (block, header["hash"], int(header["timestamp"], 16))]
+    with open(prefix + ".hashes", "w") as out:
+        out.write("\n".join(lines) + "\n")
+    with open(prefix + ".hashes.header", "wb") as out:
+        out.write(bytes.fromhex(rpc(address, "debug_getRawHeader", [hex(block)]).removeprefix("0x")))
 
 
 def main():
@@ -160,9 +112,12 @@ def main():
     stores = os.path.expanduser(take(arguments, "--out", STORES))
     name = take(arguments, "--name", "mainnet")
     block = take(arguments, "--block", None)
+    threads = take(arguments, "--threads", str(os.cpu_count()))
     if "--build-only" in arguments:
         print(build())
         return
+    if arguments:
+        sys.exit("import: unknown argument %s\n\n%s" % (arguments[0], USAGE))
     if not os.path.isfile(database):
         sys.exit("import: no reth database at %s\n        Give the path of reth's db/mdbx.dat with --db FILE.\n\n%s" % (database or "(none given)", USAGE))
     if not address or not stores:
@@ -173,20 +128,14 @@ def main():
     directory = os.path.join(stores, "%s-%d" % (name, block))
     os.makedirs(directory, exist_ok=True)
     prefix = os.path.join(directory, "coil")
-    command = [binary, "--db", database, "--out", prefix, "--block", str(block), "--expected", header["stateRoot"],
-               "--hash", header["hash"], "--parent", header["parentHash"], "--log", os.path.join(directory, "import.log")]
-    code = subprocess.run(command + arguments).returncode
-    sizes(prefix)
-    full = "--shards" not in arguments and "--code-limit" not in arguments
-    checked = "--mode" not in arguments or arguments[arguments.index("--mode") + 1] in ("all", "verify")
-    if code == 0 and full and checked:
-        with open(directory + ".READY", "w") as ready:
-            ready.write(header["stateRoot"] + "\n")
-        print("wrote %s.READY" % directory)
-        print("next: tools/rootd/run.py frontier --store %s --out %s" % (prefix, os.path.join(stores, "rootd-%d" % block, "state")))
-    elif code != 0:
-        print("import: the importer stopped with code %d; its last lines are in %s" % (code, os.path.join(directory, "import.log")))
-    sys.exit(code)
+    code = subprocess.run([binary, database, prefix, str(block), header["hash"], header["parentHash"], header["stateRoot"], LARGE_STORAGE, threads]).returncode
+    if code != 0:
+        sys.exit(code)
+    write_hashes(address, prefix, block, header)
+    with open(directory + ".READY", "w") as ready:
+        ready.write(header["stateRoot"] + "\n")
+    print("wrote %s.READY" % directory)
+    print("next: ./sidewinder frontier --store %s --out %s" % (prefix, os.path.join(stores, "rootd-%d" % block, "state")))
 
 
 if __name__ == "__main__":

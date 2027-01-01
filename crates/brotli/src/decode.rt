@@ -1,5 +1,5 @@
 #![dialect(Rust)]
-use crate::bits::BitReader;
+use lsbits::BitReader;
 use crate::huffman;
 use crate::prefix::read_prefix_code;
 use crate::tables::BLOCK_LENGTH_BASE;

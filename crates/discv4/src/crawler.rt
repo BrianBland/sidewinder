@@ -1,0 +1,296 @@
+use crate::packet;
+use crate::packet::Endpoint;
+use crate::packet::Message;
+use crate::packet::Node;
+use crate::packet::Outgoing;
+use enr::Enr;
+use keyops::KeyOps;
+
+pub const MOST_PEERS: usize = 1024;
+pub const TIMEOUT_MS: u64 = 1_000;
+pub const AGAIN_MS: u64 = 600_000;
+pub const NEAREST: usize = 16;
+const MOST_ASKED: usize = 32;
+const PROOF_MS: u64 = 86_400_000;
+const PACKET_LIFE_MS: u64 = 20_000;
+const PING_BACK_MS: u64 = 500;
+
+pub struct Datagram {
+    pub to: Endpoint,
+    pub bytes: Vec<u8>,
+}
+
+pub struct Found {
+    pub node: Node,
+    pub record: Enr,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Ping,
+    Record,
+    Walk { seen: usize },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Due { step: Step, at: u64 },
+    Asked { step: Step, at: u64, hash: [u8; 32] },
+}
+
+#[derive(Clone, Copy)]
+struct Peer {
+    id: [u8; 32],
+    node: Node,
+    proved: Option<u64>,
+    state: State,
+}
+
+pub struct Crawler {
+    secret: [u8; 32],
+    key: [u8; 64],
+    endpoint: Endpoint,
+    record: Enr,
+    unix_ms_at_zero: u64,
+    peers: Vec<Peer>,
+    asked: usize,
+    out: Vec<Datagram>,
+    found: Vec<Found>,
+}
+
+impl Peer {
+    fn is_proved(&self, now: u64) -> bool {
+        self.proved.is_some_and(|at| now < at.saturating_add(PROOF_MS))
+    }
+
+    fn is_dead(&self) -> bool {
+        match self.state {
+            State::Due { at, .. } => self.proved.is_none() && at > 0,
+            State::Asked { .. } => false,
+        }
+    }
+
+    fn rest(&self) -> Option<u64> {
+        match self.state {
+            State::Due { step: Step::Ping, at } if at > 0 => Some(at),
+            State::Due { .. } | State::Asked { .. } => None,
+        }
+    }
+
+    fn after(step: Step, now: u64) -> State {
+        match step {
+            Step::Ping => State::Due { step: Step::Record, at: now.saturating_add(PING_BACK_MS) },
+            Step::Record => State::Due { step: Step::Walk { seen: 0 }, at: now },
+            Step::Walk { .. } => State::Due { step: Step::Ping, at: now.saturating_add(AGAIN_MS) },
+        }
+    }
+}
+
+fn distance(target: &[u8; 32], id: &[u8; 32]) -> [u8; 32] {
+    let mut far = *id;
+    for (byte, other) in far.iter_mut().zip(target.iter()) {
+        *byte ^= *other;
+    }
+    far
+}
+
+impl Crawler {
+    pub fn new_by<K: KeyOps>(secret: [u8; 32], endpoint: Endpoint, record: Enr, unix_ms_at_zero: u64) -> Option<Crawler> {
+        let key = K::public_key(&secret)?;
+        Some(Crawler { secret, key, endpoint, record, unix_ms_at_zero, peers: Vec::new(), asked: 0, out: Vec::new(), found: Vec::new() })
+    }
+
+    pub fn len(&self) -> usize {
+        self.peers.len()
+    }
+
+    pub fn proved(&self, now: u64) -> usize {
+        self.peers.iter().filter(|peer| peer.is_proved(now)).count()
+    }
+
+    pub fn take_datagrams(&mut self) -> Vec<Datagram> {
+        core::mem::take(&mut self.out)
+    }
+
+    pub fn take_found(&mut self) -> Vec<Found> {
+        core::mem::take(&mut self.found)
+    }
+
+    fn index_of(&self, id: &[u8; 32]) -> Option<usize> {
+        self.peers.iter().position(|peer| peer.id == *id)
+    }
+
+    fn peer_mut(&mut self, id: &[u8; 32]) -> Option<&mut Peer> {
+        self.peers.iter_mut().find(|peer| peer.id == *id)
+    }
+
+    fn worst(&mut self) -> Option<&mut Peer> {
+        let ranked = self.peers.iter_mut().filter_map(|peer| Some((if peer.is_dead() { 0 } else { peer.rest()? }, peer)));
+        let worst = ranked.fold(None, |worst: Option<(u64, &mut Peer)>, next| match worst {
+            Some(worst) if worst.0 <= next.0 => Some(worst),
+            _ => Some(next),
+        });
+        worst.map(|(_, peer)| peer)
+    }
+
+    pub fn add(&mut self, node: &Node) {
+        if node.key == self.key || node.endpoint.udp == 0 {
+            return;
+        }
+        let id = node.id();
+        let fresh = Peer { id: id, node: *node, proved: None, state: State::Due { step: Step::Ping, at: 0 } };
+        let room = self.peers.len() < MOST_PEERS;
+        let place = match self.index_of(&id) {
+            Some(index) => self.peers.get_mut(index).filter(|peer| peer.is_dead()),
+            None if room => {
+                self.peers.push(fresh);
+                None
+            }
+            None => self.worst(),
+        };
+        if let Some(peer) = place {
+            *peer = fresh;
+        }
+    }
+
+    fn unix_seconds(&self, now: u64) -> u64 {
+        self.unix_ms_at_zero.saturating_add(now) / 1000
+    }
+
+    fn send<K: KeyOps>(&mut self, to: Endpoint, message: &Outgoing, now: u64) -> Option<[u8; 32]> {
+        let expiration = self.unix_seconds(now.saturating_add(PACKET_LIFE_MS));
+        let (hash, bytes) = packet::encode_by::<K>(&self.secret, message, expiration, self.record.seq())?;
+        self.out.push(Datagram { to, bytes });
+        Some(hash)
+    }
+
+    pub fn poll_by<K: KeyOps>(&mut self, wanted: Option<&[u8; 64]>, now: u64) {
+        self.expire(now);
+        let mut peers = core::mem::take(&mut self.peers);
+        for peer in peers.iter_mut() {
+            let State::Due { step, at } = peer.state else { continue };
+            let message = match (step, wanted) {
+                (Step::Ping, _) => Outgoing::Ping { from: self.endpoint, to: peer.node.endpoint },
+                (Step::Record, Some(_)) => Outgoing::EnrRequest,
+                (Step::Walk { .. }, Some(target)) => Outgoing::FindNode { target: *target },
+                (Step::Record | Step::Walk { .. }, None) => continue,
+            };
+            if at > now || self.asked >= MOST_ASKED {
+                continue;
+            }
+            if let Some(hash) = self.send::<K>(peer.node.endpoint, &message, now) {
+                peer.state = State::Asked { step, at: now, hash };
+                self.asked = self.asked.saturating_add(1);
+            }
+        }
+        self.peers = peers;
+    }
+
+    fn expire(&mut self, now: u64) {
+        self.asked = 0;
+        for peer in self.peers.iter_mut() {
+            let State::Asked { step, at, .. } = peer.state else { continue };
+            if now < at.saturating_add(TIMEOUT_MS) {
+                self.asked = self.asked.saturating_add(1);
+            } else if step == Step::Ping {
+                peer.proved = None;
+                peer.state = State::Due { step: Step::Ping, at: now.saturating_add(AGAIN_MS) };
+            } else {
+                peer.state = Peer::after(step, now);
+            }
+        }
+    }
+
+    pub fn handle_by<K: KeyOps>(&mut self, from: ([u8; 4], u16), datagram: &[u8], now: u64) -> bool {
+        let Some(received) = packet::decode_by::<K>(datagram) else { return false };
+        if received.sender == self.key {
+            return true;
+        }
+        let id = keccak::keccak256_64(&received.sender);
+        let seconds = self.unix_seconds(now);
+        match received.message {
+            Message::Ping { tcp, expiration } if expiration >= seconds => {
+                let endpoint = Endpoint { ip: from.0, udp: from.1, tcp };
+                self.pinged::<K>(&Node { endpoint, key: received.sender }, &id, received.hash, now);
+            }
+            Message::Pong { ping_hash, expiration } if expiration >= seconds => {
+                if let Some(peer) = self.answered(&id, Step::Ping, &ping_hash, now) {
+                    peer.proved = Some(now);
+                }
+            }
+            Message::FindNode { target, expiration } if expiration >= seconds => self.name_nearest::<K>(&id, &target, now),
+            Message::Neighbors { nodes, expiration } if expiration >= seconds => self.offered(&id, nodes.as_slice(), now),
+            Message::EnrRequest { expiration } if expiration >= seconds => {
+                if let Some(to) = self.proved_endpoint(&id, now) {
+                    let record = self.record.raw().to_vec();
+                    self.send::<K>(to, &Outgoing::EnrResponse { request_hash: received.hash, record: record.as_slice() }, now);
+                }
+            }
+            Message::EnrResponse { request_hash, record } => {
+                if let Some(peer) = self.answered(&id, Step::Record, &request_hash, now) {
+                    let node = peer.node;
+                    if let Some(record) = Enr::decode_by::<K>(record).ok().filter(|record| *record.node_id() == id) {
+                        self.found.push(Found { node, record });
+                    }
+                }
+            }
+            Message::Ping { .. } | Message::Pong { .. } | Message::FindNode { .. } | Message::Neighbors { .. } | Message::EnrRequest { .. } => {}
+        }
+        true
+    }
+
+    fn pinged<K: KeyOps>(&mut self, node: &Node, id: &[u8; 32], ping_hash: [u8; 32], now: u64) {
+        self.send::<K>(node.endpoint, &Outgoing::Pong { to: node.endpoint, ping_hash }, now);
+        let room = self.peers.len() < MOST_PEERS / 2;
+        match self.peer_mut(id) {
+            Some(peer) => {
+                let known = peer.node.endpoint;
+                if peer.is_dead() || (known.ip, known.udp) != (node.endpoint.ip, node.endpoint.udp) {
+                    *peer = Peer { id: *id, node: *node, proved: None, state: State::Due { step: Step::Ping, at: 0 } };
+                } else {
+                    peer.node = *node;
+                }
+            }
+            None if room => self.add(node),
+            None => {}
+        }
+    }
+
+    fn answered(&mut self, id: &[u8; 32], what: Step, answer_to: &[u8; 32], now: u64) -> Option<&mut Peer> {
+        let peer = self.peer_mut(id)?;
+        let State::Asked { step, at, hash } = peer.state else { return None };
+        if step != what || *answer_to != hash || now >= at.saturating_add(TIMEOUT_MS) {
+            return None;
+        }
+        peer.state = Peer::after(step, now);
+        Some(peer)
+    }
+
+    fn offered(&mut self, id: &[u8; 32], nodes: &[Node], now: u64) {
+        let Some(peer) = self.peer_mut(id) else { return };
+        let State::Asked { step: Step::Walk { seen }, at, hash } = peer.state else { return };
+        if now >= at.saturating_add(TIMEOUT_MS) {
+            return;
+        }
+        let step = Step::Walk { seen: seen.saturating_add(nodes.len()) };
+        peer.state = if seen.saturating_add(nodes.len()) < NEAREST { State::Asked { step, at, hash } } else { Peer::after(step, now) };
+        for node in nodes.iter().take(NEAREST.saturating_sub(seen)) {
+            self.add(node);
+        }
+    }
+
+    fn proved_endpoint(&self, id: &[u8; 32], now: u64) -> Option<Endpoint> {
+        self.peers.iter().find(|peer| peer.id == *id && peer.is_proved(now)).map(|peer| peer.node.endpoint)
+    }
+
+    fn name_nearest<K: KeyOps>(&mut self, id: &[u8; 32], target: &[u8; 64], now: u64) {
+        let Some(to) = self.proved_endpoint(id, now) else { return };
+        let target = keccak::keccak256_64(target);
+        let mut near: Vec<&Peer> = self.peers.iter().filter(|peer| peer.is_proved(now)).collect();
+        near.sort_unstable_by_key(|peer| distance(&target, &peer.id));
+        let nodes: Vec<Node> = near.iter().take(NEAREST).map(|peer| peer.node).collect();
+        for some in nodes.chunks(packet::MAX_NEIGHBORS_PER_PACKET) {
+            self.send::<K>(to, &Outgoing::Neighbors { nodes: some }, now);
+        }
+    }
+}

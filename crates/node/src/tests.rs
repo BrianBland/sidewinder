@@ -1,4 +1,5 @@
 use std::rc::Rc;
+use std::sync::Arc;
 
 use evm::AccountDiff;
 use evm::AccountInfo;
@@ -10,16 +11,17 @@ use evm::B256;
 use u256::U256;
 
 use crate::header::parse_header;
-use crate::recover::senders_of;
-use crate::recover::Recovery;
+use crate::recover::{Recovery, Signers};
 use crate::state::Backing;
 use crate::state::CodeCache;
 use crate::state::Overlay;
 use crate::sync::transactions_of;
 use crate::vectors;
 
+#[derive(Default)]
 struct Fixed {
     storage_reads: u64,
+    code_reads: u64,
 }
 
 const HELD: Address = [7u8; 20];
@@ -50,6 +52,7 @@ impl Backing for Fixed {
     }
 
     fn code(&mut self, code_hash: &B256) -> Vec<u8> {
+        self.code_reads += 1;
         vec![code_hash[0], 0x00]
     }
 
@@ -97,7 +100,7 @@ fn truncated_header_is_rejected() {
 
 #[test]
 fn overlay_shadows_backing_after_diff() {
-    let mut overlay = Overlay::new(Fixed { storage_reads: 0 });
+    let mut overlay = Overlay::new(Fixed::default());
     assert!(overlay.storage(&HELD, &word(3)) == word(3));
     assert!(overlay.storage(&HELD, &word(3)) == word(3));
     assert!(overlay.backing_mut().storage_reads == 1);
@@ -128,36 +131,34 @@ fn overlay_shadows_backing_after_diff() {
 #[test]
 fn code_cache_survives_overlays_and_ages_out_cold_code() {
     let unit = Bytecode::new(&[0u8, 0u8]).padded().len() * 2;
-    let mut first = Overlay::with_cache(Fixed { storage_reads: 0 }, CodeCache::new(unit * 6));
+    let mut first = Overlay::with_cache(Fixed::default(), CodeCache::new(unit * 6));
     let a = first.code_by_hash(&[1u8; 32]);
     first.code_by_hash(&[2u8; 32]);
-    assert!(first.backing_code_reads == 2);
-    let mut second = Overlay::with_cache(Fixed { storage_reads: 0 }, first.take_cache());
+    assert!(first.backing().code_reads == 2);
+    let mut second = Overlay::with_cache(Fixed::default(), first.take_cache());
     assert!(Rc::ptr_eq(&second.code_by_hash(&[1u8; 32]), &a));
     second.code_by_hash(&[3u8; 32]);
     second.code_by_hash(&[4u8; 32]);
-    assert!(second.backing_code_reads == 2);
-    let mut third = Overlay::with_cache(Fixed { storage_reads: 0 }, second.take_cache());
+    assert!(second.backing().code_reads == 2);
+    let mut third = Overlay::with_cache(Fixed::default(), second.take_cache());
     assert!(Rc::ptr_eq(&third.code_by_hash(&[1u8; 32]), &a));
     let mut key: u8 = 5;
     while key <= 8 {
         third.code_by_hash(&[key; 32]);
         key += 1;
     }
-    assert!(third.backing_code_reads == 4);
-    let mut fourth = Overlay::with_cache(Fixed { storage_reads: 0 }, third.take_cache());
+    assert!(third.backing().code_reads == 4);
+    let mut fourth = Overlay::with_cache(Fixed::default(), third.take_cache());
     assert!(Rc::ptr_eq(&fourth.code_by_hash(&[1u8; 32]), &a));
     assert!(fourth.code_by_hash(&[8u8; 32]).bytes() == [8u8, 0u8].as_slice());
-    assert!(fourth.backing_code_reads == 0);
+    assert!(fourth.backing().code_reads == 0);
     assert!(fourth.code_by_hash(&[2u8; 32]).bytes() == [2u8, 0u8].as_slice());
-    assert!(fourth.backing_code_reads == 1);
-    let cache = fourth.take_cache();
-    assert!(cache.hits == 4 && cache.misses == 9);
+    assert!(fourth.backing().code_reads == 1);
 }
 
 #[test]
 fn destroyed_account_hides_backing_storage() {
-    let mut overlay = Overlay::new(Fixed { storage_reads: 0 });
+    let mut overlay = Overlay::new(Fixed::default());
     assert!(overlay.storage(&HELD, &word(8)) == word(8));
     let diff = StateDiff { accounts: Vec::new(), destroyed: vec![HELD], code: Vec::new() };
     overlay.apply(&diff);
@@ -176,7 +177,7 @@ fn destroyed_account_hides_backing_storage() {
 
 #[test]
 fn block_hashes_prefer_recorded_chain() {
-    let mut overlay = Overlay::new(Fixed { storage_reads: 0 });
+    let mut overlay = Overlay::new(Fixed::default());
     assert!(overlay.block_hash(4)[0] == 4);
     overlay.set_block_hash(6, &[0xeeu8; 32]);
     assert!(overlay.block_hash(6) == [0xeeu8; 32]);
@@ -254,129 +255,44 @@ fn body_of(transactions: &[Vec<u8>]) -> Vec<u8> {
     body
 }
 
-#[test]
-fn pipelined_recovery_returns_each_blocks_signers_in_order() {
-    let mut recovery = Recovery::new(3);
-    let mut expected: Vec<Vec<Address>> = Vec::new();
-    let mut number = 0u64;
-    while number < 12 {
-        let mut transactions: Vec<Vec<u8>> = Vec::new();
-        let mut senders: Vec<Address> = Vec::new();
-        let mut index = 0u64;
-        while index < number % 5 + 1 {
-            let (secret, address) = signer(number * 7 + index);
-            transactions.push(legacy_transaction(&secret, index, false));
-            senders.push(address);
-            index += 1;
+fn recovered(signers: &Signers) -> Option<Vec<Address>> {
+    for _ in 0..2000 {
+        if let Some(senders) = signers.ready() {
+            return Some(senders);
         }
-        recovery.submit(100 + number, body_of(transactions.as_slice()).as_slice());
-        expected.push(senders);
-        number += 1;
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
+    None
+}
+
+#[test]
+fn recovery_returns_each_blocks_signers_in_order_and_none_for_a_block_with_a_bad_signature() {
+    let recovery = Recovery::new(3);
+    let blocks: Vec<(Arc<Vec<u8>>, Vec<Address>)> = [0u64, 1, 2, 7, 8, 9, 40, 400].into_iter().enumerate().map(|(block, count)| {
+        let (raws, senders): (Vec<Vec<u8>>, Vec<Address>) = (0..count).map(|index| {
+            let (secret, address) = signer(block as u64 * 1000 + index);
+            (legacy_transaction(&secret, index, false), address)
+        }).unzip();
+        (Arc::new(body_of(raws.as_slice())), senders)
+    }).collect();
+    let asked: Vec<Arc<Signers>> = blocks.iter().map(|(body, _)| recovery.submit(body).unwrap()).collect();
     let (secret, _) = signer(99);
-    let good = legacy_transaction(&secret, 0, false);
-    let bad = legacy_transaction(&secret, 1, true);
-    recovery.submit(200, body_of(&[good.clone(), bad]).as_slice());
-    recovery.submit(201, &[0x80u8]);
-    number = 0;
-    while number < 12 {
-        assert_eq!(recovery.take(100 + number), Some(expected[number as usize].clone()));
-        number += 1;
+    let mut raws: Vec<Vec<u8>> = (0..29).map(|index| legacy_transaction(&secret, index, false)).collect();
+    raws[20] = legacy_transaction(&secret, 20, true);
+    let bad = recovery.submit(&Arc::new(body_of(raws.as_slice()))).unwrap();
+    for (signers, (_, senders)) in asked.iter().zip(blocks.iter()) {
+        assert_eq!(recovered(signers).as_ref(), Some(senders));
     }
-    assert_eq!(recovery.take(201), None);
-    assert_eq!(recovery.take(200), None);
-    assert_eq!(recovery.take(300), None);
-    assert_eq!(recovery.take(100), None);
-    assert_eq!((recovery.hits, recovery.misses), (12, 4));
-    assert_eq!(senders_of(body_of(&[good]).as_slice()), Some(vec![signer(99).1]));
-    let mut idle = Recovery::new(0);
-    idle.submit(1, body_of(&[legacy_transaction(&secret, 0, false)]).as_slice());
-    assert_eq!(idle.take(1), None);
+    let last = recovery.submit(&blocks[1].0).unwrap();
+    assert_eq!(recovered(&last).as_ref(), Some(&blocks[1].1));
+    assert_eq!(bad.ready(), None);
+    assert!(recovery.submit(&Arc::new(vec![0x80u8])).is_none());
 }
 
 #[test]
-fn a_block_handed_in_again_never_mixes_with_its_first_copy() {
-    let mut recovery = Recovery::new(4);
-    let mut round = 0u64;
-    while round < 40 {
-        let mut first: Vec<Vec<u8>> = Vec::new();
-        let mut second: Vec<Vec<u8>> = Vec::new();
-        let mut first_senders: Vec<Address> = Vec::new();
-        let mut second_senders: Vec<Address> = Vec::new();
-        let mut index = 0u64;
-        while index < 40 {
-            let (secret, address) = signer(2000 + index);
-            first.push(legacy_transaction(&secret, round, false));
-            first_senders.push(address);
-            let (secret, address) = signer(3000 + index);
-            second.push(legacy_transaction(&secret, round, false));
-            second_senders.push(address);
-            index += 1;
-        }
-        let body = body_of(first.as_slice());
-        recovery.submit(round, body.as_slice());
-        recovery.submit(round, body.as_slice());
-        assert_eq!(recovery.waiting(), 1);
-        assert_eq!(recovery.take(round), Some(first_senders));
-        recovery.submit(round, body.as_slice());
-        recovery.forget(round);
-        assert_eq!(recovery.waiting(), 0);
-        recovery.submit(round, body_of(second.as_slice()).as_slice());
-        assert_eq!(recovery.take(round), Some(second_senders));
-        round += 1;
-    }
-}
-
-#[test]
-fn chunked_recovery_keeps_order_across_threads_and_fails_whole_blocks() {
-    let mut recovery = Recovery::new(4);
-    let mut transactions: Vec<Vec<u8>> = Vec::new();
-    let mut senders: Vec<Address> = Vec::new();
-    let mut index = 0u64;
-    while index < 29 {
-        let (secret, address) = signer(500 + index);
-        transactions.push(legacy_transaction(&secret, index, false));
-        senders.push(address);
-        index += 1;
-    }
-    let mut broken = transactions.clone();
-    let (secret, _) = signer(700);
-    broken[20] = legacy_transaction(&secret, 0, true);
-    recovery.submit(1, body_of(transactions.as_slice()).as_slice());
-    recovery.submit(2, body_of(broken.as_slice()).as_slice());
-    recovery.submit(3, body_of(&transactions[0..9]).as_slice());
-    assert_eq!(recovery.take(2), None);
-    assert_eq!(recovery.take(1), Some(senders.clone()));
-    assert_eq!(recovery.take(3), Some(senders[0..9].to_vec()));
-    assert_eq!(senders_of(body_of(transactions.as_slice()).as_slice()), Some(senders));
-}
-
-#[test]
-fn ready_take_abandons_a_block_still_in_flight_without_disturbing_later_blocks() {
-    let mut recovery = Recovery::new(1);
-    let mut heavy: Vec<Vec<u8>> = Vec::new();
-    let mut heavy_senders: Vec<Address> = Vec::new();
-    let mut index = 0u64;
-    while index < 400 {
-        let (secret, address) = signer(900 + index);
-        heavy.push(legacy_transaction(&secret, index, false));
-        heavy_senders.push(address);
-        index += 1;
-    }
-    let (secret, address) = signer(1400);
-    let light = body_of(&[legacy_transaction(&secret, 0, false)]);
-    recovery.submit(1, body_of(heavy.as_slice()).as_slice());
-    recovery.submit(2, light.as_slice());
-    assert_eq!(recovery.take_ready(2), None);
-    assert_eq!(recovery.late, 1);
-    assert_eq!(recovery.take(1), Some(heavy_senders));
-    recovery.submit(3, light.as_slice());
-    assert_eq!(recovery.take(3), Some(vec![address]));
-    assert_eq!(recovery.take(2), None);
-    recovery.submit(4, light.as_slice());
-    let _ = recovery.take(4);
-    recovery.submit(5, light.as_slice());
-    std::thread::sleep(std::time::Duration::from_secs(1));
-    assert_eq!(recovery.take_ready(5), Some(vec![address]));
-    assert_eq!(recovery.late, 1);
+fn a_block_still_in_flight_is_not_waited_for() {
+    let recovery = Recovery::new(0);
+    let (secret, _) = signer(1400);
+    let signers = recovery.submit(&Arc::new(body_of(&[legacy_transaction(&secret, 0, false)]))).unwrap();
+    assert_eq!(signers.ready(), None);
 }

@@ -5,8 +5,11 @@ rattle_library(
     unproved_tests = ["tests"],
     deps = [
         "@rattle//library/std",
-        "//crates/ledger",
+        "//crates/record",
+        "//crates/seglog",
         "//crates/sys",
+        "//crates/u256",
+        "//crates/zstd",
     ],
 )
 

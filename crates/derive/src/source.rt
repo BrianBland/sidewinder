@@ -5,18 +5,9 @@ use types::TxType;
 use crate::blob::commitment_matches_versioned_hash;
 use crate::blob::decode_blob;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum InboxKind {
-    Calldata,
-    Blob,
-    UndecodableBlob,
-    MissingBlob,
-}
-
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct InboxData {
     pub sender: [u8; 20],
-    pub kind: InboxKind,
     pub data: Vec<u8>,
 }
 
@@ -57,18 +48,17 @@ fn find_blob<'a>(sidecars: &[BlobSidecar<'a>], versioned_hash: &[u8; 32]) -> Opt
     None
 }
 
-pub fn collect_inbox_data<'a>(raw_transactions: &[&[u8]], batch_inbox: &[u8; 20], blobs_enabled: bool, sidecars: &[BlobSidecar<'a>]) -> Vec<InboxData>
+pub fn collect_inbox_data<'a>(raw_transactions: &[&[u8]], batch_inbox: &[u8; 20], sidecars: &[BlobSidecar<'a>]) -> Option<Vec<InboxData>>
     panics_only_if { specs.Unmarked }
 {
-    collect_inbox_data_by::<Native>(raw_transactions, batch_inbox, blobs_enabled, sidecars)
+    collect_inbox_data_by::<Native>(raw_transactions, batch_inbox, sidecars)
 }
 
 pub fn collect_inbox_data_by<'a, K: KeyOps>(
     raw_transactions: &[&[u8]],
     batch_inbox: &[u8; 20],
-    blobs_enabled: bool,
     sidecars: &[BlobSidecar<'a>],
-) -> Vec<InboxData> {
+) -> Option<Vec<InboxData>> {
     let mut items: Vec<InboxData> = Vec::new();
     let mut index = 0;
     while index < raw_transactions.len() {
@@ -98,8 +88,8 @@ pub fn collect_inbox_data_by<'a, K: KeyOps>(
             Some(sender) => sender,
             None => continue,
         };
-        if tx.tx_type != TxType::Eip4844 || !blobs_enabled {
-            items.push(InboxData { sender: sender, kind: InboxKind::Calldata, data: crate::varint::copy_bytes(tx.input()) });
+        if tx.tx_type != TxType::Eip4844 {
+            items.push(InboxData { sender: sender, data: crate::bytes::copy_bytes(tx.input()) });
             continue;
         }
         let mut blob_index = 0;
@@ -111,12 +101,12 @@ pub fn collect_inbox_data_by<'a, K: KeyOps>(
             blob_index += 1;
             match find_blob(sidecars, &versioned_hash) {
                 Some(blob) => match decode_blob(blob) {
-                    Ok(data) => items.push(InboxData { sender: sender, kind: InboxKind::Blob, data: data }),
-                    Err(_) => items.push(InboxData { sender: sender, kind: InboxKind::UndecodableBlob, data: Vec::new() }),
+                    Ok(data) => items.push(InboxData { sender: sender, data: data }),
+                    Err(_) => {}
                 },
-                None => items.push(InboxData { sender: sender, kind: InboxKind::MissingBlob, data: Vec::new() }),
+                None => return None,
             }
         }
     }
-    items
+    Some(items)
 }

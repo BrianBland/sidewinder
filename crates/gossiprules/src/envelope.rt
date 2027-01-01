@@ -1,35 +1,30 @@
 #![dialect(Rust)]
 
+use beacon::signing::signing_root;
 use beacon::signature::public_key;
 use bls12_381::g1::G1Projective;
 use bls12_381::g1::g1_from_affine;
 use statetransition::views;
 
 use crate::chain::Chain;
-use crate::chain::Live;
-use crate::chain::Status;
-use crate::claim::Claim;
 use crate::claim::Look;
 use crate::claim::claimed;
 use crate::claim::Mark;
 use crate::claim::SignatureSet;
-use crate::roots;
+use crate::once::Place;
 use crate::rules::DOMAIN_BEACON_BUILDER;
 use crate::rules::Rules;
-use crate::seen::EnvelopeSeen;
 use crate::verdict::Awaited;
 use crate::verdict::MALFORMED;
-use crate::verdict::TOO_OLD;
-use crate::verdict::Verdict;
+use crate::verdict::Refusal;
 use crate::view::View;
 use crate::view::key_of;
 use crate::wire;
 
+const UNSEEN: &str = "envelope's block has not been seen";
 pub const SELF_BUILD: u64 = u64::MAX;
 pub const MIN_TRANSACTION_GAS: u64 = 4096;
 pub const PAYLOAD_FIELDS: usize = 19;
-pub const REQUEST_FIELDS: usize = 5;
-pub const REQUEST_BUILDER_EXITS: usize = 4;
 pub const PAYLOAD_FEE_RECIPIENT: usize = 1;
 pub const PAYLOAD_STATE_ROOT: usize = 2;
 pub const PAYLOAD_RECEIPTS_ROOT: usize = 3;
@@ -55,26 +50,16 @@ pub struct Envelope<'a> {
 
 pub fn envelope<'a>(rules: &Rules, bytes: &'a [u8]) -> Option<Envelope<'a>> {
     let forms = &rules.forms;
-    let signed_form = forms.signed_envelope?;
-    let form = forms.envelope?;
-    let outer = match views::parts(&forms.schema, signed_form, bytes) {
-        Ok(outer) => outer,
-        Err(_) => return None,
-    };
+    let bids = forms.types.bids?;
+    let outer = views::parts(&forms.types.schema, bids.signed_envelope, bytes).ok()?;
     if outer.len() != 2 || outer[1].len() != 96 {
         return None;
     }
-    let parts = match views::parts(&forms.schema, form, outer[0]) {
-        Ok(parts) => parts,
-        Err(_) => return None,
-    };
+    let parts = views::parts(&forms.types.schema, bids.envelope, outer[0]).ok()?;
     if parts.len() != 5 || parts[2].len() != 8 || parts[3].len() != 32 || parts[4].len() != 32 {
         return None;
     }
-    let payload = match views::parts(&forms.schema, forms.payload, parts[0]) {
-        Ok(payload) => payload,
-        Err(_) => return None,
-    };
+    let payload = views::parts(&forms.types.schema, forms.types.payload, parts[0]).ok()?;
     if payload.len() != PAYLOAD_FIELDS {
         return None;
     }
@@ -92,177 +77,111 @@ pub fn envelope<'a>(rules: &Rules, bytes: &'a [u8]) -> Option<Envelope<'a>> {
     })
 }
 
-pub fn builder_exits<'a>(rules: &Rules, sent: &Envelope<'a>) -> Option<&'a [u8]> {
-    let parts = match views::parts(&rules.forms.schema, rules.forms.requests, sent.requests) {
-        Ok(parts) => parts,
-        Err(_) => return None,
-    };
-    if parts.len() != REQUEST_FIELDS || parts[REQUEST_BUILDER_EXITS].len() % 68 != 0 {
-        return None;
-    }
-    Some(parts[REQUEST_BUILDER_EXITS])
-}
+const FIXED_PARTS: [(usize, usize); 15] = [
+    (views::PAYLOAD_PARENT_HASH, 32),
+    (PAYLOAD_FEE_RECIPIENT, 20),
+    (PAYLOAD_STATE_ROOT, 32),
+    (PAYLOAD_RECEIPTS_ROOT, 32),
+    (PAYLOAD_LOGS_BLOOM, 256),
+    (views::PAYLOAD_PREV_RANDAO, 32),
+    (PAYLOAD_BLOCK_NUMBER, 8),
+    (views::PAYLOAD_GAS_LIMIT, 8),
+    (PAYLOAD_GAS_USED, 8),
+    (views::PAYLOAD_TIMESTAMP, 8),
+    (PAYLOAD_BASE_FEE, 32),
+    (views::PAYLOAD_BLOCK_HASH, 32),
+    (PAYLOAD_BLOB_GAS_USED, 8),
+    (PAYLOAD_EXCESS_BLOB_GAS, 8),
+    (PAYLOAD_SLOT_NUMBER, 8),
+];
 
-fn fixed_parts(payload: &[&[u8]]) -> bool {
-    wire::part(payload, views::PAYLOAD_PARENT_HASH).len() == 32
-        && wire::part(payload, PAYLOAD_FEE_RECIPIENT).len() == 20
-        && wire::part(payload, PAYLOAD_STATE_ROOT).len() == 32
-        && wire::part(payload, PAYLOAD_RECEIPTS_ROOT).len() == 32
-        && wire::part(payload, PAYLOAD_LOGS_BLOOM).len() == 256
-        && wire::part(payload, views::PAYLOAD_PREV_RANDAO).len() == 32
-        && wire::part(payload, PAYLOAD_BLOCK_NUMBER).len() == 8
-        && wire::part(payload, views::PAYLOAD_GAS_LIMIT).len() == 8
-        && wire::part(payload, PAYLOAD_GAS_USED).len() == 8
-        && wire::part(payload, views::PAYLOAD_TIMESTAMP).len() == 8
-        && wire::part(payload, PAYLOAD_BASE_FEE).len() == 32
-        && wire::part(payload, views::PAYLOAD_BLOCK_HASH).len() == 32
-        && wire::part(payload, PAYLOAD_BLOB_GAS_USED).len() == 8
-        && wire::part(payload, PAYLOAD_EXCESS_BLOB_GAS).len() == 8
-        && wire::part(payload, PAYLOAD_SLOT_NUMBER).len() == 8
-}
-
-pub fn signer<C: Chain, L: Live>(view: &View<C>, live: &L, builder_index: u64, proposer: u64) -> Option<G1Projective>
+pub fn signer<C: Chain>(view: &View<C>, builder: Option<&[u8; 48]>, builder_index: u64, proposer: u64) -> Option<G1Projective>
     panics_only_if { specs.Unmarked }
 {
     if builder_index == SELF_BUILD {
         return key_of(&view.known.head, proposer);
     }
-    let builder = live.builder(builder_index)?;
-    let point = public_key(builder.key.as_slice())?;
+    let point = public_key(builder?.as_slice())?;
     Some(g1_from_affine(&point))
 }
 
-pub fn chain_checks<C: Chain, L: Live>(view: &View<C>, live: &L, sent: &Envelope) -> Result<Claim, Verdict>
+pub fn chain_checks<C: Chain>(view: &View<C>, builder: Option<&[u8; 48]>, sent: &Envelope) -> Result<SignatureSet, Refusal>
     panics_only_if { specs.Unmarked }
 {
     let rules = view.rules;
-    let forms = &rules.forms;
+    let types = &rules.forms.types;
+    let schema = &types.schema;
     let root = &sent.block_root;
     let payload = &sent.payload;
-    if !fixed_parts(payload.as_slice()) {
-        return Err(Verdict::Reject(MALFORMED));
+    if FIXED_PARTS.iter().any(|(at, size)| wire::part(payload, *at).len() != *size) {
+        return Err(MALFORMED);
     }
-    let unseen = "envelope's block has not been seen";
-    let block_slot = match view.chain.slot(root) {
-        Some(slot) => slot,
-        None => return Err(Verdict::Wait(unseen, Awaited::Block(*root))),
-    };
-    let bid = match view.chain.bid(root) {
-        Some(bid) => bid,
-        None => return Err(Verdict::Wait(unseen, Awaited::Import(*root))),
-    };
-    let after = match view.chain.after(root) {
-        Some(after) => after,
-        None => return Err(Verdict::Wait(unseen, Awaited::Import(*root))),
-    };
-    if block_slot != sent.slot {
-        return Err(Verdict::Reject("block's slot does not match payload's slot number"));
+    let slot = view.chain.slot(root).ok_or(Refusal::Wait(UNSEEN, Awaited::Block(*root)))?;
+    let bid = view.chain.bid(root).ok_or(Refusal::Wait(UNSEEN, Awaited::Import(*root)))?;
+    let after = view.chain.after(root).ok_or(Refusal::Wait(UNSEEN, Awaited::Import(*root)))?;
+    if slot != sent.slot {
+        return Err(Refusal::Reject("block's slot does not match payload's slot number"));
     }
     if view.chain.parent(root) != Some(sent.parent_root) {
-        return Err(Verdict::Reject("envelope's parent beacon block root does not match the block's"));
+        return Err(Refusal::Reject("envelope's parent beacon block root does not match the block's"));
     }
     if sent.builder_index != bid.builder_index {
-        return Err(Verdict::Reject("envelope's builder index does not match the bid's builder index"));
+        return Err(Refusal::Reject("envelope's builder index does not match the bid's builder index"));
     }
     if wire::root(wire::part(payload, views::PAYLOAD_PREV_RANDAO), 0) != bid.prev_randao {
-        return Err(Verdict::Reject("payload's previous randao does not match the bid's previous randao"));
+        return Err(Refusal::Reject("payload's previous randao does not match the bid's previous randao"));
     }
-    let gas_limit = wire::number(wire::part(payload, views::PAYLOAD_GAS_LIMIT), 0);
-    if gas_limit != bid.gas_limit {
-        return Err(Verdict::Reject("payload's gas limit does not match the bid's gas limit"));
+    if wire::number(wire::part(payload, views::PAYLOAD_GAS_LIMIT), 0) != bid.gas_limit {
+        return Err(Refusal::Reject("payload's gas limit does not match the bid's gas limit"));
     }
-    let block_hash = wire::root(wire::part(payload, views::PAYLOAD_BLOCK_HASH), 0);
-    if block_hash != bid.block_hash {
-        return Err(Verdict::Reject("payload's block hash does not match the bid's block hash"));
+    if wire::root(wire::part(payload, views::PAYLOAD_BLOCK_HASH), 0) != bid.block_hash {
+        return Err(Refusal::Reject("payload's block hash does not match the bid's block hash"));
     }
-    if forms.schema.root(forms.requests, sent.requests) != Some(bid.execution_requests_root) {
-        return Err(Verdict::Reject("envelope's execution requests root does not match the bid's"));
+    if schema.root(types.requests, sent.requests) != Some(bid.execution_requests_root) {
+        return Err(Refusal::Reject("envelope's execution requests root does not match the bid's"));
     }
     let most_gas = match view.chain.payload_gas_limit_before(root) {
         Some(before) => before.saturating_add((before / 1024).saturating_sub(1)),
         None => bid.gas_limit,
     };
-    let transactions = match forms.schema.items(forms.transactions, wire::part(payload, views::PAYLOAD_TRANSACTIONS)) {
-        Some(items) => items,
-        None => return Err(Verdict::Reject(MALFORMED)),
-    };
+    let transactions = schema.items(types.transactions, wire::part(payload, views::PAYLOAD_TRANSACTIONS)).ok_or(MALFORMED)?;
     if transactions.len() as u64 > most_gas / MIN_TRANSACTION_GAS {
-        return Err(Verdict::Reject("too many transactions"));
+        return Err(Refusal::Reject("too many transactions"));
     }
     if wire::root(wire::part(payload, views::PAYLOAD_PARENT_HASH), 0) != after.latest_block_hash {
-        return Err(Verdict::Reject("payload's parent hash does not match the latest block hash"));
+        return Err(Refusal::Reject("payload's parent hash does not match the latest block hash"));
     }
-    if (wire::number(wire::part(payload, views::PAYLOAD_TIMESTAMP), 0) as u128) != rules.seconds_at(block_slot) {
-        return Err(Verdict::Reject("incorrect execution payload timestamp"));
+    if (wire::number(wire::part(payload, views::PAYLOAD_TIMESTAMP), 0) as u128) != rules.seconds_at(slot) {
+        return Err(Refusal::Reject("incorrect execution payload timestamp"));
     }
-    let mut at: usize = 0;
-    while at < transactions.len() {
-        if transactions[at].len() == 0 {
-            return Err(Verdict::Reject("payload contains an empty transaction"));
-        }
-        at += 1;
+    if transactions.iter().any(|transaction| transaction.len() == 0) {
+        return Err(Refusal::Reject("payload contains an empty transaction"));
     }
-    if forms.schema.root(forms.withdrawals, wire::part(payload, views::PAYLOAD_WITHDRAWALS)) != Some(after.withdrawals_root) {
-        return Err(Verdict::Reject("payload's withdrawals do not match the expected withdrawals"));
+    if schema.root(types.withdrawals, wire::part(payload, views::PAYLOAD_WITHDRAWALS)) != Some(after.withdrawals_root) {
+        return Err(Refusal::Reject("payload's withdrawals do not match the expected withdrawals"));
     }
-    let hashed = match &rules.execution {
-        Some(types) => beacon::execution::read(types, sent.payload_bytes, sent.requests, &sent.parent_root).is_some(),
-        None => false,
-    };
-    if !hashed {
-        return Err(Verdict::Reject("payload's block hash is not computed correctly"));
+    if beacon::execution::read(types, sent.payload_bytes, sent.requests, &sent.parent_root).is_none() {
+        return Err(Refusal::Reject("payload's block hash is not computed correctly"));
     }
     let reason = "invalid envelope signature";
-    let key = match signer(view, live, sent.builder_index, after.proposer) {
-        Some(key) => key,
-        None => return Err(Verdict::Reject(reason)),
-    };
-    let form = match forms.envelope {
-        Some(form) => form,
-        None => return Err(Verdict::Reject(MALFORMED)),
-    };
-    let object = match forms.schema.root(form, sent.message) {
-        Some(object) => object,
-        None => return Err(Verdict::Reject(MALFORMED)),
-    };
-    let domain = view.known.head.domain(&DOMAIN_BEACON_BUILDER, rules.clock.epoch_of(block_slot));
-    let mut sets: Vec<SignatureSet> = Vec::with_capacity(1);
-    sets.push(SignatureSet { key: key, message: roots::signing_root(&object, &domain), signature: wire::signature(sent.signature, 0), reason: reason });
-    Ok(Claim {
-        sets: sets,
-        cells: None,
-        after_signatures: Verdict::Accept,
-        after_cells: Verdict::Accept,
-        mark: Mark::Envelope { sent: EnvelopeSeen { slot: sent.slot, root: *root, builder: sent.builder_index, block_hash: block_hash, gas_limit: gas_limit } },
-    })
+    let key = signer(view, builder, sent.builder_index, after.proposer).ok_or(Refusal::Reject(reason))?;
+    let form = types.bids.ok_or(MALFORMED)?.envelope;
+    let object = schema.root(form, sent.message).ok_or(MALFORMED)?;
+    let domain = view.known.head.domain(&DOMAIN_BEACON_BUILDER, rules.clock.epoch_of(slot));
+    Ok(SignatureSet { key, message: signing_root(&object, &domain), signature: wire::signature(sent.signature, 0), reason })
 }
 
-pub fn look_envelope<C: Chain, L: Live>(view: &View<C>, live: &L, bytes: &[u8]) -> Look
+pub fn look_envelope<C: Chain>(view: &View<C>, builder: Option<&[u8; 48]>, bytes: &[u8]) -> Look
     panics_only_if { specs.Unmarked }
 {
-    let sent = match envelope(view.rules, bytes) {
-        Some(sent) => sent,
-        None => return Look::Done(Verdict::Reject(MALFORMED)),
-    };
+    let sent = envelope(view.rules, bytes).ok_or(MALFORMED)?;
     let root = &sent.block_root;
-    if view.seen.envelope(root, sent.builder_index) {
-        return Look::Done(Verdict::Ignore("already seen envelope for this block root from this builder"));
-    }
-    let unseen = "envelope's block has not been seen";
-    match view.chain.status(root) {
-        Status::Unknown => return Look::Done(Verdict::Wait(unseen, Awaited::Block(*root))),
-        Status::Pending => return Look::Done(Verdict::Wait(unseen, Awaited::Import(*root))),
-        Status::Failed => return Look::Done(Verdict::Reject("envelope's block failed validation")),
-        Status::Imported => {}
-    }
+    let place = Place::Envelope { slot: sent.slot, root: *root, builder: sent.builder_index };
+    view.seen.first(&place, 0)?;
+    view.known_block(root, UNSEEN, "envelope's block failed validation")?;
     if sent.slot < view.finalized_slot() {
-        return Look::Done(Verdict::Ignore("envelope is from a slot before the latest finalized slot"));
+        return Err(Refusal::Ignore("envelope is from a slot before the latest finalized slot"));
     }
-    if sent.slot < view.seen.final_slot {
-        return Look::Done(Verdict::Ignore(TOO_OLD));
-    }
-    match chain_checks(view, live, &sent) {
-        Ok(claim) => claimed(claim),
-        Err(verdict) => Look::Done(verdict),
-    }
+    let set = chain_checks(view, builder, &sent)?;
+    claimed(vec![set], None, Ok(()), Mark::Once { place, part: 0 })
 }

@@ -1,26 +1,52 @@
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 
+use crate::io::locked;
 use crate::codec::{AccountValue, Locator};
 use crate::hot::{HotAccount, HotCache};
 use crate::pool::Index;
 use crate::segment::Segment;
-use crate::sieve::{ACCOUNTS, Filters, rules_out};
-use crate::view::StoreRead;
+use crate::view::{Miss, StoreRead};
 use u256::U256;
 
 pub const STRIPES: usize = 64;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Glance<T> {
-    Held(T),
-    Away,
-}
-
 #[derive(Clone, Copy)]
 pub(crate) enum Find {
     Account { address: [u8; 20], account: HotAccount },
-    Slot { address: [u8; 20], slot: [u8; 32], value: U256, account_key: [u8; 32], slot_key: [u8; 32], sieved: bool },
+    Slot { address: [u8; 20], slot: [u8; 32], value: U256 },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Sight<'a> {
+    pub hot: &'a HotCache,
+    pub reader: StoreRead<'a>,
+}
+
+impl Sight<'_> {
+    pub fn account(&self, address: &[u8; 20]) -> Result<(Option<AccountValue>, Option<Find>), Miss> {
+        self.reader.sound()?;
+        if let Some(account) = self.hot.account(address) {
+            return Ok((account.value, None));
+        }
+        let key = keccak::keccak256_20(address);
+        let (value, locator) = self.reader.account(&key)?.map_or((None, Locator::none()), |(value, locator)| (Some(value), locator));
+        Ok((value, Some(Find::Account { address: *address, account: HotAccount { key, value, locator: Some(locator) } })))
+    }
+
+    pub fn slot(&self, address: &[u8; 20], slot: &[u8; 32]) -> Result<(U256, Option<Find>), Miss> {
+        self.reader.sound()?;
+        if let Some(value) = self.hot.slot(address, slot) {
+            return Ok((value, None));
+        }
+        let (account_key, locator) = self.hot.account(address).map_or_else(|| (keccak::keccak256_20(address), None), |account| (account.key, account.locator));
+        let slot_key = keccak::keccak256_32(slot);
+        let value = match locator {
+            Some(locator) => self.reader.slot(&locator, &account_key, &slot_key)?,
+            None => self.reader.slot_hashed(&account_key, &slot_key)?,
+        };
+        Ok((value, Some(Find::Slot { address: *address, slot: *slot, value })))
+    }
 }
 
 #[repr(align(64))]
@@ -38,19 +64,10 @@ pub(crate) struct Tally {
 pub struct Lens {
     pub(crate) index: Arc<Index>,
     pub(crate) hot: HotCache,
-    pub(crate) filters: Filters,
-    pub(crate) answering: bool,
     pub(crate) accounts: Segment,
     pub(crate) small: Segment,
     pub(crate) stripes: Vec<Stripe>,
     pub(crate) stirred: AtomicU64,
-}
-
-fn locked(finds: &Mutex<Vec<Find>>) -> MutexGuard<'_, Vec<Find>> {
-    match finds.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
 }
 
 pub(crate) fn stripes() -> Vec<Stripe> {
@@ -66,83 +83,34 @@ impl Lens {
         StoreRead::new(&self.index, self.accounts, self.small)
     }
 
-    pub(crate) fn rules_out(&self, account_key: &[u8; 32], slot_key: &[u8; 32], home: Option<Segment>) -> bool {
-        if self.index.is_faulted() {
-            return false;
-        }
-        self.answering && rules_out(&self.filters, account_key, slot_key, || home.is_none_or(|segment| segment.page_of(slot_key).is_some_and(|id| !self.reader().holds(id))))
+    pub(crate) fn sight(&self) -> Sight<'_> {
+        Sight { hot: &self.hot, reader: self.reader() }
     }
 
-    fn note(&self, stripe: usize, find: Find) {
+    fn note(&self, stripe: usize, find: Option<Find>, hits: impl Fn(&Stripe) -> &AtomicU64) {
         let stripe = stripe % STRIPES;
-        match self.stripes.get(stripe) {
-            Some(bucket) => {
-                locked(&bucket.finds).push(find);
+        match (self.stripes.get(stripe), find) {
+            (Some(bucket), Some(find)) => {
+                locked(bucket.finds.lock()).push(find);
                 self.stirred.fetch_or(1 << stripe, Ordering::Release);
             }
-            None => self.index.fault.trip(),
+            (Some(bucket), None) => {
+                hits(bucket).fetch_add(1, Ordering::Relaxed);
+            }
+            (None, _) => self.index.fault.trip(),
         }
     }
 
-    pub fn account(&self, stripe: usize, address: &[u8; 20]) -> Glance<Option<AccountValue>> {
-        if self.index.is_faulted() {
-            return Glance::Away;
-        }
-        if let Some(account) = self.hot.account(address) {
-            if let Some(bucket) = self.stripes.get(stripe % STRIPES) {
-                bucket.accounts.fetch_add(1, Ordering::Relaxed);
-            }
-            return Glance::Held(account.value);
-        }
-        let key = keccak::keccak256_20(address);
-        let (value, locator) = if self.rules_out(&ACCOUNTS, &key, Some(self.accounts)) {
-            (None, Locator::none())
-        } else {
-            match self.reader().account(&key) {
-                Ok(Some((value, locator))) => (Some(value), locator),
-                Ok(None) => (None, Locator::none()),
-                Err(_) => return Glance::Away,
-            }
-        };
-        self.note(stripe, Find::Account { address: *address, account: HotAccount { key, value, locator: Some(locator) } });
-        Glance::Held(value)
+    pub fn account(&self, stripe: usize, address: &[u8; 20]) -> Option<Option<AccountValue>> {
+        let (value, find) = self.sight().account(address).ok()?;
+        self.note(stripe, find, |bucket| &bucket.accounts);
+        Some(value)
     }
 
-    pub fn slot(&self, stripe: usize, address: &[u8; 20], slot: &[u8; 32]) -> Glance<U256> {
-        if self.index.is_faulted() {
-            return Glance::Away;
-        }
-        if let Some(value) = self.hot.slot(address, slot) {
-            if let Some(bucket) = self.stripes.get(stripe % STRIPES) {
-                bucket.slots.fetch_add(1, Ordering::Relaxed);
-            }
-            return Glance::Held(value);
-        }
-        let (account_key, locator) = match self.hot.account(address) {
-            Some(account) => (account.key, account.locator),
-            None => (keccak::keccak256_20(address), None),
-        };
-        let slot_key = keccak::keccak256_32(slot);
-        let sieved = self.rules_out(&account_key, &slot_key, locator.and_then(|locator| locator.extent_segment()));
-        let value = if sieved {
-            U256::ZERO
-        } else {
-            let reader = self.reader();
-            let locator = match locator {
-                Some(locator) => locator,
-                None => match reader.account(&account_key) {
-                    Ok(Some((_, locator))) => locator,
-                    Ok(None) => Locator::none(),
-                    Err(_) => return Glance::Away,
-                },
-            };
-            match reader.slot(&locator, &account_key, &slot_key) {
-                Ok(value) => value,
-                Err(_) => return Glance::Away,
-            }
-        };
-        self.note(stripe, Find::Slot { address: *address, slot: *slot, value, account_key, slot_key, sieved });
-        Glance::Held(value)
+    pub fn slot(&self, stripe: usize, address: &[u8; 20], slot: &[u8; 32]) -> Option<U256> {
+        let (value, find) = self.sight().slot(address, slot).ok()?;
+        self.note(stripe, find, |bucket| &bucket.slots);
+        Some(value)
     }
 
     pub(crate) fn gather(&self, out: &mut Vec<Find>) -> bool {
@@ -154,7 +122,7 @@ impl Lens {
             let stripe = stirred.trailing_zeros() as usize;
             stirred &= stirred - 1;
             match self.stripes.get(stripe) {
-                Some(bucket) => out.append(&mut *locked(&bucket.finds)),
+                Some(bucket) => out.append(&mut *locked(bucket.finds.lock())),
                 None => self.index.fault.trip(),
             }
         }

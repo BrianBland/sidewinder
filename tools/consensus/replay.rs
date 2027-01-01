@@ -3,13 +3,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use beacon::config::Network;
-use beaconstate::preset::MAINNET;
+use beacon::preset::MAINNET;
 use beaconstate::{BeaconState, Config, Fork, Forms};
 use statetransition::{access, context, Checks, Context};
 
 use crate::yaml::hex;
 
-pub fn config_for(state: &BeaconState) -> Result<(Config, &'static str), String> {
+fn config_for(state: &BeaconState) -> Result<(Config, &'static str), String> {
     let root = access::genesis_validators_root(state);
     let found = [("mainnet", Network::mainnet()), ("sepolia", Network::sepolia()), ("hoodi", Network::hoodi())]
         .into_iter()
@@ -37,7 +37,7 @@ fn peak_memory_mb() -> u64 {
     memory_mb("VmHWM:")
 }
 
-pub fn resident_memory_mb() -> u64 {
+fn resident_memory_mb() -> u64 {
     memory_mb("VmRSS:")
 }
 
@@ -136,7 +136,7 @@ fn pass(folder: &Path, signatures: bool, threads: usize, undo: bool, most: usize
             slot_times.push(slots_ms);
         }
         let started = Instant::now();
-        match statetransition::block_transition(&mut ctx, &mut state, &block, &checks) {
+        match statetransition::state_transition(&mut ctx, &mut state, &block, &checks) {
             Ok(()) => {
                 let ms = started.elapsed().as_secs_f64() * 1000.0;
                 if cold_ms.is_none() {
@@ -178,7 +178,6 @@ pub fn run(words: &[String]) -> bool {
     let mut modes = vec![false, true];
     let mut threads = 8usize;
     let mut undo = true;
-    let mut profile = false;
     let mut most = usize::MAX;
     let mut at = 0;
     while at < words.len() {
@@ -200,24 +199,14 @@ pub fn run(words: &[String]) -> bool {
                 most = words.get(at).and_then(|word| word.parse().ok()).unwrap_or(usize::MAX);
             }
             "--no-undo" => undo = false,
-            "--profile" => profile = true,
             path => folder = Some(PathBuf::from(path)),
         }
         at += 1;
     }
     let Some(folder) = folder else {
-        eprintln!("usage: consensus_driver replay FOLDER [--signatures on|off|both] [--threads N] [--blocks N] [--no-undo] [--profile]");
+        eprintln!("usage: consensus_driver replay FOLDER [--signatures on|off|both] [--threads N] [--blocks N] [--no-undo]");
         return false;
     };
-    if profile {
-        return match crate::profile::run(&folder, threads) {
-            Ok(fine) => fine,
-            Err(fault) => {
-                println!("profile: {fault}");
-                false
-            }
-        };
-    }
     let mut fine = true;
     for signatures in modes {
         match pass(&folder, signatures, threads, undo, most) {

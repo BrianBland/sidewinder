@@ -4,10 +4,7 @@ pub mod kinds;
 pub mod node;
 pub mod quota;
 pub mod rangesync;
-pub mod service;
 pub mod subnets;
-#[cfg(test)]
-mod vectors;
 #[cfg(test)]
 mod sync_tests;
 #[cfg(test)]

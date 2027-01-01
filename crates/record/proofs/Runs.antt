@@ -2,9 +2,8 @@ from RattleGenerated.Prelude use List, Some, [], drop, length, refl, ℕ, ◌++�
 from Prim.Native.Nat use suc
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_drop, drop_at
 from Rattle.page.specs use span
-from Rattle.record.crate.proofs.Loops use Searching
 from Rattle.record.crate.proofs.Pieces use cover
-from Rattle.record.specs use Entry, IsBlob, IsSlot, change_bytes, each, joined, slot_bytes
+from Rattle.record.specs use Entry, IsSlot, change_bytes, each, joined, slot_bytes
 from native.List use drop-drop, drop_left, get_elem?, length-append, length-drop
 from std.List use append_assoc
 from std.Path use ap, sym, ◌∙◌
@@ -60,6 +59,3 @@ none_left b at ((k, v) ∷ more) past is =
     let size = sym (length-drop at b) ∙ ap length (is ∙ append_assoc k (length v ∷ v) (joined slot_bytes more))
           ∙ length-append k ((length v ∷ v) ++ joined slot_bytes more) in
     absurd (omega (past, size))
-
-pub search-start : (b : List ℕ) (slots : List Entry) (key : List ℕ) → IsBlob b slots → Searching b slots key 0
-search-start b slots key is = (slots, is.0, is.1, is.2, refl)

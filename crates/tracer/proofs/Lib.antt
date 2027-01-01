@@ -8,93 +8,12 @@ from Rattle.std.contracts use
     collections-hash_set-HashSet-read-Hidden as Sets,
     sync-arc-object-ArcDyn-read-Hidden as ArcDyn
 from Rattle.tracer.crate.needs use
-    block-build-closure-1-FnMut-call_mut-advance-allowed-goal,
-    block-each-closure-1-Fn-call-at-past-allowed-goal,
-    block-each-closure-1-Fn-call-drop-base-allowed-goal,
-    block-each-closure-1-Fn-call-drop-base-allowed-2-goal,
-    block-each-closure-1-Fn-call-drop-base-allowed-3-goal,
-    block-each-closure-1-Fn-call-drop-bench-allowed-goal,
-    block-each-closure-1-Fn-call-drop-bench-allowed-2-goal,
-    block-each-closure-1-Fn-call-drop-bench-allowed-3-goal,
-    block-each-closure-1-Fn-call-new-bench-allowed-goal,
-    block-each-closure-1-Fn-call-reader-allowed-goal,
-    block-each-closure-1-Fn-call-through-base-allowed-goal,
-    block-each-closure-1-Fn-call-work-allowed-goal,
-    block-each-closure-2-FnOnce-call_once-join-allowed-goal,
-    block-each-closure-2-FnOnce-call_once-spawn-allowed-goal,
-    block-each-scope-allowed-goal,
-    block-frames_of_all-closure-2-Fn-call-frames-allowed-goal,
-    block-frames_of_all-closure-2-Fn-call-map-allowed-goal,
-    block-gather-closure-1-FnMut-call_mut-work-ran-allowed-goal,
-    block-gather-closure-3-Fn-call-map-allowed-goal,
-    block-gather-closure-3-Fn-call-work-allowed-goal,
-    block-trace_all-closure-2-Fn-call-map-allowed-goal,
-    block-trace_all-closure-2-Fn-call-trace-allowed-goal
-from Rattle.tracer.specs use threaded, unmarked
-from RattleGenerated.Prelude use inr
+    block-impl-Job-R-N-P-build-closure-1-FnMut-call_mut-advance-allowed-goal,
+    block-impl-Job-R-N-P-trace_all-closure-1-FnMut-call_mut-show-ran-allowed-goal
+from Rattle.tracer.specs use unmarked
 
-pub block-build-closure-1-FnMut-call_mut-advance-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → block-build-closure-1-FnMut-call_mut-advance-allowed-goal {𝓁}
-block-build-closure-1-FnMut-call_mut-advance-allowed _ _ = λ _. unmarked
+pub block-impl-Job-R-N-P-build-closure-1-FnMut-call_mut-advance-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → block-impl-Job-R-N-P-build-closure-1-FnMut-call_mut-advance-allowed-goal {𝓁}
+block-impl-Job-R-N-P-build-closure-1-FnMut-call_mut-advance-allowed _ _ = λ _. unmarked
 
-pub block-each-closure-1-Fn-call-reader-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → block-each-closure-1-Fn-call-reader-allowed-goal {𝓁}
-block-each-closure-1-Fn-call-reader-allowed _ _ = λ _. unmarked
-
-pub block-each-closure-1-Fn-call-through-base-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → block-each-closure-1-Fn-call-through-base-allowed-goal {𝓁}
-block-each-closure-1-Fn-call-through-base-allowed _ _ = λ _. unmarked
-
-pub block-each-closure-1-Fn-call-new-bench-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → block-each-closure-1-Fn-call-new-bench-allowed-goal {𝓁}
-block-each-closure-1-Fn-call-new-bench-allowed _ _ = λ _. unmarked
-
-pub block-each-closure-1-Fn-call-at-past-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → block-each-closure-1-Fn-call-at-past-allowed-goal {𝓁}
-block-each-closure-1-Fn-call-at-past-allowed _ _ = λ _. unmarked
-
-pub block-each-closure-1-Fn-call-work-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → block-each-closure-1-Fn-call-work-allowed-goal {𝓁}
-block-each-closure-1-Fn-call-work-allowed _ _ = λ _. unmarked
-
-pub block-each-closure-1-Fn-call-drop-bench-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → block-each-closure-1-Fn-call-drop-bench-allowed-goal {𝓁}
-block-each-closure-1-Fn-call-drop-bench-allowed _ _ = λ _. unmarked
-
-pub block-each-closure-1-Fn-call-drop-base-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → block-each-closure-1-Fn-call-drop-base-allowed-goal {𝓁}
-block-each-closure-1-Fn-call-drop-base-allowed _ _ = λ _. unmarked
-
-pub block-each-closure-1-Fn-call-drop-bench-allowed-2 {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → block-each-closure-1-Fn-call-drop-bench-allowed-2-goal {𝓁}
-block-each-closure-1-Fn-call-drop-bench-allowed-2 _ _ = λ _. unmarked
-
-pub block-each-closure-1-Fn-call-drop-base-allowed-2 {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → block-each-closure-1-Fn-call-drop-base-allowed-2-goal {𝓁}
-block-each-closure-1-Fn-call-drop-base-allowed-2 _ _ = λ _. unmarked
-
-pub block-each-closure-1-Fn-call-drop-bench-allowed-3 {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → block-each-closure-1-Fn-call-drop-bench-allowed-3-goal {𝓁}
-block-each-closure-1-Fn-call-drop-bench-allowed-3 _ _ = λ _. unmarked
-
-pub block-each-closure-1-Fn-call-drop-base-allowed-3 {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → block-each-closure-1-Fn-call-drop-base-allowed-3-goal {𝓁}
-block-each-closure-1-Fn-call-drop-base-allowed-3 _ _ = λ _. unmarked
-
-pub block-each-closure-2-FnOnce-call_once-spawn-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → block-each-closure-2-FnOnce-call_once-spawn-allowed-goal {𝓁}
-block-each-closure-2-FnOnce-call_once-spawn-allowed _ _ = λ _. inr threaded
-
-pub block-each-closure-2-FnOnce-call_once-join-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → block-each-closure-2-FnOnce-call_once-join-allowed-goal {𝓁}
-block-each-closure-2-FnOnce-call_once-join-allowed _ _ = λ _. inr threaded
-
-pub block-each-scope-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → block-each-scope-allowed-goal {𝓁}
-block-each-scope-allowed _ _ = λ _. inr (inr threaded)
-
-pub block-gather-closure-1-FnMut-call_mut-work-ran-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → block-gather-closure-1-FnMut-call_mut-work-ran-allowed-goal {𝓁}
-block-gather-closure-1-FnMut-call_mut-work-ran-allowed _ _ = λ _. unmarked
-
-pub block-gather-closure-3-Fn-call-work-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → block-gather-closure-3-Fn-call-work-allowed-goal {𝓁}
-block-gather-closure-3-Fn-call-work-allowed _ _ = λ _. unmarked
-
-pub block-gather-closure-3-Fn-call-map-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → block-gather-closure-3-Fn-call-map-allowed-goal {𝓁}
-block-gather-closure-3-Fn-call-map-allowed _ _ = λ _. unmarked
-
-pub block-trace_all-closure-2-Fn-call-trace-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → block-trace_all-closure-2-Fn-call-trace-allowed-goal {𝓁}
-block-trace_all-closure-2-Fn-call-trace-allowed _ _ = λ _. unmarked
-
-pub block-trace_all-closure-2-Fn-call-map-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → block-trace_all-closure-2-Fn-call-map-allowed-goal {𝓁}
-block-trace_all-closure-2-Fn-call-map-allowed _ _ = λ _. unmarked
-
-pub block-frames_of_all-closure-2-Fn-call-frames-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → block-frames_of_all-closure-2-Fn-call-frames-allowed-goal {𝓁}
-block-frames_of_all-closure-2-Fn-call-frames-allowed _ _ = λ _. unmarked
-
-pub block-frames_of_all-closure-2-Fn-call-map-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → block-frames_of_all-closure-2-Fn-call-map-allowed-goal {𝓁}
-block-frames_of_all-closure-2-Fn-call-map-allowed _ _ = λ _. unmarked
+pub block-impl-Job-R-N-P-trace_all-closure-1-FnMut-call_mut-show-ran-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → block-impl-Job-R-N-P-trace_all-closure-1-FnMut-call_mut-show-ran-allowed-goal {𝓁}
+block-impl-Job-R-N-P-trace_all-closure-1-FnMut-call_mut-show-ran-allowed _ _ = λ _. unmarked

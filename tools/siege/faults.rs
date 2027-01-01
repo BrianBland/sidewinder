@@ -1,9 +1,10 @@
 use crate::chain;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fs::Metadata;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 unsafe extern "C" {
     fn fork() -> i32;
@@ -78,15 +79,37 @@ fn number(name: &str) -> i64 {
     }
 }
 
-fn files(dir: &str) -> Vec<(PathBuf, Metadata)> {
-    let mut found = Vec::new();
+type Identity = (u64, Option<SystemTime>);
+
+#[derive(Default)]
+struct Synced {
+    dir: String,
+    names: BTreeMap<PathBuf, Identity>,
+    bytes: BTreeMap<Identity, Vec<u8>>,
+}
+
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, sides: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (self.0 >> 33) as usize % sides
+    }
+}
+
+fn identity(file: &Metadata) -> Identity {
+    (file.ino(), file.created().ok())
+}
+
+fn names(dir: &str) -> BTreeMap<PathBuf, Identity> {
+    let mut found = BTreeMap::new();
     let mut directories = vec![PathBuf::from(dir)];
     while let Some(directory) = directories.pop() {
         let Ok(entries) = std::fs::read_dir(directory) else { continue };
         for path in entries.filter_map(|entry| entry.ok()).map(|entry| entry.path()) {
             match std::fs::metadata(&path) {
                 Ok(file) if file.is_dir() => directories.push(path),
-                Ok(file) => found.push((path, file)),
+                Ok(file) => drop(found.insert(path, identity(&file))),
                 Err(_) => {}
             }
         }
@@ -94,17 +117,63 @@ fn files(dir: &str) -> Vec<(PathBuf, Metadata)> {
     found
 }
 
-fn sizes(dir: &str) -> BTreeMap<u64, u64> {
-    files(dir).into_iter().map(|(_, file)| (file.ino(), file.len())).collect()
+fn torn(old: &[u8], new: &[u8], dice: &mut Dice) -> Vec<u8> {
+    let (short, long) = (old.len().min(new.len()), old.len().max(new.len()));
+    let length = [old.len(), new.len(), short + dice.roll(long - short + 1)][dice.roll(3)];
+    let mut left = old.to_vec();
+    left.resize(long, 0);
+    for (page, fresh) in left.chunks_mut(4096).zip(new.chunks(4096)) {
+        let whole = dice.roll(3);
+        for (sector, fresh) in page.chunks_mut(512).zip(fresh.chunks(512)) {
+            if whole == 0 || whole == 1 && dice.roll(2) == 0 {
+                sector[..fresh.len()].copy_from_slice(fresh);
+            }
+        }
+    }
+    left.truncate(length);
+    left
 }
 
-fn lose_unsynced(dir: &str, synced: &BTreeMap<u64, u64>) {
-    for (path, file) in files(dir) {
-        let kept = synced.get(&file.ino()).copied().unwrap_or(0);
-        let written_through_the_ring = path.extension().is_some_and(|kind| kind == "pages" || kind == "dwb");
-        if !written_through_the_ring && file.len() > kept {
-            println!("LOST {} of {} bytes of {}", file.len() - kept, file.len(), path.display());
-            std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(kept).unwrap();
+impl Synced {
+    fn of(dir: &str) -> Synced {
+        let names = names(dir);
+        let bytes = names.iter().map(|(path, file)| (*file, std::fs::read(path).unwrap())).collect();
+        Synced { dir: dir.to_string(), names, bytes }
+    }
+
+    fn sync(&mut self, open: &str) {
+        self.names = names(&self.dir);
+        if let Some((identity, bytes)) = std::fs::metadata(open).ok().filter(Metadata::is_file).and_then(|file| Some((identity(&file), std::fs::read(open).ok()?))) {
+            self.bytes.insert(identity, bytes);
+        }
+        let held: BTreeSet<Identity> = self.names.values().copied().collect();
+        self.bytes.retain(|file, _| held.contains(file));
+    }
+
+    fn cut(&self, dice: &mut Dice) {
+        let (everything, names_too) = (dice.roll(4) == 0, dice.roll(2) == 0);
+        for (path, file) in names(&self.dir) {
+            let new = std::fs::read(&path).unwrap();
+            let known = self.bytes.get(&file);
+            let old = known.map_or(&[][..], Vec::as_slice);
+            if new == old {
+                continue;
+            }
+            if known.is_none() && names_too && !self.names.contains_key(&path) {
+                println!("LOST {} of {} bytes", path.display(), new.len());
+                std::fs::remove_file(&path).unwrap();
+                continue;
+            }
+            let left = if everything { old.to_vec() } else { torn(old, &new, dice) };
+            println!("LOST part of {}: {} bytes synced, {} written, {} left", path.display(), old.len(), new.len(), left.len());
+            std::fs::write(&path, left).unwrap();
+        }
+        let now = names(&self.dir);
+        for (path, file) in self.names.iter().filter(|(path, file)| names_too && now.get(*path) != Some(file)) {
+            if let Some(bytes) = self.bytes.get(file) {
+                println!("LOST the end of {}, {} bytes are back", path.display(), bytes.len());
+                std::fs::write(path, bytes).unwrap();
+            }
         }
     }
 }
@@ -117,7 +186,9 @@ pub fn run(args: &[String]) -> ! {
     let after: u64 = chain::value(options, "--after").unwrap().parse().unwrap();
     let times: u64 = chain::value(options, "--times").map_or(u64::MAX, |text| text.parse().unwrap());
     let cut = chain::value(options, "--power-cut");
-    let mut synced = cut.map_or(BTreeMap::new(), sizes);
+    let cue = chain::value(options, "--cue");
+    let mut dice = Dice(chain::value(options, "--seed").map_or(0, |text| text.parse().unwrap()));
+    let mut synced = cut.map(Synced::of);
     let mut traced = wanted.to_vec();
     if cut.is_some() {
         traced.extend(calls("sync").iter().filter(|call| !wanted.contains(call)));
@@ -158,8 +229,8 @@ pub fn run(args: &[String]) -> ! {
         }
         if status & 0x7f == 0 || (status & 0x7f) != 0x7f {
             if pid == child {
-                if let (Some(dir), true) = (cut, status & 0x7f == SIGKILL) {
-                    lose_unsynced(dir, &synced);
+                if let (Some(synced), true) = (&synced, status & 0x7f == SIGKILL) {
+                    synced.cut(&mut dice);
                 }
                 std::process::exit(if status & 0x7f == 0 { (status >> 8) & 0xff } else { 128 + (status & 0x7f) });
             }
@@ -172,7 +243,7 @@ pub fn run(args: &[String]) -> ! {
             unsafe { ptrace(GET_REGISTERS, pid, 0, registers.as_mut_ptr() as usize) };
             let call = registers[ORIG_RAX] as u32;
             let console = call <= 1 && registers[RDI] <= 2;
-            let counted = wanted.contains(&call) && !console;
+            let counted = wanted.contains(&call) && !console && cue.is_none_or(|cue| std::path::Path::new(cue).exists());
             seen += counted as u64;
             let hit = counted && seen > after && seen - after <= times;
             if hit && told < 5 {
@@ -187,10 +258,8 @@ pub fn run(args: &[String]) -> ! {
                 registers[ORIG_RAX] = u64::MAX;
                 registers[RAX] = (-error) as u64;
                 unsafe { ptrace(SET_REGISTERS, pid, 0, registers.as_ptr() as usize) };
-            } else if cut.is_some() && call != SYNC_FILE_RANGE && calls("sync").contains(&call) {
-                if let Ok(file) = std::fs::metadata(format!("/proc/{}/fd/{}", child, registers[RDI])) {
-                    synced.insert(file.ino(), file.len());
-                }
+            } else if let (Some(synced), true) = (&mut synced, call != SYNC_FILE_RANGE && calls("sync").contains(&call)) {
+                synced.sync(&format!("/proc/{}/fd/{}", child, registers[RDI]));
             }
         }
         let pass = if event != 0 || signal == SIGTRAP || signal == SIGSTOP { 0 } else { signal };

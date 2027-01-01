@@ -3,7 +3,6 @@ pub enum Error {
     Empty,
     UnknownTransactionType,
     BaseTransactionUnsupported,
-    BlobTransactionNotAllowed,
     MalformedRlp,
     ExpectedList,
     ExpectedString,

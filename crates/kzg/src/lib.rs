@@ -26,8 +26,6 @@ use crate::constants::{
 pub use crate::blob::{Committer, BYTES_PER_BLOB};
 pub use crate::cells::Cells;
 
-pub const POINT_EVALUATION_ADDRESS: u8 = 0x0a;
-
 pub fn kzg_to_versioned_hash(commitment: &[u8; 48]) -> [u8; 32] {
     let mut hash = sha256::sha256(commitment.as_slice());
     hash[0] = VERSIONED_HASH_VERSION_KZG;

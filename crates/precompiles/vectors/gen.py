@@ -7,7 +7,7 @@ import urllib.request
 
 RPC = os.environ.get("SW_BASE_RPC") or sys.exit("set SW_BASE_RPC to the JSON-RPC URL of a Base mainnet node")
 HERE = os.path.dirname(os.path.abspath(__file__))
-CHAINSPEC = os.path.join(HERE, "..", "..", "chainspec", "src", "config.rs")
+CHAINSPEC = os.path.join(HERE, "..", "..", "chainspec", "src", "config.rt")
 OUT = os.path.join(HERE, "..", "src", "vectors.rs")
 HARNESS = "aa" * 19 + "01"
 CALLER = "cc" * 20

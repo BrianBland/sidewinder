@@ -16,14 +16,12 @@ pub struct CoilBacking<'a> {
     pub account_reads: u64,
     pub storage_reads: u64,
     pub code_reads: u64,
-    pub misses: [u64; 6],
-    pub trace: Option<Vec<(bool, Address, Option<U256>)>>,
     witness: Option<&'a std::cell::Cell<Option<Error>>>,
 }
 
 impl<'a> CoilBacking<'a> {
     pub fn new(store: &'a mut Store, hashes: &'a HashMap<u64, B256>) -> CoilBacking<'a> {
-        CoilBacking { store, hashes, failure: None, account_reads: 0, storage_reads: 0, code_reads: 0, misses: [0u64; 6], trace: None, witness: None }
+        CoilBacking { store, hashes, failure: None, account_reads: 0, storage_reads: 0, code_reads: 0, witness: None }
     }
 
     pub fn watched(store: &'a mut Store, hashes: &'a HashMap<u64, B256>, witness: &'a std::cell::Cell<Option<Error>>) -> CoilBacking<'a> {
@@ -43,21 +41,8 @@ impl<'a> CoilBacking<'a> {
 impl<'a> Backing for CoilBacking<'a> {
     fn account(&mut self, address: &Address) -> Option<AccountInfo> {
         self.account_reads += 1;
-        let before = self.store.stats().page_misses;
-        let read = self.store.account(address);
-        let missed = self.store.stats().page_misses - before;
-        if let Some(trace) = self.trace.as_mut() {
-            trace.push((missed > 0, *address, None));
-        }
-        match read {
-            Ok(Some(value)) => {
-                self.misses[0] += missed;
-                Some(AccountInfo { balance: value.balance, nonce: value.nonce, code_hash: value.code_hash })
-            }
-            Ok(None) => {
-                self.misses[1] += missed;
-                None
-            }
+        match self.store.account(address) {
+            Ok(value) => value.map(|value| AccountInfo { balance: value.balance, nonce: value.nonce, code_hash: value.code_hash }),
             Err(error) => {
                 self.fail(error);
                 None
@@ -67,21 +52,8 @@ impl<'a> Backing for CoilBacking<'a> {
 
     fn storage(&mut self, address: &Address, slot: &U256) -> U256 {
         self.storage_reads += 1;
-        let before = self.store.stats().page_misses;
-        let read = self.store.storage(address, &slot.to_be_bytes());
-        let missed = self.store.stats().page_misses - before;
-        if let Some(trace) = self.trace.as_mut() {
-            trace.push((missed > 0, *address, Some(*slot)));
-        }
-        match read {
-            Ok(value) => {
-                if value.is_zero() {
-                    self.misses[3] += missed;
-                } else {
-                    self.misses[2] += missed;
-                }
-                value
-            }
+        match self.store.storage(address, &slot.to_be_bytes()) {
+            Ok(value) => value,
             Err(error) => {
                 self.fail(error);
                 U256::ZERO
@@ -92,10 +64,7 @@ impl<'a> Backing for CoilBacking<'a> {
     fn code(&mut self, code_hash: &B256) -> Vec<u8> {
         self.code_reads += 1;
         let mut out = Vec::new();
-        let before = self.store.stats().page_misses;
-        let read = self.store.code(code_hash, &mut out);
-        self.misses[4] += self.store.stats().page_misses - before;
-        match read {
+        match self.store.code(code_hash, &mut out) {
             Ok(true) => out,
             Ok(false) => {
                 self.fail(Error::Missing);

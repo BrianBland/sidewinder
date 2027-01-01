@@ -1,4 +1,4 @@
-use crate::config::Fork;
+use beacon::Fork;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Place {

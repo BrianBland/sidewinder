@@ -3,11 +3,8 @@
 use beacon::blocks;
 use beacon::columns;
 use beacon::columns::Assembled;
-use beacon::columns::Assembler;
-use beacon::columns::ColumnFault;
 use beacon::config::Fork;
 use beacon::config::Network;
-use beacon::execution;
 use beacon::follow::Confirmed;
 use beacon::follow::Contradiction;
 use beacon::follow::Follower;
@@ -18,21 +15,12 @@ use beacon::hash::same_bytes;
 use beacon::light;
 use beacon::light::Header;
 use beacon::light::Update;
-use beacon::rules;
 use beacon::rules::Fault;
-use beacon::roll;
-use beacon::roll::Roll;
-use beacon::roll::Single;
-use beacon::roll::Singles;
 use beacon::types::Types;
-use beacon::types::BODY_PAYLOAD;
-use beacon::types::BODY_REQUESTS;
 use beacon::types::BODY_SYNC_AGGREGATE;
-use beacon::types::COLUMNS;
-use beacon::votes;
-use beacon::votes::Votes;
 use beaconwire::asks::Ask;
 use beaconwire::asks::Asks;
+use beaconwire::friends::Friend;
 use beaconwire::friends::Friends;
 use beaconwire::topics::Topics;
 use beaconwire::topics::SLOTS_AHEAD;
@@ -51,12 +39,12 @@ use crate::blobs::BlobFault;
 use crate::blobs::Helper;
 use crate::blobs::Fetched;
 use crate::blobs::Job;
-use crate::blobs::JobReport;
 use crate::blobs::Parts;
 use crate::blobs::JOB_MS;
-use crate::service::HeadEvent;
 use crate::wire;
+use crate::wire::Asked;
 use crate::wire::Chunk;
+use crate::wire::Metadata;
 use crate::wire::Reading;
 use crate::wire::Status;
 
@@ -75,9 +63,6 @@ const MAX_LIGHT_BYTES: usize = 1 << 18;
 const MAX_BLOCK_BYTES: usize = 10 << 20;
 const MAX_KNOWN_BLOCKS: usize = 16;
 const MAX_BLOCKS_PER_SLOT: usize = 4;
-const MAX_EARLY: usize = 2_048;
-const LEAST_PER_SYNC_NET: usize = 5;
-const MAX_MISSES: u32 = 3;
 const MAX_INBOUND_PER_WINDOW: u32 = 30;
 const INBOUND_WINDOW_MS: u64 = 10_000;
 const MAX_STRIKES: u32 = 3;
@@ -85,11 +70,9 @@ const DISPUTE_RANGES: usize = 3;
 const MIN_FRESH_EPOCHS: u64 = 1_024;
 
 const TOPIC_BLOCK: &[u8] = b"beacon_block";
-const TOPIC_PAYLOAD: &[u8] = b"execution_payload";
+const METADATA: Metadata = Metadata { seq: 1, attnets: 0, syncnets: 0, custody: 0 };
 const TOPIC_FINALITY: &[u8] = b"light_client_finality_update";
 const TOPIC_OPTIMISTIC: &[u8] = b"light_client_optimistic_update";
-const TOPIC_VOTES: &[u8] = b"sync_committee_contribution_and_proof";
-const TOPICS_SINGLE: [&[u8]; 4] = [b"sync_committee_0", b"sync_committee_1", b"sync_committee_2", b"sync_committee_3"];
 
 #[derive(Clone)]
 pub struct Settings {
@@ -97,8 +80,14 @@ pub struct Settings {
     pub checkpoints: Vec<[u8; 32]>,
     pub bootnodes: Vec<Enr>,
     pub target_peers: usize,
-    pub payloads: bool,
     pub discovery: bool,
+    pub fixed: Vec<([u8; 4], u16)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HeadEvent {
+    Confirmed(Confirmed),
+    Finalized(Confirmed),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,11 +107,8 @@ pub enum Note {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TopicKind {
     Block,
-    Payload,
     Finality,
     Optimistic,
-    Votes,
-    Single,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -147,10 +133,8 @@ struct KnownBlock {
     root: [u8; 32],
     slot: u64,
     header: Header,
-    offered: Option<[u8; 32]>,
     commitments: Vec<u8>,
-    votes: Votes,
-    singles: Option<Singles>,
+    aggregate: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,13 +142,8 @@ pub struct Tally {
     pub finality_updates: u64,
     pub optimistic_updates: u64,
     pub blocks: u64,
-    pub payloads: u64,
-    pub bad_payloads: u64,
     pub block_heads: u64,
     pub polled_heads: u64,
-    pub vote_heads: u64,
-    pub single_heads: u64,
-    pub false_votes: u64,
     pub requests_in: u64,
     pub asks: u64,
     pub asks_failed: u64,
@@ -176,24 +155,16 @@ pub struct LightClient {
     network: Network,
     pub(crate) follower: Follower,
     swarm: Swarm,
-    forms: [Types; 7],
-    assembler: Option<Assembler>,
-    outside: bool,
+    forms: [Types; 2],
     parts: Vec<Parts>,
     friends: Friends<Light>,
     asks: Asks<Purpose>,
     topics: Topics<TopicKind>,
     known: Vec<KnownBlock>,
-    seen_payloads: Vec<(u64, [u8; 32])>,
-    roll: Option<Roll>,
-    early: Vec<(u64, Single)>,
-    misses: u32,
-    revealed: Option<[u8; 32]>,
     heads: Vec<HeadEvent>,
     notes: Vec<Note>,
     jobs: Vec<Job>,
     next_job: u64,
-    payloads: bool,
     digest: [u8; 4],
     following: bool,
     disputed: bool,
@@ -221,16 +192,11 @@ fn chain_of(network: &Network, epoch: u64) -> Chain {
         fork_id: network.fork_id_at(epoch).encode(),
         next_digest: network.next_digest_at(epoch),
         custody: 0,
-        attnets: [0; 8],
     })
 }
 
 fn is_lie(fault: Fault) -> bool {
-    match fault {
-        Fault::Undecodable | Fault::TooFewSigners | Fault::Header => true,
-        Fault::FinalityBranch | Fault::CommitteeBranch | Fault::Signature => true,
-        _ => false,
-    }
+    matches!(fault, Fault::Undecodable | Fault::TooFewSigners | Fault::Header | Fault::FinalityBranch | Fault::CommitteeBranch | Fault::Signature)
 }
 
 impl LightClient {
@@ -248,37 +214,19 @@ impl LightClient {
             discovery: settings.discovery,
             target_peers: settings.target_peers,
             max_peers: settings.target_peers.saturating_add(settings.target_peers / 2).saturating_add(1),
-            max_dials: 16,
-            dial_timeout_ms: 5_000,
-            handshake_timeout_ms: 10_000,
-            redial_backoff_ms: 120_000,
-            full_redial_ms: 60_000,
-            full_backoff_cap_ms: 900_000,
-            dial_interval_ms: 250,
-            full_high_water: 12,
-            full_low_water: 8,
-            max_backoff_ms: 3_600_000,
-            stable_connection_ms: 30_000,
-            lonely_lookup_interval_ms: 100,
-            lookup_interval_ms: 500,
-            max_lookups: 40,
-            idle_lookup_interval_ms: 60_000,
+            pace: swarm::Pace::ETHEREUM,
             gossip: gossip_settings(),
-            trace_rpc: false,
-            advertise_tcp_port: None,
+            meshsub: &gossipsub::PLAIN,
             served: &wire::SERVED,
             most_gossip_backlog: clnet::connection::MAX_BACKLOG_BYTES,
             heavy_first: true,
-            least_per_sync_net: LEAST_PER_SYNC_NET,
         };
-        let swarm = Swarm::new(limits, seed)?;
+        let mut swarm = Swarm::new(limits, seed)?;
+        for (ip, port) in settings.fixed.iter() {
+            swarm.add_static_peer(None, *ip, *port);
+        }
         let follower = Follower::new(network.clone(), settings.checkpoints.as_slice());
         let forms = [
-            Types::new(network.preset, Fork::Altair),
-            Types::new(network.preset, Fork::Bellatrix),
-            Types::new(network.preset, Fork::Capella),
-            Types::new(network.preset, Fork::Deneb),
-            Types::new(network.preset, Fork::Electra),
             Types::new(network.preset, Fork::Fulu),
             Types::new(network.preset, Fork::Gloas),
         ];
@@ -288,23 +236,15 @@ impl LightClient {
             follower: follower,
             swarm: swarm,
             forms: forms,
-            assembler: None,
-            outside: false,
             parts: Vec::new(),
             friends: Friends::new(MAX_STRIKES, MAX_INBOUND_PER_WINDOW, INBOUND_WINDOW_MS),
             asks: Asks::new(),
             topics: Topics::new(),
             known: Vec::new(),
-            seen_payloads: Vec::new(),
-            roll: None,
-            early: Vec::new(),
-            misses: 0,
-            revealed: None,
             heads: Vec::new(),
             notes: Vec::new(),
             jobs: Vec::new(),
             next_job: 0,
-            payloads: settings.payloads,
             following: false,
             disputed: false,
             warned: false,
@@ -318,13 +258,8 @@ impl LightClient {
                 finality_updates: 0,
                 optimistic_updates: 0,
                 blocks: 0,
-                payloads: 0,
-                bad_payloads: 0,
                 block_heads: 0,
                 polled_heads: 0,
-                vote_heads: 0,
-                single_heads: 0,
-                false_votes: 0,
                 requests_in: 0,
                 asks: 0,
                 asks_failed: 0,
@@ -344,39 +279,18 @@ impl LightClient {
         self.friends.list.len()
     }
 
-    pub fn heavy_count(&self) -> usize {
-        let mut count: usize = 0;
-        let mut index: usize = 0;
-        while index < self.friends.list.len() {
-            if self.friends.list[index].columns.len() >= columns::NEEDED {
-                count = count.saturating_add(1);
-            }
-            index += 1;
-        }
-        count
-    }
-
     pub fn friend_records(&self) -> Vec<Enr>
         panics_only_if { specs.Unmarked }
     {
         let mut records: Vec<Enr> = Vec::new();
         for heavy in [true, false] {
-            let mut index: usize = 0;
-            while index < self.friends.list.len() {
-                if (self.friends.list[index].columns.len() >= columns::NEEDED) == heavy {
-                    match self.swarm.record_of(self.friends.list[index].conn) {
-                        Some(record) => records.push(record.clone()),
-                        None => {}
-                    }
+            for friend in self.friends.list.iter() {
+                if (friend.columns.len() >= columns::NEEDED) == heavy {
+                    records.extend(self.swarm.record_of(friend.conn).cloned());
                 }
-                index += 1;
             }
         }
         records
-    }
-
-    pub fn net_stats(&self) -> swarm::Stats {
-        self.swarm.stats
     }
 
     pub fn is_disputed(&self) -> bool {
@@ -384,11 +298,11 @@ impl LightClient {
     }
 
     pub fn take_heads(&mut self) -> Vec<HeadEvent> {
-        core::mem::replace(&mut self.heads, Vec::new())
+        core::mem::take(&mut self.heads)
     }
 
     pub fn take_notes(&mut self) -> Vec<Note> {
-        core::mem::replace(&mut self.notes, Vec::new())
+        core::mem::take(&mut self.notes)
     }
 
     fn slot(&self, now: Now) -> u64 {
@@ -401,13 +315,8 @@ impl LightClient {
 
     fn form(&self, fork: Fork) -> &Types {
         match fork {
-            Fork::Phase0 | Fork::Altair => &self.forms[0],
-            Fork::Bellatrix => &self.forms[1],
-            Fork::Capella => &self.forms[2],
-            Fork::Deneb => &self.forms[3],
-            Fork::Electra => &self.forms[4],
-            Fork::Fulu => &self.forms[5],
-            Fork::Gloas => &self.forms[6],
+            Fork::Fulu => &self.forms[0],
+            Fork::Gloas => &self.forms[1],
         }
     }
 
@@ -416,24 +325,7 @@ impl LightClient {
     {
         let digest = self.network.digest_at(epoch);
         let fork = self.network.fork_at(epoch);
-        let names: [(&[u8], TopicKind); 9] = [
-            (TOPIC_FINALITY, TopicKind::Finality),
-            (TOPIC_OPTIMISTIC, TopicKind::Optimistic),
-            (TOPIC_BLOCK, TopicKind::Block),
-            (TOPIC_VOTES, TopicKind::Votes),
-            (TOPICS_SINGLE[0], TopicKind::Single),
-            (TOPICS_SINGLE[1], TopicKind::Single),
-            (TOPICS_SINGLE[2], TopicKind::Single),
-            (TOPICS_SINGLE[3], TopicKind::Single),
-            (TOPIC_PAYLOAD, TopicKind::Payload),
-        ];
-        let mut index: usize = 0;
-        while index < names.len() {
-            let (name, kind) = names[index];
-            index += 1;
-            if kind == TopicKind::Payload && (!self.payloads || !fork.at_least(Fork::Gloas)) {
-                continue;
-            }
+        for (name, kind) in [(TOPIC_FINALITY, TopicKind::Finality), (TOPIC_OPTIMISTIC, TopicKind::Optimistic), (TOPIC_BLOCK, TopicKind::Block)] {
             self.topics.join(&mut self.swarm, digest, fork, name, kind, now.mono_ms);
         }
     }
@@ -450,10 +342,6 @@ impl LightClient {
             self.swarm.set_chain(chain_of(&self.network, epoch));
         }
         self.topics.retire(&mut self.swarm, &self.network, epoch, now.mono_ms);
-    }
-
-    fn friend_index(&self, conn: u64) -> Option<usize> {
-        self.friends.index(conn)
     }
 
     fn local_status(&self, now: Now) -> Status {
@@ -483,14 +371,13 @@ impl LightClient {
         &mut self,
         conn: u64,
         purpose: Purpose,
-        protocols: &[&'static [u8]],
-        bodies: Vec<Vec<u8>>,
+        offers: Vec<(&'static [u8], Vec<u8>)>,
         reading: Reading,
         now: Now,
     ) -> bool
         panics_only_if { specs.Unmarked }
     {
-        let opened = self.asks.open(&mut self.swarm, conn, purpose, protocols, bodies, reading, now);
+        let opened = self.asks.open(&mut self.swarm, conn, purpose, offers, reading, now);
         self.tally.asks = self.tally.asks.saturating_add(opened as u64);
         opened
     }
@@ -498,19 +385,18 @@ impl LightClient {
     fn ask_one(&mut self, conn: u64, purpose: Purpose, protocol: &'static [u8], plain: &[u8], context: bool, most: usize, now: Now) -> bool
         panics_only_if { specs.Unmarked }
     {
-        let mut bodies: Vec<Vec<u8>> = Vec::with_capacity(1);
-        bodies.push(wire::request(plain));
-        self.ask(conn, purpose, &[protocol], bodies, Reading::new(context, most), now)
+        self.ask(conn, purpose, vec![(protocol, wire::request(plain))], Reading::new(context, most), now)
     }
 
     fn send_status(&mut self, conn: u64, now: Now)
         panics_only_if { specs.Unmarked }
     {
         let status = self.local_status(now);
-        let mut bodies: Vec<Vec<u8>> = Vec::with_capacity(2);
-        bodies.push(wire::request(status.encode(true).as_slice()));
-        bodies.push(wire::request(status.encode(false).as_slice()));
-        self.ask(conn, Purpose::Status, &[wire::STATUS_V2, wire::STATUS_V1], bodies, Reading::new(false, 92), now);
+        let offers = vec![
+            (wire::STATUS_V2, wire::request(status.encode(true).as_slice())),
+            (wire::STATUS_V1, wire::request(status.encode(false).as_slice())),
+        ];
+        self.ask(conn, Purpose::Status, offers, Reading::new(false, 92), now);
     }
 
     fn say_goodbye(&mut self, conn: u64, reason: u64, now: Now)
@@ -524,12 +410,13 @@ impl LightClient {
     {
         self.stopped = true;
         let now = clnet::reactor::clock();
-        let mut index: usize = 0;
-        while index < self.friends.list.len() {
-            let conn = self.friends.list[index].conn;
+        for conn in self.conns() {
             self.say_goodbye(conn, 1, now);
-            index += 1;
         }
+    }
+
+    fn conns(&self) -> Vec<u64> {
+        self.friends.list.iter().map(|friend| friend.conn).collect()
     }
 
     fn blame(&mut self, conn: u64, what: &'static str, now: Now)
@@ -541,113 +428,91 @@ impl LightClient {
     fn blame_for(&mut self, conn: u64, what: &'static str, fault: Option<Fault>, now: Now)
         panics_only_if { specs.Unmarked }
     {
-        let index = match self.friend_index(conn) {
-            Some(index) => index,
-            None => return,
-        };
+        let Some(index) = self.friends.index(conn) else { return };
         let last = self.friends.strike(index);
         self.notes.push(Note::BadPeer { conn: conn, what: what, fault: fault });
         if last {
             self.say_goodbye(conn, 3, now);
-            self.swarm.refuse(conn, now);
+            self.swarm.close(conn, swarm::CloseReason::Refused, now);
         }
     }
 
     fn drain_swarm(&mut self, now: Now)
         panics_only_if { specs.Unmarked }
     {
-        let events = self.swarm.take_events();
-        let mut index: usize = 0;
-        while index < events.len() {
-            match &events[index] {
+        for event in self.swarm.take_events() {
+            match event {
                 swarm::Event::PeerConnected { conn, peer, ip, port: _, outbound } => {
-                    let custody = self.swarm.weight(*conn);
-                    self.friends.meet::<keyops::Native>(*conn, *ip, peer, now, Light { refuses_light: false, speed_ms: 1_000 });
-                    self.learn_custody(*conn, custody);
-                    if *outbound {
-                        self.send_status(*conn, now);
+                    let custody = self.swarm.weight(conn);
+                    self.friends.meet::<keyops::Native>(conn, ip, &peer, now, Light { refuses_light: false, speed_ms: 1_000 });
+                    self.friends.learn_custody(conn, custody);
+                    if outbound {
+                        self.send_status(conn, now);
                     }
-                    self.notes.push(Note::Connected { conn: *conn, custody: custody });
+                    self.notes.push(Note::Connected { conn: conn, custody: custody });
                 }
-                swarm::Event::PeerClosed { conn, reason, established, received_bytes: _ } => {
-                    if *established {
-                        self.lose(*conn);
-                        self.notes.push(Note::Closed { conn: *conn, reason: *reason });
-                    }
+                swarm::Event::PeerClosed { conn, reason, established: true, received_bytes: _ } => {
+                    self.lose(conn);
+                    self.notes.push(Note::Closed { conn: conn, reason: reason });
                 }
                 swarm::Event::PeerIdentified { conn, agent, gossip: _ } => {
-                    if let Some(friend) = self.friend_index(*conn).and_then(|at| self.friends.list.get_mut(at)) {
-                        friend.agent = agent.clone();
+                    if let Some(friend) = self.friend_mut(conn) {
+                        friend.agent = agent;
                     }
                 }
-                _ => {}
+                swarm::Event::PeerClosed { conn: _, reason: _, established: false, received_bytes: _ } => {}
             }
-            index += 1;
         }
+    }
+
+    fn friend_mut(&mut self, conn: u64) -> Option<&mut Friend<Light>> {
+        let index = self.friends.index(conn)?;
+        self.friends.list.get_mut(index)
     }
 
     fn lose(&mut self, conn: u64) {
         self.friends.lose(conn);
         self.tally.asks_failed = self.tally.asks_failed.saturating_add(self.asks.lose(conn).len() as u64);
-        let mut index: usize = 0;
-        while index < self.jobs.len() {
-            self.jobs[index].fail_helper(conn);
-            index += 1;
+        for job in self.jobs.iter_mut() {
+            job.fail_helper(conn);
         }
-    }
-
-    fn learn_custody(&mut self, conn: u64, custody: u64) {
-        self.friends.learn_custody(conn, custody);
     }
 
     fn on_request(&mut self, conn: u64, stream: u32, protocol: usize, body: &[u8], now: Now)
         panics_only_if { specs.Unmarked }
     {
-        let index = match self.friend_index(conn) {
-            Some(index) => index,
-            None => return,
-        };
+        let Some(index) = self.friends.index(conn) else { return };
         self.tally.requests_in = self.tally.requests_in.saturating_add(1);
         if !self.friends.admit(index, now) {
-            self.swarm.dismiss(conn, now);
+            self.swarm.close(conn, swarm::CloseReason::Unwanted, now);
             return;
         }
-        let mut reply = wire::answer(wire::UNAVAILABLE, b"no blocks here");
-        if protocol == wire::SERVED_STATUS_V2 || protocol == wire::SERVED_STATUS_V1 {
-            let given = match wire::read_request(body, 92) {
-                Ok(plain) => Status::decode(plain.as_slice()),
-                Err(_) => None,
-            };
-            reply = match given {
+        let reply = match protocol {
+            wire::SERVED_STATUS_V2 | wire::SERVED_STATUS_V1 => match wire::read_request(body, 92).ok().and_then(|plain| Status::decode(plain.as_slice())) {
                 Some(status) => {
                     self.on_status(conn, status, now);
                     wire::answer(wire::SUCCESS, self.local_status(now).encode(protocol == wire::SERVED_STATUS_V2).as_slice())
                 }
                 None => wire::answer(wire::INVALID_REQUEST, b"status"),
-            };
-        } else if protocol == wire::SERVED_PING {
-            reply = wire::answer(wire::SUCCESS, 1u64.to_le_bytes().as_slice());
-        } else if protocol == wire::SERVED_GOODBYE {
-            if let Ok(plain) = wire::read_request(body, 8) {
-                let code = light::number(plain.as_slice());
-                let agent = match self.friends.list.get(index) {
-                    Some(friend) => friend.agent.clone(),
-                    None => Vec::new(),
-                };
-                self.notes.push(Note::Goodbye { conn: conn, code: code, agent: agent });
-                if code != GOODBYE_SHUTDOWN && code != GOODBYE_FULL {
-                    self.swarm.refuse(conn, now);
-                    return;
+            },
+            wire::SERVED_PING => wire::answer(wire::SUCCESS, 1u64.to_le_bytes().as_slice()),
+            wire::SERVED_GOODBYE => {
+                if let Ok(plain) = wire::read_request(body, 8) {
+                    let code = light::number(plain.as_slice());
+                    let agent = self.friends.list.get(index).map_or(Vec::new(), |friend| friend.agent.clone());
+                    self.notes.push(Note::Goodbye { conn: conn, code: code, agent: agent });
+                    if code != GOODBYE_SHUTDOWN && code != GOODBYE_FULL {
+                        self.swarm.close(conn, swarm::CloseReason::Refused, now);
+                        return;
+                    }
                 }
+                wire::answer(wire::SUCCESS, 1u64.to_le_bytes().as_slice())
             }
-            reply = wire::answer(wire::SUCCESS, 1u64.to_le_bytes().as_slice());
-        } else if protocol == wire::SERVED_METADATA_V3 {
-            reply = wire::answer(wire::SUCCESS, wire::metadata(3).as_slice());
-        } else if protocol == wire::SERVED_METADATA_V2 {
-            reply = wire::answer(wire::SUCCESS, wire::metadata(2).as_slice());
-        } else if protocol == wire::SERVED_METADATA_V1 {
-            reply = wire::answer(wire::SUCCESS, wire::metadata(1).as_slice());
-        }
+            wire::SERVED_METADATA_V3 => wire::answer(wire::SUCCESS, METADATA.encode(3).as_slice()),
+            wire::SERVED_METADATA_V2 => wire::answer(wire::SUCCESS, METADATA.encode(2).as_slice()),
+            wire::SERVED_METADATA_V1 => wire::answer(wire::SUCCESS, METADATA.encode(1).as_slice()),
+            _ => wire::answer(wire::UNAVAILABLE, b"no blocks here"),
+        };
         if let Some(connection) = self.swarm.connection(conn) {
             connection.answer(stream, reply.as_slice());
         }
@@ -656,24 +521,19 @@ impl LightClient {
     fn on_status(&mut self, conn: u64, status: Status, now: Now)
         panics_only_if { specs.Unmarked }
     {
-        let index = match self.friend_index(conn) {
-            Some(index) => index,
-            None => return,
-        };
-        match self.friends.list.get_mut(index) {
-            Some(friend) => {
-                friend.status = Some(status);
-                friend.status_ms = now.mono_ms;
-            }
-            None => return,
-        }
+        let Some(friend) = self.friend_mut(conn) else { return };
+        friend.status = Some(status);
+        friend.status_ms = now.mono_ms;
+        let first = !friend.metadata_asked;
         if !same_bytes(status.digest.as_slice(), self.digest.as_slice()) {
             self.say_goodbye(conn, 2, now);
-            self.swarm.refuse(conn, now);
+            self.swarm.close(conn, swarm::CloseReason::Refused, now);
             return;
         }
-        if !self.friends.list[index].metadata_asked {
-            self.friends.list[index].metadata_asked = true;
+        if first {
+            if let Some(friend) = self.friend_mut(conn) {
+                friend.metadata_asked = true;
+            }
             self.ask_one(conn, Purpose::Metadata, wire::METADATA_V3, &[], false, 64, now);
         }
         self.count_votes();
@@ -681,47 +541,23 @@ impl LightClient {
 
     fn count_votes(&mut self) {
         let mut ranges: Vec<([u8; 2], bool)> = Vec::new();
-        let mut index: usize = 0;
-        while index < self.friends.list.len() {
-            let friend = &self.friends.list[index];
-            if let Some(status) = &friend.status {
-                if let Some(same) = self.follower.agrees(status.finalized_epoch, &status.finalized_root) {
-                    let range = [friend.ip[0], friend.ip[1]];
-                    let mut known = false;
-                    let mut at: usize = 0;
-                    while at < ranges.len() {
-                        known = known || (ranges[at].0[0] == range[0] && ranges[at].0[1] == range[1] && ranges[at].1 == same);
-                        at += 1;
-                    }
-                    if !known {
-                        ranges.push((range, same));
-                    }
+        for friend in self.friends.list.iter() {
+            if let Some(same) = friend.status.as_ref().and_then(|status| self.follower.agrees(status.finalized_epoch, &status.finalized_root)) {
+                let vote = ([friend.ip[0], friend.ip[1]], same);
+                if !ranges.contains(&vote) {
+                    ranges.push(vote);
                 }
             }
-            index += 1;
         }
-        let mut agree: usize = 0;
-        let mut disagree: usize = 0;
-        index = 0;
-        while index < ranges.len() {
-            if ranges[index].1 {
-                agree = agree.saturating_add(1);
-            } else {
-                disagree = disagree.saturating_add(1);
-            }
-            index += 1;
-        }
+        let agree = ranges.iter().filter(|vote| vote.1).count();
+        let disagree = ranges.iter().filter(|vote| !vote.1).count();
         let disputed = disagree >= DISPUTE_RANGES && disagree > agree;
         if disputed && !self.disputed {
             self.notes.push(Note::Disputed { agree: agree, disagree: disagree });
         } else if !disputed && self.disputed {
             self.notes.push(Note::Settled { agree: agree, disagree: disagree });
-            if let Some(last) = self.follower.finalized() {
-                self.heads.push(HeadEvent::Finalized(last));
-            }
-            if let Some(head) = self.follower.head() {
-                self.heads.push(HeadEvent::Confirmed(head));
-            }
+            self.heads.extend(self.follower.finalized().map(HeadEvent::Finalized));
+            self.heads.extend(self.follower.head().map(HeadEvent::Confirmed));
         }
         self.disputed = disputed;
     }
@@ -730,18 +566,13 @@ impl LightClient {
         panics_only_if { specs.Unmarked }
     {
         let mut chunks: Vec<Chunk> = Vec::new();
-        let (purpose, read) = match self.asks.feed(conn, stream, bytes, &mut chunks) {
-            Some(fed) => fed,
-            None => return,
-        };
-        let mut item: usize = 0;
-        while item < chunks.len() {
-            self.on_chunk(conn, &purpose, &chunks[item], now);
-            item += 1;
+        let Some((purpose, read)) = self.asks.feed(conn, stream, bytes, &mut chunks) else { return };
+        for chunk in chunks.iter() {
+            self.on_chunk(conn, &purpose, chunk, now);
         }
         if read.is_err() {
             if let Some(connection) = self.swarm.connection(conn) {
-                connection.cancel(stream);
+                connection.abandon(stream);
             }
             self.finish_ask(conn, stream, false, now);
             self.blame(conn, "response", now);
@@ -764,42 +595,27 @@ impl LightClient {
         panics_only_if { specs.Unmarked }
     {
         let took = now.mono_ms.saturating_sub(ask.started_ms);
-        let friend = self.friend_index(ask.conn);
         match &ask.purpose {
             Purpose::Status => {
-                let new = match friend.and_then(|at| self.friends.list.get(at)) {
-                    Some(found) => found.status.is_none(),
-                    None => false,
-                };
-                if !fine && new {
-                    self.swarm.dismiss(ask.conn, now);
+                if !fine && self.friend_mut(ask.conn).is_some_and(|friend| friend.status.is_none()) {
+                    self.swarm.close(ask.conn, swarm::CloseReason::Unwanted, now);
                 }
             }
             Purpose::Bootstrap(_) | Purpose::Updates(_) | Purpose::Finality | Purpose::Optimistic => {
                 if !fine {
                     self.tally.light_unanswered = self.tally.light_unanswered.saturating_add(1);
-                    if let Some(found) = friend.and_then(|at| self.friends.list.get_mut(at)) {
+                    if let Some(found) = self.friend_mut(ask.conn) {
                         found.more.refuses_light = true;
                     }
                 }
             }
             Purpose::Columns(id, root) => {
-                if let Some(at) = self.job_index(*id) {
-                    let job = &mut self.jobs[at];
-                    if same_bytes(job.root.as_slice(), root.as_slice()) {
-                        let mut left = false;
-                        let mut at: usize = 0;
-                        while at < job.waiting.len() {
-                            left = left || job.waiting[at].conn == ask.conn;
-                            at += 1;
-                        }
-                        if left {
-                            job.refused = job.refused.saturating_add(1);
-                            job.fail_helper(ask.conn);
-                        }
+                if let Some(job) = self.jobs.iter_mut().find(|job| job.id == *id && job.root == *root) {
+                    if job.waiting.iter().any(|awaited| awaited.conn == ask.conn) {
+                        job.fail_helper(ask.conn);
                     }
                 }
-                if let Some(found) = friend.and_then(|at| self.friends.list.get_mut(at)) {
+                if let Some(found) = self.friend_mut(ask.conn) {
                     found.more.speed_ms = if fine { found.more.speed_ms / 2 + took / 2 } else { 10_000 };
                 }
             }
@@ -807,23 +623,14 @@ impl LightClient {
         }
     }
 
-    fn fork_of(&self, digest: [u8; 4]) -> Option<Fork> {
-        self.network.fork_of_digest(digest)
-    }
-
     fn on_chunk(&mut self, conn: u64, purpose: &Purpose, chunk: &Chunk, now: Now)
         panics_only_if { specs.Unmarked }
     {
         if chunk.code != wire::SUCCESS {
-            if let Some(index) = self.friend_index(conn) {
-                match purpose {
-                    Purpose::Bootstrap(_) | Purpose::Updates(_) | Purpose::Finality | Purpose::Optimistic => {
-                        if let Some(friend) = self.friends.list.get_mut(index) {
-                            friend.more.refuses_light = true;
-                        }
-                        self.tally.light_refused = self.tally.light_refused.saturating_add(1);
-                    }
-                    _ => {}
+            if let Purpose::Bootstrap(_) | Purpose::Updates(_) | Purpose::Finality | Purpose::Optimistic = purpose {
+                if let Some(friend) = self.friend_mut(conn) {
+                    friend.more.refuses_light = true;
+                    self.tally.light_refused = self.tally.light_refused.saturating_add(1);
                 }
             }
             return;
@@ -835,11 +642,11 @@ impl LightClient {
             },
             Purpose::Metadata => {
                 if let Some(custody) = wire::custody_in(chunk.plain.as_slice()) {
-                    self.learn_custody(conn, custody);
+                    self.friends.learn_custody(conn, custody);
                 }
             }
             Purpose::Goodbye => {}
-            _ => match self.fork_of(chunk.digest) {
+            _ => match self.network.fork_of_digest(chunk.digest) {
                 Some(fork) => self.on_data(conn, purpose, fork, chunk.plain.as_slice(), now),
                 None => self.blame(conn, "fork digest", now),
             },
@@ -849,10 +656,6 @@ impl LightClient {
     fn on_data(&mut self, conn: u64, purpose: &Purpose, fork: Fork, plain: &[u8], now: Now)
         panics_only_if { specs.Unmarked }
     {
-        if !fork.at_least(Fork::Altair) {
-            self.blame(conn, "fork", now);
-            return;
-        }
         match purpose {
             Purpose::Bootstrap(root) => match light::bootstrap_of(&self.network, self.form(fork), plain) {
                 Some(bootstrap) => {
@@ -878,45 +681,32 @@ impl LightClient {
                 }
                 None => self.blame(conn, "update", now),
             },
-            Purpose::Finality => match light::finality_update_of(&self.network, self.form(fork), plain) {
-                Some(update) => {
-                    if self.take_update(conn, &update, now) == Validation::Accept {
-                        self.tally.polled_heads = self.tally.polled_heads.saturating_add(1);
-                    }
-                }
-                None => self.blame(conn, "finality update", now),
-            },
-            Purpose::Optimistic => match light::optimistic_update_of(&self.network, self.form(fork), plain) {
-                Some(update) => {
-                    if self.take_update(conn, &update, now) == Validation::Accept {
-                        self.tally.polled_heads = self.tally.polled_heads.saturating_add(1);
-                    }
-                }
-                None => self.blame(conn, "optimistic update", now),
-            },
-            Purpose::Block(root) => {
-                let known = self.read_block(fork, plain);
-                match known {
-                    Some((known, _)) if same_bytes(known.root.as_slice(), root.as_slice()) => {
-                        self.place_checkpoint(&known, now);
-                        let mut at: usize = 0;
-                        while at < self.jobs.len() {
-                            let job = &mut self.jobs[at];
-                            if same_bytes(job.root.as_slice(), root.as_slice()) && job.commitments.is_none() {
-                                if known.slot > job.slot {
-                                    job.look_in(known.header.beacon.parent_root);
-                                } else {
-                                    job.commitments = Some(known.commitments.clone());
-                                }
-                            }
-                            at += 1;
+            Purpose::Finality => self.on_polled(conn, light::finality_update_of(&self.network, self.form(fork), plain), now),
+            Purpose::Optimistic => self.on_polled(conn, light::optimistic_update_of(&self.network, self.form(fork), plain), now),
+            Purpose::Block(root) => match self.read_block(fork, plain) {
+                Some(known) if same_bytes(known.root.as_slice(), root.as_slice()) => {
+                    self.place_checkpoint(&known, now);
+                    for job in self.jobs.iter_mut().filter(|job| job.root == *root && job.commitments.is_none()) {
+                        if known.slot > job.slot {
+                            job.look_in(known.header.beacon.parent_root);
+                        } else {
+                            job.commitments = Some(known.commitments.clone());
                         }
                     }
-                    _ => self.blame(conn, "block", now),
                 }
-            }
+                _ => self.blame(conn, "block", now),
+            },
             Purpose::Columns(id, root) => self.on_column(conn, *id, root, fork, plain, now),
             _ => {}
+        }
+    }
+
+    fn on_polled(&mut self, conn: u64, update: Option<Update>, now: Now)
+        panics_only_if { specs.Unmarked }
+    {
+        let Some(update) = update else { return self.blame(conn, "light client update", now) };
+        if self.take_update(conn, &update, now) == Validation::Accept {
+            self.tally.polled_heads = self.tally.polled_heads.saturating_add(1);
         }
     }
 
@@ -929,10 +719,8 @@ impl LightClient {
         } else if self.follower.step_back(&block.root, &block.header.beacon.parent_root) {
             self.bootstrap_asked_ms = 0;
             self.next_sync_ms = now.mono_ms;
-            let mut index: usize = 0;
-            while index < self.friends.list.len() {
-                self.friends.list[index].more.refuses_light = false;
-                index += 1;
+            for friend in self.friends.list.iter_mut() {
+                friend.more.refuses_light = false;
             }
         }
     }
@@ -948,16 +736,10 @@ impl LightClient {
     fn take_update(&mut self, conn: u64, update: &Update, now: Now) -> Validation
         panics_only_if { specs.Unmarked }
     {
-        self.take_update_by(conn, update, self.latest_slot(now), now)
-    }
-
-    fn take_update_by(&mut self, conn: u64, update: &Update, slot: u64, now: Now) -> Validation
-        panics_only_if { specs.Unmarked }
-    {
         if self.follower.is_stale(update) {
             return Validation::Ignore;
         }
-        match self.follower.on_update(update, slot) {
+        match self.follower.on_update(update, self.latest_slot(now)) {
             Ok(notices) => {
                 self.announce(notices.as_slice(), now);
                 Validation::Accept
@@ -993,24 +775,17 @@ impl LightClient {
             self.notes.push(Note::Following { slot: self.slot(now) });
         }
         self.count_votes();
-        let mut index: usize = 0;
-        while index < notices.len() {
-            if !self.disputed {
-                self.heads.push(match notices[index] {
-                    Notice::Head(head) => HeadEvent::Confirmed(head),
-                    Notice::Final(last) => HeadEvent::Finalized(last),
-                });
-            }
-            index += 1;
+        if !self.disputed {
+            self.heads.extend(notices.iter().map(|notice| match notice {
+                Notice::Head(head) => HeadEvent::Confirmed(*head),
+                Notice::Final(last) => HeadEvent::Finalized(*last),
+            }));
         }
     }
 
-    fn read_block(&self, fork: Fork, plain: &[u8]) -> Option<(KnownBlock, Vec<u8>)> {
-        if !fork.at_least(Fork::Electra) {
-            return None;
-        }
+    fn read_block(&self, fork: Fork, plain: &[u8]) -> Option<KnownBlock> {
         let types = self.form(fork);
-        let spans = types.schema.fields(types.signed_block?, plain)?;
+        let spans = types.schema.fields(types.blocks.signed_block, plain)?;
         let block = spans.first()?.of(plain);
         let header = blocks::light_header(types, block)?;
         if self.network.fork_of_slot(header.beacon.slot) != fork {
@@ -1018,24 +793,12 @@ impl LightClient {
         }
         let body = blocks::body_of(types, block)?;
         let commitments = columns::commitments_of(types, body)?;
-        let offered = columns::offered_hash(types, body);
-        let mut copy: Vec<u8> = Vec::with_capacity(block.len());
-        copy.extend_from_slice(block);
-        let (root, slot) = (header.beacon.root, header.beacon.slot);
-        Some((KnownBlock { root: root, slot: slot, header: header, offered: offered, commitments: commitments, votes: Votes::new(), singles: None }, copy))
+        let aggregate = blocks::field_of(types, body, BODY_SYNC_AGGREGATE)?.of(body).to_vec();
+        Some(KnownBlock { root: header.beacon.root, slot: header.beacon.slot, header: header, commitments: commitments, aggregate: aggregate })
     }
 
-    fn known_block(&self, root: &[u8; 32]) -> Option<usize>
-        ensures { (at : _) → result ≡ Some at → at < length self.now.known }
-    {
-        let mut index: usize = 0;
-        while index < self.known.len() {
-            if same_bytes(self.known[index].root.as_slice(), root.as_slice()) {
-                return Some(index);
-            }
-            index += 1;
-        }
-        None
+    fn known_block(&self, root: &[u8; 32]) -> Option<&KnownBlock> {
+        self.known.iter().find(|known| same_bytes(known.root.as_slice(), root.as_slice()))
     }
 
     fn on_gossip_block(&mut self, conn: u64, fork: Fork, plain: &[u8], now: Now) -> Validation
@@ -1049,421 +812,103 @@ impl LightClient {
         if slot > present || slot.saturating_add(QUIET_SLOTS) < present {
             return Validation::Ignore;
         }
-        let mut same_slot: usize = 0;
-        let mut index: usize = 0;
-        while index < self.known.len() {
-            if self.known[index].slot == slot {
-                same_slot = same_slot.saturating_add(1);
-            }
-            index += 1;
-        }
-        if same_slot >= MAX_BLOCKS_PER_SLOT {
+        if self.known.iter().filter(|known| known.slot == slot).count() >= MAX_BLOCKS_PER_SLOT {
             return Validation::Ignore;
         }
-        let (known, block) = match self.read_block(fork, plain) {
-            Some(found) => found,
-            None => return Validation::Reject,
-        };
+        let Some(known) = self.read_block(fork, plain) else { return Validation::Reject };
         if self.known_block(&known.root).is_some() {
             return Validation::Ignore;
         }
         self.tally.blocks = self.tally.blocks.saturating_add(1);
-        let parent = self.known_block(&known.header.beacon.parent_root);
-        let body = match blocks::body_of(self.form(fork), block.as_slice()) {
-            Some(body) => body,
-            None => return Validation::Reject,
-        };
-        if let Some(parent) = parent {
-            if let Some(update) = self.update_from(fork, parent, body, slot) {
-                if self.take_update(conn, &update, now) == Validation::Accept {
-                    self.tally.block_heads = self.tally.block_heads.saturating_add(1);
-                }
-            }
-        }
-        if self.payloads && !fork.at_least(Fork::Gloas) {
-            let types = self.form(fork);
-            let payload = blocks::field_of(types, body, BODY_PAYLOAD);
-            let requests = blocks::field_of(types, body, BODY_REQUESTS);
-            if let (Some(payload), Some(requests)) = (payload, requests) {
-                let read = execution::read(types, payload.of(body), requests.of(body), &known.header.beacon.parent_root);
-                self.on_execution(slot, read);
+        let parent = self.known_block(&known.header.beacon.parent_root).map(|parent| parent.header.clone());
+        if let Some(update) = parent.and_then(|parent| Update::of_aggregate(parent, known.aggregate.as_slice(), slot)) {
+            if self.take_update(conn, &update, now) == Validation::Accept {
+                self.tally.block_heads = self.tally.block_heads.saturating_add(1);
             }
         }
         if self.known.len() >= MAX_KNOWN_BLOCKS {
             self.known.remove(0);
         }
-        let root = known.root;
         self.known.push(known);
-        self.count_early(&root, now);
         Validation::Ignore
-    }
-
-    fn on_vote(&mut self, conn: u64, plain: &[u8], now: Now) -> Validation
-        panics_only_if { specs.Unmarked }
-    {
-        let vote = match votes::vote_of(&self.network, plain) {
-            Some(vote) => vote,
-            None => return Validation::Reject,
-        };
-        let present = self.latest_slot(now);
-        if vote.slot > present || vote.slot.saturating_add(1) < present {
-            return Validation::Ignore;
-        }
-        let at = match self.known_block(&vote.root) {
-            Some(at) => at,
-            None => return Validation::Ignore,
-        };
-        let block = &self.known[at];
-        let settled = match self.follower.head() {
-            Some(head) => block.slot <= head.slot,
-            None => false,
-        };
-        if settled || vote.slot < block.slot || !block.votes.improves(&vote) {
-            return Validation::Ignore;
-        }
-        match self.follower.vote_holds(&vote) {
-            Some(true) => {}
-            Some(false) => {
-                self.blame(conn, "a vote that nobody signed", now);
-                return Validation::Reject;
-            }
-            None => return Validation::Ignore,
-        }
-        let block = &mut self.known[at];
-        let next_slot = vote.slot.saturating_add(1);
-        block.votes.take(vote);
-        if rules::is_strong(block.votes.signers(), self.network.preset.committee_size as u64) {
-            if let Some(update) = block.votes.update(&self.network, &block.header) {
-                if self.take_update_by(conn, &update, next_slot, now) == Validation::Accept {
-                    self.tally.vote_heads = self.tally.vote_heads.saturating_add(1);
-                    let strangers = match self.known.get(at) {
-                        Some(block) => block.singles.as_ref().map_or(0, |singles| singles.strangers()),
-                        None => 0,
-                    };
-                    self.misses = self.misses.saturating_add((strangers > 0) as u32);
-                    if self.misses >= MAX_MISSES {
-                        self.misses = 0;
-                        self.roll = None;
-                    }
-                }
-            }
-        }
-        Validation::Ignore
-    }
-
-    fn on_single(&mut self, conn: u64, plain: &[u8], now: Now) -> Validation
-        panics_only_if { specs.Unmarked }
-    {
-        let single = match roll::single_of(plain) {
-            Some(single) => single,
-            None => return Validation::Reject,
-        };
-        let present = self.latest_slot(now);
-        if single.slot > present || single.slot.saturating_add(1) < present {
-            return Validation::Ignore;
-        }
-        match self.known_block(&single.root) {
-            Some(at) => self.count_single(conn, at, &single, now),
-            None => {
-                if self.early.len() < MAX_EARLY {
-                    self.early.push((conn, single));
-                }
-                Validation::Ignore
-            }
-        }
-    }
-
-    fn count_early(&mut self, root: &[u8; 32], now: Now)
-        panics_only_if { specs.Unmarked }
-    {
-        let present = self.latest_slot(now);
-        let mut waiting = core::mem::replace(&mut self.early, Vec::new());
-        waiting.retain(|(_, single)| single.slot.saturating_add(1) >= present);
-        for (conn, single) in waiting {
-            match self.known_block(&single.root) {
-                Some(at) if same_bytes(single.root.as_slice(), root.as_slice()) => {
-                    self.count_single(conn, at, &single, now);
-                }
-                _ => self.early.push((conn, single)),
-            }
-        }
-    }
-
-    fn count_single(&mut self, conn: u64, at: usize, single: &Single, now: Now) -> Validation
-        panics_only_if { specs.Unmarked }
-    {
-        let settled = match self.follower.head() {
-            Some(head) => match self.known.get(at) {
-                Some(block) => block.slot <= head.slot,
-                None => return Validation::Ignore,
-            },
-            None => false,
-        };
-        let seated = match self.follower.seated_at(single.slot.saturating_add(1)) {
-            Some(seated) => seated,
-            None => return Validation::Ignore,
-        };
-        let mut newest: u64 = 0;
-        let mut place: usize = 0;
-        while place < self.known.len() {
-            if self.known[place].slot > newest {
-                newest = self.known[place].slot;
-            }
-            place += 1;
-        }
-        let is_of = self.roll.as_ref().is_some_and(|roll| roll.is_of(seated));
-        if !is_of {
-            self.roll = Some(Roll::new(seated));
-        }
-        let (roll, block) = match (&mut self.roll, self.known.get_mut(at)) {
-            (Some(roll), Some(block)) => (roll, block),
-            _ => return Validation::Ignore,
-        };
-        let named = roll.member(single.validator);
-        if single.slot < block.slot || (settled && named.is_some()) || (named.is_none() && block.slot < newest) {
-            return Validation::Ignore;
-        }
-        let point = match roll::point_of(&single.signature) {
-            Some(point) => point,
-            None => {
-                self.tally.false_votes = self.tally.false_votes.saturating_add(1);
-                self.blame(conn, "a vote that is no signature", now);
-                return Validation::Reject;
-            }
-        };
-        let older = match &block.singles {
-            Some(held) if held.slot() > single.slot => return Validation::Ignore,
-            Some(held) => held.slot() < single.slot,
-            None => true,
-        };
-        if older {
-            block.singles = Some(Singles::new(&self.network, single.slot, &block.root));
-        }
-        let singles = match &mut block.singles {
-            Some(singles) => singles,
-            None => return Validation::Ignore,
-        };
-        let member = match named {
-            Some(member) => member,
-            None => match roll.name(singles, single.validator, &point) {
-                Some(member) => member,
-                None => {
-                    singles.pass_over();
-                    return Validation::Ignore;
-                }
-            },
-        };
-        if settled {
-            return Validation::Ignore;
-        }
-        let mut liars: Vec<u64> = Vec::new();
-        if !singles.take(roll, member, point, conn) {
-            liars.push(conn);
-        }
-        let size = self.network.preset.committee_size as u64;
-        let mut found: Option<Update> = None;
-        if rules::is_strong(singles.signers(), size) {
-            liars.append(&mut singles.weed(roll));
-            if rules::is_strong(singles.signers(), size) {
-                found = Some(singles.update(roll, &block.header));
-            }
-        }
-        for liar in liars.iter() {
-            self.tally.false_votes = self.tally.false_votes.saturating_add(1);
-            self.blame(*liar, "a vote that nobody signed", now);
-        }
-        if let Some(update) = found {
-            if self.take_update_by(conn, &update, single.slot.saturating_add(1), now) == Validation::Accept {
-                self.tally.single_heads = self.tally.single_heads.saturating_add(1);
-                self.misses = 0;
-            }
-        }
-        if liars.contains(&conn) { Validation::Reject } else { Validation::Ignore }
-    }
-
-    fn reveal(&mut self) {
-        let head = match self.follower.head() {
-            Some(head) => head,
-            None => return,
-        };
-        let offered = match self.known_block(&head.beacon_root) {
-            Some(at) => self.known[at].offered,
-            None => return,
-        };
-        if offered.is_none() || offered == self.revealed || self.disputed || self.follower.halted().is_some() {
-            return;
-        }
-        if let Some(hash) = offered {
-            if self.seen_payloads.iter().any(|seen| same_bytes(seen.1.as_slice(), hash.as_slice())) {
-                self.revealed = offered;
-                self.heads.push(HeadEvent::Revealed(Confirmed { hash: hash, ..head }));
-            }
-        }
-    }
-
-    fn update_from(&self, fork: Fork, parent: usize, body: &[u8], slot: u64) -> Option<Update> {
-        let types = self.form(fork);
-        let place = blocks::field_of(types, body, BODY_SYNC_AGGREGATE)?;
-        Update::of_aggregate(self.known.get(parent)?.header.clone(), place.of(body), slot)
-    }
-
-    pub(crate) fn on_execution(&mut self, slot: u64, read: Option<execution::Execution>) {
-        let found = match read {
-            Some(found) => found,
-            None => {
-                self.tally.bad_payloads = self.tally.bad_payloads.saturating_add(1);
-                return;
-            }
-        };
-        let mut same_slot: usize = 0;
-        let mut index: usize = 0;
-        while index < self.seen_payloads.len() {
-            if same_bytes(self.seen_payloads[index].1.as_slice(), found.hash.as_slice()) {
-                return;
-            }
-            if self.seen_payloads[index].0 == slot {
-                same_slot = same_slot.saturating_add(1);
-            }
-            index += 1;
-        }
-        if same_slot >= MAX_BLOCKS_PER_SLOT {
-            return;
-        }
-        if self.seen_payloads.len() >= 64 {
-            self.seen_payloads.remove(0);
-        }
-        self.seen_payloads.push((slot, found.hash));
-        self.tally.payloads = self.tally.payloads.saturating_add(1);
-        self.heads.push(HeadEvent::Payload { hash: found.hash, header: found.header, body: found.body, bal: found.access_list });
-    }
-
-    fn on_gossip_payload(&mut self, fork: Fork, plain: &[u8], now: Now) -> Validation {
-        let read = self.read_envelope(fork, plain);
-        let (slot, read) = match read {
-            Some(found) => found,
-            None => return Validation::Reject,
-        };
-        let present = self.latest_slot(now);
-        if slot > present || slot.saturating_add(QUIET_SLOTS) < present {
-            return Validation::Ignore;
-        }
-        self.on_execution(slot, read);
-        Validation::Ignore
-    }
-
-    fn read_envelope(&self, fork: Fork, plain: &[u8]) -> Option<(u64, Option<execution::Execution>)> {
-        let types = self.form(fork);
-        let spans = types.schema.fields(types.signed_envelope?, plain)?;
-        let envelope = spans.first()?.of(plain);
-        let parts = types.schema.fields(types.envelope?, envelope)?;
-        let payload = parts.first()?.of(envelope);
-        let parent = beacon::hash::array32(parts.get(4)?.of(envelope));
-        let fields = types.schema.fields(types.payload, payload)?;
-        let slot = light::number(fields.get(18)?.of(payload));
-        Some((slot, execution::read(types, payload, parts.get(1)?.of(envelope), &parent)))
     }
 
     fn on_rpc(&mut self, conn: u64, body: &[u8], now: Now)
         panics_only_if { specs.Unmarked }
     {
-        let rpc = match self.swarm.read_rpc(conn, body, now) {
-            Some(rpc) => rpc,
-            None => return,
-        };
-        let mut index: usize = 0;
-        while index < rpc.events.len() {
-            if let gossipsub::Event::Message { peer, index: position, id } = rpc.events[index] {
-                self.swarm.stats.fresh_messages = self.swarm.stats.fresh_messages.saturating_add(1);
-                if let (Some(message), Some(valid), Some(plain)) = (rpc.view.messages.get(position), rpc.valid.get(position), rpc.plains.get(position)) {
-                    let topic: &[u8] = match message.topic {
-                        Some(span) => span.of(body),
-                        None => &[],
-                    };
-                    let outcome = if *valid { self.on_message(peer, topic, plain.as_slice(), now) } else { Validation::Reject };
-                    self.swarm.report(&id, topic, message.data.of(body), outcome, now);
-                }
-            }
-            index += 1;
+        for heard in self.swarm.read_rpc(conn, body, now) {
+            let outcome = match &heard.plain {
+                Some(plain) => self.on_message(conn, heard.topic, plain.as_slice(), now),
+                None => Validation::Reject,
+            };
+            self.swarm.report(&heard.id, heard.topic, heard.data, outcome, now);
         }
-        self.swarm.apply_penalties(rpc.events.as_slice(), now);
     }
 
     pub(crate) fn on_message(&mut self, conn: u64, topic: &[u8], plain: &[u8], now: Now) -> Validation
         panics_only_if { specs.Unmarked }
     {
-        let index = match self.topics.index(topic) {
-            Some(index) => index,
-            None => return Validation::Ignore,
+        let Some((fork, kind)) = self.topics.index(topic).and_then(|index| self.topics.list.get(index)).map(|topic| (topic.fork, topic.kind)) else {
+            return Validation::Ignore;
         };
-        let fork = self.topics.list[index].fork;
-        match self.topics.list[index].kind {
+        match kind {
             TopicKind::Block => self.on_gossip_block(conn, fork, plain, now),
-            TopicKind::Payload => self.on_gossip_payload(fork, plain, now),
-            TopicKind::Votes => self.on_vote(conn, plain, now),
-            TopicKind::Single => self.on_single(conn, plain, now),
             TopicKind::Finality => {
                 self.tally.finality_updates = self.tally.finality_updates.saturating_add(1);
-                match light::finality_update_of(&self.network, self.form(fork), plain) {
-                    Some(update) => self.take_update(conn, &update, now),
-                    None => Validation::Reject,
-                }
+                self.on_gossip_update(conn, light::finality_update_of(&self.network, self.form(fork), plain), now)
             }
             TopicKind::Optimistic => {
                 self.tally.optimistic_updates = self.tally.optimistic_updates.saturating_add(1);
-                match light::optimistic_update_of(&self.network, self.form(fork), plain) {
-                    Some(update) => self.take_update(conn, &update, now),
-                    None => Validation::Reject,
-                }
+                self.on_gossip_update(conn, light::optimistic_update_of(&self.network, self.form(fork), plain), now)
             }
+        }
+    }
+
+    fn on_gossip_update(&mut self, conn: u64, update: Option<Update>, now: Now) -> Validation
+        panics_only_if { specs.Unmarked }
+    {
+        match update {
+            Some(update) => self.take_update(conn, &update, now),
+            None => Validation::Reject,
         }
     }
 
     fn expire(&mut self, now: Now)
         panics_only_if { specs.Unmarked }
     {
-        let mut index: usize = 0;
-        while index < self.asks.list.len() {
-            let limit = match self.asks.list[index].purpose {
-                Purpose::Columns(..) => COLUMNS_MS,
-                _ => ASK_MS,
-            };
-            if now.mono_ms.saturating_sub(self.asks.list[index].started_ms) > limit {
-                let conn = self.asks.list[index].conn;
-                let stream = self.asks.list[index].stream;
-                if let Some(connection) = self.swarm.connection(conn) {
-                    connection.cancel(stream);
-                }
-                self.finish_ask(conn, stream, false, now);
-            } else {
-                index += 1;
+        let mut late: Vec<(u64, u32)> = Vec::new();
+        for ask in self.asks.list.iter() {
+            let limit = if let Purpose::Columns(..) = ask.purpose { COLUMNS_MS } else { ASK_MS };
+            if now.mono_ms.saturating_sub(ask.started_ms) > limit {
+                late.push((ask.conn, ask.stream));
             }
         }
-        index = 0;
-        while index < self.friends.list.len() {
-            let conn = self.friends.list[index].conn;
-            let quiet = now.mono_ms.saturating_sub(self.friends.list[index].status_ms);
-            if self.friends.list[index].status.is_some() && quiet > STATUS_MS {
-                self.friends.list[index].status_ms = now.mono_ms;
-                self.friends.list[index].more.refuses_light = false;
-                self.send_status(conn, now);
-            } else if self.friends.list[index].status.is_none() && quiet > 2 * ASK_MS {
-                self.friends.list[index].status_ms = now.mono_ms;
-                self.swarm.dismiss(conn, now);
+        for (conn, stream) in late {
+            if let Some(connection) = self.swarm.connection(conn) {
+                connection.abandon(stream);
             }
-            index += 1;
+            self.finish_ask(conn, stream, false, now);
+        }
+        let mut stale: Vec<u64> = Vec::new();
+        for friend in self.friends.list.iter_mut() {
+            let quiet = now.mono_ms.saturating_sub(friend.status_ms);
+            if friend.status.is_some() && quiet > STATUS_MS {
+                friend.more.refuses_light = false;
+                stale.push(friend.conn);
+            } else if friend.status.is_none() && quiet > 2 * ASK_MS {
+                self.swarm.close(friend.conn, swarm::CloseReason::Unwanted, now);
+            } else {
+                continue;
+            }
+            friend.status_ms = now.mono_ms;
+        }
+        for conn in stale {
+            self.send_status(conn, now);
         }
     }
 
     fn asking(&self, purpose: &Purpose) -> usize {
-        let mut count: usize = 0;
-        let mut index: usize = 0;
-        while index < self.asks.list.len() {
-            if self.asks.list[index].purpose == *purpose {
-                count = count.saturating_add(1);
-            }
-            index += 1;
-        }
-        count
+        self.asks.list.iter().filter(|ask| ask.purpose == *purpose).count()
     }
 
     fn light_friend(&mut self) -> Option<u64> {
@@ -1526,10 +971,7 @@ impl LightClient {
                 Need::Nothing => {}
             }
         }
-        let behind = match self.follower.head() {
-            Some(head) => head.slot.saturating_add(QUIET_SLOTS) < slot,
-            None => true,
-        };
+        let behind = self.follower.head().is_none_or(|head| head.slot.saturating_add(QUIET_SLOTS) < slot);
         if self.follower.is_ready(slot) && behind && now.mono_ms >= self.next_poll_ms {
             self.next_poll_ms = now.mono_ms.saturating_add(POLL_MS);
             if let Some(conn) = self.light_friend() {
@@ -1550,8 +992,8 @@ impl LightClient {
         let mut job = Job::new(id, slot, root, versioned, now.mono_ms);
         while job.commitments.is_none() {
             match self.known_block(&job.root) {
-                Some(index) if self.known[index].slot > slot => job.look_in(self.known[index].header.beacon.parent_root),
-                Some(index) => job.commitments = Some(self.known[index].commitments.clone()),
+                Some(known) if known.slot > slot => job.look_in(known.header.beacon.parent_root),
+                Some(known) => job.commitments = Some(known.commitments.clone()),
                 None => break,
             }
         }
@@ -1560,69 +1002,32 @@ impl LightClient {
         id
     }
 
-    pub fn take_blobs(&mut self, now: Now) -> Option<Fetched> {
-        let mut index: usize = 0;
-        while index < self.jobs.len() {
-            if self.jobs[index].result.is_some() {
-                let mut job = self.jobs.remove(index);
-                let report = job.report(now.mono_ms);
-                return Some(Fetched { id: job.id, result: job.result.take()?, report: report });
-            }
-            index += 1;
-        }
-        None
-    }
-
-    fn job_index(&self, id: u64) -> Option<usize>
-        ensures { (at : _) → result ≡ Some at → at < length self.now.jobs }
-    {
-        let mut index: usize = 0;
-        while index < self.jobs.len() {
-            if self.jobs[index].id == id {
-                return Some(index);
-            }
-            index += 1;
-        }
-        None
+    pub fn take_blobs(&mut self) -> Option<Fetched> {
+        let index = self.jobs.iter().position(|job| job.result.is_some())?;
+        let job = self.jobs.swap_remove(index);
+        Some(Fetched { id: job.id, result: job.result? })
     }
 
     fn on_column(&mut self, conn: u64, id: u64, root: &[u8; 32], fork: Fork, plain: &[u8], now: Now)
         panics_only_if { specs.Unmarked }
     {
-        let place = match self.job_index(id) {
-            Some(place) => place,
-            None => return,
-        };
-        if !same_bytes(self.jobs[place].root.as_slice(), root.as_slice()) || self.jobs[place].result.is_some() {
-            return;
-        }
-        let mut job = self.jobs.remove(place);
-        let verdict = match columns::read(&self.network, self.form(fork), plain) {
-            Ok(column) => {
-                if !same_bytes(column.block_root.as_slice(), root.as_slice()) || column.slot != job.slot {
-                    Err(ColumnFault::OtherBlock)
-                } else {
-                    Ok(column)
-                }
-            }
-            Err(fault) => Err(fault),
-        };
-        let mut lied = false;
-        match verdict {
-            Ok(column) => {
+        let types = self.form(fork);
+        let Some(job) = self.jobs.iter().find(|job| job.id == id && job.root == *root && job.result.is_none()) else { return };
+        let column = columns::read(&self.network, types, plain).ok().filter(|column| column.block_root == *root && column.slot == job.slot);
+        let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) else { return };
+        let fine = match column {
+            Some(column) => {
                 if job.commitments.is_none() && !column.commitments.is_empty() {
                     job.commitments = Some(column.commitments.clone());
                 }
-                lied = !job.accept(column, conn);
+                job.accept(column, conn)
             }
-            Err(_) => {
-                lied = true;
-                job.refused = job.refused.saturating_add(1);
+            None => {
                 job.fail_helper(conn);
+                false
             }
-        }
-        self.jobs.insert(place, job);
-        if lied {
+        };
+        if !fine {
             self.blame(conn, "column", now);
         }
     }
@@ -1630,93 +1035,40 @@ impl LightClient {
     fn step_jobs(&mut self, now: Now)
         panics_only_if { specs.Unmarked }
     {
-        let mut index: usize = 0;
-        while index < self.jobs.len() {
-            if self.jobs[index].result.is_none() {
-                let mut job = self.jobs.remove(index);
-                self.advance_job(&mut job, now);
+        let mut jobs = core::mem::take(&mut self.jobs);
+        for (index, job) in jobs.iter_mut().enumerate() {
+            if job.result.is_none() {
+                self.advance_job(job, now);
                 if index > 0 && job.waits_its_turn() {
                     job.started_ms = now.mono_ms;
                 }
-                let back = if index < self.jobs.len() { index } else { self.jobs.len() };
-                self.jobs.insert(back, job);
             }
-            index += 1;
         }
+        self.jobs = jobs;
     }
 
-    pub fn hand_out_parts(&mut self) {
-        self.outside = true;
-    }
-
-    pub fn take_parts(&mut self) -> Option<Parts> {
-        if self.parts.is_empty() {
-            None
-        } else {
-            Some(self.parts.remove(0))
-        }
+    pub fn take_parts(&mut self) -> Vec<Parts> {
+        core::mem::take(&mut self.parts)
     }
 
     pub fn give_back(&mut self, id: u64, outcome: Assembled, now: Now)
         panics_only_if { specs.Unmarked }
     {
-        if let Some(place) = self.job_index(id) {
-            let mut job = self.jobs.remove(place);
-            if job.joining && job.result.is_none() {
-                job.joining = false;
-                self.joined(&mut job, outcome, now);
+        let Some(job) = self.jobs.iter_mut().find(|job| job.id == id && job.joining && job.result.is_none()) else { return };
+        job.joining = false;
+        let liars = match outcome {
+            Assembled::Blobs(blobs) => {
+                job.result = Some(Ok(blobs));
+                return;
             }
-            let back = if place < self.jobs.len() { place } else { self.jobs.len() };
-            self.jobs.insert(back, job);
-        }
-    }
-
-    fn join_columns(&mut self, job: &mut Job, rows: Vec<usize>, now: Now)
-        panics_only_if { specs.Unmarked }
-    {
-        let parts = match job.parts(rows) {
-            Some(parts) => parts,
-            None => return,
-        };
-        if self.outside {
-            job.joining = true;
-            self.parts.push(parts);
-            return;
-        }
-        if self.assembler.is_none() {
-            self.assembler = Some(Assembler::new());
-        }
-        let outcome = match &self.assembler {
-            Some(assembler) => parts.join(assembler),
-            None => Assembled::Unusable,
-        };
-        self.joined(job, outcome, now);
-    }
-
-    fn joined(&mut self, job: &mut Job, outcome: Assembled, now: Now)
-        panics_only_if { specs.Unmarked }
-    {
-        match outcome {
-            Assembled::Blobs(blobs) => job.result = Some(Ok(blobs)),
-            Assembled::Bad(liars) => self.punish(job, liars.as_slice(), now),
-            Assembled::Unusable => job.result = Some(Err(BlobFault::Stopped)),
-        }
-    }
-
-    fn punish(&mut self, job: &mut Job, liars: &[usize], now: Now)
-        panics_only_if { specs.Unmarked }
-    {
-        let mut index: usize = 0;
-        while index < liars.len() {
-            if let Some(conn) = job.drop_column(liars[index]) {
-                job.liars = job.liars.saturating_add(1);
-                job.fail_helper(conn);
-                self.expose(conn, now);
+            Assembled::Unusable => {
+                job.result = Some(Err(BlobFault::Stopped));
+                return;
             }
-            index += 1;
-        }
-        if liars.is_empty() {
-            job.held.clear();
+            Assembled::Bad(columns) => job.drop_columns(columns.as_slice()),
+        };
+        for conn in liars {
+            self.expose(conn, now);
         }
     }
 
@@ -1730,30 +1082,28 @@ impl LightClient {
         if job.joining {
             return;
         }
-        let mut rows: Option<Vec<usize>> = None;
         if let Some(commitments) = &job.commitments {
             if commitments.is_empty() {
                 job.result = Some(Err(BlobFault::NoBlobs));
                 return;
             }
-            rows = columns::rows_of(commitments.as_slice(), job.versioned.as_slice());
-            if rows.is_none() {
+            let Some(rows) = columns::rows_of(commitments.as_slice(), job.versioned.as_slice()) else {
                 job.result = Some(Err(BlobFault::UnknownHash));
                 return;
+            };
+            if let Some(parts) = job.parts(rows) {
+                job.joining = true;
+                self.parts.push(parts);
+                return;
             }
-        } else if self.network.fork_of_slot(job.slot).at_least(Fork::Gloas) {
+        } else if self.network.fork_of_slot(job.slot).is_gloas() {
             self.seek_block(job, now);
         }
         if job.held.len() >= columns::NEEDED {
-            if let Some(rows) = rows {
-                self.join_columns(job, rows, now);
-            }
             return;
         }
         let mut helpers: Vec<Helper> = Vec::with_capacity(self.friends.list.len());
-        let mut index: usize = 0;
-        while index < self.friends.list.len() {
-            let friend = &self.friends.list[index];
+        for friend in self.friends.list.iter() {
             if friend.status.is_some() && !friend.columns.is_empty() {
                 helpers.push(Helper {
                     conn: friend.conn,
@@ -1762,18 +1112,15 @@ impl LightClient {
                     speed_ms: friend.more.speed_ms,
                 });
             }
-            index += 1;
         }
         let plan = job.assign(helpers.as_slice(), now.mono_ms);
-        index = 0;
-        while index < plan.len() {
-            let (conn, wanted) = &plan[index];
-            let plain = wire::columns_request(&job.root, wanted.as_slice());
+        for (conn, wanted) in plan.iter() {
+            let columns: Vec<u64> = wanted.iter().map(|column| *column as u64).collect();
+            let plain = Asked::ColumnsByRoot { wanted: vec![(job.root, columns)] }.encode();
             let most = (self.network.most_blobs() as usize).saturating_mul(2144).saturating_add(1024);
             if !self.ask_one(*conn, Purpose::Columns(job.id, job.root), wire::COLUMNS_BY_ROOT, plain.as_slice(), true, most, now) {
                 job.fail_helper(*conn);
             }
-            index += 1;
         }
         if plan.is_empty() && job.waiting.is_empty() && now.mono_ms.saturating_sub(job.started_ms) > JOB_MS / 2 {
             job.failed.clear();
@@ -1783,24 +1130,14 @@ impl LightClient {
     fn expose(&mut self, conn: u64, now: Now)
         panics_only_if { specs.Unmarked }
     {
-        if let Some(index) = self.friend_index(conn) {
+        if let Some(index) = self.friends.index(conn) {
             self.friends.condemn(index);
         }
         self.blame(conn, "cell proof", now);
     }
 
     fn columns_asked(&self, conn: u64) -> usize {
-        let mut count: usize = 0;
-        let mut index: usize = 0;
-        while index < self.asks.list.len() {
-            if self.asks.list[index].conn == conn {
-                if let Purpose::Columns(..) = self.asks.list[index].purpose {
-                    count = count.saturating_add(1);
-                }
-            }
-            index += 1;
-        }
-        count
+        self.asks.list.iter().filter(|ask| ask.conn == conn && matches!(ask.purpose, Purpose::Columns(..))).count()
     }
 
     fn seek_block(&mut self, job: &mut Job, now: Now)
@@ -1845,22 +1182,18 @@ impl Machine for LightClient {
     fn on_stream(&mut self, conn: u64, bytes: &[u8], now: Now)
         panics_only_if { specs.Unmarked }
     {
-        let events = self.swarm.receive(conn, bytes);
-        let mut index: usize = 0;
-        while index < events.len() {
-            match &events[index] {
+        for event in self.swarm.receive(conn, bytes) {
+            match event {
                 ConnEvent::Rpc { body } => self.on_rpc(conn, body.as_slice(), now),
-                ConnEvent::Request { stream, protocol, body } => self.on_request(conn, *stream, *protocol, body.as_slice(), now),
-                ConnEvent::Answer { stream, bytes } => self.on_answer(conn, *stream, bytes.as_slice(), now),
-                ConnEvent::AnswerEnd { stream, clean } => self.finish_ask(conn, *stream, *clean, now),
+                ConnEvent::Request { stream, protocol, body } => self.on_request(conn, stream, protocol, body.as_slice(), now),
+                ConnEvent::Answer { stream, bytes } => self.on_answer(conn, stream, bytes.as_slice(), now),
+                ConnEvent::AnswerEnd { stream, clean } => self.finish_ask(conn, stream, clean, now),
                 other => {
-                    self.swarm.on_connection(conn, other, now);
+                    self.swarm.on_connection(conn, &other, now);
                     self.drain_swarm(now);
                 }
             }
-            index += 1;
         }
-        self.reveal();
         self.swarm.route_gossip();
         self.step_jobs(now);
     }

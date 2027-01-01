@@ -19,5 +19,4 @@ pub enum Error {
     NonZeroExcessBlobGas,
     BlobTransaction,
     HeaderShapeMismatch,
-    NotMerkleizable,
 }

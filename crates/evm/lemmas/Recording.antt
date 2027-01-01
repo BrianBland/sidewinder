@@ -4,7 +4,7 @@ from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some, same_or_no
 from Rattle.evm.specs use
     Account, Acts, Allowed, Base, Cut, Cuts, Filed_account, Filed_slots, Files, Files_op, Grows, HasAccount, HasRead, Op, Possible, Recorded, World, account_at, act, adjust, call, done, fresh_account, fresh_slot, leave, noted, on_account, on_slot, revert, rewind, run, step, u32, undone, unless, with_slot
 from Rattle.evm.specs.Op use
-    create, destroy, emit, load_account, load_code, load_slot, load_transient, set_balance, set_code, set_nonce, set_tag, store, store_transient, touch, warm_account, warm_slot
+    create, destroy, emit, load_account, load_code, load_slot, load_transient, set_balance, set_code, set_nonce, store, store_transient, touch, warm_account, warm_slot
 from Rattle.evm.specs.Lemmas.Grown use adjust_length, adjust_twice, at_adjust
 from Rattle.evm.types use journal-AccountRead as AccountRead, journal-ReadSet as ReadSet, journal-Slot as Slot, types-AccountInfo as AccountInfo
 from Rattle.evm.types.journal-Undo use
@@ -77,7 +77,7 @@ undone_shape (SlotWarmed i j) w = same_slot i j _ (λ _. refl) w
 undone_shape (Balance i _) w = adjust_same shape _ (λ _. refl) i w.accounts
 undone_shape (Nonce i _) w = adjust_same shape _ (λ _. refl) i w.accounts
 undone_shape (Code i _) w = adjust_same shape _ (λ _. refl) i w.accounts
-undone_shape (Storage i j _ _) w = same_slot i j _ (λ _. refl) w
+undone_shape (Storage i j _) w = same_slot i j _ (λ _. refl) w
 undone_shape (Transient _ _) w = refl
 undone_shape (Touched i) w = adjust_same shape _ (λ _. refl) i w.accounts
 undone_shape (Destroyed i) w = adjust_same shape _ (λ _. refl) i w.accounts
@@ -170,7 +170,7 @@ placed base (set_nonce _ _) w _ = tt
 placed base (set_code _ _ _) w _ = tt
 placed base (warm_account _) w _ = tt
 placed base (warm_slot _ _) w _ = tt
-placed base (store _ _ _ _) w _ = tt
+placed base (store _ _ _) w _ = tt
 placed base (store_transient _ _) w _ = tt
 placed base (create i) w there = there
 placed base (destroy _) w _ = tt
@@ -179,7 +179,6 @@ placed base (load_account _ _ _) w allowed = allowed.1
 placed base (load_code _ _) w _ = tt
 placed base (load_slot i _ _ _) w allowed = at_bound w.accounts i allowed.1
 placed base (load_transient _ _) w _ = tt
-placed base (set_tag _ _ _) w _ = tt
 
 pub all_placed : (base : Base) (acts : Acts) (w : World) → Possible base acts w → AllPlaced acts w
 all_placed base done w _ = tt
@@ -280,7 +279,7 @@ mod _ (reads : ReadSet) where
   pushed_one (Balance _ _) l m p = p
   pushed_one (Nonce _ _) l m p = p
   pushed_one (Code _ _) l m p = p
-  pushed_one (Storage _ _ _ _) l m p = p
+  pushed_one (Storage _ _ _) l m p = p
   pushed_one (Transient _ _) l m p = p
   pushed_one (Touched _) l m p = p
   pushed_one (Destroyed _) l m p = p
@@ -307,7 +306,7 @@ mod _ (reads : ReadSet) where
   fits_pushed (Balance _ _) l m _ _ = tt
   fits_pushed (Nonce _ _) l m _ _ = tt
   fits_pushed (Code _ _) l m _ _ = tt
-  fits_pushed (Storage _ _ _ _) l m _ _ = tt
+  fits_pushed (Storage _ _ _) l m _ _ = tt
   fits_pushed (Transient _ _) l m _ _ = tt
   fits_pushed (Touched _) l m _ _ = tt
   fits_pushed (Destroyed _) l m _ _ = tt
@@ -382,7 +381,7 @@ mod _ (reads : ReadSet) where
   widened_one (Balance _ _) i p l m _ w = w
   widened_one (Nonce _ _) i p l m _ w = w
   widened_one (Code _ _) i p l m _ w = w
-  widened_one (Storage _ _ _ _) i p l m _ w = w
+  widened_one (Storage _ _ _) i p l m _ w = w
   widened_one (Transient _ _) i p l m _ w = w
   widened_one (Touched _) i p l m _ w = w
   widened_one (Destroyed _) i p l m _ w = w
@@ -429,7 +428,7 @@ mod _ (reads : ReadSet) where
   fits_widened (Balance _ _) i p l m _ _ = tt
   fits_widened (Nonce _ _) i p l m _ _ = tt
   fits_widened (Code _ _) i p l m _ _ = tt
-  fits_widened (Storage _ _ _ _) i p l m _ _ = tt
+  fits_widened (Storage _ _ _) i p l m _ _ = tt
   fits_widened (Transient _ _) i p l m _ _ = tt
   fits_widened (Touched _) i p l m _ _ = tt
   fits_widened (Destroyed _) i p l m _ _ = tt
@@ -485,7 +484,7 @@ mod _ (reads : ReadSet) where
       one (Balance _ _) l = refl
       one (Nonce _ _) l = refl
       one (Code _ _) l = refl
-      one (Storage _ _ _ _) l = refl
+      one (Storage _ _ _) l = refl
       one (Transient _ _) l = refl
       one (Touched _) l = refl
       one (Destroyed _) l = refl
@@ -635,8 +634,8 @@ mod _ (reads : ReadSet) where
           → slot_shape (cond b s (record s { accessed_tx = u32 w.tx; original = s.present })) ≡ slot_shape s
       once true s = refl
       once false s = refl
-  known_step (store i j v tag) w _ _ k =
-      mute_slot i j _ _ w (λ _. refl) (λ s. mute_unless _ _ (quiet (Storage (u32 i) (u32 j) s.tag s.present) (λ _. refl) (λ _. tt))) k
+  known_step (store i j v) w _ _ k =
+      mute_slot i j _ _ w (λ _. refl) (λ s. mute_unless _ _ (quiet (Storage (u32 i) (u32 j) s.present) (λ _. refl) (λ _. tt))) k
   known_step (store_transient p v) w _ _ k =
       known_mute w (step (store_transient p v) w) _ refl refl
         (mute_noted _ (λ s. mute_unless _ _ (quiet (Transient (u32 p) s.present) (λ _. refl) (λ _. tt))) (get_elem? w.fleeting p)) k
@@ -650,7 +649,6 @@ mod _ (reads : ReadSet) where
   known_step (load_slot i key v from_base) w filed there k =
       let it = has_some w.accounts i there in known_slot i key v from_base w it.0 it.1 filed k
   known_step (load_transient address key) w _ _ k = k
-  known_step (set_tag i j tag) w _ _ k = subst (Told_of w.undo) (sym (same_slot i j (λ s. record s { tag = tag }) (λ _. refl) w)) k
 
   pub known_run : (acts : Acts) (w : World) → Files reads acts w → AllPlaced acts w → Known w → Known (run acts w)
   known_run done w _ _ k = k
@@ -679,7 +677,7 @@ mod _ (reads : ReadSet) where
   fits_of (Balance _ _) w _ = tt
   fits_of (Nonce _ _) w _ = tt
   fits_of (Code _ _) w _ = tt
-  fits_of (Storage _ _ _ _) w _ = tt
+  fits_of (Storage _ _ _) w _ = tt
   fits_of (Transient _ _) w _ = tt
   fits_of (Touched _) w _ = tt
   fits_of (Destroyed _) w _ = tt
@@ -693,7 +691,7 @@ mod _ (reads : ReadSet) where
   cut_of (Balance _ _) w _ = tt
   cut_of (Nonce _ _) w _ = tt
   cut_of (Code _ _) w _ = tt
-  cut_of (Storage _ _ _ _) w _ = tt
+  cut_of (Storage _ _ _) w _ = tt
   cut_of (Transient _ _) w _ = tt
   cut_of (Touched _) w _ = tt
   cut_of (Destroyed _) w _ = tt
@@ -754,7 +752,7 @@ backed_grow r s g (x ∷ rest) l held =
     fits_same (Balance _ _) l _ = tt
     fits_same (Nonce _ _) l _ = tt
     fits_same (Code _ _) l _ = tt
-    fits_same (Storage _ _ _ _) l _ = tt
+    fits_same (Storage _ _ _) l _ = tt
     fits_same (Transient _ _) l _ = tt
     fits_same (Touched _) l _ = tt
     fits_same (Destroyed _) l _ = tt

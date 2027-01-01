@@ -2,11 +2,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
-use coil::{Store, EMPTY_STORAGE_ROOT};
-use trie::HashBuilder;
+use coil::scrub::Part;
+use coil::Store;
 use u256::U256;
 
-pub type ScrubItem = ([u8; 32], [u8; 32], Vec<([u8; 32], U256)>, u8);
+use crate::verify::StorageRoot;
+
+pub type ScrubItem = ([u8; 32], [u8; 32], Vec<([u8; 32], U256)>, coil::scrub::Part);
 
 pub struct ScrubFinding {
     pub account_key: [u8; 32],
@@ -20,57 +22,34 @@ pub struct Scrubber {
     findings: Receiver<ScrubFinding>,
     inflight: Arc<AtomicUsize>,
     worker: Option<std::thread::JoinHandle<()>>,
-    inline: Option<Hasher>,
-    extra: Vec<ScrubFinding>,
     pub steps: u64,
     pub totals: coil::scrub::ScrubStep,
 }
 
-pub fn add_slots(builder: &mut HashBuilder, leaf: &mut Vec<u8>, slots: &[([u8; 32], U256)]) -> Option<u64> {
-    let mut count = 0u64;
-    for (slot, value) in slots.iter() {
-        if value.is_zero() {
-            continue;
-        }
-        crate::verify::slot_leaf(leaf, value);
-        if builder.add_leaf(slot.as_slice(), leaf.as_slice()).is_err() {
-            return None;
-        }
-        count += 1;
-    }
-    Some(count)
-}
-
 struct Hasher {
-    builder: HashBuilder,
-    leaf: Vec<u8>,
-    big: Option<([u8; 32], u64, u64, bool)>,
+    root: StorageRoot,
+    broken: bool,
+    big: Option<([u8; 32], u64)>,
 }
 
 impl Hasher {
-    fn item(&mut self, account_key: &[u8; 32], stored: &[u8; 32], slots: &[([u8; 32], U256)], part: u8) -> Option<ScrubFinding> {
-        if part == coil::scrub::PART_ABORT {
-            self.big = None;
-            return None;
-        }
-        let (key, mut leaves, mut seen, mut broken) = match self.big {
-            Some(state) if part != coil::scrub::PART_WHOLE && state.0 == *account_key => state,
-            _ => {
-                self.builder.reset();
-                (*account_key, 0, 0, false)
+    fn item(&mut self, account_key: &[u8; 32], stored: &[u8; 32], slots: &[([u8; 32], U256)], part: Part) -> Option<ScrubFinding> {
+        let before = match (part, self.big.take()) {
+            (Part::Abort, _) => return None,
+            (Part::More | Part::Last, Some((key, before))) if key == *account_key => before,
+            (Part::Whole | Part::More | Part::Last, _) => {
+                self.root.reset();
+                self.broken = false;
+                0
             }
         };
-        match add_slots(&mut self.builder, &mut self.leaf, slots) {
-            Some(count) => leaves += count,
-            None => broken = true,
-        }
-        seen += slots.len() as u64;
-        if part == coil::scrub::PART_MORE {
-            self.big = Some((key, leaves, seen, broken));
+        self.broken = self.broken || slots.iter().any(|(slot, value)| self.root.add(slot, value).is_err());
+        let seen = before + slots.len() as u64;
+        if part == Part::More {
+            self.big = Some((*account_key, seen));
             return None;
         }
-        self.big = None;
-        let computed = if broken { [0u8; 32] } else if leaves == 0 { EMPTY_STORAGE_ROOT } else { self.builder.root() };
+        let computed = if self.broken { [0u8; 32] } else { self.root.finish().0 };
         if computed == *stored {
             return None;
         }
@@ -79,15 +58,15 @@ impl Hasher {
 }
 
 impl Scrubber {
-    pub fn new() -> Scrubber {
+    pub fn new() -> Result<Scrubber, coil::Error> {
         let (jobs, work) = channel::<Vec<ScrubItem>>();
         let (report, findings) = channel::<ScrubFinding>();
         let inflight = Arc::new(AtomicUsize::new(0));
         let counter = inflight.clone();
-        let spawned = std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("scrub".to_string())
             .spawn(move || {
-                let mut hasher = Hasher { builder: HashBuilder::new(), leaf: Vec::with_capacity(34), big: None };
+                let mut hasher = Hasher { root: StorageRoot::new(), broken: false, big: None };
                 while let Ok(batch) = work.recv() {
                     for (account_key, stored, slots, part) in batch.iter() {
                         if let Some(finding) = hasher.item(account_key, stored, slots.as_slice(), *part) {
@@ -96,14 +75,9 @@ impl Scrubber {
                     }
                     counter.fetch_sub(1, Ordering::Release);
                 }
-            });
-        let worker = spawned.ok();
-        let (jobs, inline) = if worker.is_some() {
-            (Some(jobs), None)
-        } else {
-            (None, Some(Hasher { builder: HashBuilder::new(), leaf: Vec::with_capacity(34), big: None }))
-        };
-        Scrubber { jobs, findings, inflight, worker, inline, extra: Vec::new(), steps: 0, totals: coil::scrub::ScrubStep::default() }
+            })
+            .map_err(|_| coil::Error::Poisoned)?;
+        Ok(Scrubber { jobs: Some(jobs), findings, inflight, worker: Some(worker), steps: 0, totals: coil::scrub::ScrubStep::default() })
     }
 
     pub fn busy(&self, limit: usize) -> bool {
@@ -123,47 +97,31 @@ impl Scrubber {
         self.totals.unstable += step.unstable;
         self.totals.orphans += step.orphans;
         if !batch.is_empty() {
-            if let Some(jobs) = self.jobs.as_ref() {
-                self.inflight.fetch_add(1, Ordering::AcqRel);
-                if jobs.send(batch).is_err() {
-                    self.inflight.fetch_sub(1, Ordering::AcqRel);
-                    return Err(coil::Error::Poisoned);
-                }
-            } else if let Some(hasher) = self.inline.as_mut() {
-                for (account_key, stored, slots, part) in batch.iter() {
-                    if let Some(finding) = hasher.item(account_key, stored, slots.as_slice(), *part) {
-                        self.extra.push(finding);
-                    }
-                }
-            } else {
-                return Err(coil::Error::Poisoned);
-            }
+            self.inflight.fetch_add(1, Ordering::AcqRel);
+            self.jobs.as_ref().and_then(|jobs| jobs.send(batch).ok()).ok_or(coil::Error::Poisoned)?;
         }
         Ok(step)
     }
 
-    pub fn findings(&mut self) -> Vec<ScrubFinding> {
-        let mut out = std::mem::take(&mut self.extra);
-        while let Ok(finding) = self.findings.try_recv() {
-            out.push(finding);
-        }
-        out
+    pub fn findings(&self) -> Vec<ScrubFinding> {
+        self.findings.try_iter().collect()
     }
 
     pub fn drain(&mut self) -> Vec<ScrubFinding> {
+        self.finish();
+        self.findings()
+    }
+
+    fn finish(&mut self) {
         self.jobs = None;
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
-        self.findings()
     }
 }
 
 impl Drop for Scrubber {
     fn drop(&mut self) {
-        self.jobs = None;
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        self.finish();
     }
 }

@@ -7,7 +7,6 @@ mod tests;
 mod vectors;
 
 pub const PRECOMPILE_INPUT_BYTES: usize = 213;
-pub const PRECOMPILE_OUTPUT_BYTES: usize = 64;
 
 pub const INITIALIZATION_VECTOR: [u64; 8] = [
     0x6a09e667f3bcc908,

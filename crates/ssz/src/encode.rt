@@ -2,32 +2,12 @@
 
 ghost { from Rattle.core.specs.Numbers.Bits use little_endian };
 
-use crate::decode::Error;
 use crate::decode::OFFSET_BYTES;
 
 pub fn put_uint64(out: &mut Vec<u8>, value: u64)
     ensures { out.new ≡ out.old ++ little_endian 8 value }
 {
     out.extend_from_slice(value.to_le_bytes().as_slice());
-}
-
-pub fn put_offset(out: &mut Vec<u8>, value: usize) -> Result<(), Error>
-    ensures sound { result ≡ Ok tt → (value < 2 ^ 32) × (out.new ≡ out.old ++ little_endian 4 value) }
-    ensures complete { (e : _) → result ≡ Err e → 2 ^ 32 ≤ value }
-{
-    if value > 0xffff_ffff {
-        return Err(Error::TooLong);
-    }
-    out.extend_from_slice((value as u32).to_le_bytes().as_slice());
-    Ok(())
-}
-
-pub fn put_uint256_be(out: &mut Vec<u8>, big_endian: &[u8; 32]) {
-    let mut index: usize = 0;
-    while index < 32 {
-        out.push(big_endian[31 - index]);
-        index += 1;
-    }
 }
 
 fn put_at(out: &mut [u8], at: usize, value: [u8; OFFSET_BYTES]) {

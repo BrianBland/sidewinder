@@ -8,8 +8,6 @@ pub struct Lock<T> {
     inner: Mutex<T>,
 }
 
-pub type Held<'a, T> = MutexGuard<'a, T>;
-
 impl<T> Lock<T> {
     pub fn new(value: T) -> Lock<T> {
         Lock { inner: Mutex::new(value) }

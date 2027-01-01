@@ -7,7 +7,6 @@ mod chosen;
 mod convert;
 mod div;
 mod modular;
-mod parse;
 mod reciprocal;
 mod shift;
 mod signed;
@@ -37,7 +36,6 @@ impl U256 {
         0xffff_ffff_ffff_ffff,
         0xffff_ffff_ffff_ffff,
     ]);
-    pub const SIGN_BIT: U256 = U256([0, 0, 0, 0x8000_0000_0000_0000]);
 }
 
 impl U512 {

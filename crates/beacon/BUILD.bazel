@@ -10,6 +10,7 @@ rattle_library(
         "//crates/kzg",
         "//crates/rlp",
         "//crates/sha256",
+        "//crates/ssz",
         "//crates/types",
     ],
 )

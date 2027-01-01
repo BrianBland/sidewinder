@@ -10,7 +10,6 @@ use gossiprules::claim::CellClaim;
 use gossiprules::column::MOST_COMMITMENTS;
 use gossiprules::envelope;
 use gossiprules::gloas::block_column;
-use gossiprules::roots::header_root;
 use gossiprules::wire::column_sidecar;
 use statetransition::views;
 
@@ -36,7 +35,6 @@ pub struct Envelope {
     pub root: Root,
     pub slot: u64,
     pub gas_limit: u64,
-    pub exits: Vec<u8>,
 }
 
 pub struct Judge {
@@ -53,12 +51,12 @@ fn commitments_of<'a>(forms: &Forms, signed: &'a [u8]) -> Option<&'a [u8]> {
     if from > signed.len() {
         return None;
     }
-    let body = views::parts(&forms.schema, forms.body, &signed[from..]).ok()?;
+    let body = views::parts(&forms.types.schema, forms.types.blocks.body, &signed[from..]).ok()?;
     if !forms.fork.is_gloas() {
         return Some(*body.get(views::FULU_BODY_COMMITMENTS)?);
     }
-    let offer = views::parts(&forms.schema, forms.signed_bid?, *body.get(views::GLOAS_BODY_BID)?).ok()?;
-    let bid = views::parts(&forms.schema, forms.bid?, *offer.first()?).ok()?;
+    let offer = views::parts(&forms.types.schema, forms.types.bids?.signed_bid, *body.get(views::GLOAS_BODY_BID)?).ok()?;
+    let bid = views::parts(&forms.types.schema, forms.types.bids?.bid, *offer.first()?).ok()?;
     Some(*bid.get(views::BID_COMMITMENTS)?)
 }
 
@@ -67,7 +65,7 @@ impl Judge {
         Judge {
             rules: [Rules::new(config, &forms[0], genesis_time), Rules::new(config, &forms[1], genesis_time)],
             forms: [Arc::clone(&forms[0]), Arc::clone(&forms[1])],
-            gloas_from: config.gloas_fork_epoch.saturating_mul(config.preset.slots_per_epoch),
+            gloas_from: config.forks.gloas.epoch.saturating_mul(config.preset.slots_per_epoch),
         }
     }
 
@@ -77,18 +75,13 @@ impl Judge {
         }
         let slot = u64_at(signed, MESSAGE_AT);
         let gloas = slot >= self.gloas_from;
-        let held = commitments_of(&self.forms[gloas as usize], signed)?;
-        let mut commitments: Vec<u8> = Vec::with_capacity(held.len());
-        commitments.extend_from_slice(held);
+        let commitments = commitments_of(&self.forms[gloas as usize], signed)?.to_vec();
         Some(Told { root: *root, slot: slot, gloas: gloas, commitments: commitments })
     }
 
     pub fn envelope_of(&self, signed: &[u8]) -> Option<Envelope> {
         let sent = envelope::envelope(&self.rules[1], signed)?;
-        let held = envelope::builder_exits(&self.rules[1], &sent)?;
-        let mut exits: Vec<u8> = Vec::with_capacity(held.len());
-        exits.extend_from_slice(held);
-        Some(Envelope { root: sent.block_root, slot: sent.slot, gas_limit: u64_at(*sent.payload.get(views::PAYLOAD_GAS_LIMIT)?, 0), exits: exits })
+        Some(Envelope { root: sent.block_root, slot: sent.slot, gas_limit: u64_at(*sent.payload.get(views::PAYLOAD_GAS_LIMIT)?, 0) })
     }
 
     pub fn column_of(&self, sidecar: &[u8], gloas: bool) -> Option<Column> {
@@ -98,7 +91,7 @@ impl Judge {
             return Some(Column { root: held.block_root, slot: held.slot, index: held.index });
         }
         let held = column_sidecar(sidecar, rules.config.preset.kzg_commitments_inclusion_proof_depth as usize, MOST_COMMITMENTS)?;
-        Some(Column { root: header_root(&rules.zeros, held.header.bytes), slot: held.header.slot, index: held.index })
+        Some(Column { root: rules.header_root(held.header.bytes)?, slot: held.header.slot, index: held.index })
     }
 
     pub fn column(&self, told: &Told, sidecar: &[u8]) -> Option<CellClaim> {

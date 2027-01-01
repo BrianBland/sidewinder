@@ -1,0 +1,117 @@
+#![dialect(Rust)]
+const MAX_VARINT_BYTES: usize = 10;
+const MAX_FRAME_LENGTH_BYTES: usize = 9;
+const MAX_FIELD_NUMBER: u64 = 0x1fff_ffff;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Malformed;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Body<'a> {
+    Varint(u64),
+    Bytes(&'a [u8]),
+    Fixed,
+}
+
+pub fn varint_len(value: u64) -> usize {
+    (64 - (value | 1).leading_zeros() as usize).div_ceil(7)
+}
+
+pub fn put_varint(out: &mut Vec<u8>, value: u64) {
+    let mut rest = value;
+    while rest >= 0x80 {
+        out.push((rest as u8 & 0x7f) | 0x80);
+        rest >>= 7;
+    }
+    out.push(rest as u8);
+}
+
+pub fn read_varint(input: &[u8]) -> Option<(u64, &[u8])> {
+    let end = input.iter().take(MAX_VARINT_BYTES).position(|byte| byte & 0x80 == 0)?;
+    let (head, rest) = input.split_at_checked(end.saturating_add(1))?;
+    if head.len() == MAX_VARINT_BYTES && head.last().is_some_and(|last| *last > 1) {
+        return None;
+    }
+    Some((head.iter().rev().fold(0u64, |value, byte| value << 7 | (byte & 0x7f) as u64), rest))
+}
+
+pub fn put_uint_field(out: &mut Vec<u8>, number: u32, value: u64) {
+    put_varint(out, (number as u64) << 3);
+    put_varint(out, value);
+}
+
+pub fn put_message_header(out: &mut Vec<u8>, number: u32, body_len: usize) {
+    put_varint(out, (number as u64) << 3 | 2);
+    put_varint(out, body_len as u64);
+}
+
+pub fn put_bytes_field(out: &mut Vec<u8>, number: u32, value: &[u8]) {
+    put_message_header(out, number, value.len());
+    out.extend_from_slice(value);
+}
+
+pub fn bytes_field_len(number: u32, value_len: usize) -> usize {
+    varint_len((number as u64) << 3).saturating_add(varint_len(value_len as u64)).saturating_add(value_len)
+}
+
+pub struct Reader<'a> {
+    left: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(input: &'a [u8]) -> Reader<'a> {
+        Reader { left: input }
+    }
+
+    fn varint(&mut self) -> Result<u64, Malformed> {
+        let (value, rest) = read_varint(self.left).ok_or(Malformed)?;
+        self.left = rest;
+        Ok(value)
+    }
+
+    fn bytes(&mut self, length: u64) -> Result<&'a [u8], Malformed> {
+        if length > self.left.len() as u64 {
+            return Err(Malformed);
+        }
+        let (body, rest) = self.left.split_at_checked(length as usize).ok_or(Malformed)?;
+        self.left = rest;
+        Ok(body)
+    }
+
+    pub fn next(&mut self) -> Result<Option<(u32, Body<'a>)>, Malformed> {
+        if self.left.is_empty() {
+            return Ok(None);
+        }
+        let tag = self.varint()?;
+        let number = tag >> 3;
+        if number == 0 || number > MAX_FIELD_NUMBER {
+            return Err(Malformed);
+        }
+        let body = match tag & 7 {
+            0 => Body::Varint(self.varint()?),
+            1 => self.bytes(8).map(|_| Body::Fixed)?,
+            2 => {
+                let length = self.varint()?;
+                Body::Bytes(self.bytes(length)?)
+            }
+            5 => self.bytes(4).map(|_| Body::Fixed)?,
+            _ => return Err(Malformed),
+        };
+        Ok(Some((number as u32, body)))
+    }
+}
+
+pub fn put_frame(out: &mut Vec<u8>, body: &[u8]) {
+    put_varint(out, body.len() as u64);
+    out.extend_from_slice(body);
+}
+
+pub fn read_frame(input: &[u8], most: usize) -> Result<Option<(&[u8], &[u8])>, Malformed> {
+    let Some((length, rest)) = read_varint(input) else {
+        return if input.len() < MAX_FRAME_LENGTH_BYTES { Ok(None) } else { Err(Malformed) };
+    };
+    if length > most as u64 || rest.len().saturating_add(varint_len(length)) != input.len() {
+        return Err(Malformed);
+    }
+    Ok(rest.split_at_checked(length as usize))
+}

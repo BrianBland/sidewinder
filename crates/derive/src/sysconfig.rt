@@ -2,8 +2,8 @@
 
 ghost { from native.List use replicate };
 
-use chainspec::ChainConfig;
-use chainspec::Fork;
+use keyed::same_address;
+use keyed::same_hash;
 use l1fee::L1InfoVersion;
 
 pub const CONFIG_UPDATE_EVENT_SIGNATURE: &[u8] = b"ConfigUpdate(uint256,uint8,bytes)";
@@ -13,27 +13,14 @@ pub const ECOTONE_SCALAR_VERSION: u8 = 1;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SystemConfig {
     pub batcher_address: [u8; 20],
-    pub overhead: [u8; 32],
     pub scalar: [u8; 32],
     pub gas_limit: u64,
-    pub eip1559_denominator: Option<u32>,
-    pub eip1559_elasticity: Option<u32>,
-    pub operator_fee_scalar: Option<u32>,
-    pub operator_fee_constant: Option<u64>,
-    pub min_base_fee: Option<u64>,
-    pub da_footprint_gas_scalar: Option<u16>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum SystemConfigUpdateKind {
-    Batcher,
-    GasConfig,
-    GasLimit,
-    UnsafeBlockSigner,
-    Eip1559,
-    OperatorFee,
-    MinBaseFee,
-    DaFootprintGasScalar,
+    pub eip1559_denominator: u32,
+    pub eip1559_elasticity: u32,
+    pub operator_fee_scalar: u32,
+    pub operator_fee_constant: u64,
+    pub min_base_fee: u64,
+    pub da_footprint_gas_scalar: u16,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -66,36 +53,6 @@ pub fn config_update_topic() -> [u8; 32]
     ensures { result ≡ specs.config_update_topic_spec }
 {
     keccak::keccak256(CONFIG_UPDATE_EVENT_SIGNATURE)
-}
-
-#[inline(always)]
-#[total]
-fn same_bytes32(a: &[u8; 32], b: &[u8; 32]) -> bool
-    ensures { result ≡ specs.nat_list_eq_dep a.now b.now }
-{
-    let mut index = 0;
-    while index < 32 {
-        if a[index] != b[index] {
-            return false;
-        }
-        index += 1;
-    }
-    true
-}
-
-#[inline(always)]
-#[total]
-fn same_bytes20(a: &[u8; 20], b: &[u8; 20]) -> bool
-    ensures { result ≡ specs.nat_list_eq_dep a.now b.now }
-{
-    let mut index = 0;
-    while index < 20 {
-        if a[index] != b[index] {
-            return false;
-        }
-        index += 1;
-    }
-    true
 }
 
 #[total]
@@ -148,7 +105,7 @@ fn check_layout(data: &[u8], total: usize, payload: u64) -> Result<(), SystemCon
 #[total]
 fn zero_prefix(data: &[u8], at: usize, count: usize) -> bool
     requires { at + count ≤ length «data».now }
-    ensures { result ≡ specs.nat_list_eq_dep (take count (drop at «data».now)) (replicate count 0) }
+    ensures { result ≡ specs.same_bytes (take count (drop at «data».now)) (replicate count 0) }
 {
     let mut index = 0;
     while index < count {
@@ -188,48 +145,29 @@ pub fn encode_ecotone_scalar(blob_base_fee_scalar: u32, base_fee_scalar: u32) ->
     scalar
 }
 
+#[total]
+pub fn da_footprint(scalar: u16) -> u16
+    ensures { result ≡ specs.da_footprint_resolved scalar }
+{
+    if scalar == 0 { DEFAULT_DA_FOOTPRINT_GAS_SCALAR } else { scalar }
+}
+
 impl SystemConfig {
     #[total]
-    pub fn genesis(cfg: &ChainConfig) -> SystemConfig
-        ensures { result ≡ specs.sysconfig_genesis_spec cfg.now }
-    {
-        let mut overhead = [0u8; 32];
-        let mut scalar = [0u8; 32];
-        let overhead_bytes = cfg.genesis_overhead.to_be_bytes();
-        let scalar_bytes = cfg.genesis_scalar.to_be_bytes();
-        let mut index = 0;
-        while index < 8 {
-            overhead[24 + index] = overhead_bytes[index];
-            scalar[24 + index] = scalar_bytes[index];
-            index += 1;
-        }
-        SystemConfig {
-            batcher_address: cfg.genesis_batcher_address,
-            overhead: overhead,
-            scalar: scalar,
-            gas_limit: cfg.genesis_gas_limit,
-            eip1559_denominator: None,
-            eip1559_elasticity: None,
-            operator_fee_scalar: None,
-            operator_fee_constant: None,
-            min_base_fee: None,
-            da_footprint_gas_scalar: None,
-        }
-    }
-
-    #[total]
-    pub fn from_l2_block(
-        cfg: &ChainConfig,
-        l1_info_calldata: &[u8],
-        timestamp: u64,
-        gas_limit: u64,
-        extra_data: &[u8],
-    ) -> Result<SystemConfig, SystemConfigFromBlockError>
-        ensures { result ≡ specs.sysconfig_from_l2_block_spec cfg.now l1_info_calldata.now timestamp gas_limit extra_data.now }
+    pub fn from_l2_block(l1_info_calldata: &[u8], gas_limit: u64, extra_data: &[u8]) -> Result<SystemConfig, SystemConfigFromBlockError>
+        ensures { result ≡ specs.sysconfig_from_l2_block_spec l1_info_calldata.now gas_limit extra_data.now }
     {
         let info = match l1fee::parse_l1_info(l1_info_calldata) {
             Ok(info) => info,
             Err(_) => return Err(SystemConfigFromBlockError::InvalidL1Info),
+        };
+        match info.version {
+            L1InfoVersion::Jovian => {}
+            L1InfoVersion::Bedrock | L1InfoVersion::Ecotone | L1InfoVersion::Isthmus => return Err(SystemConfigFromBlockError::InvalidL1Info),
+        }
+        let params = match chainspec::decode_jovian_extra_data(extra_data) {
+            Ok(params) => params,
+            Err(_) => return Err(SystemConfigFromBlockError::InvalidExtraData),
         };
         let mut batcher_address = [0u8; 20];
         let mut index = 0;
@@ -237,78 +175,25 @@ impl SystemConfig {
             batcher_address[index] = info.batcher_hash[12 + index];
             index += 1;
         }
-        let (overhead, scalar) = match info.version {
-            L1InfoVersion::Bedrock => (info.l1_fee_overhead, info.l1_fee_scalar),
-            _ => ([0u8; 32], encode_ecotone_scalar(info.blob_base_fee_scalar, info.base_fee_scalar)),
-        };
-        let mut config = SystemConfig {
+        Ok(SystemConfig {
             batcher_address: batcher_address,
-            overhead: overhead,
-            scalar: scalar,
+            scalar: encode_ecotone_scalar(info.blob_base_fee_scalar, info.base_fee_scalar),
             gas_limit: gas_limit,
-            eip1559_denominator: None,
-            eip1559_elasticity: None,
-            operator_fee_scalar: None,
-            operator_fee_constant: None,
-            min_base_fee: None,
-            da_footprint_gas_scalar: None,
-        };
-        if cfg.is_active(Fork::Jovian, timestamp) {
-            let params = match chainspec::decode_jovian_extra_data(extra_data) {
-                Ok(params) => params,
-                Err(_) => return Err(SystemConfigFromBlockError::InvalidExtraData),
-            };
-            config.eip1559_denominator = Some(params.denominator);
-            config.eip1559_elasticity = Some(params.elasticity);
-            config.min_base_fee = params.min_base_fee;
-        } else if cfg.is_active(Fork::Holocene, timestamp) {
-            let params = match chainspec::decode_holocene_extra_data(extra_data) {
-                Ok(params) => params,
-                Err(_) => return Err(SystemConfigFromBlockError::InvalidExtraData),
-            };
-            config.eip1559_denominator = Some(params.denominator);
-            config.eip1559_elasticity = Some(params.elasticity);
-        }
-        if cfg.is_active(Fork::Isthmus, timestamp) {
-            config.operator_fee_scalar = Some(info.operator_fee_scalar);
-            config.operator_fee_constant = Some(info.operator_fee_constant);
-        }
-        match info.version {
-            L1InfoVersion::Jovian => {
-                let scalar = if info.da_footprint_gas_scalar == 0 { DEFAULT_DA_FOOTPRINT_GAS_SCALAR } else { info.da_footprint_gas_scalar };
-                config.da_footprint_gas_scalar = Some(scalar);
-            }
-            _ => {}
-        }
-        Ok(config)
+            eip1559_denominator: params.denominator,
+            eip1559_elasticity: params.elasticity,
+            operator_fee_scalar: info.operator_fee_scalar,
+            operator_fee_constant: info.operator_fee_constant,
+            min_base_fee: match params.min_base_fee {
+                Some(value) => value,
+                None => return Err(SystemConfigFromBlockError::InvalidExtraData),
+            },
+            da_footprint_gas_scalar: da_footprint(info.da_footprint_gas_scalar),
+        })
     }
 
     #[total]
-    pub fn eip1559_params(&self, cfg: &ChainConfig, parent_timestamp: u64, next_timestamp: u64) -> Option<[u8; 8]>
-        ensures { result ≡ specs.sysconfig_eip1559_params_spec self.now cfg.now parent_timestamp next_timestamp }
-    {
-        if !cfg.is_active(Fork::Holocene, next_timestamp) {
-            return None;
-        }
-        if !cfg.is_active(Fork::Holocene, parent_timestamp) {
-            return Some([0u8; 8]);
-        }
-        let denominator = match self.eip1559_denominator {
-            Some(value) => value,
-            None => 0,
-        };
-        let elasticity = match self.eip1559_elasticity {
-            Some(value) => value,
-            None => 0,
-        };
-        let high = denominator.to_be_bytes();
-        let low = elasticity.to_be_bytes();
-        Some([high[0], high[1], high[2], high[3], low[0], low[1], low[2], low[3]])
-    }
-
-    #[total]
-    pub fn apply_update_log(&mut self, topics: &[[u8; 32]], data: &[u8], ecotone_active: bool) -> Result<SystemConfigUpdateKind, SystemConfigUpdateError>
-        ensures { (result, self.new) ≡ specs.apply_update_log_spec self.old topics.now «data».now ecotone_active }
+    pub fn apply_update_log(&mut self, topics: &[[u8; 32]], data: &[u8]) -> Result<(), SystemConfigUpdateError>
+        ensures { (result, self.new) ≡ specs.apply_update_log_spec self.old topics.now «data».now }
     {
         if topics.len() < 3 {
             return Err(SystemConfigUpdateError::InvalidTopicLen);
@@ -333,24 +218,20 @@ impl SystemConfig {
                     self.batcher_address[index] = data[76 + index];
                     index += 1;
                 }
-                Ok(SystemConfigUpdateKind::Batcher)
+                Ok(())
             }
             1 => {
                 check_layout(data, 128, 64)?;
-                let mut overhead = [0u8; 32];
                 let mut scalar = [0u8; 32];
                 index = 0;
                 'gas_cfg: while index < 32 {
-                    overhead[index] = data[64 + index];
                     scalar[index] = data[96 + index];
                     index += 1;
                 }
-                if ecotone_active && !check_ecotone_scalar(&scalar) {
-                    return Ok(SystemConfigUpdateKind::GasConfig);
+                if check_ecotone_scalar(&scalar) {
+                    self.scalar = scalar;
                 }
-                self.scalar = scalar;
-                self.overhead = if ecotone_active { [0u8; 32] } else { overhead };
-                Ok(SystemConfigUpdateKind::GasConfig)
+                Ok(())
             }
             2 => {
                 check_layout(data, 96, 32)?;
@@ -358,25 +239,25 @@ impl SystemConfig {
                     Some(gas_limit) => self.gas_limit = gas_limit,
                     None => return Err(SystemConfigUpdateError::ValueDecoding),
                 }
-                Ok(SystemConfigUpdateKind::GasLimit)
+                Ok(())
             }
             3 => {
                 check_layout(data, 96, 32)?;
                 if !zero_prefix(data, 64, 12) {
                     return Err(SystemConfigUpdateError::ValueDecoding);
                 }
-                Ok(SystemConfigUpdateKind::UnsafeBlockSigner)
+                Ok(())
             }
             4 => {
                 check_layout(data, 96, 32)?;
                 match abi_u64(data, 64) {
                     Some(params) => {
-                        self.eip1559_denominator = Some((params >> 32) as u32);
-                        self.eip1559_elasticity = Some(params as u32);
+                        self.eip1559_denominator = (params >> 32) as u32;
+                        self.eip1559_elasticity = params as u32;
                     }
                     None => return Err(SystemConfigUpdateError::ValueDecoding),
                 }
-                Ok(SystemConfigUpdateKind::Eip1559)
+                Ok(())
             }
             5 => {
                 check_layout(data, 96, 32)?;
@@ -387,40 +268,39 @@ impl SystemConfig {
                     constant = (constant << 8) | (data[index] as u64);
                     index += 1;
                 }
-                self.operator_fee_scalar = Some(scalar);
-                self.operator_fee_constant = Some(constant);
-                Ok(SystemConfigUpdateKind::OperatorFee)
+                self.operator_fee_scalar = scalar;
+                self.operator_fee_constant = constant;
+                Ok(())
             }
             6 => {
                 check_layout(data, 96, 32)?;
                 match abi_u64(data, 64) {
-                    Some(min_base_fee) => self.min_base_fee = Some(min_base_fee),
+                    Some(min_base_fee) => self.min_base_fee = min_base_fee,
                     None => return Err(SystemConfigUpdateError::ValueDecoding),
                 }
-                Ok(SystemConfigUpdateKind::MinBaseFee)
+                Ok(())
             }
             7 => {
                 check_layout(data, 96, 32)?;
                 if !zero_prefix(data, 64, 30) {
                     return Err(SystemConfigUpdateError::ValueDecoding);
                 }
-                let scalar = ((data[94] as u16) << 8) | (data[95] as u16);
-                self.da_footprint_gas_scalar = Some(if scalar == 0 { DEFAULT_DA_FOOTPRINT_GAS_SCALAR } else { scalar });
-                Ok(SystemConfigUpdateKind::DaFootprintGasScalar)
+                self.da_footprint_gas_scalar = da_footprint(((data[94] as u16) << 8) | (data[95] as u16));
+                Ok(())
             }
             other => Err(SystemConfigUpdateError::InvalidUpdateType(other)),
         }
     }
 
     #[total]
-    pub fn apply_update_logs(&mut self, logs: &[ConfigUpdateLog], ecotone_active: bool) -> (usize, usize)
-        ensures { (result, self.new) ≡ specs.apply_update_logs_spec self.old logs.now ecotone_active }
+    pub fn apply_update_logs(&mut self, logs: &[ConfigUpdateLog]) -> (usize, usize)
+        ensures { (result, self.new) ≡ specs.apply_update_logs_spec self.old logs.now }
     {
         let mut applied = 0usize;
         let mut rejected = 0usize;
         let mut index = 0;
         while index < logs.len() {
-            match self.apply_update_log(logs[index].topics.as_slice(), logs[index].data.as_slice(), ecotone_active) {
+            match self.apply_update_log(logs[index].topics.as_slice(), logs[index].data.as_slice()) {
                 Ok(_) => applied += 1,
                 Err(_) => rejected += 1,
             }
@@ -447,7 +327,7 @@ pub fn collect_config_update_logs<'a>(receipts: &[types::Receipt<'a>], system_co
         'logs: while log_index < receipt.logs.len() {
             let log = &receipt.logs[log_index];
             log_index += 1;
-            if !same_bytes20(&log.address, system_config_address) || log.topics.is_empty() || !same_bytes32(&log.topics[0], &topic) {
+            if !same_address(&log.address, system_config_address) || log.topics.is_empty() || !same_hash(&log.topics[0], &topic) {
                 continue;
             }
             let mut topics: Vec<[u8; 32]> = Vec::with_capacity(log.topics.len());
@@ -456,7 +336,7 @@ pub fn collect_config_update_logs<'a>(receipts: &[types::Receipt<'a>], system_co
                 topics.push(log.topics[topic_index]);
                 topic_index += 1;
             }
-            logs.push(ConfigUpdateLog { topics: topics, data: crate::varint::copy_bytes(log.data) });
+            logs.push(ConfigUpdateLog { topics: topics, data: crate::bytes::copy_bytes(log.data) });
         }
     }
     logs

@@ -8,45 +8,49 @@ use crate::forms::Forms;
 use crate::state::BeaconState;
 
 pub fn fields_of(schema: &Schema, id: TypeId) -> Vec<TypeId> {
-    match schema.kind(id) {
-        Kind::Container(fields) => fields.clone(),
-        Kind::ProgressiveContainer(fields) => fields.clone(),
-        _ => Vec::new(),
-    }
+    schema.fields_of(id).unwrap_or(&[]).to_vec()
 }
 
-pub fn container(schema: &Schema, id: TypeId, parts: &[Vec<u8>]) -> Option<Vec<u8>> {
-    let kinds = fields_of(schema, id);
+pub fn container(schema: &Schema, form: TypeId, parts: &[&[u8]]) -> Option<Vec<u8>> {
+    let kinds = fields_of(schema, form);
     if kinds.len() != parts.len() {
         return None;
     }
     let mut head: usize = 0;
-    let mut at: usize = 0;
-    while at < kinds.len() {
-        head = head.saturating_add(match schema.fixed_size(kinds[at]) {
-            Some(size) => size,
-            None => 4,
-        });
-        at += 1;
+    let mut total: usize = 0;
+    for (kind, part) in kinds.iter().zip(parts.iter()) {
+        match schema.fixed_size(*kind) {
+            Some(size) => {
+                if size != part.len() {
+                    return None;
+                }
+                head = head.saturating_add(size);
+                total = total.saturating_add(size);
+            }
+            None => {
+                head = head.saturating_add(4);
+                total = total.saturating_add(4).saturating_add(part.len());
+            }
+        }
     }
-    let mut out: Vec<u8> = Vec::new();
+    if total > u32::MAX as usize {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(total);
     let mut next = head;
-    at = 0;
-    while at < kinds.len() {
-        if schema.fixed_size(kinds[at]).is_some() {
-            out.extend_from_slice(parts[at].as_slice());
-        } else {
-            out.extend_from_slice(&(next as u32).to_le_bytes());
-            next = next.saturating_add(parts[at].len());
+    for (kind, part) in kinds.iter().zip(parts.iter()) {
+        match schema.fixed_size(*kind) {
+            Some(_) => out.extend_from_slice(part),
+            None => {
+                out.extend_from_slice(&(next as u32).to_le_bytes());
+                next = next.saturating_add(part.len());
+            }
         }
-        at += 1;
     }
-    at = 0;
-    while at < kinds.len() {
-        if schema.fixed_size(kinds[at]).is_none() {
-            out.extend_from_slice(parts[at].as_slice());
+    for (kind, part) in kinds.iter().zip(parts.iter()) {
+        if schema.fixed_size(*kind).is_none() {
+            out.extend_from_slice(part);
         }
-        at += 1;
     }
     Some(out)
 }
@@ -54,21 +58,15 @@ pub fn container(schema: &Schema, id: TypeId, parts: &[Vec<u8>]) -> Option<Vec<u
 pub fn zero(schema: &Schema, id: TypeId) -> Vec<u8> {
     match schema.kind(id) {
         Kind::Container(fields) | Kind::ProgressiveContainer(fields) => {
-            let mut parts: Vec<Vec<u8>> = Vec::new();
-            let mut at: usize = 0;
-            while at < fields.len() {
-                parts.push(zero(schema, fields[at]));
-                at += 1;
-            }
+            let parts: Vec<Vec<u8>> = fields.iter().map(|field: &TypeId| zero(schema, *field)).collect();
+            let parts: Vec<&[u8]> = parts.iter().map(|part: &Vec<u8>| part.as_slice()).collect();
             container(schema, id, parts.as_slice()).unwrap_or_default()
         }
         Kind::Vector(element, count) => {
             let one = zero(schema, *element);
             let mut out: Vec<u8> = Vec::new();
-            let mut at: usize = 0;
-            while at < *count {
+            for _ in 0..*count {
                 out.extend_from_slice(one.as_slice());
-                at += 1;
             }
             out
         }
@@ -80,5 +78,5 @@ pub fn zero(schema: &Schema, id: TypeId) -> Vec<u8> {
 }
 
 pub fn blank(forms: &Arc<Forms>, threads: usize) -> Option<BeaconState> {
-    BeaconState::decode(forms, zero(&forms.schema, forms.state).as_slice(), threads)
+    BeaconState::decode(forms, zero(&forms.types.schema, forms.state).as_slice(), threads)
 }

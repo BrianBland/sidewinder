@@ -5,7 +5,7 @@ import subprocess
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.normpath(os.path.join(HERE, "..", "..", ".."))
 CAPTURE = os.path.join(REPO, "fixtures", "large", "basebench")
-OUTPUT = os.path.join(HERE, "..", "src", "eth_vectors.rs")
+OUTPUT = os.path.join(HERE, "..", "src", "tests", "eth_vectors.rs")
 CAST = os.path.expanduser("~/.foundry/bin/cast")
 MASK = (1 << 64) - 1
 SOURCE = (

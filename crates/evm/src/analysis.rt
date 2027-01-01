@@ -46,7 +46,6 @@ impl Analysis {
         self.blocks.len()
     }
 
-    #[never_panics]
     pub fn windows(&self) -> impl Iterator<Item = (u64, u32)> + '_ {
         self.starts.iter().zip(&self.ranks).map(|(starts, before)| (*starts, *before))
     }
@@ -71,7 +70,6 @@ impl Analysis {
         }
     }
 
-    #[never_panics]
     pub fn holding(&self, pc: usize) -> u32 {
         if pc >> 6 >= self.starts.len() {
             return 0;
@@ -80,7 +78,6 @@ impl Analysis {
         self.ranks[pc >> 6].saturating_add(upto.count_ones()).saturating_sub(1)
     }
 
-    #[never_panics]
     pub fn start_of(&self, rank: u32) -> Option<usize> {
         let word_index = self.ranks.partition_point(|first| *first <= rank).checked_sub(1)?;
         let mut word = self.starts[word_index];
@@ -103,7 +100,6 @@ impl Analysis {
     }
 
     #[inline]
-    #[never_panics]
     pub fn block_at(&self, rank: u32) -> u64
         ensures { result ≡ get_or self.now.blocks rank 0 }
     {

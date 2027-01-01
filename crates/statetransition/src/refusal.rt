@@ -15,6 +15,15 @@ pub fn ensure(holds: bool, reason: &'static str) -> Result<(), Refusal>
     if holds { Ok(()) } else { Err(Refusal { reason: reason }) }
 }
 
+pub fn there<T>(found: Option<T>, reason: &'static str) -> Result<T, Refusal>
+    ensures { (it : _) → result ≡ Ok it → found ≡ Some it }
+{
+    match found {
+        Some(it) => Ok(it),
+        None => Err(Refusal { reason: reason }),
+    }
+}
+
 pub fn item<T: Copy>(list: &[T], index: usize) -> Result<T, Refusal>
     ensures { (it : _) → result ≡ Ok it → index < length list.now }
 {
@@ -25,10 +34,7 @@ pub fn item<T: Copy>(list: &[T], index: usize) -> Result<T, Refusal>
 }
 
 pub fn span<T>(list: &[T], start: usize, end: usize) -> Result<&[T], Refusal> {
-    match list.get(start..end) {
-        Some(part) => Ok(part),
-        None => Err(Refusal { reason: "a part outside its list" }),
-    }
+    there(list.get(start..end), "a part outside its list")
 }
 
 pub fn within(end: usize, len: usize) -> Result<(), Refusal>

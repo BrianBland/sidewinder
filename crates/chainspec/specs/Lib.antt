@@ -1,25 +1,15 @@
 from Prim.Native.Nat use suc, zero
 from Rattle.chainspec.types use
-    Azul, Bedrock, Beryl, Canyon, Cobalt, Delta, Denim, Ecotone, Everest, Fjord, Granite, Holocene,
-    InvalidLength, InvalidVersion, Isthmus, Jovian, PectraBlobSchedule, Regolith,
-    ActualL1SignatureBytes, ActivationRegistry, ActivationRegistryRejectsValue, AssetPrecompile,
-    AssetPrecompileV2, AssetPrecompileV3, BaseFeeDenominator, BeaconRoots, BlobAwareL1Fees,
-    BlobDataSource, BlobHeader, BlobScheduleCorrection, BlsInputLimits, Bn254PairingInputLimit,
-    BrotliCompression, ChannelBankSizeExpansion, CompactAbiDecodeErrors, CompactFlashblockMetadata,
-    ConstantBlobBaseFee, Create2Deployer, DaAwareBaseFee, DaFootprint, DepositGasAccounting,
-    DepositNonce, DepositReceiptVersion, DepositsOnlyOnInvalidPayload, DynamicBaseFeeParameters,
-    DynamicStorageTailCleanup, EcotoneUpgradeTransactions, Eip7702, Eip8430, EmptyRequestsHash,
-    EngineApiV3, EngineApiV4, EngineApiV5, ExtendedSequencerDrift, FastLzL1Fees, FixedSequencerDrift,
-    FjordUpgradeTransactions, GasLimitBilling, GossipPayloadV2, GossipPayloadV3, GossipPayloadV4,
-    GraniteTransitionNoTxPool, HistoryStorage, HoloceneTransitionNoTxPool, IsthmusUpgradeTransactions,
-    JovianUpgradeTransactions, L2ToL1MessageRoot, LargeChannels, MinBaseFee, MonotonicBlockTimestamps,
-    NativeNonceManager, NonceManagerPrecompile, OneShotPayloadBuilding, OperatorFee, PolicyPrecompile,
-    PolicyPrecompileV2, PolicyPrecompileV3, ReadyChannelSelection, RepricedP256Precompile,
-    Rip7212Precompile, ScaledOperatorFees, ShortChannelTimeout, SingularBatchesOnly, SpanBatches,
+    Azul, Bedrock, Beryl, Canyon, Cobalt, Denim, Ecotone, Everest, Fjord, Granite, Holocene,
+    InvalidLength, InvalidVersion, Isthmus, Jovian, Regolith,
+    ActivationRegistry, ActivationRegistryRejectsValue, ActualL1SignatureBytes, AssetPrecompile,
+    AssetPrecompileV2, AssetPrecompileV3, BeaconRoots, BlobAwareL1Fees, BlobHeader, BlsInputLimits,
+    Bn254PairingInputLimit, DaFootprint, DepositReceiptVersion, DynamicStorageTailCleanup, Eip7702,
+    FastLzL1Fees, HistoryStorage, MinBaseFee, NonceManagerPrecompile, OperatorFee, PolicyPrecompile,
+    PolicyPrecompileV2, PolicyPrecompileV3, RepricedP256Precompile, Rip7212Precompile, ScaledOperatorFees,
     StablecoinPrecompile, StablecoinPrecompileV2, StablecoinPrecompileV3, StatefulActivationAdmin,
-    StrictDerivationOrdering, SubsecondBlocks, TightBlsInputLimits, TightBn254PairingInputLimit,
-    TokenFactoryPrecompile, TokenPrecompiles, TransactionContextPrecompile, TransactionGasLimitCap,
-    TxBase, Withdrawals,
+    TightBlsInputLimits, TightBn254PairingInputLimit, TokenFactoryPrecompile, TokenPrecompiles,
+    TransactionContextPrecompile, TransactionGasLimitCap,
     basefee-BaseFeeParams as BaseFeeParams,
     basefee-Eip1559Params as Eip1559Params,
     basefee-ExtraDataError as ExtraDataError,
@@ -67,12 +57,10 @@ abbrev pub fork_rank : Fork → ℕ
 fork_rank Bedrock = 0
 fork_rank Regolith = 1
 fork_rank Canyon = 2
-fork_rank Delta = 3
 fork_rank Ecotone = 4
 fork_rank Fjord = 5
 fork_rank Granite = 6
 fork_rank Holocene = 7
-fork_rank PectraBlobSchedule = 8
 fork_rank Isthmus = 9
 fork_rank Jovian = 10
 fork_rank Azul = 11
@@ -85,60 +73,25 @@ abbrev pub fork_is_at_least : Fork → Fork → Bool
 fork_is_at_least a b = leb (fork_rank b) (fork_rank a)
 
 abbrev pub feature_fork : Feature → Fork
-feature_fork MonotonicBlockTimestamps = Bedrock
-feature_fork DepositGasAccounting = Regolith
-feature_fork DepositNonce = Regolith
 feature_fork ActualL1SignatureBytes = Regolith
 feature_fork DepositReceiptVersion = Canyon
-feature_fork Create2Deployer = Canyon
-feature_fork Withdrawals = Canyon
-feature_fork BaseFeeDenominator = Canyon
-feature_fork ReadyChannelSelection = Canyon
-feature_fork GossipPayloadV2 = Canyon
-feature_fork SpanBatches = Delta
 feature_fork BlobAwareL1Fees = Ecotone
 feature_fork BlobHeader = Ecotone
 feature_fork BeaconRoots = Ecotone
-feature_fork ConstantBlobBaseFee = Ecotone
-feature_fork BlobDataSource = Ecotone
-feature_fork EngineApiV3 = Ecotone
-feature_fork EcotoneUpgradeTransactions = Ecotone
-feature_fork GossipPayloadV3 = Ecotone
 feature_fork FastLzL1Fees = Fjord
 feature_fork Rip7212Precompile = Fjord
-feature_fork FixedSequencerDrift = Fjord
-feature_fork LargeChannels = Fjord
-feature_fork BrotliCompression = Fjord
-feature_fork ChannelBankSizeExpansion = Fjord
-feature_fork FjordUpgradeTransactions = Fjord
 feature_fork Bn254PairingInputLimit = Granite
-feature_fork ShortChannelTimeout = Granite
-feature_fork GraniteTransitionNoTxPool = Granite
-feature_fork DynamicBaseFeeParameters = Holocene
-feature_fork StrictDerivationOrdering = Holocene
-feature_fork DepositsOnlyOnInvalidPayload = Holocene
-feature_fork HoloceneTransitionNoTxPool = Holocene
-feature_fork BlobScheduleCorrection = PectraBlobSchedule
 feature_fork OperatorFee = Isthmus
 feature_fork BlsInputLimits = Isthmus
 feature_fork Eip7702 = Isthmus
 feature_fork HistoryStorage = Isthmus
-feature_fork L2ToL1MessageRoot = Isthmus
-feature_fork EmptyRequestsHash = Isthmus
-feature_fork EngineApiV4 = Isthmus
-feature_fork IsthmusUpgradeTransactions = Isthmus
-feature_fork GossipPayloadV4 = Isthmus
 feature_fork ScaledOperatorFees = Jovian
 feature_fork DaFootprint = Jovian
-feature_fork DaAwareBaseFee = Jovian
 feature_fork TightBn254PairingInputLimit = Jovian
 feature_fork TightBlsInputLimits = Jovian
 feature_fork MinBaseFee = Jovian
-feature_fork JovianUpgradeTransactions = Jovian
 feature_fork RepricedP256Precompile = Azul
 feature_fork TransactionGasLimitCap = Azul
-feature_fork CompactFlashblockMetadata = Azul
-feature_fork EngineApiV5 = Azul
 feature_fork TokenPrecompiles = Beryl
 feature_fork ActivationRegistry = Beryl
 feature_fork AssetPrecompile = Beryl
@@ -149,7 +102,6 @@ feature_fork AssetPrecompileV2 = Cobalt
 feature_fork StablecoinPrecompileV2 = Cobalt
 feature_fork PolicyPrecompileV2 = Cobalt
 feature_fork DynamicStorageTailCleanup = Cobalt
-feature_fork CompactAbiDecodeErrors = Cobalt
 feature_fork ActivationRegistryRejectsValue = Cobalt
 feature_fork StatefulActivationAdmin = Cobalt
 feature_fork TransactionContextPrecompile = Cobalt
@@ -157,14 +109,6 @@ feature_fork NonceManagerPrecompile = Cobalt
 feature_fork AssetPrecompileV3 = Denim
 feature_fork StablecoinPrecompileV3 = Denim
 feature_fork PolicyPrecompileV3 = Denim
-feature_fork SubsecondBlocks = Denim
-feature_fork ExtendedSequencerDrift = Denim
-feature_fork OneShotPayloadBuilding = Denim
-feature_fork SingularBatchesOnly = Denim
-feature_fork TxBase = Everest
-feature_fork Eip8430 = Everest
-feature_fork NativeNonceManager = Everest
-feature_fork GasLimitBilling = Everest
 
 abbrev pub fork_has : Fork → Feature → Bool
 fork_has f feat = fork_is_at_least f (feature_fork feat)
@@ -177,12 +121,10 @@ abbrev pub fork_activation : ChainConfig → Fork → Option ℕ
 fork_activation _ Bedrock = None
 fork_activation c Regolith = Some c.regolith_timestamp
 fork_activation c Canyon = Some c.canyon_timestamp
-fork_activation c Delta = Some c.delta_timestamp
 fork_activation c Ecotone = Some c.ecotone_timestamp
 fork_activation c Fjord = Some c.fjord_timestamp
 fork_activation c Granite = Some c.granite_timestamp
 fork_activation c Holocene = Some c.holocene_timestamp
-fork_activation c PectraBlobSchedule = c.pectra_blob_schedule_timestamp
 fork_activation c Isthmus = Some c.isthmus_timestamp
 fork_activation c Jovian = Some c.jovian_timestamp
 fork_activation c Azul = c.azul_timestamp
@@ -195,21 +137,14 @@ abbrev pub fork_is_active : ChainConfig → Fork → ℕ → Bool
 fork_is_active _ Bedrock _ = true
 fork_is_active c f ts = reached_opt (fork_activation c f) ts
 
-abbrev pub fork_is_execution : Fork → Bool
-fork_is_execution Delta = false
-fork_is_execution PectraBlobSchedule = false
-fork_is_execution _ = true
-
 abbrev pub fork_evm_spec : Fork → EvmSpec
 fork_evm_spec Bedrock = Merge
 fork_evm_spec Regolith = Merge
 fork_evm_spec Canyon = Shanghai
-fork_evm_spec Delta = Shanghai
 fork_evm_spec Ecotone = Cancun
 fork_evm_spec Fjord = Cancun
 fork_evm_spec Granite = Cancun
 fork_evm_spec Holocene = Cancun
-fork_evm_spec PectraBlobSchedule = Cancun
 fork_evm_spec Isthmus = Prague
 fork_evm_spec Jovian = Prague
 fork_evm_spec Azul = Osaka
@@ -270,10 +205,6 @@ decode_jovian_spec bs =
         min_base_fee = Some (be_nat (take 8 (drop 9 bs)));
       })))
 
-abbrev pub decode_extra_data_spec : List ℕ → Fork → Result Eip1559Params ExtraDataError
-decode_extra_data_spec bs fork =
-  cond (fork_is_at_least fork Jovian) (decode_jovian_spec bs) (decode_holocene_spec bs)
-
 abbrev pub resolved_pair_spec : ℕ → ℕ → BaseFeeParams → Option (ℕ × ℕ)
 resolved_pair_spec denom elast defaults =
   cond (eqb denom 0 && eqb elast 0)
@@ -281,13 +212,6 @@ resolved_pair_spec denom elast defaults =
       None
       (Some (defaults.max_change_denominator, defaults.elasticity_multiplier)))
     (Some (denom, elast))
-
-abbrev pub encode_holocene_spec : ℕ → ℕ → BaseFeeParams → Option (List ℕ)
-encode_holocene_spec denom elast defaults =
-  elim (resolved_pair_spec denom elast defaults) [
-    None ↦ None
-  | Some p ↦ Some ([ 0 ] ++ be_bytes_u32 p.0 ++ be_bytes_u32 p.1)
-  ]
 
 abbrev pub encode_jovian_spec : ℕ → ℕ → BaseFeeParams → ℕ → Option (List ℕ)
 encode_jovian_spec denom elast defaults min_bf =
@@ -355,9 +279,6 @@ next_base_fee_spec c parent_ts gas_limit gas_used base_fee blob_gas extra ts =
 abbrev pub sat64 : ℕ → ℕ
 sat64 n = min (2 ^ 64 - 1) n
 
-abbrev pub sat32 : ℕ → ℕ
-sat32 n = min (2 ^ 32 - 1) n
-
 abbrev pub ceil_div : ℕ → ℕ → ℕ
 ceil_div a b = cond (eqb b 0) 0 ((a + b - 1) / b)
 
@@ -379,10 +300,6 @@ denim_schedule_of c =
 abbrev pub denim_activation_offset_spec : DenimSchedule → ℕ
 denim_activation_offset_spec s =
   ceil_div (s.denim_activation_timestamp - s.genesis_timestamp) s.legacy_block_interval
-
-abbrev pub denim_activation_block_spec : DenimSchedule → ℕ
-denim_activation_block_spec s =
-  sat64 (s.genesis_block_number + denim_activation_offset_spec s)
 
 abbrev pub denim_is_subsecond_spec : DenimSchedule → ℕ → Bool
 denim_is_subsecond_spec s block_number =
@@ -410,17 +327,6 @@ denim_validate_header_ts_spec s block_number ts =
      cond (eqb ts expected)
        (Ok tt)
        (Err (InvalidTimestamp expected ts)))
-
-abbrev pub denim_validate_block_ts_spec : DenimSchedule → ℕ → ℕ → ℕ → Result ⊤ DenimTimestampError
-denim_validate_block_ts_spec s block_number ts ms_part =
-  cond (not (denim_is_subsecond_spec s block_number))
-    (Ok tt)
-    (let parts = denim_timestamp_parts_spec s block_number in
-     cond (not (eqb ts parts.0))
-       (Err (InvalidTimestamp parts.0 ts))
-       (cond (not (eqb ms_part parts.1))
-         (Err (InvalidTimestampMillisPart parts.1 ms_part))
-         (Ok tt)))
 
 abbrev pub valid_millis_part_spec : ℕ → Bool
 valid_millis_part_spec m = ltb m 1000 && eqb (m % 200) 0
@@ -455,7 +361,3 @@ decode_base_time_spec bs =
 abbrev pub base_time_source_preimage_spec : ℕ → List ℕ
 base_time_source_preimage_spec block_number =
   replicate 24 0 ++ be_bytes_u64 block_number
-
-abbrev pub base_time_domain_preimage_spec : List ℕ → List ℕ
-base_time_domain_preimage_spec deposit_id_hash =
-  replicate 31 0 ++ [ 3 ] ++ deposit_id_hash

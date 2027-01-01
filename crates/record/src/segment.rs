@@ -64,11 +64,7 @@ impl Layout {
     }
 }
 
-pub struct Halves {
-    pub old: Option<(Layout, [u8; 32], Option<[u8; 32]>)>,
-    pub new: Option<(Layout, [u8; 32], Option<[u8; 32]>)>,
-    pub whole: bool,
-}
+pub type Part = (Layout, [u8; 32], Option<[u8; 32]>);
 
 impl Segment {
     #[inline]
@@ -160,29 +156,18 @@ impl Segment {
     }
 
     #[inline]
-    pub fn lying(&self, size: u8, bucket: u64) -> Option<u64> {
-        self.spans().iter().find(|(layout, first, end)| layout.size == size && bucket >= *first && bucket < *end).and_then(|(layout, _, _)| layout.base.checked_add(bucket))
-    }
-
     #[inline]
-    pub fn halves(&self, start: &[u8; 32], end: Option<&[u8; 32]>) -> Halves {
+    pub fn halves(&self, start: &[u8; 32], end: Option<&[u8; 32]>) -> [Option<Part>; 2] {
         let edge = match self.edge() {
-            Some(0) => return Halves { old: None, new: Some((self.layout(), *start, end.copied())), whole: false },
+            Some(0) => return [None, Some((self.layout(), *start, end.copied()))],
             Some(edge) => head_key(edge),
-            None => return Halves { old: Some((self.older(), *start, end.copied())), new: None, whole: false },
+            None => return [Some((self.older(), *start, end.copied())), None],
         };
-        let reaches = end.map_or(true, |end| compare(end.as_slice(), edge.as_slice()) > 0);
-        let old = if compare(start.as_slice(), edge.as_slice()) < 0 {
-            Some((self.older(), *start, if reaches { Some(edge) } else { end.copied() }))
-        } else {
-            None
-        };
-        let new = if reaches {
-            Some((self.layout(), if compare(start.as_slice(), edge.as_slice()) < 0 { edge } else { *start }, end.copied()))
-        } else {
-            None
-        };
-        Halves { old, new, whole: reaches }
+        let from_old = compare(start.as_slice(), edge.as_slice()) < 0;
+        let into_new = end.is_none_or(|end| compare(end.as_slice(), edge.as_slice()) > 0);
+        let old = from_old.then(|| (self.older(), *start, if into_new { Some(edge) } else { end.copied() }));
+        let new = into_new.then(|| (self.layout(), if from_old { edge } else { *start }, end.copied()));
+        [old, new]
     }
 }
 

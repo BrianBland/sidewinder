@@ -13,7 +13,7 @@ use sysraw::PageBacking;
 use u256::U256;
 
 use crate::commit::changes_from_diff;
-use crate::older::{reference_step, state_step, Route, Then};
+use crate::older::{state_step, Route, Then, Window};
 use crate::ranges::{Twigs, TWIGS_KEPT};
 use crate::tail::{AccountProof, BlockChanges, Fault, Layer, Tail, TailReader, UndoneChanges, View};
 
@@ -104,14 +104,17 @@ enum Update {
 
 struct Chapter {
     state: Arc<Chart>,
-    references: Arc<Chart>,
+    references: Window,
     version: u64,
     worlds: Vec<(u64, Arc<World>)>,
 }
 
+static BOOKS: AtomicU64 = AtomicU64::new(0);
+
 struct Books {
+    prefix: String,
     state: (Arc<Annals>, Writer),
-    references: (Arc<Annals>, Writer),
+    references: Window,
     version: u64,
     worlds: Vec<(u64, Arc<World>)>,
 }
@@ -119,29 +122,30 @@ struct Books {
 impl Books {
     fn new(roots: &mut RootState, hash: &B256, world: &World) -> Books {
         roots.keep_olds();
+        let prefix = format!("follow-books-{}-{}-", sys::thread::getpid(), BOOKS.fetch_add(1, Ordering::Relaxed));
         let open = |name: &str| {
-            let settings = Settings { prefix: format!("/tmp/follow-books-{}-{}-", sys::thread::getpid(), name).into_bytes(), chain: 1, limits: Limits::of(1 << 30) };
-            let Opened { annals, writer, .. } = annals::open(settings, &[], 0, hash, || None).unwrap();
+            let settings = Settings { prefix: format!("/tmp/{}{}-", prefix, name).into_bytes(), chain: 1, limits: Limits::of(1 << 30) };
+            let Opened { annals, writer, .. } = annals::open(settings, &[], 0, hash, || None);
             (annals, writer)
         };
-        Books { state: open("state"), references: open("references"), version: roots.take_olds().version, worlds: vec![(0, Arc::new(world.clone()))] }
+        Books { state: open("state"), prefix, references: Window::default(), version: roots.take_olds().version, worlds: vec![(0, Arc::new(world.clone()))] }
     }
 
     fn block(&mut self, number: u64, world: World, record: &[u8], olds: rootd::Olds) {
         self.state.0.push(state_step(record).unwrap());
-        self.references.0.push(reference_step(record, olds.list.as_slice()).unwrap());
+        let (parent, hash) = (coil::record::parent(record).try_into().unwrap(), coil::record::hash(record).try_into().unwrap());
+        self.references = self.references.with((number - 1 - coil::record::skipped(record) as u64, parent), number, hash, olds.list);
         self.version = olds.version;
         self.worlds.push((number, Arc::new(world)));
         if self.worlds.len() > 500 {
             self.worlds.remove(0);
         }
-        self.state.1.turn(false, &Open).unwrap();
-        self.references.1.turn(false, &Open).unwrap();
+        self.state.1.flush(&Open).unwrap();
     }
 
     fn rewind(&mut self, number: u64, hash: &B256, version: u64) {
         self.state.0.rewind(number, hash);
-        self.references.0.rewind(number, hash);
+        self.references = self.references.rewound(number, hash);
         self.version = version;
         self.worlds.retain(|world| world.0 <= number);
     }
@@ -151,16 +155,24 @@ impl Books {
     }
 
     fn chapter(&self) -> Arc<Chapter> {
-        Arc::new(Chapter { state: self.state.0.chart(), references: self.references.0.chart(), version: self.version, worlds: self.worlds.clone() })
+        Arc::new(Chapter { state: self.state.0.chart(), references: self.references.clone(), version: self.version, worlds: self.worlds.clone() })
+    }
+}
+
+impl Drop for Books {
+    fn drop(&mut self) {
+        for entry in std::fs::read_dir("/tmp").unwrap().map(|entry| entry.unwrap()) {
+            if entry.file_name().to_string_lossy().starts_with(&self.prefix) {
+                std::fs::remove_file(entry.path()).unwrap();
+            }
+        }
     }
 }
 
 struct Open;
 
 impl annals::Gate for Open {
-    fn wait(&self) -> bool {
-        true
-    }
+    fn wait(&self) {}
 
     fn written(&self, _fd: i32, _offset: u64, _len: u64) {}
 }
@@ -206,19 +218,20 @@ fn prove(reader: &TailReader, shared: &RwLock<Published>, lookout: &Lookout, dic
     let (view, mut world, chapter) = shared.read().unwrap().clone();
     let latest = || Arc::clone(shared.read().unwrap().0.checkpoint());
     let index = if dice.below(3) == 0 { 0 } else { dice.below(ADDRESSES + 6) };
-    let address = address_of(index);
+    let key = keccak::keccak256_20(&address_of(index));
     let slots: Vec<u64> = (0..dice.below(5)).map(|_| dice.below(slots_of(index) + 6)).collect();
     let words: Vec<B256> = slots.iter().map(|slot| U256::from_u64(*slot).to_be_bytes()).collect();
+    let keys: Vec<B256> = words.iter().map(keccak::keccak256_32).collect();
     let head = chapter.worlds.last().unwrap().0;
-    let oldest = chapter.references.oldest().max(chapter.worlds[0].0);
+    let oldest = chapter.worlds.iter().map(|(block, _)| *block).find(|block| chapter.references.covers(*block)).unwrap_or(head);
     let number = if oldest < head && dice.below(2) == 0 { oldest + dice.below(head - oldest) } else { head };
     let proof = if number < head {
         world = Arc::clone(&chapter.worlds.iter().find(|(block, _)| *block == number).unwrap().1);
         let then = Then { number, state: &chapter.state, references: &chapter.references, version: chapter.version };
         older.fetch_add(1, Ordering::Relaxed);
-        reader.prove_older(&view, lookout, &then, &mut Route::new(), &world.root, &address, words.as_slice(), &latest, &|| {})?
+        reader.prove(&view, lookout, Some(&then), &mut Route::new(), &world.root, &key, keys.as_slice(), &latest, &|| {})?
     } else {
-        reader.prove(&view, lookout, &world.root, &address, words.as_slice(), &latest, &|| {})?
+        reader.prove(&view, lookout, None, &mut Route::new(), &world.root, &key, keys.as_slice(), &latest, &|| {})?
     };
     holds(&proof, &world, index, slots.as_slice(), words.as_slice(), deep);
     Ok(())
@@ -258,9 +271,7 @@ fn small_config() -> coil::Config {
     config.hot_slot_sets = 16;
     config.undo_blocks = 64;
     config.wal_segment_bytes = 1 << 20;
-    config.checkpoint_background = true;
     config.checkpoint_blocks = 5;
-    config.checkpoint_pace.bytes_per_second = 8 << 20;
     config
 }
 
@@ -310,7 +321,7 @@ fn views_stay_exact_while_blocks_rewinds_and_checkpoints_race_with_readers() {
                 }
                 match update {
                     Update::Block(lsn, changes, next, record, olds) => {
-                        tail.push(lsn, Layer::of_block(lsn, changes));
+                        tail.push(lsn, Layer::of_blocks(lsn, [changes]));
                         books.block(coil::record::block(&record), next, &record, olds);
                     }
                     Update::Rewind(first, last, undone, number, hash, version) => {
@@ -322,10 +333,11 @@ fn views_stay_exact_while_blocks_rewinds_and_checkpoints_race_with_readers() {
                         tail.rebase(state);
                         turned.fetch_add(1, Ordering::Relaxed);
                     }
-                    Update::Checkpoint(CheckpointEvent::Finished { lsn }) => tail.settle(lsn),
+                    Update::Checkpoint(CheckpointEvent::Finished { .. }) => {},
                 }
                 publish(&shared, &tail, &books);
             }
+            books
         })
     };
 
@@ -403,7 +415,7 @@ fn views_stay_exact_while_blocks_rewinds_and_checkpoints_race_with_readers() {
     store.checkpoint().unwrap();
     store.set_checkpoint_hook(None);
     drop(sender);
-    updater.join().unwrap();
+    let _books = updater.join().unwrap();
     assert!(covered() && rewinds > 30);
     for _ in 0..200 {
         compare(&reader, &shared, &mut dice).unwrap();
@@ -421,7 +433,6 @@ fn every_proof_holds(tag: &str, account_leaves: u64, storage_leaves: u64) {
     let prefix = format!("/tmp/follow-{tag}-{}", sys::thread::getpid()).into_bytes();
     remove_files(prefix.as_slice());
     let mut config = small_config();
-    config.checkpoint_background = false;
     config.checkpoint_blocks = 1 << 20;
     let mut store = Store::create(prefix.as_slice(), config).unwrap();
     let mut changes = ChangeSet::new();
@@ -446,7 +457,7 @@ fn every_proof_holds(tag: &str, account_leaves: u64, storage_leaves: u64) {
         let number = worlds.len() as u64;
         world.root = roots.apply(&mut store, &mut changes, number).unwrap();
         store.commit(&BlockInfo { number, hash: block_hash(serial), parent_hash: store.head().hash }, &mut changes).unwrap();
-        tail.push(store.lsn(), Layer::of_block(store.lsn(), BlockChanges::new(diff)));
+        tail.push(store.lsn(), Layer::of_blocks(store.lsn(), [BlockChanges::new(diff)]));
         books.block(number, world.clone(), store.last_record(), roots.take_olds());
         worlds.push(world);
         hashes.push(block_hash(serial));
@@ -511,7 +522,7 @@ fn a_gap_in_the_blocks_is_not_whole_until_a_checkpoint_covers_it() {
         changes_from_diff(&diff, &mut changes);
         store.commit(&BlockInfo { number: serial, hash: block_hash(serial), parent_hash: block_hash(serial - 1) }, &mut changes).unwrap();
         if sent {
-            tail.push(store.lsn(), Layer::of_block(store.lsn(), BlockChanges::new(diff)));
+            tail.push(store.lsn(), Layer::of_blocks(store.lsn(), [BlockChanges::new(diff)]));
         }
         if checkpoint_after {
             store.checkpoint().unwrap();
@@ -558,23 +569,48 @@ fn a_kept_subtree_is_used_only_for_the_state_it_was_built_from() {
     assert!(twigs.find(&other, &old).is_none());
     assert!(twigs.find(&trie, &new).is_none());
     twigs.keep(&trie, &new, second);
-    assert_eq!(twigs.kept(), 1);
+    assert_eq!(twigs.kept.len(), 1);
     assert!(twigs.find(&trie, &new).is_some());
     assert!(twigs.find(&trie, &old).is_none());
     for filler in 0..TWIGS_KEPT as u8 {
         let (hang, twig) = grown(3 + filler, 5);
         twigs.keep(&[20 + filler; 32], &hang, twig);
     }
-    assert_eq!(twigs.kept(), TWIGS_KEPT);
+    assert_eq!(twigs.kept.len(), TWIGS_KEPT);
     assert!(twigs.find(&trie, &new).is_none());
     assert_eq!((twigs.built, twigs.found), (2 + TWIGS_KEPT as u64, 2));
 }
 
 #[test]
-fn slot_leaf_zero_and_short_step_do_not_panic() {
-    let mut leaf = Vec::new();
-    crate::verify::slot_leaf(&mut leaf, &U256::ZERO);
-    assert_eq!(leaf, vec![0x80]);
+fn a_short_step_does_not_panic() {
     assert!(crate::older::state_step(&[1u8, 0, 0]).is_none());
-    assert!(crate::older::reference_step(&[1u8, 0, 0], &[]).is_none());
+}
+
+#[test]
+fn a_window_follows_one_branch_within_its_bounds() {
+    let old = |prefix: u32, tag: u8| rootd::Old { trie: [3; 32], level: 1, prefix, tag, bytes: [tag; 32] };
+    let hash = |number: u64| [number as u8; 32];
+    let grown = |window: &Window, number: u64| window.with((number - 1, &hash(number - 1)), number, hash(number), vec![old(number as u32 % 16, 1), old(number as u32 % 16, 2)]);
+    let covered = |window: &Window, upto: u64| (0..upto).filter(|number| window.covers(*number)).collect::<Vec<u64>>();
+    let mut window = Window::default();
+    for number in 11..=14 {
+        window = grown(&window, number);
+    }
+    assert_eq!(covered(&window, 20), [10, 11, 12, 13]);
+    let each = size_of::<rootd::Old>();
+    assert_eq!(window.bytes(), 4 * each);
+    let mut few = window.clone();
+    few.trim(2 * each);
+    assert_eq!(covered(&few, 20), [12, 13]);
+    few.trim(0);
+    assert!(covered(&few, 20).is_empty());
+    assert_eq!(covered(&window.rewound(12, &hash(12)), 20), [10, 11]);
+    assert!(covered(&window.rewound(12, &[0; 32]), 20).is_empty());
+    assert!(covered(&window.rewound(10, &hash(10)), 20).is_empty());
+    assert_eq!(covered(&window.with((14, &[0; 32]), 15, hash(15), Vec::new()), 20), [14]);
+    assert_eq!(covered(&window.with((15, &hash(15)), 16, hash(16), Vec::new()), 20), [15]);
+    for number in 15..=210 {
+        window = grown(&window, number);
+    }
+    assert_eq!(covered(&window, 220), (18..210).collect::<Vec<u64>>());
 }

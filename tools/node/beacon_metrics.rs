@@ -6,7 +6,7 @@ use meter::{Counter, Gauge, Histogram, Kind, Page};
 const IMPORT: [u64; meter::BOUNDS] = [1_000_000, 2_000_000, 3_000_000, 5_000_000, 7_500_000, 10_000_000, 15_000_000, 20_000_000, 30_000_000, 50_000_000, 75_000_000, 100_000_000, 200_000_000, 500_000_000, 1_000_000_000];
 const DELAY: [u64; meter::BOUNDS] = [250_000_000, 500_000_000, 750_000_000, 1_000_000_000, 1_250_000_000, 1_500_000_000, 1_750_000_000, 2_000_000_000, 2_500_000_000, 3_000_000_000, 4_000_000_000, 5_000_000_000, 6_000_000_000, 8_000_000_000, 12_000_000_000];
 const TOPICS: [&str; KINDS] = [
-    "block", "aggregate", "attestation", "voluntary_exit", "proposer_slashing", "attester_slashing", "credential_change", "sync_contribution", "data_column", "payload", "payload_attestation", "bid", "proposer_preferences",
+    "block", "aggregate", "data_column", "payload", "payload_attestation",
 ];
 
 static SLOTS: [Gauge; 4] = [const { Gauge::new() }; 4];

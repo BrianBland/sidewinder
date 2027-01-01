@@ -2,27 +2,25 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "clnet",
-    unproved_tests = ["tests"],
+    const_eval = True,
+    unproved_tests = ["multistream_vectors", "noise_tests", "noise_vectors", "stream_tests", "tests"],
     deps = [
         "@rattle//library/std",
         "//crates/keyed",
         "//crates/keyops",
+        "//crates/chacha20poly1305",
         "//crates/chainspec",
         "//crates/discv5",
         "//crates/gossipsub",
-        "//crates/identify",
+        "//crates/hmac",
         "//crates/keccak",
-        "//crates/multiaddr",
-        "//crates/multistream",
-        "//crates/noise",
         "//crates/payload",
-        "//crates/protobuf",
         "//crates/rlp",
         "//crates/secp256k1",
+        "//crates/sha256",
         "//crates/sys",
         "//crates/types",
         "//crates/x25519",
-        "//crates/yamux",
     ],
 )
 

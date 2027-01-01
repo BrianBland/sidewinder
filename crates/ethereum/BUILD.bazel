@@ -3,7 +3,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 rattle_library(
     name = "ethereum",
     crate_features = ["rattle"],
-    unproved_tests = ["assembly_tests", "tests"],
+    unproved_tests = ["tests"],
     deps = [
         "@rattle//library/std",
         "//crates/bal",

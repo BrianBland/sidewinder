@@ -1,7 +1,6 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
-use sys::numbers::AF_INET;
 use sys::numbers::SOCK_CLOEXEC;
 use sys::numbers::SOCK_STREAM;
 
@@ -356,8 +355,8 @@ struct Client {
 
 impl Client {
     fn connect(port: u16) -> Client {
-        let fd = sys::net::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0).unwrap();
-        sys::net::connect(fd, &sys::net::sockaddr_in([127, 0, 0, 1], port)).unwrap();
+        let fd = sys::net::socket(SOCK_STREAM | SOCK_CLOEXEC).unwrap();
+        sys::net::connect(fd, sys::net::Endpoint { ip: [127, 0, 0, 1], port }).unwrap();
         Client { fd, received: Vec::new() }
     }
 

@@ -1,9 +1,9 @@
-use crate::io::{Error, io, read_full, sync_directory, write_all};
+use crate::io::{Error, File, WRITE, io, locked, path, read_full, sync_directory, write_all};
 use crate::record;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use sys::numbers::{AT_FDCWD, EIO, ENOENT, O_CLOEXEC, O_CREAT, O_RDWR, O_TRUNC};
+use sys::numbers::{AT_FDCWD, EIO, ENOENT, O_RDONLY, O_RDWR, O_TRUNC};
 
 pub use ::record::journal::{SEGMENT_HEADER, SEGMENT_MAGIC};
 
@@ -13,11 +13,10 @@ const SPARE_BUFFERS: usize = 4;
 enum Job {
     Write { offset: u64, bytes: Vec<u8> },
     Rotate,
-    Remove(u64),
 }
 
 struct Desk {
-    fd: i32,
+    fd: File,
     seq: u64,
     jobs: VecDeque<Job>,
     queued: usize,
@@ -35,27 +34,14 @@ struct Room {
 }
 
 fn enter(room: &Room) -> MutexGuard<'_, Desk> {
-    match room.desk.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
-}
-
-fn wait<'a>(condvar: &Condvar, guard: MutexGuard<'a, Desk>) -> MutexGuard<'a, Desk> {
-    match condvar.wait(guard) {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
+    locked(room.desk.lock())
 }
 
 fn status(desk: &Desk) -> Result<(), Error> {
-    match desk.failed {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
+    desk.failed.map_or(Ok(()), Err)
 }
 
-fn perform(prefix: &[u8], fd: i32, seq: u64, job: &Job) -> Result<Option<i32>, Error> {
+fn perform(prefix: &[u8], fd: i32, seq: u64, job: &Job) -> Result<Option<File>, Error> {
     match job {
         Job::Write { offset, bytes } => {
             write_all(fd, bytes.as_slice(), *offset)?;
@@ -63,13 +49,7 @@ fn perform(prefix: &[u8], fd: i32, seq: u64, job: &Job) -> Result<Option<i32>, E
         }
         Job::Rotate => {
             io(sys::file::fsync(fd))?;
-            let next = create_segment(prefix, seq + 1)?;
-            let _ = sys::file::close(fd);
-            Ok(Some(next))
-        }
-        Job::Remove(stale) => {
-            remove_segment(prefix, *stale);
-            Ok(None)
+            Ok(Some(create_segment(prefix, seq + 1)?))
         }
     }
 }
@@ -83,13 +63,13 @@ fn write_jobs(room: Arc<Room>, prefix: Vec<u8>) {
                 if desk.closed {
                     return;
                 }
-                desk = wait(&room.work, desk);
+                desk = locked(room.work.wait(desk));
                 continue;
             }
         };
         if desk.failed.is_none() {
             desk.busy = true;
-            let (fd, seq) = (desk.fd, desk.seq);
+            let (fd, seq) = (desk.fd.0, desk.seq);
             drop(desk);
             let outcome = perform(prefix.as_slice(), fd, seq, &job);
             desk = enter(&room);
@@ -125,7 +105,7 @@ impl Tail {
         let mut desk = enter(&self.room);
         while desk.written < self.target {
             status(&desk)?;
-            desk = wait(&self.room.idle, desk);
+            desk = locked(self.room.idle.wait(desk));
         }
         Ok(())
     }
@@ -140,50 +120,19 @@ pub struct Wal {
     writer: Option<JoinHandle<()>>,
 }
 
-pub fn segment_path(prefix: &[u8], seq: u64) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(prefix);
-    out.extend_from_slice(b".wal.".as_slice());
-    let mut shift = 64u32;
-    while shift > 0 {
-        shift -= 4;
-        let nibble = ((seq >> shift) & 15) as u8;
-        out.push(if nibble < 10 { b'0' + nibble } else { b'a' + nibble - 10 });
-    }
-    out.push(0);
-    out
+pub fn segment_name(seq: u64) -> Vec<u8> {
+    format!(".wal.{seq:016x}").into_bytes()
 }
 
-pub fn open_segment(prefix: &[u8], seq: u64) -> Result<Option<i32>, Error> {
-    open_segment_with(prefix, seq, O_RDWR)
-}
-
-pub fn open_segment_with(prefix: &[u8], seq: u64, access: i64) -> Result<Option<i32>, Error> {
-    let path = segment_path(prefix, seq);
-    match sys::file::openat(AT_FDCWD, path.as_slice(), access | O_CLOEXEC, 0) {
-        Ok(fd) => {
-            let mut header = [0u8; 16];
-            let got = read_full(fd, header.as_mut_slice(), 0)?;
-            if got == 16 && record::matches_segment(&header, seq) {
-                Ok(Some(fd))
-            } else {
-                let _ = sys::file::close(fd);
-                Ok(None)
-            }
-        }
-        Err(errno) => {
-            if errno.0 == ENOENT {
-                Ok(None)
-            } else {
-                Err(Error::Io(errno.0))
-            }
-        }
-    }
+pub fn open_segment(prefix: &[u8], seq: u64, flags: i64) -> Result<Option<File>, Error> {
+    let Some(fd) = File::open(prefix, segment_name(seq).as_slice(), flags)? else { return Ok(None) };
+    let mut header = [0u8; 16];
+    let got = read_full(fd.0, header.as_mut_slice(), 0)?;
+    Ok((got == 16 && record::matches_segment(&header, seq)).then_some(fd))
 }
 
 pub fn remove_segment(prefix: &[u8], seq: u64) -> bool {
-    let path = segment_path(prefix, seq);
-    sys::file::unlinkat(AT_FDCWD, path.as_slice(), 0).is_ok()
+    sys::file::unlinkat(AT_FDCWD, path(prefix, segment_name(seq).as_slice()).as_slice(), 0).is_ok()
 }
 
 pub fn read_record(fd: i32, offset: u64, out: &mut Vec<u8>) -> Result<bool, Error> {
@@ -192,10 +141,7 @@ pub fn read_record(fd: i32, offset: u64, out: &mut Vec<u8>) -> Result<bool, Erro
     if read_full(fd, out.as_mut_slice(), offset)? != record::RECORD_HEADER {
         return Ok(false);
     }
-    let total = match record::frame_size(out.as_slice()) {
-        Some(total) => total,
-        None => return Ok(false),
-    };
+    let Some(total) = record::frame_size(out.as_slice()) else { return Ok(false) };
     out.resize(total, 0);
     let body = out.get_mut(record::RECORD_HEADER..).ok_or(Error::Corrupt(crate::io::CORRUPT_WAL))?;
     let at = offset.checked_add(record::RECORD_HEADER as u64).ok_or(Error::Corrupt(crate::io::CORRUPT_WAL))?;
@@ -205,20 +151,17 @@ pub fn read_record(fd: i32, offset: u64, out: &mut Vec<u8>) -> Result<bool, Erro
     Ok(record::valid(out.as_slice()))
 }
 
-fn create_segment(prefix: &[u8], seq: u64) -> Result<i32, Error> {
-    let path = segment_path(prefix, seq);
-    let fd = io(sys::file::openat(AT_FDCWD, path.as_slice(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0o644))?;
+fn create_segment(prefix: &[u8], seq: u64) -> Result<File, Error> {
+    let fd = File::open(prefix, segment_name(seq).as_slice(), WRITE | O_TRUNC)?.ok_or(Error::Io(ENOENT))?;
     let header = record::segment_header(seq);
-    write_all(fd, header.as_slice(), 0)?;
-    io(sys::file::fsync(fd))?;
+    write_all(fd.0, header.as_slice(), 0)?;
+    fd.sync()?;
     sync_directory(prefix)?;
     Ok(fd)
 }
 
 impl Wal {
-    fn start(prefix: &[u8], seq: u64, fd: i32, limit: u64) -> Result<Wal, Error> {
-        let mut owned = Vec::new();
-        owned.extend_from_slice(prefix);
+    fn start(prefix: &[u8], seq: u64, fd: File, limit: u64) -> Result<Wal, Error> {
         let desk = Desk {
             fd,
             seq,
@@ -232,15 +175,9 @@ impl Wal {
         };
         let room = Arc::new(Room { desk: Mutex::new(desk), work: Condvar::new(), idle: Condvar::new() });
         let shared = Arc::clone(&room);
-        let name = owned.clone();
-        let writer = match std::thread::Builder::new().name("wal".to_string()).spawn(move || write_jobs(shared, name)) {
-            Ok(writer) => writer,
-            Err(_) => {
-                let _ = sys::file::close(fd);
-                return Err(Error::Io(EIO));
-            }
-        };
-        Ok(Wal { prefix: owned, seq, offset: SEGMENT_HEADER, limit, room, writer: Some(writer) })
+        let name = prefix.to_vec();
+        let writer = std::thread::Builder::new().name("wal".to_string()).spawn(move || write_jobs(shared, name)).map_err(|_| Error::Io(EIO))?;
+        Ok(Wal { prefix: prefix.to_vec(), seq, offset: SEGMENT_HEADER, limit, room, writer: Some(writer) })
     }
 
     pub fn create(prefix: &[u8], seq: u64, limit: u64) -> Result<Wal, Error> {
@@ -249,16 +186,13 @@ impl Wal {
     }
 
     pub fn open(prefix: &[u8], seq: u64, limit: u64) -> Result<Option<Wal>, Error> {
-        match open_segment(prefix, seq)? {
-            Some(fd) => Ok(Some(Wal::start(prefix, seq, fd, limit)?)),
-            None => Ok(None),
-        }
+        open_segment(prefix, seq, O_RDWR)?.map(|fd| Wal::start(prefix, seq, fd, limit)).transpose()
     }
 
     fn quiet(&self) -> Result<MutexGuard<'_, Desk>, Error> {
         let mut desk = enter(&self.room);
         while desk.busy || desk.jobs.len() > 0 {
-            desk = wait(&self.room.idle, desk);
+            desk = locked(self.room.idle.wait(desk));
         }
         status(&desk)?;
         Ok(desk)
@@ -267,15 +201,13 @@ impl Wal {
     pub fn settle(&mut self, seq: u64, offset: u64) -> Result<(), Error> {
         let mut desk = self.quiet()?;
         if seq != desk.seq {
-            let fd = match open_segment(self.prefix.as_slice(), seq)? {
+            desk.fd = match open_segment(self.prefix.as_slice(), seq, O_RDWR)? {
                 Some(fd) => fd,
                 None => create_segment(self.prefix.as_slice(), seq)?,
             };
-            let _ = sys::file::close(desk.fd);
-            desk.fd = fd;
             desk.seq = seq;
         }
-        io(sys::file::ftruncate(desk.fd, offset))?;
+        io(sys::file::ftruncate(desk.fd.0, offset))?;
         desk.written = (seq, offset);
         drop(desk);
         self.seq = seq;
@@ -284,7 +216,7 @@ impl Wal {
     }
 
     pub fn written_fd(&self) -> Result<i32, Error> {
-        Ok(self.quiet()?.fd)
+        Ok(self.quiet()?.fd.0)
     }
 
     pub fn tail(&self) -> Tail {
@@ -302,7 +234,7 @@ impl Wal {
     pub fn append(&mut self, bytes: &[u8]) -> Result<(u64, u64), Error> {
         let mut desk = enter(&self.room);
         while desk.queued > QUEUE_LIMIT && desk.failed.is_none() {
-            desk = wait(&self.room.idle, desk);
+            desk = locked(self.room.idle.wait(desk));
         }
         status(&desk)?;
         if self.offset >= self.limit {
@@ -310,10 +242,7 @@ impl Wal {
             desk.jobs.push_back(Job::Rotate);
             self.offset = SEGMENT_HEADER;
         }
-        let mut copy = match desk.spare.pop() {
-            Some(buffer) => buffer,
-            None => Vec::new(),
-        };
+        let mut copy = desk.spare.pop().unwrap_or_default();
         copy.clear();
         copy.extend_from_slice(bytes);
         desk.queued += bytes.len();
@@ -325,23 +254,14 @@ impl Wal {
         Ok((self.seq, at))
     }
 
-    pub fn remove(&self, seq: u64) {
-        enter(&self.room).jobs.push_back(Job::Remove(seq));
-        self.room.work.notify_one();
-    }
-
     pub fn read(&self, seq: u64, offset: u64, out: &mut Vec<u8>) -> Result<bool, Error> {
         let desk = self.quiet()?;
         if seq == desk.seq {
-            return read_record(desk.fd, offset, out);
+            return read_record(desk.fd.0, offset, out);
         }
         drop(desk);
-        match open_segment(self.prefix.as_slice(), seq)? {
-            Some(fd) => {
-                let result = read_record(fd, offset, out);
-                let _ = sys::file::close(fd);
-                result
-            }
+        match open_segment(self.prefix.as_slice(), seq, O_RDONLY)? {
+            Some(fd) => read_record(fd.0, offset, out),
             None => Ok(false),
         }
     }
@@ -354,6 +274,5 @@ impl Drop for Wal {
         if let Some(writer) = self.writer.take() {
             let _ = writer.join();
         }
-        let _ = sys::file::close(enter(&self.room).fd);
     }
 }

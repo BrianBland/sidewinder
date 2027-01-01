@@ -432,31 +432,6 @@ pub fn gas_limit_of(raw: &[u8]) -> Option<u64>
 }
 
 #[total]
-pub fn purpose_of(raw: &[u8]) -> Option<([u8; 20], [u8; 4])>
-    ensures shown { (t : specs.Transaction) (to : List ℕ) → specs.Formed t → specs.Held t → raw.now ≡ specs.wire t → t.kind ≢ specs.deposit → t.kind ≢ specs.blob → t.to ≡ Some to → result ≡ Some (to, take 4 (t.input ++ [ 0, 0, 0, 0 ])) }
-{
-    let (mut fields, _) = after_gas_limit(raw)?;
-    let to = match fields.optional_address() {
-        Ok(Some(to)) => to,
-        _ => {
-            return None;
-        }
-    };
-    fields.word().ok()?;
-    let input = fields.string().ok()?.of(raw);
-    if input.len() >= 4 {
-        return Some((to, [input[0], input[1], input[2], input[3]]));
-    }
-    let mut selector = [0u8; 4];
-    let mut i: usize = 0;
-    while i < 4 && i < input.len() {
-        selector[i] = input[i];
-        i += 1;
-    }
-    Some((to, selector))
-}
-
-#[total]
 fn after_gas_limit<'a>(raw: &'a [u8]) -> Option<(Reader<'a>, u64)>
     ensures shown { (t : specs.Transaction) → specs.Formed t → specs.Held t → raw.now ≡ specs.wire t → t.kind ≢ specs.deposit → t.kind ≢ specs.blob → (fields : specs.View) × (more : List ℕ) × (result ≡ Some (fields, t.gas)) × (specs.rest fields ≡ specs.string (specs.destination t.to) ++ (specs.number t.value ++ (specs.string t.input ++ more))) }
     ensures without { (t : specs.Transaction) → raw.now ≡ specs.wire t → (t.kind ≡ specs.deposit) ⊎ (t.kind ≡ specs.blob) → result ≡ None }
@@ -639,17 +614,6 @@ pub fn decode<'a>(raw: &'a [u8]) -> Result<Transaction<'a>, Error>
     Err(Error::UnknownTransactionType)
 }
 
-#[total]
-pub fn validate_canonical(raw: &[u8]) -> Result<(), Error>
-    ensures sound { result ≡ Ok tt → (t : specs.Transaction) × specs.Formed t × specs.Held t × (raw.now ≡ specs.wire t) }
-    ensures complete { (t : specs.Transaction) → specs.Formed t → specs.Held t → raw.now ≡ specs.wire t → result ≡ Ok tt }
-{
-    match decode(raw) {
-        Ok(_) => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
 pub fn tx_hash(raw: &[u8]) -> [u8; 32] {
     deps::keccak256(raw)
 }
@@ -709,17 +673,6 @@ impl<'a> Transaction<'a> {
         ensures no { result ≡ false → self.now.to ≢ None }
     {
         self.to.is_none()
-    }
-
-    #[total]
-    pub fn check_permitted_in_base_block(&self) -> Result<(), Error>
-        ensures permits { result ≡ Ok tt → specs.kind_of self.now.tx_type ≢ specs.blob }
-        ensures refuses { (e : types.error-Error) → result ≡ Err e → specs.kind_of self.now.tx_type ≡ specs.blob }
-    {
-        match self.tx_type {
-            TxType::Eip4844 => Err(Error::BlobTransactionNotAllowed),
-            _ => Ok(()),
-        }
     }
 
     #[total]

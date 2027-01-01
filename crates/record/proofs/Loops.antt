@@ -4,11 +4,6 @@ from Rattle.record.crate.proofs.Merging use merge
 from Rattle.record.specs use Ascending, Change, Coded, Entry, Reading, IsCoded, IsSlot, IsUpdate, change_bytes, coded_bytes, each, held, joined, plain, slot_bytes, updates
 from Rattle.record.types use blob-SlotIter as SlotIter
 
--- How far a search in a blob is.
-abbrev pub Searching : List ℕ → List Entry → List ℕ → ℕ → Type 0
-Searching blob slots key at = (rest : List Entry) × (drop at blob ≡ joined slot_bytes rest) × each IsSlot rest × Ascending rest
-    × (held slots key ≡ held rest key)
-
 -- How far a search in a coded blob is.
 abbrev pub Seeking : List ℕ → List Coded → List ℕ → ℕ → Type 0
 Seeking blob slots key at = (rest : List Coded) × (drop at blob ≡ joined coded_bytes rest) × each IsCoded rest × Ascending (plain rest)

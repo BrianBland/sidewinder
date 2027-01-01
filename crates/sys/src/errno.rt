@@ -12,17 +12,11 @@ pub fn count(answer: isize) -> Result<usize, Errno> {
 }
 
 pub fn descriptor(answer: isize) -> Result<i32, Errno> {
-    match count(answer) {
-        Ok(fd) => Ok(fd as i32),
-        Err(errno) => Err(errno),
-    }
+    count(answer).map(|fd| fd as i32)
 }
 
 pub fn unit(answer: isize) -> Result<(), Errno> {
-    match count(answer) {
-        Ok(_) => Ok(()),
-        Err(errno) => Err(errno),
-    }
+    count(answer).map(|_| ())
 }
 
 pub fn refusal(errno: i32) -> isize {

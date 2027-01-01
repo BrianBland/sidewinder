@@ -1,7 +1,7 @@
 use crate::plan::Plan;
 use crate::{Error, from_coil};
 use coil::alloc::Allocator;
-use coil::code::{CodeStore, MAX_CODE};
+use coil::code::MAX_CODE;
 use coil::codec::{checksum, push_u64};
 use crate::arena::Pages;
 use coil::io::{io, path, sync_directory, write_all};
@@ -15,78 +15,33 @@ const CHECKPOINT_SEQ: u64 = 1;
 const WAL_FIRST: u64 = 1;
 const CODE_HEADER: usize = 48;
 
-pub fn open_pages(prefix: &[u8], direct: bool) -> Result<Pages, Error> {
-    let meta = truncate_file(prefix, b".meta".as_slice())?;
-    let synced = sys::file::fsync(meta);
-    let _ = sys::file::close(meta);
-    from_coil(io(synced))?;
-    let name = path(prefix, b".pages".as_slice());
-    let flags = O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC;
-    if direct {
-        match sysraw::file::openat(AT_FDCWD, name.as_slice(), flags | O_DIRECT, 0o644) {
-            Ok(fd) => return Pages::new(fd),
-            Err(errno) => {
-                if errno.0 != EINVAL {
-                    return Err(Error::Coil(coil::Error::Io(errno.0)));
-                }
-            }
-        }
-    }
-    Pages::new(from_coil(io(sys::file::openat(AT_FDCWD, name.as_slice(), flags, 0o644)))?)
+pub enum Pagefile {
+    Fresh,
+    Kept,
 }
 
-pub fn reopen_pages(prefix: &[u8], direct: bool) -> Result<Pages, Error> {
-    let name = path(prefix, b".pages".as_slice());
-    let flags = O_RDWR | O_CLOEXEC;
-    if direct {
-        match sysraw::file::openat(AT_FDCWD, name.as_slice(), flags | O_DIRECT, 0o644) {
-            Ok(fd) => return Pages::new(fd),
-            Err(errno) => {
-                if errno.0 != EINVAL {
-                    return Err(Error::Coil(coil::Error::Io(errno.0)));
-                }
-            }
+pub fn open_pages(prefix: &[u8], file: Pagefile) -> Result<Pages, Error> {
+    let flags = match file {
+        Pagefile::Fresh => {
+            let meta = truncate_file(prefix, b".meta".as_slice())?;
+            let synced = sys::file::fsync(meta);
+            let _ = sys::file::close(meta);
+            from_coil(io(synced))?;
+            O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC
         }
+        Pagefile::Kept => O_RDWR | O_CLOEXEC,
+    };
+    let name = path(prefix, b".pages".as_slice());
+    match sysraw::file::openat(AT_FDCWD, name.as_slice(), flags | O_DIRECT, 0o644) {
+        Ok(fd) => Pages::new(fd),
+        Err(errno) if errno.0 == EINVAL => Pages::new(from_coil(io(sys::file::openat(AT_FDCWD, name.as_slice(), flags, 0o644)))?),
+        Err(errno) => Err(Error::Coil(coil::Error::Io(errno.0))),
     }
-    Pages::new(from_coil(io(sys::file::openat(AT_FDCWD, name.as_slice(), flags, 0o644)))?)
 }
 
 fn truncate_file(prefix: &[u8], suffix: &[u8]) -> Result<i32, Error> {
     let name = path(prefix, suffix);
     from_coil(io(sys::file::openat(AT_FDCWD, name.as_slice(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0o644)))
-}
-
-pub struct CodeSink {
-    fd: i32,
-    store: CodeStore,
-}
-
-impl CodeSink {
-    pub fn create(prefix: &[u8]) -> Result<CodeSink, Error> {
-        let fd = truncate_file(prefix, b".code".as_slice())?;
-        match CodeStore::open(fd, 0) {
-            Ok(store) => Ok(CodeSink { fd, store }),
-            Err(error) => {
-                let _ = sys::file::close(fd);
-                Err(Error::Coil(error))
-            }
-        }
-    }
-
-    pub fn put(&mut self, hash: &[u8; 32], code: &[u8]) -> Result<bool, Error> {
-        from_coil(self.store.put(hash, code))
-    }
-
-    pub fn count(&self) -> usize {
-        self.store.count()
-    }
-
-    pub fn finish(self) -> Result<u64, Error> {
-        let synced = sys::file::fsync(self.fd);
-        let _ = sys::file::close(self.fd);
-        from_coil(io(synced))?;
-        Ok(self.store.len())
-    }
 }
 
 pub struct CodeLog {
@@ -137,11 +92,10 @@ impl CodeLog {
         Ok(self.len)
     }
 
-    pub fn finish(self) -> Result<u64, Error> {
-        let synced = sys::file::fsync(self.fd);
+    pub fn finish(mut self) -> Result<u64, Error> {
+        let synced = self.sync();
         let _ = sys::file::close(self.fd);
-        from_coil(io(synced))?;
-        Ok(self.len)
+        synced
     }
 }
 
@@ -200,7 +154,7 @@ pub fn finalize(
     push_u64(&mut blob, WAL_FIRST);
     allocator_for(next_page, spare).ok_or(Error::Plan)?.encode(&mut blob).ok_or(Error::Plan)?;
     let id = map::fresh_id();
-    from_coil(map::create(prefix, id, pages.live(), 0))?;
+    from_coil(map::first_table(prefix, id, pages.live(), 0))?;
     from_coil(map::first_record(prefix, id, lsn, pages.slots(), pagemap::record::WHOLE, blob.as_slice()))?;
     from_coil(sync_directory(prefix))?;
     let bytes = map::encode_meta(id);

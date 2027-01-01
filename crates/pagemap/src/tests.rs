@@ -1,9 +1,14 @@
 use crate::free::FreeMap;
 use crate::number::{BASE_BIT, own_slot, padded};
-use crate::place::{assign, grant};
-use crate::record::{Body, HEAD, Head, WHOLE, decode_head, finish, push_drop, push_pair, push_run};
+use crate::place::assign;
+use crate::record::{Body, HEAD, Head, WHOLE, decode_head, finish, push_drop, push_pair};
 use crate::replay::{apply, clear_dropped, fix, name};
-use crate::table::{TableHead, decode_table_head, dir_sound, encode_table_head, push_fix, sum_of};
+use crate::table::{TableHead, decode_table_head, dir_sound, encode_table_head, sum_of};
+
+fn push_run(out: &mut Vec<u8>, page: u32, word: u32, count: u32, lsn: u32) {
+    push_drop(out, page, word);
+    push_drop(out, count, lsn);
+}
 
 struct Dice(u64);
 
@@ -36,10 +41,6 @@ fn nearest(model: &[bool], hint: u64) -> Option<u64> {
     }
 }
 
-fn run(model: &[bool], count: u64, from: u64) -> Option<u64> {
-    (from..model.len() as u64).find(|start| (*start..*start + count).all(|slot| slot < model.len() as u64 && model[slot as usize]))
-}
-
 #[test]
 fn the_free_map_answers_as_a_list_of_flags_does() {
     for seed in 1..9u64 {
@@ -67,8 +68,6 @@ fn the_free_map_answers_as_a_list_of_flags_does() {
                 assert_eq!(map.before(from), before(&model, from));
                 assert_eq!(map.nearest(from), nearest(&model, from));
                 assert_eq!(map.is_free(from), from < slots && model[from as usize]);
-                let count = 1 + dice.below(5);
-                assert_eq!(map.run(count, from, u32::MAX), run(&model, count, from));
             }
         }
         let free = model.iter().filter(|flag| **flag).count() as u64;
@@ -102,27 +101,6 @@ fn a_longer_map_keeps_what_was_free_and_adds_nothing() {
     assert_eq!(map.before(299_999), Some(99));
     map.extend(50);
     assert_eq!(map.slots(), 300_000);
-}
-
-#[test]
-fn runs_are_found_across_words_and_taken_whole_or_not_at_all() {
-    let mut map = FreeMap::new();
-    map.extend(1000);
-    assert_eq!(map.release_run(60, 200), 200);
-    assert_eq!(map.release_run(400, 10), 10);
-    assert_eq!(map.run_from(60, 500), 200);
-    assert_eq!(map.run_from(61, 64), 64);
-    assert_eq!(map.run(200, 1, 8), Some(60));
-    assert_eq!(map.run(201, 1, 8), None);
-    assert_eq!(map.run(10, 261, 8), Some(400));
-    assert!(!map.take_run(255, 6));
-    assert_eq!(map.free(), 210);
-    assert!(map.take_run(100, 160));
-    assert_eq!(map.free(), 50);
-    assert_eq!(map.run(41, 1, 8), None);
-    assert_eq!(map.run(40, 1, 8), Some(60));
-    assert_eq!(map.run(3, 1, 0), Some(60));
-    assert_eq!(map.run(41, 1, 0), None);
 }
 
 fn scattered(dice: &mut Dice, slots: u64, share: u64) -> (FreeMap, Vec<bool>) {
@@ -209,23 +187,6 @@ fn a_page_lands_beside_the_page_before_it_when_that_place_is_free() {
     let mut out = Vec::new();
     assign(&mut map, &[100], &[0], &[BASE_BIT | 5], 0, &mut out).unwrap();
     assert_eq!(out, vec![1]);
-}
-
-#[test]
-fn a_granted_run_is_whole_free_or_new_and_respects_the_floor() {
-    let mut map = FreeMap::new();
-    map.extend(1);
-    assert_eq!(grant(&mut map, 10, 1, 0, 8), Some(1));
-    assert_eq!(map.slots(), 11);
-    assert_eq!(map.free(), 0);
-    map.release_run(3, 6);
-    assert_eq!(grant(&mut map, 4, 1, 3, 8), Some(11));
-    assert_eq!(grant(&mut map, 4, 1, 2, 8), Some(3));
-    assert_eq!(map.free(), 2);
-    assert_eq!(grant(&mut map, 3, 1, 0, 8), Some(15));
-    assert_eq!(grant(&mut map, 2, 100, 0, 8), Some(7));
-    assert_eq!(map.free(), 0);
-    assert_eq!(grant(&mut map, 0, 1, 0, 8), None);
 }
 
 fn sample(dice: &mut Dice, pairs: u32, runs: u32, drops: u32, meta: usize) -> (Head, Vec<u8>) {
@@ -468,11 +429,11 @@ fn a_record_that_points_outside_the_file_or_the_table_is_refused() {
 fn fixes_put_back_the_words_of_the_base_generation() {
     let mut table = vec![7u32; 50];
     let mut fixes = Vec::new();
-    push_fix(&mut fixes, 3, 0);
-    push_fix(&mut fixes, 49, 12);
+    push_drop(&mut fixes, 3, 0);
+    push_drop(&mut fixes, 49, 12);
     assert!(fix(&mut table, &fixes, 2));
     assert_eq!((table[3], table[49], table[4]), (0, 12, 7));
     let mut outside = Vec::new();
-    push_fix(&mut outside, 50, 1);
+    push_drop(&mut outside, 50, 1);
     assert!(!fix(&mut table, &outside, 1));
 }

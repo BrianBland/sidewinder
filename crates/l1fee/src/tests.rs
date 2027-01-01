@@ -233,7 +233,6 @@ fn receipts_of_mainnet_transactions_are_reproduced() {
         let owned = raw_bytes(offset, length);
         let raw = owned.as_slice();
         assert!(!crate::is_fee_exempt(raw));
-        assert!(crate::l1_data_fee_u128(&info, raw, fork) == fee);
         assert!(same_bytes(&crate::l1_data_fee(&info, raw, fork), &word_of(fee)));
         assert!(crate::l1_gas_used(&info, raw, fork) == gas_used);
         assert!(same_bytes(&crate::tx_additional_cost(&info, raw, 30000000, fork), &word_of(fee)));
@@ -333,7 +332,7 @@ fn wide_inputs_saturate_like_the_reference() {
         let got = crate::l1_data_fee(&info, raw, fork);
         assert!(same_bytes(&got, &fee));
         assert!(crate::l1_gas_used(&info, raw, fork) == gas_used);
-        if same_bytes(&crate::l1_fee_scaled(&info), &saturated) {
+        if same_bytes(&crate::fee::fee_scaled(&info).to_be_bytes(), &saturated) {
             hit_ceiling += 1;
         }
         index += 1;
@@ -351,11 +350,11 @@ fn first_ecotone_block_uses_bedrock_pricing() {
         let (offset, length, fee) = FIRST_ECOTONE_CASES[index];
         let owned = raw_bytes(offset, length);
         let raw = owned.as_slice();
-        assert!(crate::l1_data_fee_u128(&info, raw, Fork::Ecotone) == fee);
-        assert!(crate::l1_data_fee_u128(&info, raw, Fork::Canyon) == fee);
+        assert!(same_bytes(&crate::l1_data_fee(&info, raw, Fork::Ecotone), &word_of(fee)));
+        assert!(same_bytes(&crate::l1_data_fee(&info, raw, Fork::Canyon), &word_of(fee)));
         let mut scalars_set = info;
         scalars_set.empty_ecotone_scalars = false;
-        assert!(crate::l1_data_fee_u128(&scalars_set, raw, Fork::Ecotone) != fee);
+        assert!(!same_bytes(&crate::l1_data_fee(&scalars_set, raw, Fork::Ecotone), &word_of(fee)));
         index += 1;
     }
     assert!(FIRST_ECOTONE_CASES.len() > 0);

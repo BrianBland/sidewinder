@@ -8,4 +8,4 @@ lines = ['pub const SOURCE: &str = "consecutive Base mainnet headers, taken from
 for header in headers:
     lines.append('    b"%s",' % "".join("\\x%02x" % byte for byte in header))
 lines.append("];")
-open(os.path.join(here, "..", "src", "rule_vectors.rs"), "w").write("\n".join(lines) + "\n")
+open(os.path.join(here, "..", "src", "tests", "rule_vectors.rs"), "w").write("\n".join(lines) + "\n")

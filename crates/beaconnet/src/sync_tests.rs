@@ -3,8 +3,9 @@ use std::collections::VecDeque;
 use beacon::config::BlobLimit;
 use beacon::config::Fork;
 use beacon::config::Network;
+use beacon::config::Forks;
 use beacon::config::Scheduled;
-use beacon::config::MINIMAL_PRESET;
+use beacon::preset::MINIMAL;
 use beacon::schema::Kind;
 use beacon::schema::Schema;
 use beacon::schema::TypeId;
@@ -13,6 +14,7 @@ use beacon::types::Types;
 use beacon::types::BID_COMMITMENTS;
 use beacon::types::BODY_BID;
 use beacon::types::BODY_COMMITMENTS;
+use beacon::types::CELL_BYTES;
 use beaconwire::wire::Asked;
 use beaconwire::wire::Chunk;
 use beaconwire::wire::Status;
@@ -29,14 +31,11 @@ use crate::rangesync::Settings;
 
 pub(crate) const ANCHOR: [u8; 32] = [0xaa; 32];
 const SAMPLED: [u64; 4] = [3, 40, 77, 120];
+const SIDECAR_ROOT_AT: usize = 24;
 
 fn network(gloas: u64) -> Network {
-    let names = [Fork::Phase0, Fork::Altair, Fork::Bellatrix, Fork::Capella, Fork::Deneb, Fork::Electra, Fork::Fulu, Fork::Gloas];
-    let mut forks = Vec::new();
-    for (index, fork) in names.into_iter().enumerate() {
-        forks.push(Scheduled { fork, epoch: if fork == Fork::Gloas { gloas } else { 0 }, version: [index as u8, 0, 0, 3] });
-    }
-    Network { preset: MINIMAL_PRESET, genesis_time: 1000, slot_ms: 12_000, genesis_validators_root: [5; 32], forks, blob_schedule: vec![BlobLimit { epoch: 0, blobs: 6 }], attester_slashings_disabled_epoch: u64::MAX }
+    let forks = Forks { genesis: [0, 0, 0, 3], capella: [3, 0, 0, 3], fulu: Scheduled { epoch: 0, version: [6, 0, 0, 3] }, gloas: Scheduled { epoch: gloas, version: [7, 0, 0, 3] } };
+    Network { preset: MINIMAL, genesis_time: 1000, slot_ms: 12_000, genesis_validators_root: [5; 32], forks, blob_schedule: vec![BlobLimit { epoch: 0, blobs: 6 }], attester_slashings_disabled_epoch: u64::MAX }
 }
 
 fn put(types: &Types, bytes: &mut [u8], path: &[(TypeId, usize)], value: &[u8]) {
@@ -74,20 +73,15 @@ pub(crate) struct Made {
     digest: [u8; 4],
     pub(crate) block: Vec<u8>,
     envelope: Option<Vec<u8>>,
-    sidecars: Vec<(u64, Vec<u8>)>,
+    sidecar: Option<Vec<u8>>,
 }
 
-fn sidecar(network: &Network, slot: u64, root: [u8; 32], parent: [u8; 32], column: u64) -> Vec<u8> {
-    let fork = network.fork_of_slot(slot);
-    let types = Types::new(MINIMAL_PRESET, fork);
-    let mut bytes = synthetic::blank(&types.schema, types.column_sidecar);
-    put(&types, &mut bytes, &[(types.column_sidecar, 0)], &column.to_le_bytes());
-    if fork.at_least(Fork::Gloas) {
-        put(&types, &mut bytes, &[(types.column_sidecar, 3)], &slot.to_le_bytes());
-        put(&types, &mut bytes, &[(types.column_sidecar, 4)], &root);
-    } else {
-        let _ = parent;
-    }
+fn sidecar_of(types: &Types, slot: u64, root: &[u8; 32]) -> Vec<u8> {
+    let form = types.column_sidecar;
+    let mut bytes = replaced(&types.schema, form, &synthetic::blank(&types.schema, form), &[1], &[0; CELL_BYTES]);
+    bytes = replaced(&types.schema, form, &bytes, &[2], &[0; 48]);
+    put(types, &mut bytes, &[(form, 3)], &slot.to_le_bytes());
+    put(types, &mut bytes, &[(form, 4)], root);
     bytes
 }
 
@@ -100,11 +94,11 @@ pub(crate) fn chain_of(network: &Network, slots: &[u64], tag: u64, onto: [u8; 32
     let mut made = Vec::new();
     for slot in slots {
         let fork = network.fork_of_slot(*slot);
-        let types = Types::new(MINIMAL_PRESET, fork);
-        let (whole, inner) = (types.signed_block.unwrap(), types.block.unwrap());
+        let types = Types::new(MINIMAL, fork);
+        let (whole, inner) = (types.blocks.signed_block, types.blocks.block);
         let mut block = synthetic::blank(&types.schema, whole);
         if blobs(*slot) {
-            let place: &[usize] = if fork.at_least(Fork::Gloas) { &[0, 4, BODY_BID, 0, BID_COMMITMENTS] } else { &[0, 4, BODY_COMMITMENTS] };
+            let place: &[usize] = if fork.is_gloas() { &[0, 4, BODY_BID, 0, BID_COMMITMENTS] } else { &[0, 4, BODY_COMMITMENTS] };
             block = replaced(&types.schema, whole, &block, place, &[0xc0; 48]);
         }
         put(&types, &mut block, &[(whole, 0), (inner, 0)], &slot.to_le_bytes());
@@ -113,18 +107,16 @@ pub(crate) fn chain_of(network: &Network, slots: &[u64], tag: u64, onto: [u8; 32
         let place = types.schema.fields(whole, &block).unwrap()[0];
         let root = types.schema.root(inner, place.of(&block)).unwrap();
         let mut envelope = None;
-        let mut sidecars = Vec::new();
-        if fork.at_least(Fork::Gloas) {
-            let (signed, plain) = (types.signed_envelope.unwrap(), types.envelope.unwrap());
+        let mut sidecar = None;
+        if fork.is_gloas() {
+            let (signed, plain) = (types.bids.unwrap().signed_envelope, types.bids.unwrap().envelope);
             let mut bytes = synthetic::blank(&types.schema, signed);
             put(&types, &mut bytes, &[(signed, 0), (plain, 3)], &root);
             put(&types, &mut bytes, &[(signed, 0), (plain, 0), (types.payload, 18)], &slot.to_le_bytes());
             envelope = Some(bytes);
-            for column in 0..128 {
-                sidecars.push((column, sidecar(network, *slot, root, parent, column)));
-            }
+            sidecar = Some(sidecar_of(&types, *slot, &root));
         }
-        made.push(Made { slot: *slot, root, digest: network.digest_at(network.epoch_of(*slot)), block, envelope, sidecars });
+        made.push(Made { slot: *slot, root, digest: network.digest_at(network.epoch_of(*slot)), block, envelope, sidecar });
         parent = root;
     }
     made
@@ -172,8 +164,9 @@ struct Sim {
     most: usize,
     asks: usize,
     column_asks: Vec<(u64, u64)>,
-    delay_ms: u64,
+    delay_ms: [u64; 3],
     again: Option<u64>,
+    dropped: Vec<u64>,
 }
 
 fn status(network: &Network, chain: &[Made], finalized: u64, head: Option<u64>) -> Status {
@@ -222,20 +215,15 @@ impl Sim {
             most,
             asks: 0,
             column_asks: Vec::new(),
-            delay_ms: 100,
+            delay_ms: [100; 3],
             again: None,
+            dropped: Vec::new(),
         }
     }
 
     fn peer(&mut self, chain: &[Made], manner: Manner, finalized: u64, head: Option<u64>, columns: u128) -> u64 {
         let conn = self.peers.len() as u64 + 1;
-        if conn % 2 == 0 {
-            self.sync.set_columns(conn, columns);
-            self.sync.set_peer(conn, status(&self.network, chain, finalized, head), self.now.mono_ms);
-        } else {
-            self.sync.set_peer(conn, status(&self.network, chain, finalized, head), self.now.mono_ms);
-            self.sync.set_columns(conn, columns);
-        }
+        self.sync.set_peer(conn, status(&self.network, chain, finalized, head), columns, self.now.mono_ms);
         self.peers.push(Peer { conn, chain: chain.to_vec(), manner, asked_blocks: 0, open: [0; 3], most_open: 0 });
         conn
     }
@@ -280,10 +268,10 @@ impl Sim {
             Asked::ColumnsByRange { start, count, columns } => {
                 for made in chain.iter().filter(|made| made.slot >= *start && made.slot - start < *count) {
                     for column in columns.iter() {
-                        let mut plain = made.sidecars[*column as usize].1.clone();
+                        let Some(mut plain) = made.sidecar.clone() else { continue };
+                        plain[..8].copy_from_slice(&column.to_le_bytes());
                         if manner == Manner::OtherData {
-                            let end = plain.len();
-                            plain[end - 1] ^= 1;
+                            plain[SIDECAR_ROOT_AT] ^= 1;
                         }
                         chunks.push(Chunk { code: 0, digest: made.digest, plain });
                     }
@@ -334,10 +322,11 @@ impl Sim {
                     self.peers[at].open[lane] += 1;
                     self.peers[at].most_open = self.peers[at].most_open.max(self.peers[at].open[lane]);
                     let (chunks, outcome) = self.reply(at, &asked, budget);
-                    let wait = if outcome == Outcome::TimedOut { 15_000 } else { self.delay_ms };
+                    let wait = if outcome == Outcome::TimedOut { 15_000 } else { self.delay_ms[lane] };
                     self.pending.push((self.now.mono_ms + wait, id, peer, lane, chunks, outcome));
                 }
                 Command::Cancel { id } => {
+                    self.dropped.retain(|one| *one != id);
                     for gone in self.pending.iter().filter(|one| one.1 == id) {
                         let at = self.peers.iter().position(|one| one.conn == gone.2).unwrap();
                         self.peers[at].open[gone.3] -= 1;
@@ -347,12 +336,16 @@ impl Sim {
                 Command::Blame { conn, what } => self.blames.push((conn, what)),
             }
         }
+        assert!(self.dropped.is_empty(), "requests {:?} were forgotten without a cancel", self.dropped);
         let mut index = 0;
         while index < self.pending.len() {
             if self.pending[index].0 <= self.now.mono_ms {
                 let (_, id, peer, lane, chunks, outcome) = self.pending.remove(index);
                 let at = self.peers.iter().position(|one| one.conn == peer).unwrap();
                 self.peers[at].open[lane] -= 1;
+                if !self.sync.owns(id) {
+                    self.dropped.push(id);
+                }
                 self.sync.answered(id, chunks, outcome, self.now.mono_ms);
             } else {
                 index += 1;
@@ -393,12 +386,14 @@ impl Sim {
         while !self.sync.progress().done && self.now.mono_ms - self.started_ms < seconds * 1_000 {
             self.turn();
         }
+        let took = self.now.mono_ms - self.started_ms;
+        self.turn();
         assert!(self.most_seen <= self.most, "{} waiting", self.most_seen);
         for peer in self.peers.iter() {
             let allowed = 128 + 13 * (self.now.mono_ms - self.started_ms) / 1_000 + 1;
             assert!(peer.most_open <= 1 && peer.asked_blocks <= allowed, "{} asked of peer {}", peer.asked_blocks, peer.conn);
         }
-        self.now.mono_ms - self.started_ms
+        took
     }
 
     fn blamed(&self, conn: u64, what: &str) -> bool {
@@ -431,7 +426,7 @@ fn a_thousand_slots_arrive_in_order_once_with_their_data() {
     let mut sidecars = 0;
     for segment in sim.segments.iter() {
         assert!(segment.envelopes.len() == segment.blocks.len() && segment.columns.len() == SAMPLED.len() * segment.blocks.len());
-        assert!(!segment.blocks_from.is_empty() && !segment.columns_from.is_empty() && !segment.envelopes_from.is_empty());
+        assert!(segment.from.blocks != 0 && !segment.from.columns.is_empty() && !segment.from.envelopes.is_empty());
         assert!(segment.blocks.iter().all(|block| block.slot >= segment.start && block.slot < segment.start + segment.count));
         sidecars += segment.columns.len();
     }
@@ -478,6 +473,21 @@ fn lies_cost_the_liar_and_the_blocks_still_come() {
 }
 
 #[test]
+fn two_peers_with_data_of_no_block_cost_the_honest_sender_of_the_blocks_nothing() {
+    let network = network(0);
+    let canon = chain(&network, &slots(400), 0, ANCHOR);
+    let mut sim = Sim::new(network, 400, 1 << 20, &SAMPLED);
+    sim.trust(&canon);
+    let liars = [(); 2].map(|()| sim.peer(&canon, Manner::OtherData, 45, None, ALL));
+    for _ in 0..3 {
+        sim.peer(&canon, Manner::Honest, 45, None, ALL);
+    }
+    sim.run(200);
+    assert!(sim.sync.progress().done && sim.same_as(&canon), "{:?} {:?}", sim.sync.progress(), sim.blames);
+    assert!(liars.iter().all(|liar| sim.blamed(*liar, "data of no block")) && sim.blames.iter().all(|blame| liars.contains(&blame.0)), "{:?}", sim.blames);
+}
+
+#[test]
 fn a_peer_that_stops_is_silent_or_refuses_is_passed_by_without_blame() {
     for manner in [Manner::Stops(5), Manner::Silent, Manner::Refuses, Manner::Stops(0)] {
         let network = network(0);
@@ -494,14 +504,14 @@ fn a_peer_that_stops_is_silent_or_refuses_is_passed_by_without_blame() {
 
 #[test]
 fn another_branch_is_blamed_below_finality_and_only_passed_by_above_it() {
-    for finalized in [40u64, 2] {
+    for (finalized, columns) in [(40u64, [].as_slice()), (2, &[]), (40, &SAMPLED), (2, &SAMPLED)] {
         let network = network(0);
         let canon = chain(&network, &slots(300), 0, ANCHOR);
         let split = canon.iter().position(|made| made.slot > 100).unwrap();
         let later: Vec<u64> = canon[split..].iter().map(|made| made.slot).collect();
         let mut other = canon[..split].to_vec();
         other.extend(chain(&network, &later, 9, canon[split - 1].root));
-        let mut sim = Sim::new(network, 300, 1 << 20, &[]);
+        let mut sim = Sim::new(network, 300, 1 << 20, columns);
         sim.trust(&canon);
         sim.trust(&other);
         let stray = sim.peer(&other, Manner::Honest, finalized, None, ALL);
@@ -531,6 +541,25 @@ fn a_claimed_head_that_is_not_there_is_found_out() {
     assert!(sim.blamed(early, "a head in the future") && sim.blames.len() == 1, "{:?}", sim.blames);
     assert!(sim.sync.progress().target_slot == 300 && sim.sync.progress().peers == 2);
     let _ = liar;
+}
+
+#[test]
+fn a_head_that_falls_while_blocks_are_on_their_way_loses_none_of_them() {
+    let network = network(0);
+    let canon = chain(&network, &every(40), 0, ANCHOR);
+    let mut sim = Sim::new(network, 600, 1 << 20, &[]);
+    let conn = sim.peer(&canon, Manner::Honest, 30, None, ALL);
+    let asks = sim.sync.step(sim.now);
+    let Some(Command::Ask { id, asked, budget, .. }) = asks.into_iter().next() else { panic!("no ask") };
+    let (chunks, outcome) = sim.reply(0, &asked, budget);
+    assert_eq!(outcome, Outcome::Complete);
+    let fallen = Status { head_slot: canon[9].slot, head_root: canon[9].root, ..status(&sim.network, &canon, 30, None) };
+    sim.sync.set_peer(conn, fallen, ALL, sim.now.mono_ms);
+    sim.sync.answered(id, chunks, outcome, sim.now.mono_ms);
+    sim.sync.set_peer(conn, status(&sim.network, &canon, 30, None), ALL, sim.now.mono_ms);
+    sim.trust(&canon);
+    sim.run(300);
+    assert!(sim.same_as(&canon));
 }
 
 #[test]
@@ -571,8 +600,8 @@ fn columns_come_from_whoever_holds_them_and_wait_until_someone_does() {
     sim.run(200);
     assert!(sim.sync.progress().done && sim.same_as(&canon) && sim.blames.is_empty(), "{:?}", sim.sync.progress());
     for segment in sim.segments.iter() {
-        assert!(segment.columns.len() == 4 * segment.blocks.len() && segment.columns_from.contains(&first) && segment.columns_from.contains(&second) && segment.columns_from.contains(&third));
-        assert!(segment.columns_from.iter().all(|conn| [first, second, third].contains(conn)));
+        assert!(segment.columns.len() == 4 * segment.blocks.len() && segment.from.columns.contains(&first) && segment.from.columns.contains(&second) && segment.from.columns.contains(&third));
+        assert!(segment.from.columns.iter().all(|conn| [first, second, third].contains(conn)));
     }
 }
 
@@ -600,7 +629,7 @@ fn blocks_without_blobs_wait_for_no_holder_of_columns_and_the_others_ask_for_the
     assert!(!sim.column_asks.is_empty() && sim.column_asks.iter().all(|(start, count)| *start >= 40 && start + count <= 45), "{:?}", sim.column_asks);
     let sidecars: usize = sim.segments.iter().map(|segment| segment.columns.len()).sum();
     assert_eq!(sidecars, SAMPLED.len() * 5);
-    assert!(sim.segments.iter().all(|segment| segment.columns.is_empty() || segment.columns_from == [holder]));
+    assert!(sim.segments.iter().all(|segment| segment.columns.is_empty() || segment.from.columns == [holder]));
 }
 
 #[test]
@@ -634,7 +663,7 @@ fn a_target_that_falls_and_rises_again_leaves_no_slot_unasked() {
     assert!(sim.sync.progress().target_slot == 200 && sim.asks > 0);
     for head in [130, 180] {
         for conn in 1..=3 {
-            sim.sync.set_peer(conn, status(&network, &canon[..head], 3, None), sim.now.mono_ms);
+            sim.sync.set_peer(conn, status(&network, &canon[..head], 3, None), ALL, sim.now.mono_ms);
         }
         sim.turn();
         assert!(sim.sync.progress().target_slot == head as u64);
@@ -644,11 +673,11 @@ fn a_target_that_falls_and_rises_again_leaves_no_slot_unasked() {
 }
 
 #[test]
-fn a_range_larger_than_the_bound_is_halved_until_it_fits_and_one_slot_may_pass_it() {
+fn a_range_larger_than_the_bound_is_split_until_it_fits_and_one_slot_may_pass_it() {
     let network = network(0);
     let wide: Vec<u64> = (0..64).collect();
     let canon = chain(&network, &every(96), 0, ANCHOR);
-    let slot: usize = canon[0].block.len() + canon[0].envelope.as_ref().unwrap().len() + wide.iter().map(|column| canon[0].sidecars[*column as usize].1.len()).sum::<usize>();
+    let slot: usize = canon[0].block.len() + canon[0].envelope.as_ref().unwrap().len() + wide.len() * canon[0].sidecar.as_ref().unwrap().len();
     for (most, within) in [(6 * slot, true), (slot - slot / 8, false)] {
         let mut sim = Sim::new(network.clone(), 96, most, &wide);
         sim.trust(&canon);
@@ -663,6 +692,27 @@ fn a_range_larger_than_the_bound_is_halved_until_it_fits_and_one_slot_may_pass_i
         assert!(sim.segments.iter().all(|segment| segment.columns.len() == 64 * segment.blocks.len() && segment.envelopes.len() == segment.blocks.len()));
         assert!(if within { sim.most_seen <= most } else { sim.most_seen > most && sim.most_seen <= most + slot }, "{within} {} of {most}", sim.most_seen);
     }
+}
+
+#[test]
+fn a_split_keeps_the_request_that_is_already_past_it() {
+    let network = network(0);
+    let wide: Vec<u64> = (0..128).collect();
+    let mut canon = chain(&network, &every(32), 0, ANCHOR);
+    let types = Types::new(MINIMAL, Fork::Gloas);
+    for made in canon.iter_mut() {
+        let blank = made.envelope.take().unwrap();
+        made.envelope = Some(replaced(&types.schema, types.bids.unwrap().signed_envelope, &blank, &[0, 0, 13], &[&4u32.to_le_bytes()[..], &[0; 300_000]].concat()));
+    }
+    let mut sim = Sim::new(network, 32, 32 << 20, &wide);
+    sim.trust(&canon);
+    sim.delay_ms = [100, 2_000, 3_000];
+    for _ in 0..4 {
+        sim.peer(&canon, Manner::Honest, 3, None, ALL);
+    }
+    sim.run(600);
+    let progress = sim.sync.progress();
+    assert!(progress.done && sim.same_as(&canon) && sim.blames.is_empty() && progress.open_asks == 0, "{progress:?} {:?}", sim.blames);
 }
 
 #[test]
@@ -766,7 +816,7 @@ fn data_of_another_branch_above_finality_is_passed_by_and_blocks_no_peer_has_dat
     for segment in sim.segments.iter() {
         assert!(segment.columns.len() == 4 * segment.blocks.len() && segment.envelopes.len() == segment.blocks.len());
         let ours = segment.blocks.iter().all(|block| canon.iter().any(|made| made.root == block.root));
-        assert!(ours || segment.blocks_from == vec![stray] || segment.start <= 80, "{:?}", segment.blocks_from);
+        assert!(ours || segment.from.blocks == stray || segment.start <= 80, "{:?}", segment.from.blocks);
     }
     let mut sim = Sim::new(network, 120, 1 << 20, &SAMPLED);
     sim.trust(&canon);

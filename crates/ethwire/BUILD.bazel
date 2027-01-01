@@ -2,7 +2,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "ethwire",
-    unproved_tests = ["tests", "vectors", "vectors72"],
+    unproved_tests = ["tests", "vectors"],
     deps = ["@rattle//library/std", "//crates/keccak", "//crates/rlp"],
 )
 

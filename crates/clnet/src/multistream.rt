@@ -1,0 +1,115 @@
+#![dialect(Rust)]
+use gossipsub::protobuf;
+
+pub const HEADER: &[u8] = b"/multistream/1.0.0";
+const NOT_AVAILABLE: &[u8] = b"na";
+const MAX_LINE_BYTES: usize = 1024;
+const MAX_REFUSALS: usize = 64;
+
+#[derive(Clone, Copy)]
+enum Side {
+    Proposer,
+    Chooser,
+}
+
+pub struct Negotiation {
+    side: Side,
+    names: Vec<&'static [u8]>,
+    greeted: bool,
+    refused: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    Waiting,
+    Refused,
+    Selected(usize),
+}
+
+pub fn put_line(out: &mut Vec<u8>, line: &[u8]) {
+    protobuf::put_varint(out, line.len() as u64 + 1);
+    out.extend_from_slice(line);
+    out.push(b'\n');
+}
+
+fn position(names: &[&'static [u8]], line: &[u8]) -> Option<usize> {
+    for index in 0..names.len() {
+        if names[index] == line {
+            return Some(index);
+        }
+    }
+    None
+}
+
+impl Negotiation {
+    pub fn propose(names: Vec<&'static [u8]>, out: &mut Vec<u8>) -> Negotiation {
+        put_line(out, HEADER);
+        if let Some(first) = names.first() {
+            put_line(out, first);
+        }
+        Negotiation { side: Side::Proposer, names, greeted: false, refused: 0 }
+    }
+
+    pub fn choose(names: Vec<&'static [u8]>) -> Negotiation {
+        Negotiation { side: Side::Chooser, names, greeted: false, refused: 0 }
+    }
+
+    fn answer(&mut self, line: &[u8], out: &mut Vec<u8>) -> Progress {
+        if !self.greeted {
+            if line != HEADER {
+                return Progress::Refused;
+            }
+            self.greeted = true;
+            if let Side::Chooser = self.side {
+                put_line(out, HEADER);
+            }
+            return Progress::Waiting;
+        }
+        match self.side {
+            Side::Proposer => {
+                let Some(proposed) = self.names.get(self.refused) else { return Progress::Refused };
+                if *proposed == line {
+                    return Progress::Selected(self.refused);
+                }
+                self.refused = self.refused.saturating_add(1);
+                match self.names.get(self.refused) {
+                    Some(next) if line == NOT_AVAILABLE => put_line(out, next),
+                    Some(_) | None => return Progress::Refused,
+                }
+            }
+            Side::Chooser => {
+                if let Some(index) = position(self.names.as_slice(), line) {
+                    put_line(out, line);
+                    return Progress::Selected(index);
+                }
+                if self.refused >= MAX_REFUSALS {
+                    return Progress::Refused;
+                }
+                self.refused += 1;
+                put_line(out, NOT_AVAILABLE);
+            }
+        }
+        Progress::Waiting
+    }
+
+    pub fn read(&mut self, input: &mut Vec<u8>, out: &mut Vec<u8>) -> Progress {
+        let mut left = input.as_slice();
+        let progress = loop {
+            match protobuf::read_frame(left, MAX_LINE_BYTES) {
+                Ok(Some((line, rest))) => {
+                    left = rest;
+                    let progress = line.strip_suffix(b"\n").map_or(Progress::Refused, |line| self.answer(line, out));
+                    if progress != Progress::Waiting {
+                        break progress;
+                    }
+                }
+                Ok(None) => break Progress::Waiting,
+                Err(protobuf::Malformed) => break Progress::Refused,
+            }
+        };
+        if left.len() < input.len() {
+            *input = left.to_vec();
+        }
+        progress
+    }
+}

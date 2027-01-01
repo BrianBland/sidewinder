@@ -4,7 +4,7 @@ from Rattle.evm.types use types-AccountInfo as AccountInfo
 from Rattle.executor.specs.Fees use vault_delta
 from Rattle.executor.specs.Paying use Shared, credited, named_in, vaults
 from Rattle.executor.specs.Posting use
-    Books, Left, Neat, Posted, Quiet, Sane, Settled, Sheet, Sound, Stood, add_deltas, books, changed_sheet, changed_word, fees_paid, leave, no_sheet, one_sheet, paid_in_all,
+    Books, Left, Neat, Posted, Quiet, Sane, Settled, Sheet, Sound, Stood, books, changed_sheet, changed_word, fees_paid, leave, no_sheet, one_sheet, paid_in_all,
     sheet_in, sheet_of, sheet_written, stirred, vacant, write_sheets, write_words
 from Rattle.executor.specs.Lemmas.Carrying use or_no
 from Rattle.executor.specs.Lemmas.Writing use Blind, blind_not, blind_writes, posted_both, posted_by, posted_none
@@ -89,18 +89,16 @@ blind_fees _ None _ = blind_not
 blind_fees coinbase (Some it) a = blind_paid (vaults coinbase a) (vault_delta a coinbase it)
 
 -- The steps of a commit, one after the other.
-pub all_posted : (base : Base) (store : List ℕ → Bytecode) (o : Left) (w one two three four : World)
+pub all_posted : (base : Base) (store : List ℕ → Bytecode) (o : Left) (w one three four : World)
     → Posted base store (write_sheets o.writes) (write_words o.writes) w one
-    → Posted base store (λ _ s. s) (add_deltas o.deltas) one two
-    → Posted base store (λ a. paid_in_all (named_in o.credits a) (credited o.credits a)) (λ _ _ n. n) two three
+    → Posted base store (λ a. paid_in_all (named_in o.credits a) (credited o.credits a)) (λ _ _ n. n) one three
     → Posted base store (fees_paid o.coinbase o.fees) (λ _ _ n. n) three four
     → Posted base store (changed_sheet o) (changed_word o) w four
-all_posted base store o w one two three four p q r t =
+all_posted base store o w one three four p r t =
     posted_both base store (λ a s. paid_in_all (named_in o.credits a) (credited o.credits a) (write_sheets o.writes a s)) (fees_paid o.coinbase o.fees)
       (changed_word o) (λ _ _ n. n) w three four (blind_fees o.coinbase o.fees)
-      (posted_both base store (write_sheets o.writes) (λ a. paid_in_all (named_in o.credits a) (credited o.credits a)) (changed_word o) (λ _ _ n. n) w two three
-        (λ a. blind_paid (named_in o.credits a) (credited o.credits a))
-        (posted_both base store (write_sheets o.writes) (λ _ s. s) (write_words o.writes) (add_deltas o.deltas) w one two (λ _. blind_not) p q) r)
+      (posted_both base store (write_sheets o.writes) (λ a. paid_in_all (named_in o.credits a) (credited o.credits a)) (changed_word o) (λ _ _ n. n) w one three
+        (λ a. blind_paid (named_in o.credits a) (credited o.credits a)) p r)
       t
 
 pub neat_left : (o : Left) (b : Books) → Neat b → Neat (leave o b)

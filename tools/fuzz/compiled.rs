@@ -2,7 +2,7 @@ use std::cell::RefCell;
 
 use forge::Engine;
 
-#[path = "../../crates/forge/src/weave.rs"]
+#[path = "../../crates/forge/src/tests/weave.rs"]
 mod weave;
 
 const RUNS_PER_ENGINE: u32 = 400;

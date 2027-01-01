@@ -1,12 +1,11 @@
 from Rattle.evm.specs use Base, World, is_some, now_info, now_word, same
 from Rattle.evm.types use journal-AccountRead as AccountRead, journal-ReadSet as ReadSet, types-AccountInfo as AccountInfo
-from Rattle.executor.specs use Agrees, Every_one, Guarded, Reads, Stands, Upheld, blank, eq_list, eq_list_same, hollow, shown
+from Rattle.executor.specs use Agrees, Reads, Stands, blank, eq_list, eq_list_same, hollow, shown
 from Rattle.executor.specs.Joining use
-    Alike, Allowed, Asks, Backed, Balance, Bytes, Code, Covers, Empty, End, Ends, Exists, Flag, Found, Heard, Kept_block, Kept_run, Nonce, Number, Play,
+    Asks, Backed, Balance, Bytes, Code, Covers, Empty, End, Ends, Exists, Flag, Heard, Kept_block, Kept_run, Nonce, Number, Play,
     Question, Reply, Word, answer, in_turn, played, serial
 from Rattle.executor.specs.Lemmas.Leaving use neat_left
 from Rattle.executor.specs.Posting use Books, Neat, books, leave, sheet_in, vacant
-from Rattle.executor.types use speculative-SlotGuard as SlotGuard
 from Rattle.u256.specs use value
 from Rattle.u256.types use U256
 from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], eqb, inl, inr, leb, true, ℕ, ◌&&◌, ◌∷◌, ◌≡◌, ◌≤◌
@@ -97,31 +96,19 @@ in_numbers base w (Exists a) = ap (λ s. Flag s.there) (sym (sheet_shown (now_in
 in_numbers base w (Covers a amount) = ap (λ s. Flag (leb amount s.balance)) (sym (sheet_shown (now_info base w a)))
 in_numbers base w (Word a key) = refl
 
--- A run whose records agree and whose guards hold ended as the state would have it end now.
-pub same_run : {R : Type 0} (p : Play (End R)) (o : End R) (base : Base) (w : World) (reads : ReadSet) (guards : List SlotGuard)
-    (loose : List (List ℕ × List ℕ × ℕ))
-    → Heard reads guards loose p o → Stands base w reads → Every_one (Guarded base w) guards → Neat (books base w) → Found loose (books base w)
-    → Alike o (played p (books base w)) (books base w)
-same_run (Ends _) o base w _ _ _ is _ _ neat found = is (books base w) neat found
-same_run (Asks q next) o base w reads guards loose (inl (said, backed, more)) stands upheld neat found =
-    subst (λ a. Alike o (played (next a) (books base w)) (books base w)) (same_reply base w reads q said backed stands ∙ in_numbers base w q)
-      (same_run (next said) o base w reads guards loose more stands upheld neat found)
-same_run (Asks q next) o base w reads guards loose (inr (a, key, is, more)) stands upheld neat found =
-    let n = (books base w).word a key in
-    let allowed : Allowed guards a key n = λ i g there at slot.
-      subst (λ k. Upheld g.predicate ((books base w).word a k)) slot
-        (subst (λ x. Upheld g.predicate ((books base w).word x g.key.field-0)) at (upheld i g there)) in
-    subst (λ q. Alike o (played (next (answer (books base w) q)) (books base w)) (books base w)) (sym is)
-      (same_run (next (Number n)) o base w reads guards ((a, key, n) ∷ loose) (more n allowed) stands upheld neat (refl, found))
+-- A run whose records agree ended as the state would have it end now.
+pub same_run : {R : Type 0} (p : Play (End R)) (o : End R) (base : Base) (w : World) (reads : ReadSet)
+    → Heard reads p o → Stands base w reads → o ≡ played p (books base w)
+same_run (Ends _) _ _ _ _ is _ = sym is
+same_run (Asks q next) o base w reads (said, backed, more) stands =
+    same_run (next said) o base w reads more stands
+      ∙ ap (λ a. played (next a) (books base w)) (same_reply base w reads q said backed stands ∙ in_numbers base w q)
 
 -- A block of kept runs is the block run one transaction after another: the same receipts, and the same state at the end.
-pub same_block : {R : Type 0} (ps : List (Play (End R))) (os : List (End R)) (b : Books) → Neat b → Kept_block ps os b → in_turn os b ≡ serial ps b
-same_block [] os b _ is = ap (λ l. in_turn l b) is
-same_block (p ∷ rest) [] b _ bad = absurd bad
-same_block (p ∷ rest) (o ∷ os) b neat (kept, more) =
-    let one : Alike o (played p b) b =
-      subst (λ b. Alike o (played p b) b) (sym kept.turn)
-        (same_run p o kept.base kept.held kept.reads kept.guards [] kept.heard kept.stands kept.upheld (subst Neat kept.turn neat) tt) in
-    ap (λ m. (o.1 ∷ m.0, m.1)) (same_block rest os (leave o.0 b) (neat_left o.0 b neat) more)
-      ∙ ap (λ c. (o.1 ∷ (serial rest c).0, (serial rest c).1)) one.0
-      ∙ ap (λ r. (r ∷ (serial rest (leave (played p b).0 b)).0, (serial rest (leave (played p b).0 b)).1)) one.1
+pub same_block : {R : Type 0} (ps : List (Play (End R))) (os : List (End R)) (b : Books) → Kept_block ps os b → in_turn os b ≡ serial ps b
+same_block [] os b is = ap (λ l. in_turn l b) is
+same_block (p ∷ rest) [] b bad = absurd bad
+same_block (p ∷ rest) (o ∷ os) b (kept, more) =
+    ap (λ m. (o.1 ∷ m.0, m.1)) (same_block rest os (leave o.0 b) more)
+      ∙ ap (λ o. let after = serial rest (leave o.0 b) in (o.1 ∷ after.0, after.1))
+        (same_run p o kept.base kept.held kept.reads kept.heard kept.stands ∙ ap (played p) (sym kept.turn))

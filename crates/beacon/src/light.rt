@@ -9,6 +9,7 @@ use crate::hash::branch_root;
 use crate::hash::is_zero;
 use crate::hash::same_bytes;
 use crate::schema::Span;
+use crate::schema::TypeId;
 use crate::signature::public_key;
 use crate::types::Types;
 
@@ -16,12 +17,11 @@ pub const EXECUTION_DEPTH: usize = 11;
 const PAYLOAD_DEPTH: usize = 4;
 const HEADER_BYTES: usize = 112;
 const BLOCK_HASH_FIELD: usize = 12;
-const CAPELLA_FIELDS: usize = 15;
-const DENEB_FIELDS: usize = 17;
+const EXECUTION_FIELDS: usize = 17;
+const FIELDS_DEPTH: usize = 5;
 const MOST_BYTES: usize = 8192;
 
-const CAPELLA_HASH_INDEX: u64 = 412;
-const DENEB_HASH_INDEX: u64 = 812;
+const FULU_HASH_INDEX: u64 = 812;
 const GLOAS_HASH_INDEX: u64 = 2856;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,43 +100,27 @@ pub fn padded_branch_holds(leaf: &[u8; 32], branch: &[[u8; 32]], index: u64, roo
         return false;
     }
     let extra = branch.len() - depth;
-    let mut at: usize = 0;
-    while at < extra {
-        if !is_zero(branch[at].as_slice()) {
-            return false;
-        }
-        at += 1;
-    }
-    same_bytes(branch_root(leaf, &branch[extra..], index).as_slice(), root.as_slice())
+    all_zero(&branch[..extra]) && same_bytes(branch_root(leaf, &branch[extra..], index).as_slice(), root.as_slice())
 }
 
 pub fn finality_index(fork: Fork) -> u64 {
-    if fork.at_least(Fork::Gloas) {
-        735
-    } else if fork.at_least(Fork::Electra) {
-        169
-    } else {
-        105
+    match fork {
+        Fork::Fulu => 169,
+        Fork::Gloas => 735,
     }
 }
 
 pub fn current_committee_index(fork: Fork) -> u64 {
-    if fork.at_least(Fork::Gloas) {
-        2945
-    } else if fork.at_least(Fork::Electra) {
-        86
-    } else {
-        54
+    match fork {
+        Fork::Fulu => 86,
+        Fork::Gloas => 2945,
     }
 }
 
 pub fn next_committee_index(fork: Fork) -> u64 {
-    if fork.at_least(Fork::Gloas) {
-        2946
-    } else if fork.at_least(Fork::Electra) {
-        87
-    } else {
-        55
+    match fork {
+        Fork::Fulu => 87,
+        Fork::Gloas => 2946,
     }
 }
 
@@ -155,58 +139,27 @@ pub fn beacon_of(types: &Types, bytes: &[u8]) -> Option<Beacon> {
 }
 
 fn all_zero(branch: &[[u8; 32]]) -> bool {
-    let mut index: usize = 0;
-    while index < branch.len() {
-        if !is_zero(branch[index].as_slice()) {
-            return false;
-        }
-        index += 1;
-    }
-    true
+    branch.iter().all(|node| is_zero(node.as_slice()))
 }
 
-fn hash_proof(types: &Types, execution: &[u8], fields: usize) -> Option<([u8; 32], Vec<[u8; 32]>)> {
-    let id = types.execution_header?;
+fn zeros(count: usize) -> Vec<[u8; 32]> {
+    vec![[0u8; 32]; count]
+}
+
+fn hash_proof(types: &Types, id: TypeId, execution: &[u8]) -> Option<([u8; 32], Vec<[u8; 32]>)> {
     let roots = types.schema.field_roots(id, execution)?;
-    if roots.len() < fields {
+    if roots.len() != EXECUTION_FIELDS {
         return None;
     }
-    let mut index = fields;
-    while index < roots.len() {
-        if !is_zero(roots[index].as_slice()) {
-            return None;
-        }
-        index += 1;
-    }
-    let mut branch: Vec<[u8; 32]> = Vec::with_capacity(EXECUTION_DEPTH);
-    let depth: usize = if fields > 16 { 5 } else { 4 };
-    let mut padding: usize = depth + PAYLOAD_DEPTH;
-    while padding < EXECUTION_DEPTH {
-        branch.push([0u8; 32]);
-        padding += 1;
-    }
+    let mut branch = zeros(EXECUTION_DEPTH - FIELDS_DEPTH - PAYLOAD_DEPTH);
     let hash = *roots.get(BLOCK_HASH_FIELD)?;
-    types.schema.push_siblings(&roots[0..fields], BLOCK_HASH_FIELD, depth, &mut branch);
+    types.schema.push_siblings(roots.as_slice(), BLOCK_HASH_FIELD, FIELDS_DEPTH, &mut branch);
     Some((hash, branch))
 }
 
-fn empty_execution(types: &Types, execution: &[u8]) -> bool {
-    match types.execution_header {
-        Some(id) => match types.schema.fields(id, execution) {
-            Some(spans) => {
-                let mut index: usize = 0;
-                while index < spans.len() {
-                    if !is_zero(spans[index].of(execution)) || (index == 10 && !spans[index].is_empty()) {
-                        return false;
-                    }
-                    index += 1;
-                }
-                true
-            }
-            None => false,
-        },
-        None => execution.is_empty(),
-    }
+fn empty_execution(types: &Types, id: TypeId, execution: &[u8]) -> Option<bool> {
+    let spans = types.schema.fields(id, execution)?;
+    Some(spans.iter().enumerate().all(|(index, span)| is_zero(span.of(execution)) && (index != 10 || span.is_empty())))
 }
 
 pub fn header_of(network: &Network, types: &Types, bytes: &[u8]) -> Option<Header> {
@@ -214,84 +167,48 @@ pub fn header_of(network: &Network, types: &Types, bytes: &[u8]) -> Option<Heade
     let plain = spans.first()?.of(bytes);
     let beacon = beacon_of(types, plain)?;
     let blank = is_zero(plain);
-    let mut nothing: Vec<[u8; 32]> = Vec::with_capacity(EXECUTION_DEPTH);
-    while nothing.len() < EXECUTION_DEPTH {
-        nothing.push([0u8; 32]);
-    }
-    if spans.len() == 1 {
-        let sound = !network.fork_of_slot(beacon.slot).at_least(Fork::Capella);
-        return Some(Header { beacon: beacon, execution_hash: [0u8; 32], execution_branch: nothing, sound: sound, empty: blank });
-    }
     let own = network.fork_of_slot(beacon.slot);
     let given = nodes(spans.get(2)?.of(bytes));
     let execution = spans.get(1)?.of(bytes);
-    if types.fork.at_least(Fork::Gloas) {
-        let hash = array32(execution);
-        let clear = is_zero(execution) && all_zero(given.as_slice());
-        let sound = execution_holds(own, &hash, given.as_slice(), &beacon.body_root);
-        return Some(Header { beacon: beacon, execution_hash: hash, execution_branch: given, sound: sound, empty: blank && clear });
-    }
-    types.schema.root(types.execution_header?, execution)?;
-    let clear = empty_execution(types, execution) && all_zero(given.as_slice());
-    if (blank && clear) || !own.at_least(Fork::Capella) {
-        return Some(Header { beacon: beacon, execution_hash: [0u8; 32], execution_branch: nothing, sound: clear, empty: blank && clear });
-    }
-    let fields = if own.at_least(Fork::Deneb) { DENEB_FIELDS } else { CAPELLA_FIELDS };
-    match hash_proof(types, execution, fields) {
-        Some((hash, mut branch)) => {
-            branch.extend_from_slice(given.as_slice());
-            let sound = !own.at_least(Fork::Gloas) && execution_holds(own, &hash, branch.as_slice(), &beacon.body_root);
-            Some(Header { beacon: beacon, execution_hash: hash, execution_branch: branch, sound: sound, empty: false })
+    let id = match types.execution_header {
+        Some(id) => id,
+        None => {
+            let hash = array32(execution);
+            let clear = is_zero(execution) && all_zero(given.as_slice());
+            let sound = execution_holds(own, &hash, given.as_slice(), &beacon.body_root);
+            return Some(Header { beacon: beacon, execution_hash: hash, execution_branch: given, sound: sound, empty: blank && clear });
         }
-        None => Some(Header { beacon: beacon, execution_hash: [0u8; 32], execution_branch: nothing, sound: false, empty: false }),
+    };
+    if blank && all_zero(given.as_slice()) && empty_execution(types, id, execution)? {
+        return Some(Header { beacon: beacon, execution_hash: [0u8; 32], execution_branch: zeros(EXECUTION_DEPTH), sound: true, empty: true });
     }
+    let (hash, mut branch) = hash_proof(types, id, execution)?;
+    branch.extend_from_slice(given.as_slice());
+    let sound = !own.is_gloas() && execution_holds(own, &hash, branch.as_slice(), &beacon.body_root);
+    Some(Header { beacon: beacon, execution_hash: hash, execution_branch: branch, sound: sound, empty: false })
 }
 
 pub fn execution_holds(fork: Fork, hash: &[u8; 32], branch: &[[u8; 32]], body_root: &[u8; 32]) -> bool {
-    if fork.at_least(Fork::Gloas) {
-        padded_branch_holds(hash, branch, GLOAS_HASH_INDEX, body_root)
-    } else if fork.at_least(Fork::Deneb) {
-        padded_branch_holds(hash, branch, DENEB_HASH_INDEX, body_root)
-    } else if fork.at_least(Fork::Capella) {
-        padded_branch_holds(hash, branch, CAPELLA_HASH_INDEX, body_root)
-    } else {
-        is_zero(hash.as_slice()) && all_zero(branch)
-    }
-}
-
-impl Header {
-    pub fn execution_root(&self, network: &Network) -> [u8; 32] {
-        let fork = network.fork_of_slot(self.beacon.slot);
-        if fork.at_least(Fork::Gloas) || !fork.at_least(Fork::Capella) || self.execution_branch.len() < EXECUTION_DEPTH {
-            return self.execution_hash;
-        }
-        let deneb = fork.at_least(Fork::Deneb);
-        let first = EXECUTION_DEPTH - PAYLOAD_DEPTH - if deneb { 5 } else { 4 };
-        let index: u64 = if deneb { 44 } else { 28 };
-        branch_root(&self.execution_hash, &self.execution_branch[first..EXECUTION_DEPTH - PAYLOAD_DEPTH], index)
-    }
+    let index = match fork {
+        Fork::Fulu => FULU_HASH_INDEX,
+        Fork::Gloas => GLOAS_HASH_INDEX,
+    };
+    padded_branch_holds(hash, branch, index, body_root)
 }
 
 fn committee_of(types: &Types, bytes: &[u8]) -> Option<Committee> {
     let root = types.schema.root(types.committee, bytes)?;
-    let mut copy: Vec<u8> = Vec::with_capacity(bytes.len());
-    copy.extend_from_slice(bytes);
-    Some(Committee { bytes: copy, root: root })
+    Some(Committee { bytes: bytes.to_vec(), root: root })
 }
 
 impl Committee {
     pub fn keys(&self) -> Option<Vec<G1Affine>>
         panics_only_if { specs.Unmarked }
     {
-        let count = self.bytes.len() / 48;
-        if count < 2 {
-            return None;
-        }
-        let mut keys: Vec<G1Affine> = Vec::with_capacity(count - 1);
-        let mut index: usize = 0;
-        while index < count - 1 {
-            keys.push(public_key(&self.bytes[48 * index..48 * index + 48])?);
-            index += 1;
+        let count = (self.bytes.len() / 48).checked_sub(1).filter(|count| *count > 0)?;
+        let mut keys: Vec<G1Affine> = Vec::with_capacity(count);
+        for key in self.bytes.chunks_exact(48).take(count) {
+            keys.push(public_key(key)?);
         }
         Some(keys)
     }
@@ -308,10 +225,8 @@ pub fn bootstrap_of(network: &Network, types: &Types, bytes: &[u8]) -> Option<Bo
 
 struct Parts {
     attested: Span,
-    committee: Option<Span>,
-    committee_branch: Option<Span>,
-    finalized: Option<Span>,
-    finality_branch: Option<Span>,
+    committee: Option<[Span; 2]>,
+    finalized: Option<[Span; 2]>,
     aggregate: Span,
     slot: Span,
 }
@@ -332,7 +247,7 @@ fn assemble(network: &Network, types: &Types, bytes: &[u8], parts: &Parts) -> Op
     let mut sound = true;
     let mut committee: Option<Committee> = None;
     let mut committee_branch: Vec<[u8; 32]> = Vec::new();
-    if let (Some(value), Some(branch)) = (parts.committee, parts.committee_branch) {
+    if let Some([value, branch]) = parts.committee {
         committee_branch = nodes(branch.of(bytes));
         if all_zero(committee_branch.as_slice()) {
             sound = sound && is_zero(value.of(bytes));
@@ -342,7 +257,7 @@ fn assemble(network: &Network, types: &Types, bytes: &[u8], parts: &Parts) -> Op
     }
     let mut finalized: Option<Header> = None;
     let mut finality_branch: Vec<[u8; 32]> = Vec::new();
-    if let (Some(value), Some(branch)) = (parts.finalized, parts.finality_branch) {
+    if let Some([value, branch]) = parts.finalized {
         finality_branch = nodes(branch.of(bytes));
         let header = header_of(network, types, value.of(bytes))?;
         if all_zero(finality_branch.as_slice()) {
@@ -371,10 +286,8 @@ pub fn update_of(network: &Network, types: &Types, bytes: &[u8]) -> Option<Updat
     let spans = types.schema.fields(types.update, bytes)?;
     let parts = Parts {
         attested: *spans.get(0)?,
-        committee: Some(*spans.get(1)?),
-        committee_branch: Some(*spans.get(2)?),
-        finalized: Some(*spans.get(3)?),
-        finality_branch: Some(*spans.get(4)?),
+        committee: Some([*spans.get(1)?, *spans.get(2)?]),
+        finalized: Some([*spans.get(3)?, *spans.get(4)?]),
         aggregate: *spans.get(5)?,
         slot: *spans.get(6)?,
     };
@@ -386,9 +299,7 @@ pub fn finality_update_of(network: &Network, types: &Types, bytes: &[u8]) -> Opt
     let parts = Parts {
         attested: *spans.get(0)?,
         committee: None,
-        committee_branch: None,
-        finalized: Some(*spans.get(1)?),
-        finality_branch: Some(*spans.get(2)?),
+        finalized: Some([*spans.get(1)?, *spans.get(2)?]),
         aggregate: *spans.get(3)?,
         slot: *spans.get(4)?,
     };
@@ -400,9 +311,7 @@ pub fn optimistic_update_of(network: &Network, types: &Types, bytes: &[u8]) -> O
     let parts = Parts {
         attested: *spans.get(0)?,
         committee: None,
-        committee_branch: None,
         finalized: None,
-        finality_branch: None,
         aggregate: *spans.get(1)?,
         slot: *spans.get(2)?,
     };
@@ -427,12 +336,5 @@ impl Update {
 
     pub fn signers(&self) -> u64 {
         crate::rules::signers_in(self.bits.as_slice())
-    }
-
-    pub fn finalized_slot(&self) -> u64 {
-        match &self.finalized {
-            Some(header) => header.beacon.slot,
-            None => 0,
-        }
     }
 }

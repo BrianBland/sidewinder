@@ -3,10 +3,10 @@
 ghost { from native.List use get_elem? };
 ghost { from Rattle.rlp.specs use Framed, IsFrameAt, NoFrameAt };
 
-use chainspec::ChainConfig;
 
 use crate::batch::decode_batch;
-use crate::batch::Batch;
+use crate::batch::SingleBatch;
+use crate::config::MAX_RLP_BYTES_PER_CHANNEL;
 
 pub const ZLIB_DEFLATE_COMPRESSION_METHOD: u8 = 8;
 pub const ZLIB_RESERVED_COMPRESSION_METHOD: u8 = 15;
@@ -23,26 +23,25 @@ pub enum DecompressionError {
 pub struct BatchReader {
     pub decompressed: Vec<u8>,
     pub cursor: usize,
-    pub brotli_used: bool,
 }
 
-pub fn decompress_channel(data: &[u8], max_rlp_bytes_per_channel: usize, brotli_supported: bool) -> Result<(Vec<u8>, bool), DecompressionError>
+pub fn decompress_channel(data: &[u8]) -> Result<Vec<u8>, DecompressionError>
     ensures empty { length data.now ≡ 0 → result ≡ Err types.reader-DecompressionError.EmptyData }
     ensures unsupported {
         (b : ℕ) → get_elem? data.now 0 ≡ Some b
             → specs.is_zlib_byte b ≡ false
-            → specs.is_brotli_allowed b brotli_supported ≡ false
+            → eqb b 1 ≡ false
             → result ≡ Err (types.reader-DecompressionError.UnsupportedType b)
     }
     ensures zlib {
         (b : ℕ) → get_elem? data.now 0 ≡ Some b
             → specs.is_zlib_byte b ≡ true
-            → ((out : List ℕ) × (result ≡ Ok (out, false))) ⊎ (result ≡ Err types.reader-DecompressionError.Zlib)
+            → ((out : List ℕ) × (result ≡ Ok out)) ⊎ (result ≡ Err types.reader-DecompressionError.Zlib)
     }
     ensures brotli {
         (b : ℕ) → get_elem? data.now 0 ≡ Some b
-            → specs.is_brotli_allowed b brotli_supported ≡ true
-            → ((out : List ℕ) × (0 < length out) × (result ≡ Ok (out, true))) ⊎ (result ≡ Err types.reader-DecompressionError.Brotli)
+            → eqb b 1 ≡ true
+            → ((out : List ℕ) × (0 < length out) × (result ≡ Ok out)) ⊎ (result ≡ Err types.reader-DecompressionError.Brotli)
     }
 {
     if data.is_empty() {
@@ -51,7 +50,7 @@ pub fn decompress_channel(data: &[u8], max_rlp_bytes_per_channel: usize, brotli_
     let compression_type = data[0];
     let mut output: Vec<u8> = Vec::new();
     if (compression_type & 0x0f) == ZLIB_DEFLATE_COMPRESSION_METHOD || (compression_type & 0x0f) == ZLIB_RESERVED_COMPRESSION_METHOD {
-        match inflate::decompress_zlib(data, max_rlp_bytes_per_channel, &mut output) {
+        match inflate::decompress_zlib(data, MAX_RLP_BYTES_PER_CHANNEL, &mut output) {
             Ok(_) => {}
             Err(_) => {
                 if output.is_empty() {
@@ -59,38 +58,35 @@ pub fn decompress_channel(data: &[u8], max_rlp_bytes_per_channel: usize, brotli_
                 }
             }
         }
-        return Ok((output, false));
+        return Ok(output);
     }
-    if compression_type == CHANNEL_VERSION_BROTLI && brotli_supported {
-        match brotli::decompress(&data[1..], max_rlp_bytes_per_channel, &mut output) {
-            Ok(_) => {}
-            Err(_) => {}
-        }
+    if compression_type == CHANNEL_VERSION_BROTLI {
+        let _ = brotli::decompress(&data[1..], MAX_RLP_BYTES_PER_CHANNEL, &mut output);
         if output.is_empty() {
             return Err(DecompressionError::Brotli);
         }
-        return Ok((output, true));
+        return Ok(output);
     }
     Err(DecompressionError::UnsupportedType(compression_type))
 }
 
 impl BatchReader {
-    pub fn new(data: &[u8], max_rlp_bytes_per_channel: usize, brotli_supported: bool) -> Result<BatchReader, DecompressionError>
+    pub fn new(data: &[u8]) -> Result<BatchReader, DecompressionError>
         ensures ok { (r : types.reader-BatchReader) → result ≡ Ok r → r.cursor ≡ 0 }
         ensures empty { length data.now ≡ 0 → result ≡ Err types.reader-DecompressionError.EmptyData }
         ensures unsupported {
             (b : ℕ) → get_elem? data.now 0 ≡ Some b
                 → specs.is_zlib_byte b ≡ false
-                → specs.is_brotli_allowed b brotli_supported ≡ false
+                → eqb b 1 ≡ false
                 → result ≡ Err (types.reader-DecompressionError.UnsupportedType b)
         }
     {
-        let (decompressed, brotli_used) = decompress_channel(data, max_rlp_bytes_per_channel, brotli_supported)?;
-        Ok(BatchReader { decompressed: decompressed, cursor: 0, brotli_used: brotli_used })
+        let decompressed = decompress_channel(data)?;
+        Ok(BatchReader { decompressed: decompressed, cursor: 0 })
     }
 
-    pub fn next_batch(&mut self, cfg: &ChainConfig) -> Option<Batch>
-        ensures keeps { (self.new.decompressed ≡ self.old.decompressed) × (self.new.brotli_used ≡ self.old.brotli_used) }
+    pub fn next_batch(&mut self) -> Option<SingleBatch>
+        ensures keeps { self.new.decompressed ≡ self.old.decompressed }
         ensures at_end { length self.old.decompressed ≤ self.old.cursor → (result ≡ None) × (self.new.cursor ≡ self.old.cursor) }
         ensures none_keeps { result ≡ None → self.new.cursor ≡ self.old.cursor }
         ensures some_advances {
@@ -114,7 +110,7 @@ impl BatchReader {
             Ok(bytes) => bytes,
             Err(_) => return None,
         };
-        let batch = match decode_batch(bytes, cfg) {
+        let batch = match decode_batch(bytes) {
             Ok(batch) => batch,
             Err(_) => return None,
         };

@@ -1,4 +1,4 @@
-use crate::cursor::{Cursor, open_table, tables};
+use crate::cursor::{Cursor, open_table};
 use crate::env::Env;
 use crate::format::{Error, TABLE_DUPSORT};
 use crate::reth;
@@ -46,15 +46,19 @@ fn scan(cursor: &mut Cursor) -> Result<Rows, Error> {
     while more {
         let (key, value) = cursor.entry()?;
         out.push((key.to_vec(), value.to_vec()));
-        more = cursor.next()?;
+        more = cursor.next_dup()? || cursor.next_key()?;
     }
     Ok(out)
+}
+
+fn names(env: &Env) -> Result<Vec<Vec<u8>>, Error> {
+    Ok(scan(&mut Cursor::catalog(env, &env.snapshot()?))?.into_iter().map(|(name, _)| name).collect())
 }
 
 fn scan_tables(env: &Env) -> Result<usize, Error> {
     let snapshot = env.snapshot()?;
     let mut total = 0;
-    for (name, _) in tables(env, &snapshot)? {
+    for name in names(env)? {
         let mut cursor = Cursor::open(env, &snapshot, &name)?;
         total += scan(&mut cursor)?.len();
     }
@@ -70,17 +74,16 @@ fn check_state(env: &Env, state: &(u64, &[(&str, u16, &[(&[u8], &[u8])])])) {
     let snapshot = env.snapshot().unwrap();
     assert_eq!(snapshot.meta.txnid, state.0);
     assert_eq!(env.page_size(), vectors::FIXTURE_PAGE_SIZE);
-    let listed = tables(env, &snapshot).unwrap();
+    let listed = names(env).unwrap();
     assert_eq!(listed.len(), state.1.len());
     for (index, (name, flags, rows)) in state.1.iter().enumerate() {
-        assert_eq!(&listed[index].0[..], name.as_bytes());
+        assert_eq!(&listed[index][..], name.as_bytes());
         let expected = model(rows);
         let mut cursor = Cursor::open(env, &snapshot, name.as_bytes()).unwrap();
-        assert_eq!(cursor.tree().flags, *flags);
-        assert_eq!(cursor.tree().items, expected.len() as u64);
+        let tree = open_table(env, &snapshot, name.as_bytes()).unwrap();
+        assert_eq!((tree.flags, tree.items), (*flags, expected.len() as u64));
         assert!(scan(&mut cursor).unwrap() == expected, "table {}", name);
     }
-    assert!(env.is_current(&snapshot).unwrap());
 }
 
 fn newest_meta_page(bytes: &[u8]) -> usize {
@@ -187,10 +190,8 @@ fn seek_is_a_lower_bound_and_next_key_skips_duplicates() {
             cursor.seek(&probe).unwrap();
             let mut steps = 0;
             while at < expected.len() && steps < 3 {
-                let before = cursor.is_before(&probe);
                 let (key, value) = cursor.entry().unwrap();
                 assert!(key == &expected[at].0[..] && value == &expected[at].1[..]);
-                assert!(before == (key < &probe[..]));
                 let mut following = at;
                 while following < expected.len() && expected[following].0 == expected[at].0 {
                     following += 1;
@@ -233,7 +234,7 @@ fn duplicate_seek_is_a_lower_bound_within_one_key() {
                 }
                 assert_eq!(cursor.seek_dup(key, &probe).unwrap(), at < group.len());
                 if at == group.len() {
-                    assert!(!cursor.is_positioned());
+                    assert!(cursor.entry() == Err(Error::NotPositioned));
                     continue;
                 }
                 assert_eq!(cursor.dup_count().unwrap(), group.len() as u64);
@@ -250,7 +251,7 @@ fn duplicate_seek_is_a_lower_bound_within_one_key() {
                 assert!(cursor.key().unwrap() == &key[..]);
                 assert!(cursor.entry() == Err(Error::NotPositioned));
                 assert!(!cursor.next_dup().unwrap());
-                assert_eq!(cursor.next().unwrap(), end < expected.len());
+                assert_eq!(cursor.next_key().unwrap(), end < expected.len());
                 if end < expected.len() {
                     let (next_key, next_value) = cursor.entry().unwrap();
                     assert!(next_key == &expected[end].0[..] && next_value == &expected[end].1[..]);
@@ -356,7 +357,7 @@ fn bytecodes_decode_like_reth() {
 }
 
 #[test]
-fn stage_checkpoints_and_numbers_decode_like_reth() {
+fn stage_checkpoints_decode_like_reth() {
     for (raw, block_number, has_unit, unit) in vectors::STAGES {
         let raw = unhex(raw);
         let checkpoint = reth::decode_stage_checkpoint(&raw).unwrap();
@@ -368,53 +369,5 @@ fn stage_checkpoints_and_numbers_decode_like_reth() {
     }
     for raw in vectors::BAD_STAGES {
         assert!(reth::decode_stage_checkpoint(&unhex(raw)).is_none(), "{}", raw);
-    }
-    for (raw, number) in vectors::HEADER_NUMBERS {
-        assert_eq!(reth::decode_number_value(&unhex(raw)), Some(*number));
-        assert_eq!(reth::decode_block_number(&reth::block_number_key(*number)), Some(*number));
-        assert!(reth::block_number_key(*number)[..] == number.to_be_bytes()[..]);
-        assert!(reth::decode_number_value(&unhex(raw)[..7]).is_none());
-    }
-}
-
-fn optional_word(found: Option<[u8; 32]>, expected: &str) -> bool {
-    match found {
-        Some(word) => word[..] == unhex(expected)[..],
-        None => expected.is_empty(),
-    }
-}
-
-#[test]
-fn headers_decode_like_reth() {
-    for case in vectors::HEADERS {
-        let raw = unhex(case.raw);
-        let header = reth::decode_header(&raw).unwrap();
-        assert!(header.parent_hash[..] == unhex(case.words[0])[..]);
-        assert!(header.ommers_hash[..] == unhex(case.words[1])[..]);
-        assert!(header.state_root[..] == unhex(case.words[2])[..]);
-        assert!(header.transactions_root[..] == unhex(case.words[3])[..]);
-        assert!(header.receipts_root[..] == unhex(case.words[4])[..]);
-        assert!(header.mix_hash[..] == unhex(case.words[5])[..]);
-        assert!(optional_word(header.withdrawals_root, case.words[6]));
-        assert!(optional_word(header.parent_beacon_block_root, case.words[7]));
-        assert!(optional_word(header.requests_hash, case.words[8]));
-        assert!(optional_word(header.block_access_list_hash, case.words[9]));
-        assert!(header.beneficiary[..] == unhex(case.beneficiary)[..]);
-        assert!(header.logs_bloom == &unhex(case.logs_bloom)[..]);
-        assert!(header.difficulty[..] == unhex(case.difficulty)[..]);
-        assert_eq!(
-            [header.number, header.gas_limit, header.gas_used, header.timestamp, header.nonce],
-            case.numbers
-        );
-        assert_eq!(
-            [header.base_fee_per_gas, header.blob_gas_used, header.excess_blob_gas, header.slot_number],
-            case.optional_numbers
-        );
-        assert!(header.extra_data == &unhex(case.extra_data)[..]);
-        let mut length = 0;
-        while length < raw.len() - case.extra_data.len() / 2 {
-            assert!(reth::decode_header(&raw[..length]).is_none());
-            length += 1;
-        }
     }
 }

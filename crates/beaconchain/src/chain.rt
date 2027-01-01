@@ -22,7 +22,6 @@ use gossiprules::epochs::Committees;
 use gossiprules::epochs::KeyTable;
 use gossiprules::rooted::Rooted;
 use gossiprules::rooted::reparse;
-use gossiprules::epochs::Wanted;
 use gossiprules::epochs::of_state;
 use gossiprules::gloas::after_of;
 use gossiprules::gloas::bid_facts;
@@ -32,14 +31,12 @@ use statetransition::Refusal;
 use statetransition::access;
 use statetransition::context::Votes;
 use statetransition::epoch::unrealized_checkpoints;
-use statetransition::refusal::refuse;
 use statetransition::views;
 
 use crate::Root;
 use crate::anchor::Anchor;
 use crate::asked::Envelope;
 use crate::facts::Facts;
-use crate::facts::HeadFacts;
 use crate::facts::Offer;
 use crate::facts::Record;
 use crate::facts::balances_of;
@@ -70,10 +67,7 @@ struct Way<'a, S: Shelf> {
 
 impl<'a, S: Shelf> Route for Way<'a, S> {
     fn parent(&self, root: &Root) -> Option<Root> {
-        match self.facts.find(root) {
-            Some(record) => Some(record.parent),
-            None => None,
-        }
+        Some(self.facts.find(root)?.parent)
     }
 
     fn body(&self, root: &Root) -> Option<Vec<u8>> {
@@ -111,6 +105,24 @@ pub enum Trouble {
     Choice(forkchoice::Refusal),
 }
 
+impl From<Halt> for Trouble {
+    fn from(halt: Halt) -> Trouble {
+        Trouble::Walk(halt)
+    }
+}
+
+impl From<Refusal> for Trouble {
+    fn from(refusal: Refusal) -> Trouble {
+        Trouble::State(refusal)
+    }
+}
+
+impl From<forkchoice::Refusal> for Trouble {
+    fn from(refusal: forkchoice::Refusal) -> Trouble {
+        Trouble::Choice(refusal)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Head {
     pub node: Node,
@@ -146,7 +158,8 @@ pub struct Chain<S: Shelf> {
     applied: Vec<Applied>,
     early: Vec<Early>,
     verdicts: Vec<(Root, Verdict)>,
-    oldest: Root,
+    oldest: (Root, u64),
+    broken: bool,
     unsummed: Vec<Unsummed>,
 }
 
@@ -167,26 +180,18 @@ impl Unsummed {
 }
 
 fn unsummed_in(epochs: &Epochs, slots_per_epoch: u64) -> Vec<Unsummed> {
-    let mut found: Vec<Unsummed> = Vec::new();
-    for committees in epochs.committees.iter() {
-        if committees.sums.is_empty() {
-            found.push(Unsummed { committees: committees.clone(), keys: epochs.keys.clone(), slots_per_epoch: slots_per_epoch });
-        }
-    }
-    found
+    let unsummed = epochs.committees.iter().filter(|committees| committees.sums.is_empty());
+    unsummed.map(|committees| Unsummed { committees: committees.clone(), keys: epochs.keys.clone(), slots_per_epoch: slots_per_epoch }).collect()
 }
 
-fn with_sums(epochs: &Arc<Epochs>, made: &Arc<Committees>) -> Option<Arc<Epochs>> {
-    let mut at: usize = 0;
-    while at < epochs.committees.len() {
-        if epochs.committees[at].epoch == made.epoch && epochs.committees[at].decision == made.decision {
-            let mut copy: Epochs = epochs.as_ref().clone();
-            copy.committees[at] = made.clone();
-            return Some(Arc::new(copy));
+fn add_sums(epochs: &mut Arc<Epochs>, made: &Arc<Committees>) {
+    if let Some(at) = epochs.committees.iter().position(|held| held.is_of(made.epoch, &made.decision)) {
+        let mut copy: Epochs = epochs.as_ref().clone();
+        if let Some(held) = copy.committees.get_mut(at) {
+            *held = made.clone();
         }
-        at += 1;
+        *epochs = Arc::new(copy);
     }
-    None
 }
 
 pub fn choice_config(config: &Config, attester_slashings_disabled_epoch: u64) -> forkchoice::Config {
@@ -194,7 +199,7 @@ pub fn choice_config(config: &Config, attester_slashings_disabled_epoch: u64) ->
     made.slots_per_epoch = config.preset.slots_per_epoch;
     made.slot_ms = config.slot_duration_ms;
     made.increment = config.preset.effective_balance_increment;
-    made.gloas_epoch = config.gloas_fork_epoch;
+    made.gloas_epoch = config.forks.gloas.epoch;
     made.min_seed_lookahead = config.preset.min_seed_lookahead;
     made.attester_slashings_disabled_epoch = attester_slashings_disabled_epoch;
     made.ptc_size = config.preset.ptc_size as usize;
@@ -208,54 +213,34 @@ fn checkpoint_of(from: access::Checkpoint) -> Checkpoint {
 fn hashes_of(forms: &Forms, block: &views::Block) -> Result<(Root, Root), Refusal> {
     let body = &block.body;
     if forms.fork.is_gloas() {
-        let (offer, signed_offer) = match (forms.bid, forms.signed_bid) {
-            (Some(offer), Some(signed_offer)) => (offer, signed_offer),
-            _ => return refuse("the fork has no bids"),
-        };
-        let signed = views::parts(&forms.schema, signed_offer, span(body, views::GLOAS_BODY_BID)?)?;
-        let bid = views::parts(&forms.schema, offer, part(signed.as_slice(), 0)?)?;
-        Ok((root_at(part(bid.as_slice(), views::BID_BLOCK_HASH)?, 0), root_at(part(bid.as_slice(), views::BID_PARENT_HASH)?, 0)))
+        let bids = forms.types.bids.ok_or(Refusal { reason: "the fork has no bids" })?;
+        let signed = views::parts(&forms.types.schema, bids.signed_bid, views::body_part(body, views::GLOAS_BODY_BID)?)?;
+        let bid = views::parts(&forms.types.schema, bids.bid, views::field(signed.as_slice(), 0)?)?;
+        Ok((root_at(views::field(bid.as_slice(), views::BID_BLOCK_HASH)?, 0), root_at(views::field(bid.as_slice(), views::BID_PARENT_HASH)?, 0)))
     } else {
-        let payload = views::parts(&forms.schema, forms.payload, span(body, views::FULU_BODY_PAYLOAD)?)?;
-        Ok((root_at(part(payload.as_slice(), views::PAYLOAD_BLOCK_HASH)?, 0), root_at(part(payload.as_slice(), views::PAYLOAD_PARENT_HASH)?, 0)))
+        let payload = views::parts(&forms.types.schema, forms.types.payload, views::body_part(body, views::FULU_BODY_PAYLOAD)?)?;
+        Ok((root_at(views::field(payload.as_slice(), views::PAYLOAD_BLOCK_HASH)?, 0), root_at(views::field(payload.as_slice(), views::PAYLOAD_PARENT_HASH)?, 0)))
     }
 }
 
-fn span<'a>(body: &views::Body<'a>, at: usize) -> Result<&'a [u8], Refusal> {
-    match body.parts.get(at) {
-        Some(found) => Ok(found.of(body.bytes)),
-        None => refuse("a body with too few fields"),
-    }
-}
-
-fn part<'a>(parts: &[&'a [u8]], at: usize) -> Result<&'a [u8], Refusal> {
-    match parts.get(at) {
-        Some(found) => Ok(*found),
-        None => refuse("a container with too few fields"),
-    }
-}
-
-fn offer_after(forms: &Forms, state: &BeaconState, message: &[u8]) -> Option<Offer> {
-    let parts = match views::parts(&forms.schema, forms.bid?, message) {
-        Ok(parts) => parts,
-        Err(_) => return None,
-    };
-    let bid = bid_facts(parts.as_slice())?;
+fn offer_after(forms: &Forms, state: &BeaconState, parts: &[&[u8]]) -> Option<Offer> {
+    let bid = bid_facts(parts)?;
     let after = after_of(forms, state)?;
-    let held = *parts.get(views::BID_COMMITMENTS)?;
-    let mut commitments: Vec<u8> = Vec::with_capacity(held.len());
-    commitments.extend_from_slice(held);
-    Some(Offer { bid: bid, after: after, commitments: commitments, payload_gas_limit: None, exits: None, payload_seen: false, builder: builder_of(state, bid.builder_index) })
+    let commitments = parts.get(views::BID_COMMITMENTS)?.to_vec();
+    Some(Offer { bid: bid, after: after, commitments: commitments, payload_gas_limit: None, payload_seen: false, builder: builder_of(state, bid.builder_index) })
+}
+
+fn latest_offer(state: &BeaconState) -> Option<Offer> {
+    let forms = state.forms().clone();
+    let parts = views::parts(&forms.types.schema, forms.types.bids?.bid, state.blob(blob::LATEST_BID)).ok()?;
+    offer_after(&forms, state, parts.as_slice())
 }
 
 fn commitments_in(forms: &Forms, block: &views::Block) -> usize {
     if forms.fork.is_gloas() {
         return 0;
     }
-    match block.body.parts.get(views::FULU_BODY_COMMITMENTS) {
-        Some(held) => held.len() / COMMITMENT_BYTES,
-        None => 0,
-    }
+    block.body.parts.get(views::FULU_BODY_COMMITMENTS).map_or(0, |held| held.len() / COMMITMENT_BYTES)
 }
 
 fn vote_of(data: &[u8]) -> Vote {
@@ -279,27 +264,16 @@ impl<S: Shelf> Chain<S> {
         let slot = anchor.slot;
         let per_epoch = preset.slots_per_epoch;
         if per_epoch == 0 {
-            return Err(Trouble::State(Refusal { reason: "an epoch without slots" }));
+            return Err(Refusal { reason: "an epoch without slots" }.into());
         }
         let epoch = if slot % per_epoch == 0 { slot / per_epoch } else { slot / per_epoch + 1 };
-        let start = match epoch.checked_mul(per_epoch) {
-            Some(start) => start,
-            None => return Err(Trouble::State(Refusal { reason: "the state stands in an epoch that cannot end" })),
-        };
+        let start = epoch.checked_mul(per_epoch).ok_or(Refusal { reason: "the state stands in an epoch that cannot end" })?;
         let header = anchor.state.blob(blob::LATEST_BLOCK_HEADER);
         let proposer = u64_at(header, 8);
         let parent = root_at(header, 16);
-        let (hash, parent_hash) = match anchor.hashes() {
-            Some(hashes) => hashes,
-            None => return Err(Trouble::State(Refusal { reason: "the state names no execution block" })),
-        };
+        let (hash, parent_hash) = anchor.hashes().ok_or(Refusal { reason: "the state names no execution block" })?;
         let mut walker = Walker::new(anchor, config, seed);
-        walker.collect_votes();
-        if start > slot {
-            if let Err(refusal) = walker.go_ahead(start) {
-                return Err(Trouble::State(refusal));
-            }
-        }
+        walker.go_ahead(start)?;
         let checkpoint = Checkpoint { epoch: epoch, root: root };
         let block = forkchoice::Block {
             root: root,
@@ -315,37 +289,23 @@ impl<S: Shelf> Chain<S> {
             payload_validated: true,
             attester_slashings: 0,
         };
-        let mut store = match Store::new(choice_config(config, slashings_until), genesis_ms, &block, start) {
-            Ok(store) => store,
-            Err(refusal) => return Err(Trouble::Choice(refusal)),
-        };
+        let mut store = Store::new(choice_config(config, slashings_until), genesis_ms, &block, start)?;
         let mut facts = Facts::new(per_epoch, checkpoint);
         let (state, context) = walker.parts();
         let payload_in_state = state.forms().fork.is_gloas() && root_at(state.blob(blob::LATEST_EXECUTION), 0) == hash;
-        let decisions = match decisions_of(&preset, state, epoch, &root) {
-            Ok(decisions) => decisions,
-            Err(refusal) => return Err(Trouble::State(refusal)),
-        };
-        let at_anchor = match decisions_of(&preset, state, slot / per_epoch, &root) {
-            Ok(decisions) => decisions,
-            Err(refusal) => return Err(Trouble::State(refusal)),
-        };
-        let offer = if state.forms().fork.is_gloas() { offer_after(&state.forms().clone(), state, state.blob(blob::LATEST_BID)) } else { None };
+        let decisions = decisions_of(&preset, state, epoch, &root)?;
+        let at_anchor = decisions_of(&preset, state, slot / per_epoch, &root)?;
+        let offer = latest_offer(state);
         let _ = facts.put(
             root,
-            Record { slot: slot, parent: parent, hash: hash, parent_hash: parent_hash, decisions: at_anchor, slashed: Vec::new(), status: Status::Imported, payload: Payload::Valid, offer: offer },
+            Record { slot: slot, parent: parent, hash: hash, parent_hash: parent_hash, decisions: at_anchor, status: Status::Imported, payload: Payload::Valid, offer: offer },
         );
         if payload_in_state {
             facts.payload_came(&root, None);
-            if let Err(refusal) = store.on_payload(&root, true) {
-                return Err(Trouble::Choice(refusal));
-            }
+            store.on_payload(&root, true)?;
         }
         facts.put_balances(checkpoint, balances_of(&preset, state, epoch));
-        let epochs = match of_state(context, state, &decisions, None, &Wanted { all_keys: false, sums: false }) {
-            Ok(epochs) => Arc::new(epochs),
-            Err(refusal) => return Err(Trouble::State(refusal)),
-        };
+        let epochs = Arc::new(of_state(context, state, &decisions, None)?);
         facts.put_committees(epochs.committees.as_slice());
         let unsummed = unsummed_in(&epochs, per_epoch);
         Ok(Chain {
@@ -360,7 +320,8 @@ impl<S: Shelf> Chain<S> {
             applied: Vec::new(),
             early: Vec::new(),
             verdicts: Vec::new(),
-            oldest: root,
+            oldest: (root, slot),
+            broken: false,
             unsummed: unsummed,
         })
     }
@@ -381,8 +342,19 @@ impl<S: Shelf> Chain<S> {
         &self.store
     }
 
-    pub fn faults(&self) -> u64 {
-        self.store.faults()
+    pub fn oldest(&self) -> (Root, u64) {
+        self.oldest
+    }
+
+    pub fn is_broken(&self) -> bool {
+        self.broken
+    }
+
+    fn tried<T>(&mut self, done: Result<T, forkchoice::Refusal>) -> Result<T, forkchoice::Refusal> {
+        if let Err(forkchoice::Refusal::Broken) = done {
+            self.broken = true;
+        }
+        done
     }
 
     pub fn limit_records(&mut self, most: usize) {
@@ -410,7 +382,7 @@ impl<S: Shelf> Chain<S> {
     }
 
     pub fn is_gloas(&self, slot: u64) -> bool {
-        self.facts.epoch_of(slot) >= self.config.gloas_fork_epoch
+        self.facts.epoch_of(slot) >= self.config.forks.gloas.epoch
     }
 
     pub fn forms(&self) -> &[Arc<Forms>; 2] {
@@ -429,10 +401,8 @@ impl<S: Shelf> Chain<S> {
         panics_only_if { specs.Unmarked }
     {
         let way = Way { facts: &self.facts, shelf: &self.shelf };
-        match self.walker.go_to(root, &way) {
-            Ok(_) => Ok(()),
-            Err(halt) => Err(Trouble::Walk(halt)),
-        }
+        self.walker.go_to(root, &way)?;
+        Ok(())
     }
 
     fn boundary(&mut self, epoch: u64, root: &Root) -> Result<(), Refusal>
@@ -445,8 +415,12 @@ impl<S: Shelf> Chain<S> {
             self.facts.put_balances(checkpoint, balances_of(&preset, state, epoch));
         }
         let decisions = decisions_of(&preset, state, epoch, root)?;
-        if held_place(&self.known, epoch, &decisions).is_none() {
-            let made = Arc::new(of_state(context, state, &decisions, Some(&self.known.head), &Wanted { all_keys: false, sums: false })?);
+        let mut held = same_epochs(&self.known.head, epoch, &decisions);
+        for other in self.known.others.iter() {
+            held |= same_epochs(other, epoch, &decisions);
+        }
+        if !held {
+            let made = Arc::new(of_state(context, state, &decisions, Some(&self.known.head))?);
             self.facts.put_committees(made.committees.as_slice());
             self.unsummed = unsummed_in(&made, preset.slots_per_epoch);
             self.known.others.push(made);
@@ -463,15 +437,9 @@ impl<S: Shelf> Chain<S> {
 
     pub fn put_sums(&mut self, made: &Arc<Committees>) {
         self.facts.put_committees(std::slice::from_ref(made));
-        if let Some(fresh) = with_sums(&self.known.head, made) {
-            self.known.head = fresh;
-        }
-        let mut at: usize = 0;
-        while at < self.known.others.len() {
-            if let Some(fresh) = with_sums(&self.known.others[at], made) {
-                self.known.others[at] = fresh;
-            }
-            at += 1;
+        add_sums(&mut self.known.head, made);
+        for epochs in self.known.others.iter_mut() {
+            add_sums(epochs, made);
         }
     }
 
@@ -494,20 +462,13 @@ impl<S: Shelf> Chain<S> {
         if refusal == forkchoice::Refusal::NoCommittee {
             return self.supply_committees();
         }
-        let wanted = match self.facts.wanted.take() {
-            Some(wanted) => wanted,
-            None => return Err(Trouble::Choice(forkchoice::Refusal::NoBalances)),
-        };
+        let wanted = self.facts.wanted.take().ok_or(forkchoice::Refusal::NoBalances)?;
         self.go_to(&wanted.root)?;
         let start = self.facts.first_slot(wanted.epoch);
         if self.walker.slot() > start {
             self.walker.come_back();
         }
-        if self.walker.slot() < start {
-            if let Err(refusal) = self.walker.go_ahead(start) {
-                return Err(Trouble::State(refusal));
-            }
-        }
+        self.walker.go_ahead(start)?;
         let preset = self.config.preset;
         self.facts.put_balances(wanted, balances_of(&preset, self.walker.state(), wanted.epoch));
         Ok(())
@@ -516,26 +477,16 @@ impl<S: Shelf> Chain<S> {
     fn supply_committees(&mut self) -> Result<(), Trouble>
         panics_only_if { specs.Unmarked }
     {
-        let (root, slot) = match self.facts.wanted_committees.take() {
-            Some(wanted) => wanted,
-            None => return Err(Trouble::Choice(forkchoice::Refusal::NoCommittee)),
-        };
+        let (root, slot) = self.facts.wanted_committees.take().ok_or(forkchoice::Refusal::NoCommittee)?;
         self.go_to(&root)?;
         let preset = self.config.preset;
         let epoch = self.facts.epoch_of(slot);
         let known = &self.known.head;
         let (state, context) = self.walker.parts();
-        let made = match decisions_of(&preset, state, epoch, &root) {
-            Ok(decisions) => of_state(context, state, &decisions, Some(known), &Wanted { all_keys: false, sums: false }),
-            Err(refusal) => Err(refusal),
-        };
-        match made {
-            Ok(made) => {
-                self.facts.put_committees(made.committees.as_slice());
-                Ok(())
-            }
-            Err(refusal) => Err(Trouble::State(refusal)),
-        }
+        let decisions = decisions_of(&preset, state, epoch, &root)?;
+        let made = of_state(context, state, &decisions, Some(known))?;
+        self.facts.put_committees(made.committees.as_slice());
+        Ok(())
     }
 
     pub fn committee_at(&mut self, root: &Root, slot: u64, index: u64) -> Option<Vec<u32>>
@@ -549,40 +500,16 @@ impl<S: Shelf> Chain<S> {
         }
         if self.facts.committees_of(root, epoch).is_none() {
             self.facts.wanted_committees = Some((*root, slot));
-            if self.supply_committees().is_err() {
-                return None;
-            }
+            self.supply_committees().ok()?;
         }
-        match self.facts.committees_of(root, epoch) {
-            Some(committees) => committees.committee(per_epoch, slot, index).map(<[u32]>::to_vec),
-            None => None,
-        }
-    }
-
-    pub fn stand_at_head(&mut self) -> Result<(), Trouble>
-        panics_only_if { specs.Unmarked }
-    {
-        let head = self.facts.head;
-        if self.walker.root() == head { Ok(()) } else { self.go_to(&head) }
+        self.facts.committees_of(root, epoch)?.committee(per_epoch, slot, index).map(<[u32]>::to_vec)
     }
 
     pub fn is_pending(&self, root: &Root) -> bool {
         self.place_applied(root).is_some()
     }
 
-    pub fn import<D: Data>(&mut self, signed: &[u8], data: &D, vouched: bool) -> Fate
-        panics_only_if { specs.Unmarked }
-    {
-        self.import_as(signed, None, data, vouched)
-    }
-
-    pub fn import_rooted<D: Data>(&mut self, signed: &[u8], rooted: &Rooted, data: &D, vouched: bool) -> Fate
-        panics_only_if { specs.Unmarked }
-    {
-        self.import_as(signed, Some(rooted), data, vouched)
-    }
-
-    fn import_as<D: Data>(&mut self, signed: &[u8], rooted: Option<&Rooted>, data: &D, vouched: bool) -> Fate
+    pub fn import<D: Data>(&mut self, signed: &[u8], rooted: Option<&Rooted>, data: &D, vouched: bool) -> Fate
         panics_only_if { specs.Unmarked }
     {
         let slot = match block_slot(&self.forms[0], signed) {
@@ -590,11 +517,11 @@ impl<S: Shelf> Chain<S> {
             None => return Fate::Refused(None, Reason::Rules(Refusal { reason: "the signed block is not well formed" })),
         };
         let forms = self.forms_at(slot).clone();
-        let held = match rooted {
+        let read_before = match rooted {
             Some(rooted) => reparse(&forms, signed, rooted),
             None => None,
         };
-        let (block, signature) = match held {
+        let (block, signature) = match read_before {
             Some(found) => found,
             None => match views::parse_signed(&forms, signed) {
                 Ok(found) => found,
@@ -624,37 +551,31 @@ impl<S: Shelf> Chain<S> {
             self.facts.fail(&root);
             return Fate::Refused(Some(root), Reason::Rules(refusal));
         }
-        let mut applied = match self.note(&block, hashes) {
+        let applied = match self.note(&block, hashes, signed) {
             Ok(applied) => applied,
             Err(refusal) => return Fate::Stuck(root, Trouble::State(refusal)),
         };
+        self.applied.push(applied);
         if data.here(&root, slot, commitments_in(&forms, &block)) {
-            self.applied.push(applied);
-            self.admitted(&root, Some(signed))
-        } else {
-            applied.signed = signed.to_vec();
-            if self.applied.len() >= MOST_PENDING {
-                let oldest = self.applied.remove(0);
-                self.facts.forget(&oldest.block.root);
-            }
-            self.applied.push(applied);
-            Fate::NoData(root)
+            return self.admit(&root);
         }
+        if self.applied.len() > MOST_PENDING {
+            let oldest = self.applied.remove(0);
+            self.facts.forget(&oldest.block.root);
+        }
+        Fate::NoData(root)
     }
 
     pub fn body(&self, root: &Root) -> Option<Vec<u8>> {
         match self.place_applied(root) {
-            Some(place) if !self.applied[place].signed.is_empty() => Some(self.applied[place].signed.clone()),
-            _ => self.shelf.body(root),
+            Some(place) => Some(self.applied[place].signed.clone()),
+            None => self.shelf.body(root),
         }
     }
 
     fn below_the_journal(&self, root: &Root) -> bool {
         let anchor = self.walker.anchor();
-        match self.facts.find(&anchor) {
-            Some(record) => gossiprules::Chain::ancestor(&self.facts, root, record.slot) != Some(anchor),
-            None => false,
-        }
+        self.facts.find(&anchor).is_some_and(|record| gossiprules::Chain::ancestor(&self.facts, root, record.slot) != Some(anchor))
     }
 
     fn held_back(&mut self, root: &Root, parent: &Root, slot: u64, parent_hash: &Root) -> Option<Fate> {
@@ -693,7 +614,7 @@ impl<S: Shelf> Chain<S> {
         None
     }
 
-    fn note(&mut self, block: &views::Block, hashes: (Root, Root)) -> Result<Applied, Refusal> {
+    fn note(&mut self, block: &views::Block, hashes: (Root, Root), signed: &[u8]) -> Result<Applied, Refusal> {
         let preset = self.config.preset;
         let epoch = self.facts.epoch_of(block.slot);
         let (state, context) = self.walker.parts();
@@ -702,23 +623,19 @@ impl<S: Shelf> Chain<S> {
         let decisions = decisions_of(&preset, state, epoch, &block.root)?;
         let justified = checkpoint_of(access::checkpoint(state, blob::CURRENT_JUSTIFIED));
         let finalized = checkpoint_of(access::checkpoint(state, blob::FINALIZED));
-        let mut slashed = self.facts.slashed_before(&block.parent_root, epoch);
-        slashed.extend_from_slice(votes.slashed.as_slice());
         let forms = &self.forms[1];
         let offer = match bid_of_block(forms, block) {
-            Some(signed) if state.forms().fork.is_gloas() => offer_after(forms, state, signed.message),
+            Some(bid) if state.forms().fork.is_gloas() => offer_after(forms, state, bid.as_slice()),
             _ => None,
         };
-        let payload = match self.verdict_on(&hashes.0) {
-            Some(verdict) => standing_of(verdict),
-            None => Payload::NotValidated,
-        };
+        let payload = self.verdict_on(&hashes.0).map_or(Payload::NotValidated, standing_of);
         let crowded = self.facts.put(
             block.root,
-            Record { slot: block.slot, parent: block.parent_root, hash: hashes.0, parent_hash: hashes.1, decisions: decisions, slashed: slashed, status: Status::Pending, payload: payload, offer: offer },
+            Record { slot: block.slot, parent: block.parent_root, hash: hashes.0, parent_hash: hashes.1, decisions: decisions, status: Status::Pending, payload: payload, offer: offer },
         );
         if !crowded.is_empty() {
-            for root in self.store.forget(&crowded).iter() {
+            let forgotten = self.store.forget(&crowded);
+            for root in self.tried(forgotten).unwrap_or_default().iter() {
                 self.facts.forget(root);
             }
         }
@@ -738,20 +655,12 @@ impl<S: Shelf> Chain<S> {
                 attester_slashings: votes.equivocators.len() as u32,
             },
             votes: votes,
-            signed: Vec::new(),
+            signed: signed.to_vec(),
         })
     }
 
     fn verdict_on(&self, hash: &Root) -> Option<Verdict> {
-        let mut at = self.verdicts.len();
-        while at > 0 {
-            at -= 1;
-            match self.verdicts.get(at) {
-                Some(held) if held.0 == *hash => return Some(held.1),
-                _ => {}
-            }
-        }
-        None
+        self.verdicts.iter().rev().find(|held| held.0 == *hash).map(|held| held.1)
     }
 
     fn place_applied(&self, root: &Root) -> Option<usize>
@@ -768,12 +677,6 @@ impl<S: Shelf> Chain<S> {
     }
 
     pub fn admit(&mut self, root: &Root) -> Fate
-        panics_only_if { specs.Unmarked }
-    {
-        self.admitted(root, None)
-    }
-
-    fn admitted(&mut self, root: &Root, signed: Option<&[u8]>) -> Fate
         panics_only_if { specs.Unmarked }
     {
         let place = match self.place_applied(root) {
@@ -811,10 +714,7 @@ impl<S: Shelf> Chain<S> {
             tries += 1;
         }
         self.facts.imported(root);
-        match signed {
-            Some(signed) => self.shelf.keep(root, applied.block.slot, signed),
-            None => self.shelf.keep(root, applied.block.slot, applied.signed.as_slice()),
-        }
+        self.shelf.keep(root, applied.block.slot, applied.signed.as_slice());
         let epoch = self.facts.epoch_of(applied.block.slot);
         if applied.block.slot == self.facts.first_slot(epoch) {
             self.own_checkpoint(epoch, &applied);
@@ -838,7 +738,8 @@ impl<S: Shelf> Chain<S> {
 
     fn count(&mut self, applied: &Applied) {
         for held in applied.votes.attestations.iter() {
-            drop(self.store.on_attestation(&vote_of(held.data.as_slice()), held.attesters.as_slice(), true));
+            let done = self.store.on_attestation(&vote_of(held.data.as_slice()), held.attesters.as_slice(), true);
+            drop(self.tried(done));
         }
         for held in applied.votes.payload_attestations.iter() {
             let data = held.data.as_slice();
@@ -847,10 +748,12 @@ impl<S: Shelf> Chain<S> {
             for place in held.positions.iter() {
                 places.push(*place as u32);
             }
-            drop(self.store.on_payload_attestation(&vote, places.as_slice(), true));
+            let done = self.store.on_payload_attestation(&vote, places.as_slice(), true);
+            drop(self.tried(done));
         }
         if !applied.votes.equivocators.is_empty() {
-            drop(self.store.on_attester_slashing(applied.votes.equivocators.as_slice()));
+            let done = self.store.on_attester_slashing(applied.votes.equivocators.as_slice());
+            drop(self.tried(done));
         }
     }
 
@@ -859,7 +762,7 @@ impl<S: Shelf> Chain<S> {
     {
         self.facts.finalized = self.store.finalized();
         self.facts.pinned = [self.store.justified(), self.store.unrealized_justified()];
-        let (oldest, slot) = self.store.oldest();
+        let (oldest, slot) = self.store.oldest()?;
         let anchor = self.walker.anchor();
         if anchor != oldest && gossiprules::Chain::ancestor(&self.facts, &anchor, slot) != Some(oldest) {
             if !self.walker.knows(&oldest) {
@@ -868,20 +771,17 @@ impl<S: Shelf> Chain<S> {
             self.walker.settle(&oldest);
         }
         self.walker.keep_steps(MOST_STEPS);
-        if oldest != self.oldest {
-            self.oldest = oldest;
+        if oldest != self.oldest.0 {
+            self.oldest = (oldest, slot);
             let store = &self.store;
             self.facts.dropped(|root: &Root| store.knows(root));
-            let mut kept: Vec<Applied> = Vec::new();
-            while let Some(applied) = self.applied.pop() {
+            for applied in core::mem::take(&mut self.applied) {
                 if applied.block.slot > slot && self.store.knows(&applied.block.parent) {
-                    kept.push(applied);
+                    self.applied.push(applied);
                 } else {
                     self.facts.forget(&applied.block.root);
                 }
             }
-            kept.reverse();
-            self.applied = kept;
         }
         Ok(())
     }
@@ -890,29 +790,19 @@ impl<S: Shelf> Chain<S> {
         panics_only_if { specs.Unmarked }
     {
         let before = self.store.now();
-        if self.store.on_tick(now_ms).is_err() || self.store.now() == before {
-            return Ok(false);
+        match self.store.on_tick(now_ms) {
+            Err(forkchoice::Refusal::BeforeGenesis | forkchoice::Refusal::SlotTooLarge) => return Ok(false),
+            Err(refusal) => return Err(Trouble::Choice(refusal)),
+            Ok(()) if self.store.now() == before => return Ok(false),
+            Ok(()) => {}
         }
         let early = std::mem::take(&mut self.early);
         for held in early.iter() {
-            drop(self.store.on_attestation(&held.vote, held.attesters.as_slice(), false));
+            let done = self.store.on_attestation(&held.vote, held.attesters.as_slice(), false);
+            drop(self.tried(done));
         }
         self.settle()?;
         Ok(true)
-    }
-
-    pub fn confirm(&mut self) -> Result<(), Trouble>
-        panics_only_if { specs.Unmarked }
-    {
-        let mut tries: usize = 0;
-        loop {
-            match self.store.on_fast_confirmation(&mut self.facts) {
-                Ok(()) => return Ok(()),
-                Err(refusal) if tries < MOST_TRIES && can_be_supplied(refusal) => self.supply(refusal)?,
-                Err(refusal) => return Err(Trouble::Choice(refusal)),
-            }
-            tries += 1;
-        }
     }
 
     pub fn vote(&mut self, data: &[u8], attesters: &[u32]) -> Result<(), forkchoice::Refusal> {
@@ -923,15 +813,13 @@ impl<S: Shelf> Chain<S> {
             }
             return Ok(());
         }
-        self.store.on_attestation(&vote, attesters, false)
+        let done = self.store.on_attestation(&vote, attesters, false);
+        self.tried(done)
     }
 
     pub fn payload_vote(&mut self, vote: &PayloadVote, positions: &[u32]) -> Result<bool, forkchoice::Refusal> {
-        self.store.on_payload_attestation(vote, positions, false)
-    }
-
-    pub fn equivocated(&mut self, validators: &[u32]) -> Result<(), forkchoice::Refusal> {
-        self.store.on_attester_slashing(validators)
+        let done = self.store.on_payload_attestation(vote, positions, false);
+        self.tried(done)
     }
 
     pub fn payload_here(&mut self, root: &Root, sent: Option<&Envelope>) -> Result<(), forkchoice::Refusal> {
@@ -940,7 +828,8 @@ impl<S: Shelf> Chain<S> {
             None => return Err(forkchoice::Refusal::UnknownBlock),
         };
         self.facts.payload_came(root, sent);
-        self.store.on_payload(root, valid)
+        let done = self.store.on_payload(root, valid);
+        self.tried(done)
     }
 
     pub fn judged(&mut self, hash: &Root, verdict: Verdict) -> Result<Vec<(u64, Root)>, forkchoice::Refusal> {
@@ -962,15 +851,13 @@ impl<S: Shelf> Chain<S> {
         }
         let store = &self.store;
         let mut dropped = self.facts.dropped(|root: &Root| store.knows(root));
-        let mut at: usize = 0;
-        while at < self.applied.len() {
-            if self.store.knows(&self.applied[at].block.parent) {
-                at += 1;
-            } else {
-                let applied = self.applied.remove(at);
+        self.applied.retain(|applied| {
+            let kept = store.knows(&applied.block.parent);
+            if !kept {
                 dropped.push((applied.block.slot, applied.block.root));
             }
-        }
+            kept
+        });
         for (_, root) in dropped.iter() {
             self.facts.fail(root);
         }
@@ -994,35 +881,28 @@ impl<S: Shelf> Chain<S> {
         self.choose_known();
         let (slot, full, empty) = match self.facts.find(&node.root) {
             Some(record) => (record.slot, record.hash, record.parent_hash),
-            None => return Err(Trouble::Choice(forkchoice::Refusal::UnknownBlock)),
+            None => return Err(forkchoice::Refusal::UnknownBlock.into()),
         };
         let finalized = self.facts.finalized;
-        let finalized_hash = match self.facts.find(&finalized.root) {
-            Some(record) => if self.is_gloas(record.slot) { record.parent_hash } else { record.hash },
-            None => [0u8; 32],
-        };
+        let justified = self.store.justified();
         let hash = if !self.is_gloas(slot) || node.status == forkchoice::Status::Full { full } else { empty };
         Ok(Head {
             node: node,
             slot: slot,
             hash: hash,
-            safe: self.store.safe_execution_hash(),
-            justified: self.store.justified(),
+            safe: self.settled_hash(&justified.root),
+            justified: justified,
             finalized: finalized,
-            finalized_hash: finalized_hash,
+            finalized_hash: self.settled_hash(&finalized.root),
             optimistic: self.store.is_optimistic(&node).unwrap_or(true),
         })
     }
 
-    pub fn study_head(&mut self) {
-        let head = self.node;
-        let slot = match self.facts.find(&head.root) {
-            Some(record) => record.slot,
-            None => return,
-        };
-        let (late, twice) = self.store.head_doubts(&head).unwrap_or((false, false));
-        let full_next = self.store.should_build_on_full(&head, slot.saturating_add(1)).unwrap_or(false);
-        self.facts.head_facts = HeadFacts { slot: slot, late: late, twice: twice, full: head.status == forkchoice::Status::Full, full_next: full_next };
+    fn settled_hash(&self, root: &Root) -> Root {
+        match self.facts.find(root) {
+            Some(record) => if self.is_gloas(record.slot) { record.parent_hash } else { record.hash },
+            None => [0u8; 32],
+        }
     }
 
     fn choose_known(&mut self) {
@@ -1055,11 +935,6 @@ impl<S: Shelf> Chain<S> {
             && epochs.proposer_decisions[1] == gossiprules::Chain::decision(&self.facts, head, self.facts.decision_slot(epochs.epoch.saturating_add(1)))
     }
 
-    pub fn stands_at(&self, root: &Root, slot: u64) -> bool {
-        let epoch = access::current_epoch(&self.config.preset, self.walker.state());
-        self.walker.root() == *root && self.walker.slot() <= slot && epoch == self.facts.epoch_of(slot)
-    }
-
     pub fn state_bytes(&mut self) -> Result<(u64, Root, Vec<u8>), Trouble>
         panics_only_if { specs.Unmarked }
     {
@@ -1073,11 +948,6 @@ impl<S: Shelf> Chain<S> {
         self.walker.parts().0.find_validator(key)
     }
 
-    pub fn state_root(&mut self) -> Root {
-        self.walker.come_back();
-        self.walker.parts().0.root()
-    }
-
     pub fn weight_of(&mut self, node: &Node) -> Option<u64> {
         self.store.weight(node, &mut self.facts).ok()
     }
@@ -1086,11 +956,12 @@ impl<S: Shelf> Chain<S> {
         panics_only_if { specs.Unmarked }
     {
         self.go_to(root)?;
-        Ok(self.state_root())
+        self.walker.come_back();
+        Ok(self.walker.parts().0.root())
     }
 
     pub fn on_our_chain(&self, slot: u64, root: &Root) -> Option<bool> {
-        if slot > self.store.oldest().1 {
+        if slot > self.oldest.1 {
             return match self.facts.find(&self.facts.head) {
                 Some(head) if slot <= head.slot => Some(gossiprules::Chain::ancestor(&self.facts, &self.facts.head, slot) == Some(*root)),
                 _ => None,
@@ -1099,10 +970,7 @@ impl<S: Shelf> Chain<S> {
         let state = self.walker.state();
         let here = access::slot(state);
         if slot < here && here - slot < self.config.preset.slots_per_historical_root {
-            match access::block_root_at_slot(&self.config.preset, state, slot) {
-                Ok(found) => Some(found == *root),
-                Err(_) => None,
-            }
+            access::block_root_at_slot(&self.config.preset, state, slot).ok().map(|found| found == *root)
         } else if slot == here {
             Some(self.walker.root() == *root)
         } else {
@@ -1116,16 +984,8 @@ impl<S: Shelf> Chain<S> {
         let head = self.facts.head;
         let next = self.store.now().saturating_add(1);
         self.go_to(&head)?;
-        if self.walker.slot() >= next {
-            return Ok(false);
-        }
-        if let Err(refusal) = self.cross(&head, next) {
-            return Err(Trouble::State(refusal));
-        }
-        match self.walker.go_ahead(next) {
-            Ok(_) => Ok(true),
-            Err(refusal) => Err(Trouble::State(refusal)),
-        }
+        self.cross(&head, next)?;
+        Ok(self.walker.go_ahead(next)?)
     }
 }
 
@@ -1133,23 +993,12 @@ fn can_be_supplied(refusal: forkchoice::Refusal) -> bool {
     refusal == forkchoice::Refusal::NoBalances || refusal == forkchoice::Refusal::NoCommittee
 }
 
-fn held_place(known: &Known, epoch: u64, decisions: &[Root; 3]) -> Option<usize> {
-    let mut at: usize = 0;
-    while at < known.others.len() {
-        if same_epochs(&known.others[at], epoch, decisions) {
-            return Some(at + 1);
-        }
-        at += 1;
-    }
-    if same_epochs(&known.head, epoch, decisions) { Some(0) } else { None }
-}
-
 fn same_epochs(held: &Epochs, epoch: u64, decisions: &[Root; 3]) -> bool {
     held.epoch == epoch && held.proposer_decisions[0] == decisions[1] && held.proposer_decisions[1] == decisions[2]
 }
 
 pub fn block_slot(forms: &Forms, signed: &[u8]) -> Option<u64> {
-    let parts = forms.schema.fields(forms.signed_block, signed)?;
+    let parts = forms.types.schema.fields(forms.types.blocks.signed_block, signed)?;
     let message = parts.first()?.of(signed);
     if message.len() < 8 { None } else { Some(u64_at(message, 0)) }
 }

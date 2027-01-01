@@ -147,22 +147,10 @@ pub(crate) fn compute_required(
         specs.opt_required_ok result (specs.value l1_cost) (specs.value operator_charge) (specs.value max_fee_per_gas) gas_limit (specs.value value)
     }
 {
-    let additional_cost = match checked_add(l1_cost, operator_charge) {
-        Some(cost) => cost,
-        None => return None,
-    };
-    let max_gas_cost = match times_gas(max_fee_per_gas, gas_limit) {
-        Some(cost) => cost,
-        None => return None,
-    };
-    let max_spend = match checked_add(max_gas_cost, value) {
-        Some(cost) => cost,
-        None => return None,
-    };
-    let required = match checked_add(additional_cost, max_spend) {
-        Some(cost) => cost,
-        None => return None,
-    };
+    let additional_cost = checked_add(l1_cost, operator_charge)?;
+    let max_gas_cost = times_gas(max_fee_per_gas, gas_limit)?;
+    let max_spend = checked_add(max_gas_cost, value)?;
+    let required = checked_add(additional_cost, max_spend)?;
     Some(RequiredCharge { additional_cost, required })
 }
 
@@ -180,10 +168,7 @@ pub(crate) fn compute_upfront_debit(
           specs.upfront_within_required result (specs.value additional_cost) (specs.value gas_price) max_fee gas_limit value
     }
 {
-    let gas_cost = match times_gas(gas_price, gas_limit) {
-        Some(cost) => cost,
-        None => return None,
-    };
+    let gas_cost = times_gas(gas_price, gas_limit)?;
     checked_add(additional_cost, gas_cost)
 }
 
@@ -316,14 +301,8 @@ pub(crate) fn lane_transfer_amounts(
     let gas = LANE_TRANSFER_GAS as u128;
     let extra = l1_fee + operator_fee;
     let val = U256::from_u128(value);
-    let required = match checked_add(U256::from_u128(extra + max_fee * gas), val) {
-        Some(total) => total,
-        None => return None,
-    };
-    let spent = match checked_add(U256::from_u128(extra + price * gas), val) {
-        Some(total) => total,
-        None => return None,
-    };
+    let required = checked_add(U256::from_u128(extra + max_fee * gas), val)?;
+    let spent = checked_add(U256::from_u128(extra + price * gas), val)?;
     Some(LaneTransfer {
         required,
         spent,

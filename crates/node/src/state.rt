@@ -55,8 +55,6 @@ impl Shelves for Hashed {
 pub type CodeCache = Codes<Hashed>;
 
 pub struct Codes<M: Shelves> {
-    pub hits: u64,
-    pub misses: u64,
     young: M::Codes,
     old: M::Codes,
     young_bytes: usize,
@@ -74,22 +72,7 @@ impl<M: Shelves> Codes<M> {
     pub fn holding(budget: usize) -> Codes<M>
         ensures { M-Codes-Shelf.lawful ≡ true → (M-Codes-Shelf.entries result.young ≡ []) × (M-Codes-Shelf.entries result.old ≡ []) }
     {
-        Codes { young: M::Codes::bare(), old: M::Codes::bare(), young_bytes: 0, budget, hits: 0, misses: 0 }
-    }
-
-    #[never_panics]
-    pub fn len(&self) -> usize {
-        self.young.count().saturating_add(self.old.count())
-    }
-
-    #[never_panics]
-    pub fn budget(&self) -> usize {
-        self.budget
-    }
-
-    #[never_panics]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        Codes { young: M::Codes::bare(), old: M::Codes::bare(), young_bytes: 0, budget }
     }
 
     pub fn get(&mut self, code_hash: &B256) -> Option<Rc<Bytecode>>
@@ -99,22 +82,15 @@ impl<M: Shelves> Codes<M> {
         }
     {
         match self.young.find(code_hash) {
-            Some(code) => {
-                self.hits = self.hits.saturating_add(1);
-                return Some(Rc::clone(code));
-            }
+            Some(code) => return Some(Rc::clone(code)),
             None => {}
         }
         match self.old.take_out(code_hash) {
             Some(code) => {
-                self.hits = self.hits.saturating_add(1);
                 self.insert(code_hash, Rc::clone(&code));
                 Some(code)
             }
-            None => {
-                self.misses = self.misses.saturating_add(1);
-                None
-            }
+            None => None,
         }
     }
 
@@ -155,9 +131,6 @@ fn fill<W: Shelf<[u64; 4], U256>>(slots: &mut W, storage: &[(U256, U256)])
 pub type Overlay<B> = Layered<B, Hashed>;
 
 pub struct Layered<B, M: Shelves> {
-    pub backing_account_reads: u64,
-    pub backing_storage_reads: u64,
-    pub backing_code_reads: u64,
     backing: B,
     accounts: M::Accounts,
     storage: M::Storage,
@@ -196,9 +169,6 @@ impl<B: Backing, M: Shelves> Layered<B, M> {
             cache,
             hashes: lawful::HashMap::default(),
             empty: Rc::new(Bytecode::empty()),
-            backing_account_reads: 0,
-            backing_storage_reads: 0,
-            backing_code_reads: 0,
         }
     }
 
@@ -210,8 +180,8 @@ impl<B: Backing, M: Shelves> Layered<B, M> {
               × (result.0.codes ≡ self.codes) × (result.0.cache ≡ self.cache) × (result.0.empty ≡ self.empty)
         }
     {
-        let Layered { backing: old, accounts, storage, wiped, codes, cache, hashes, empty, backing_account_reads, backing_storage_reads, backing_code_reads } = self;
-        (Layered { backing, accounts, storage, wiped, codes, cache, hashes, empty, backing_account_reads, backing_storage_reads, backing_code_reads }, old)
+        let Layered { backing: old, accounts, storage, wiped, codes, cache, hashes, empty } = self;
+        (Layered { backing, accounts, storage, wiped, codes, cache, hashes, empty }, old)
     }
 
     #[never_panics]
@@ -243,11 +213,6 @@ impl<B: Backing, M: Shelves> Layered<B, M> {
         }
     {
         self.hashes.insert(number, *hash);
-    }
-
-    #[never_panics]
-    pub fn tracked_accounts(&self) -> usize {
-        self.accounts.count()
     }
 
     #[never_panics]
@@ -373,7 +338,6 @@ impl<B: Backing, M: Shelves> Database for Layered<B, M> {
             Some(found) => return *found,
             None => {}
         }
-        self.backing_account_reads = self.backing_account_reads.saturating_add(1);
         let loaded = self.backing.account(address);
         self.accounts.put(*address, loaded);
         loaded
@@ -394,7 +358,6 @@ impl<B: Backing, M: Shelves> Database for Layered<B, M> {
             }
             None => {}
         }
-        self.backing_code_reads = self.backing_code_reads.saturating_add(1);
         let bytes = self.backing.code(code_hash);
         let code = Rc::new(Bytecode::new(bytes.as_slice()));
         self.codes.put(*code_hash, Rc::clone(&code));
@@ -414,7 +377,6 @@ impl<B: Backing, M: Shelves> Database for Layered<B, M> {
         if self.wiped.has(address) {
             return U256::ZERO;
         }
-        self.backing_storage_reads = self.backing_storage_reads.saturating_add(1);
         let value = self.backing.storage(address, slot);
         if !self.storage.has(address) {
             self.storage.put(*address, M::Words::bare());

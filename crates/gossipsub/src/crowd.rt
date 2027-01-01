@@ -1,0 +1,455 @@
+#![dialect(Rust)]
+
+use std::collections::VecDeque;
+
+use crate::id::MessageId;
+use crate::rpc::{message_len, RpcBuilder, Subscription};
+
+pub type PeerKey = u64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Offence {
+    InvalidMessage,
+    RejectedMessage,
+    GraftDuringBackoff,
+    BrokenPromise,
+    ControlFlood,
+    MessageFlood,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Penalty {
+    pub peer: PeerKey,
+    pub offence: Offence,
+    pub total: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Opener {
+    Us,
+    Them,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Outbound {
+    pub peer: PeerKey,
+    pub frame: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refusals {
+    pub least_bytes: usize,
+    pub most_ids: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Config {
+    pub history_length: u32,
+    pub heartbeat_ms: u64,
+    pub seen_ttl_ms: u64,
+    pub max_ihave_messages: u32,
+    pub max_transmit_bytes: usize,
+    pub penalty_threshold: u32,
+    pub max_peer_topics: usize,
+    pub max_pending_validation: usize,
+    pub max_seen: usize,
+    pub reject_penalty: u32,
+    pub refusals: Option<Refusals>,
+    pub max_messages_per_heartbeat: usize,
+    pub max_promise_penalty: u32,
+}
+
+impl Config {
+    pub const OP_STACK: Config = Config {
+        history_length: 12,
+        heartbeat_ms: 500,
+        seen_ttl_ms: 120_000,
+        max_ihave_messages: 10,
+        max_transmit_bytes: 10 * 1_048_576,
+        penalty_threshold: 10,
+        max_peer_topics: 64,
+        max_pending_validation: 256,
+        max_seen: 8192,
+        reject_penalty: 10,
+        refusals: None,
+        max_messages_per_heartbeat: usize::MAX,
+        max_promise_penalty: u32::MAX,
+    };
+}
+
+const MAX_TOPIC_NAME_BYTES: usize = 256;
+const MESH_TARGET: usize = 8;
+const MESH_LOW: usize = 6;
+pub(crate) const MESH_HIGH: usize = 12;
+const MESH_OUTBOUND_MIN: usize = 2;
+const GOSSIP_LAZY: usize = 6;
+const GOSSIP_FACTOR: usize = 4;
+pub(crate) const PRUNE_BACKOFF_SECONDS: u64 = 60;
+const MAX_BACKOFF_SECONDS: u64 = 3_600;
+const BACKOFF_SLACK_MS: u64 = 1_500;
+const IDONTWANT_MS: u64 = 3_000;
+
+pub(crate) struct Peer {
+    key: PeerKey,
+    opener: Opener,
+    topics: Vec<Vec<u8>>,
+    penalty: u32,
+    pub ihave_messages: u32,
+    pub ids_requested: usize,
+    pub builder: RpcBuilder,
+    pub refuses: bool,
+    unwanted: VecDeque<(MessageId, u64)>,
+    told: usize,
+    messages: usize,
+    broken: u32,
+}
+
+pub(crate) struct Topic {
+    pub name: Vec<u8>,
+    pub most_bytes: Option<usize>,
+    pub mesh: Vec<PeerKey>,
+    backoff: Vec<(PeerKey, u64)>,
+}
+
+pub(crate) struct Crowd {
+    pub config: Config,
+    random_state: u64,
+    peers: Vec<Peer>,
+    outbound: Vec<Outbound>,
+    penalties: Vec<Penalty>,
+}
+
+impl Peer {
+    fn has_topic(&self, name: &[u8]) -> bool {
+        self.topics.iter().any(|topic| topic.as_slice() == name)
+    }
+
+    fn beat(&mut self, now_ms: u64) {
+        self.ihave_messages = 0;
+        self.ids_requested = 0;
+        self.told = 0;
+        self.messages = 0;
+        self.broken = 0;
+        self.unwanted.retain(|(_, until)| *until > now_ms);
+    }
+}
+
+impl Topic {
+    pub fn new(name: &[u8]) -> Topic {
+        Topic { name: name.to_vec(), most_bytes: None, mesh: Vec::new(), backoff: Vec::new() }
+    }
+
+    pub fn backoff_until(&self, key: PeerKey) -> Option<u64> {
+        self.backoff.iter().find(|(peer, _)| *peer == key).map(|(_, until)| *until)
+    }
+
+    pub fn back_off(&mut self, key: PeerKey, seconds: u64, now_ms: u64) {
+        let until = now_ms.saturating_add(seconds.min(MAX_BACKOFF_SECONDS).saturating_mul(1000));
+        match self.backoff.iter_mut().find(|(peer, _)| *peer == key) {
+            Some(held) => held.1 = held.1.max(until),
+            None => self.backoff.push((key, until)),
+        }
+    }
+
+    pub fn beat(&mut self, now_ms: u64) {
+        self.backoff.retain(|(_, until)| until.saturating_add(BACKOFF_SLACK_MS) > now_ms);
+    }
+
+    pub fn leave(&mut self, key: PeerKey) {
+        self.mesh.retain(|peer| *peer != key);
+    }
+}
+
+impl Crowd {
+    pub fn new(config: Config, seed: u64) -> Crowd {
+        Crowd { config, random_state: seed | 1, peers: Vec::new(), outbound: Vec::new(), penalties: Vec::new() }
+    }
+
+    fn peer(&self, key: PeerKey) -> Option<&Peer> {
+        self.peers.iter().find(|peer| peer.key == key)
+    }
+
+    pub fn peer_mut(&mut self, key: PeerKey) -> Option<&mut Peer> {
+        self.peers.iter_mut().find(|peer| peer.key == key)
+    }
+
+    pub fn penalty_of(&self, key: PeerKey) -> Option<u32> {
+        Some(self.peer(key)?.penalty)
+    }
+
+    pub fn topic_peers(&self, name: &[u8]) -> usize {
+        self.peers.iter().filter(|peer| peer.has_topic(name)).count()
+    }
+
+    pub fn is_bad(&self, key: PeerKey) -> bool {
+        self.peer(key).is_none_or(|peer| peer.penalty >= self.config.penalty_threshold)
+    }
+
+    pub fn opened_by_us(&self, key: PeerKey) -> bool {
+        self.peer(key).is_some_and(|peer| peer.opener == Opener::Us)
+    }
+
+    pub fn add(&mut self, key: PeerKey, opener: Opener, builder: RpcBuilder) {
+        if self.peer(key).is_none() {
+            self.peers.push(Peer {
+                key,
+                opener,
+                topics: Vec::new(),
+                penalty: 0,
+                ihave_messages: 0,
+                ids_requested: 0,
+                builder,
+                refuses: false,
+                unwanted: VecDeque::new(),
+                told: 0,
+                messages: 0,
+                broken: 0,
+            });
+        }
+    }
+
+    pub fn remove(&mut self, key: PeerKey) {
+        self.peers.retain(|peer| peer.key != key);
+    }
+
+    pub fn penalize(&mut self, key: PeerKey, offence: Offence) {
+        let amount = match offence {
+            Offence::InvalidMessage => 10,
+            Offence::RejectedMessage => self.config.reject_penalty,
+            Offence::GraftDuringBackoff => 5,
+            Offence::BrokenPromise | Offence::ControlFlood => 1,
+            Offence::MessageFlood => 2,
+        };
+        if let Some(peer) = self.peer_mut(key) {
+            peer.penalty = peer.penalty.saturating_add(amount);
+            let total = peer.penalty;
+            self.penalties.push(Penalty { peer: key, offence, total });
+        }
+    }
+
+    pub fn take_penalties(&mut self) -> Vec<Penalty> {
+        core::mem::take(&mut self.penalties)
+    }
+
+    pub fn take_outbound(&mut self) -> Vec<Outbound> {
+        core::mem::take(&mut self.outbound)
+    }
+
+    fn random(&mut self) -> u64 {
+        self.random_state ^= self.random_state >> 12;
+        self.random_state ^= self.random_state << 25;
+        self.random_state ^= self.random_state >> 27;
+        self.random_state.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn shuffled(&mut self, keys: Vec<PeerKey>) -> Vec<PeerKey> {
+        let mut drawn = Vec::with_capacity(keys.len());
+        for key in keys {
+            drawn.push((self.random(), key));
+        }
+        drawn.sort_unstable_by_key(|entry| entry.0);
+        drawn.into_iter().map(|(_, key)| key).collect()
+    }
+
+    fn strangers(&mut self, topic: &Topic) -> Vec<PeerKey> {
+        let most = self.config.penalty_threshold;
+        let usable = |peer: &&Peer| peer.penalty < most && peer.has_topic(&topic.name) && !topic.mesh.contains(&peer.key);
+        let keys = self.peers.iter().filter(usable).map(|peer| peer.key).collect();
+        self.shuffled(keys)
+    }
+
+    pub fn publish_targets(&mut self, topic: &Topic) -> Vec<PeerKey> {
+        if !topic.mesh.is_empty() {
+            return topic.mesh.clone();
+        }
+        let mut targets = self.strangers(topic);
+        targets.truncate(MESH_TARGET);
+        targets
+    }
+
+    pub fn admit(&mut self, key: PeerKey, count: usize) -> usize {
+        let most = self.config.max_messages_per_heartbeat;
+        let Some(peer) = self.peer_mut(key) else { return 0 };
+        let before = peer.messages;
+        peer.messages = before.saturating_add(count);
+        if before <= most && peer.messages > most {
+            self.penalize(key, Offence::MessageFlood);
+        }
+        most.saturating_sub(before).min(count)
+    }
+
+    pub fn join(&mut self, key: PeerKey, name: &[u8]) {
+        let most = self.config.max_peer_topics;
+        if let Some(peer) = self.peer_mut(key) {
+            if name.len() <= MAX_TOPIC_NAME_BYTES && !peer.has_topic(name) && peer.topics.len() < most {
+                peer.topics.push(name.to_vec());
+            }
+        }
+    }
+
+    pub fn leave(&mut self, key: PeerKey, name: &[u8]) {
+        if let Some(peer) = self.peer_mut(key) {
+            peer.topics.retain(|topic| topic.as_slice() != name);
+        }
+    }
+
+    pub fn announce(&mut self, subscription: Subscription<'_>) {
+        for peer in self.peers.iter_mut() {
+            peer.builder.subscription(subscription);
+        }
+    }
+
+    pub fn note_unwanted(&mut self, key: PeerKey, ids: &[&[u8]], now_ms: u64) {
+        let (Some(refusals), Some(peer)) = (self.config.refusals, self.peers.iter_mut().find(|peer| peer.key == key)) else { return };
+        for id in ids.iter().filter_map(|id| MessageId::new(id)) {
+            peer.told = peer.told.saturating_add(1);
+            if peer.told > refusals.most_ids {
+                if peer.told == refusals.most_ids.saturating_add(1) {
+                    self.penalize(key, Offence::ControlFlood);
+                }
+                return;
+            }
+            if peer.unwanted.len() >= refusals.most_ids {
+                peer.unwanted.pop_front();
+            }
+            peer.unwanted.push_back((id, now_ms.saturating_add(IDONTWANT_MS)));
+        }
+    }
+
+    pub fn refuse_copies(&mut self, mesh: &[PeerKey], from: PeerKey, id: MessageId, size: usize) {
+        if self.config.refusals.is_some_and(|refusals| size >= refusals.least_bytes) {
+            for peer in self.peers.iter_mut().filter(|peer| peer.refuses && peer.key != from && mesh.contains(&peer.key)) {
+                peer.builder.idontwant(&[id]);
+            }
+        }
+    }
+
+    pub fn flush(&mut self) {
+        for peer in self.peers.iter_mut() {
+            if let Some(frame) = peer.builder.take_frame() {
+                self.outbound.push(Outbound { peer: peer.key, frame });
+            }
+        }
+    }
+
+    pub fn send(&mut self, key: PeerKey, topic: &[u8], data: &[u8]) {
+        let most = self.config.max_transmit_bytes;
+        if let Some(peer) = self.peers.iter_mut().find(|peer| peer.key == key) {
+            if !peer.builder.has_room_for(message_len(topic, data), most) {
+                if let Some(frame) = peer.builder.take_frame() {
+                    self.outbound.push(Outbound { peer: key, frame });
+                }
+            }
+            peer.builder.message(topic, data);
+        }
+    }
+
+    pub fn forward(&mut self, targets: &[PeerKey], topic: &[u8], id: &MessageId, data: &[u8]) -> usize {
+        let mut sent: usize = 0;
+        for key in targets {
+            if self.peer(*key).is_some_and(|peer| !peer.unwanted.iter().any(|(unwanted, _)| unwanted == id)) {
+                self.send(*key, topic, data);
+                sent = sent.saturating_add(1);
+            }
+        }
+        sent
+    }
+
+    pub fn prune(&mut self, topic: &mut Topic, key: PeerKey, backoff_seconds: u64, now_ms: u64) {
+        topic.back_off(key, backoff_seconds, now_ms);
+        if let Some(peer) = self.peer_mut(key) {
+            peer.builder.prune(&topic.name, backoff_seconds);
+        }
+    }
+
+    fn graft(&mut self, topic: &mut Topic, key: PeerKey) {
+        if let Some(peer) = self.peer_mut(key) {
+            topic.mesh.push(key);
+            peer.builder.graft(&topic.name);
+        }
+    }
+
+    fn candidates(&mut self, topic: &Topic, now_ms: u64) -> Vec<PeerKey> {
+        let mut keys = self.strangers(topic);
+        keys.retain(|key| topic.backoff_until(*key).is_none_or(|until| now_ms >= until.saturating_add(BACKOFF_SLACK_MS)));
+        keys
+    }
+
+    pub fn fill_mesh(&mut self, topic: &mut Topic, now_ms: u64) {
+        let size = topic.mesh.len();
+        if size < MESH_LOW {
+            for key in self.candidates(topic, now_ms).into_iter().take(MESH_TARGET.saturating_sub(size)) {
+                self.graft(topic, key);
+            }
+        }
+    }
+
+    fn shrink_mesh(&mut self, topic: &mut Topic, now_ms: u64) {
+        let (mut kept, mut others) = (Vec::new(), Vec::new());
+        let mesh = core::mem::take(&mut topic.mesh);
+        for key in self.shuffled(mesh) {
+            if kept.len() < MESH_OUTBOUND_MIN && self.opened_by_us(key) {
+                kept.push(key);
+            } else {
+                others.push(key);
+            }
+        }
+        kept.append(&mut others);
+        for key in kept {
+            if topic.mesh.len() < MESH_TARGET {
+                topic.mesh.push(key);
+            } else {
+                self.prune(topic, key, PRUNE_BACKOFF_SECONDS, now_ms);
+            }
+        }
+    }
+
+    pub fn maintain_mesh(&mut self, topic: &mut Topic, now_ms: u64) {
+        for key in core::mem::take(&mut topic.mesh) {
+            if self.is_bad(key) {
+                self.prune(topic, key, PRUNE_BACKOFF_SECONDS, now_ms);
+            } else {
+                topic.mesh.push(key);
+            }
+        }
+        self.fill_mesh(topic, now_ms);
+        if topic.mesh.len() > MESH_HIGH {
+            self.shrink_mesh(topic, now_ms);
+        }
+        let ours = topic.mesh.iter().filter(|key| self.opened_by_us(**key)).count();
+        if topic.mesh.len() >= MESH_LOW && ours < MESH_OUTBOUND_MIN {
+            let mut found = self.candidates(topic, now_ms);
+            found.retain(|key| self.opened_by_us(*key));
+            for key in found.into_iter().take(MESH_OUTBOUND_MIN.saturating_sub(ours)) {
+                self.graft(topic, key);
+            }
+        }
+    }
+
+    pub fn gossip(&mut self, topic: &Topic, ids: &[MessageId]) {
+        if ids.is_empty() {
+            return;
+        }
+        let strangers = self.strangers(topic);
+        let most = strangers.len().div_ceil(GOSSIP_FACTOR).max(GOSSIP_LAZY);
+        for key in strangers.into_iter().take(most) {
+            if let Some(peer) = self.peer_mut(key) {
+                peer.builder.ihave(&topic.name, ids);
+            }
+        }
+    }
+
+    pub fn beat(&mut self, broken: &[PeerKey], decay: u32, now_ms: u64) {
+        for peer in self.peers.iter_mut() {
+            peer.beat(now_ms);
+            peer.penalty = peer.penalty.saturating_sub(decay);
+        }
+        let most = self.config.max_promise_penalty;
+        for key in broken {
+            if let Some(peer) = self.peer_mut(*key).filter(|peer| peer.broken < most) {
+                peer.broken = peer.broken.saturating_add(1);
+                self.penalize(*key, Offence::BrokenPromise);
+            }
+        }
+    }
+}

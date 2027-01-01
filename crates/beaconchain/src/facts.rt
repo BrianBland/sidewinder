@@ -7,7 +7,6 @@ use forkchoice::Balances;
 use forkchoice::Checkpoint;
 use gossiprules::chain::After;
 use gossiprules::chain::Bid;
-use gossiprules::chain::BuilderFacts;
 use gossiprules::chain::Payload;
 use gossiprules::chain::Status;
 use gossiprules::epochs::Committees;
@@ -31,7 +30,6 @@ pub struct Record {
     pub hash: Root,
     pub parent_hash: Root,
     pub decisions: [Root; 3],
-    pub slashed: Vec<u32>,
     pub status: Status,
     pub payload: Payload,
     pub offer: Option<Offer>,
@@ -42,18 +40,8 @@ pub struct Offer {
     pub after: After,
     pub commitments: Vec<u8>,
     pub payload_gas_limit: Option<u64>,
-    pub exits: Option<Vec<u8>>,
     pub payload_seen: bool,
-    pub builder: Option<BuilderFacts>,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct HeadFacts {
-    pub slot: u64,
-    pub late: bool,
-    pub twice: bool,
-    pub full: bool,
-    pub full_next: bool,
+    pub builder: Option<[u8; 48]>,
 }
 
 pub struct Facts {
@@ -69,7 +57,6 @@ pub struct Facts {
     pub pinned: [Checkpoint; PINNED],
     pub finalized: Checkpoint,
     pub head: Root,
-    pub head_facts: HeadFacts,
     ghost spans: { 0 < slots_per_epoch },
 }
 
@@ -94,7 +81,7 @@ pub fn decisions_of(preset: &Preset, state: &BeaconState, epoch: u64, own: &Root
     Ok(found)
 }
 
-pub fn balances_of(preset: &Preset, state: &BeaconState, epoch: u64) -> Balances {
+pub fn balances_of(preset: &Preset, state: &BeaconState, epoch: u64) -> Option<Balances> {
     let effective = state.effective_balances();
     let slashed = state.slashed();
     Balances::filled(preset.effective_balance_increment, effective.len(), |index: usize| match (effective.get(index), slashed.get(index)) {
@@ -118,7 +105,6 @@ impl Facts {
             pinned: [finalized; PINNED],
             finalized: finalized,
             head: finalized.root,
-            head_facts: HeadFacts::default(),
         }
     }
 
@@ -144,11 +130,6 @@ impl Facts {
 
     pub fn find(&self, root: &Root) -> Option<&Record> {
         self.records.get(root)
-    }
-
-    pub fn limited_to(mut self, most: usize) -> Facts {
-        self.most = most;
-        self
     }
 
     pub fn put(&mut self, root: Root, record: Record) -> Vec<Root> {
@@ -271,13 +252,7 @@ impl Facts {
     }
 
     fn offer_of(&self, root: &Root) -> Option<&Offer> {
-        match self.records.get(root) {
-            Some(record) => match &record.offer {
-                Some(offer) => Some(offer),
-                None => None,
-            },
-            None => None,
-        }
+        self.records.get(root)?.offer.as_ref()
     }
 
     pub fn payload_came(&mut self, root: &Root, sent: Option<&Envelope>) {
@@ -286,20 +261,13 @@ impl Facts {
                 offer.payload_seen = true;
                 if let Some(envelope) = sent {
                     offer.payload_gas_limit = Some(envelope.gas_limit);
-                    offer.exits = Some(envelope.exits.clone());
                 }
             }
         }
     }
 
     pub fn with_hash(&self, hash: &Root) -> Vec<Root> {
-        let mut found: Vec<Root> = Vec::new();
-        for (root, record) in self.records.iter() {
-            if record.hash == *hash {
-                found.push(*root);
-            }
-        }
-        found
+        self.records.iter().filter(|(_, record)| record.hash == *hash).map(|(root, _)| *root).collect()
     }
 
     pub fn dropped<F: Fn(&Root) -> bool>(&mut self, held: F) -> Vec<(u64, Root)> {
@@ -350,11 +318,11 @@ impl Facts {
         None
     }
 
-    pub fn put_balances(&mut self, checkpoint: Checkpoint, balances: Balances) {
+    pub fn put_balances(&mut self, checkpoint: Checkpoint, balances: Option<Balances>) {
+        let Some(balances) = balances else { return };
         if let Some(at) = self.place_of(&checkpoint) {
             self.balances.remove(at);
-        }
-        if self.balances.len() >= MOST_BALANCES {
+        } else if self.balances.len() >= MOST_BALANCES {
             if let Some(at) = self.loose() {
                 self.balances.remove(at);
             }
@@ -362,54 +330,29 @@ impl Facts {
         self.balances.push((checkpoint, balances));
     }
 
-    pub fn copy_balances(&mut self, from: &Checkpoint, to: Checkpoint) -> bool {
-        let copy = match self.place_of(from) {
-            Some(at) => self.balances[at].1.clone(),
-            None => return false,
-        };
-        self.put_balances(to, copy);
-        true
+    pub fn copy_balances(&mut self, from: &Checkpoint, to: Checkpoint) {
+        if let Some(at) = self.place_of(from) {
+            let copy = self.balances[at].1.clone();
+            self.put_balances(to, Some(copy));
+        }
     }
 
     pub fn put_committees(&mut self, made: &[Arc<Committees>]) {
-        let mut at: usize = 0;
-        while at < made.len() {
-            let mut held = false;
-            let mut place: usize = 0;
-            while place < self.committees.len() {
-                if self.committees[place].epoch == made[at].epoch && self.committees[place].decision == made[at].decision {
-                    self.committees[place] = made[at].clone();
-                    held = true;
-                }
-                place += 1;
-            }
-            if !held {
+        for fresh in made.iter() {
+            if let Some(held) = self.committees.iter_mut().find(|held| held.is_of(fresh.epoch, &fresh.decision)) {
+                *held = fresh.clone();
+            } else {
                 if self.committees.len() >= MOST_COMMITTEES {
                     self.committees.remove(0);
                 }
-                self.committees.push(made[at].clone());
+                self.committees.push(fresh.clone());
             }
-            at += 1;
         }
     }
 
     pub fn committees_of(&self, root: &Root, epoch: u64) -> Option<&Arc<Committees>> {
         let decision = gossiprules::Chain::decision(self, root, self.decision_slot(epoch));
-        let mut at: usize = 0;
-        while at < self.committees.len() {
-            if self.committees[at].epoch == epoch && self.committees[at].decision == decision {
-                return Some(&self.committees[at]);
-            }
-            at += 1;
-        }
-        None
-    }
-
-    pub fn slashed_before(&self, parent: &Root, epoch: u64) -> Vec<u32> {
-        match self.records.get(parent) {
-            Some(record) => if self.epoch_of(record.slot) == epoch { record.slashed.clone() } else { Vec::new() },
-            None => Vec::new(),
-        }
+        self.committees.iter().find(|held| held.is_of(epoch, &decision))
     }
 }
 
@@ -422,31 +365,19 @@ impl gossiprules::Chain for Facts {
     }
 
     fn slot(&self, root: &Root) -> Option<u64> {
-        match self.records.get(root) {
-            Some(record) => Some(record.slot),
-            None => None,
-        }
+        Some(self.records.get(root)?.slot)
     }
 
     fn parent(&self, root: &Root) -> Option<Root> {
-        match self.records.get(root) {
-            Some(record) => Some(record.parent),
-            None => None,
-        }
+        Some(self.records.get(root)?.parent)
     }
 
     fn payload(&self, root: &Root) -> Payload {
-        match self.records.get(root) {
-            Some(record) => record.payload,
-            None => Payload::NotValidated,
-        }
+        self.records.get(root).map_or(Payload::NotValidated, |record| record.payload)
     }
 
     fn payload_seen(&self, root: &Root) -> bool {
-        match self.offer_of(root) {
-            Some(offer) => offer.payload_seen,
-            None => false,
-        }
+        self.offer_of(root).is_some_and(|offer| offer.payload_seen)
     }
 
     fn bid(&self, root: &Root) -> Option<Bid> {
@@ -461,13 +392,12 @@ impl gossiprules::Chain for Facts {
         Some(self.offer_of(root)?.after)
     }
 
-    fn child_after(&self, root: &Root, slot: u64) -> bool {
-        for (_, record) in self.records.iter() {
-            if record.parent == *root && record.slot > slot {
-                return true;
-            }
+    fn execution_head(&self, root: &Root) -> Option<Root> {
+        let record = self.records.get(root)?;
+        match &record.offer {
+            Some(offer) => Some(offer.after.latest_block_hash),
+            None => Some(record.hash),
         }
-        false
     }
 
     fn payload_gas_limit_before(&self, root: &Root) -> Option<u64> {
@@ -477,34 +407,12 @@ impl gossiprules::Chain for Facts {
             let record = self.records.get(&at)?;
             let parent = self.records.get(&record.parent)?;
             if record.parent_hash == parent.hash {
-                return match &parent.offer {
-                    Some(offer) => offer.payload_gas_limit,
-                    None => None,
-                };
+                return parent.offer.as_ref()?.payload_gas_limit;
             }
             at = record.parent;
             steps += 1;
         }
         None
-    }
-
-    fn builder_exits(&self, root: &Root) -> Option<&[u8]> {
-        match &self.offer_of(root)?.exits {
-            Some(exits) => Some(exits.as_slice()),
-            None => None,
-        }
-    }
-
-    fn head_late(&self) -> bool {
-        self.head_facts.late
-    }
-
-    fn head_equivocation(&self) -> bool {
-        self.head_facts.twice
-    }
-
-    fn head_builds_on_full(&self, slot: u64) -> bool {
-        if slot > 0 && slot - 1 == self.head_facts.slot { self.head_facts.full_next } else { self.head_facts.full }
     }
 
     fn ancestor(&self, root: &Root, slot: u64) -> Option<Root> {
@@ -537,18 +445,11 @@ impl gossiprules::Chain for Facts {
             }
             at += 1;
         }
-        match gossiprules::Chain::ancestor(self, root, slot) {
-            Some(found) => found,
-            None => [0u8; 32],
-        }
+        gossiprules::Chain::ancestor(self, root, slot).unwrap_or([0u8; 32])
     }
 
     fn finalized(&self) -> (u64, Root) {
         (self.finalized.epoch, self.finalized.root)
-    }
-
-    fn head(&self) -> Root {
-        self.head
     }
 }
 
@@ -563,36 +464,22 @@ impl forkchoice::Chain for Facts {
         }
     }
 
-    fn committees(&mut self, state: &Root, slot: u64, members: &mut Vec<u32>) -> bool {
+    fn committee(&mut self, state: &Root, slot: u64) -> Option<Vec<u32>> {
         let epoch = self.epoch_of(slot);
         let into = slot % self.slots_per_epoch;
-        match self.committees_of(state, epoch) {
-            Some(found) => {
-                let per_slot = found.per_slot();
-                let mut index: u64 = 0;
-                while index < per_slot {
-                    match found.committee(self.slots_per_epoch, into, index) {
-                        Some(part) => members.extend_from_slice(part),
-                        None => return false,
-                    }
-                    index += 1;
-                }
-                true
-            }
+        let found = match self.committees_of(state, epoch) {
+            Some(found) => found,
             None => {
                 self.wanted_committees = Some((*state, slot));
-                false
+                return None;
             }
+        };
+        let mut members: Vec<u32> = Vec::new();
+        let mut index: u64 = 0;
+        while index < found.per_slot() {
+            members.extend_from_slice(found.committee(self.slots_per_epoch, into, index)?);
+            index += 1;
         }
-    }
-
-    fn slashed_since_epoch_start(&mut self, state: &Root, slashed: &mut Vec<u32>) -> bool {
-        match self.records.get(state) {
-            Some(record) => {
-                slashed.extend_from_slice(record.slashed.as_slice());
-                true
-            }
-            None => false,
-        }
+        Some(members)
     }
 }

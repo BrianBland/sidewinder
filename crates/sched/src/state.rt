@@ -8,42 +8,22 @@ use evm::AccountInfo;
 use evm::Address;
 use evm::Bytecode;
 use evm::Database;
-use evm::Desk;
-use evm::Env;
-use evm::Flight;
 use evm::FrozenCode;
-use evm::Gate;
-use evm::Journal;
-use evm::Landing;
-use evm::NativeCall;
-use evm::NativeResult;
-use evm::NativeSet;
-use evm::PrecompileResult;
-use evm::Script;
-use evm::Spec;
-use evm::Vision;
 use evm::B256;
 use evm::KECCAK_EMPTY;
-use executor::Speculation;
 use u256::U256;
 
-use crate::scouts::Mission;
+use crate::park::Key;
+use crate::park::Value;
 
 pub struct Wait {
-    pub(crate) checking: bool,
     pub(crate) loan: Option<std::sync::Weak<crate::park::Loan>>,
-    pub(crate) mission: Option<Arc<Mission>>,
-    pub(crate) flits: bool,
-    pub(crate) absent: bool,
-    pub patience: u32,
-    pub nanos: u64,
-    pub stops: u32,
 }
 
 impl Wait {
     #[never_panics]
     pub fn patient() -> Wait {
-        Wait { checking: false, loan: None, mission: None, flits: false, absent: false, patience: u32::MAX, nanos: 0, stops: 0 }
+        Wait { loan: None }
     }
 }
 
@@ -61,34 +41,17 @@ pub trait StateReader {
     #[never_panics]
     fn executed(&self) {}
     #[never_panics]
-    fn waited(&self, _raw: &[u8], _nanos: u64) {}
-    #[never_panics]
     fn expired(&self) -> bool {
         false
     }
     #[never_panics]
-    fn patience(&self) -> u32 {
-        u32::MAX
-    }
-    #[never_panics]
-    fn waits(&self) -> u32 {
-        0
-    }
-    #[never_panics]
-    fn probing(&self) -> bool {
-        false
-    }
-    #[never_panics]
-    fn account_within(&self, address: &Address, _wait: &mut Wait) -> Option<Option<AccountInfo>> {
-        self.account(address)
-    }
-    #[never_panics]
-    fn storage_within(&self, address: &Address, slot: &U256, _wait: &mut Wait) -> Option<U256> {
-        self.storage(address, slot)
-    }
-    #[never_panics]
-    fn code_within(&self, code_hash: &B256, _wait: &mut Wait) -> Option<Vec<u8>> {
-        self.code(code_hash)
+    fn within(&self, key: &Key, _wait: &mut Wait) -> Option<Value> {
+        match key {
+            Key::Account(address) => self.account(address).map(Value::Account),
+            Key::Slot(address, slot) => self.storage(address, &U256(*slot)).map(Value::Slot),
+            Key::Code(hash) => self.code(hash).map(Value::Code),
+            Key::Hash(number) => self.block_hash(*number).map(Value::Hash),
+        }
     }
     #[never_panics]
     fn image(&self, _code_hash: &B256) -> Option<Arc<FrozenCode>> {
@@ -96,52 +59,6 @@ pub trait StateReader {
     }
     #[never_panics]
     fn publish(&self, _code_hash: &B256, _image: FrozenCode) {}
-    #[never_panics]
-    fn ahead(&self) -> bool {
-        false
-    }
-    #[never_panics]
-    fn resident_account(&self, _address: &Address, _wait: &mut Wait) -> Option<Option<AccountInfo>> {
-        None
-    }
-    #[never_panics]
-    fn resident_storage(&self, _address: &Address, _key: &U256, _wait: &mut Wait) -> Option<U256> {
-        None
-    }
-    #[never_panics]
-    fn stalls(&self, _address: &Address, _slot: Option<&U256>) -> Option<u64> {
-        None
-    }
-    #[never_panics]
-    fn scouts(&self) -> bool {
-        false
-    }
-    #[never_panics]
-    fn call_back(&self) {}
-    #[never_panics]
-    fn landed(&self, _address: &Address, _slot: Option<&U256>, _ticket: &mut u64) -> bool {
-        true
-    }
-    #[never_panics]
-    fn glimpse_account(&self, _address: &Address) -> Option<Option<AccountInfo>> {
-        None
-    }
-    #[never_panics]
-    fn glimpse_storage(&self, _address: &Address, _slot: &U256) -> Option<U256> {
-        None
-    }
-    #[never_panics]
-    fn glimpse_code(&self, _code_hash: &B256) -> Option<Vec<u8>> {
-        None
-    }
-    #[never_panics]
-    fn foreseen(&self, _vision: &Vision) {}
-    #[never_panics]
-    fn wrote(&self, _speculation: &Speculation) {}
-    #[never_panics]
-    fn hint(&self, _address: &Address) -> bool {
-        false
-    }
 }
 
 #[never_panics]
@@ -150,185 +67,6 @@ pub fn publish_codes<S: StateReader>(base: &S, codes: &HashMap<B256, Rc<Bytecode
         if (code.analyzed() || code.delegation_target().is_some()) && base.image(code_hash).is_none() {
             base.publish(code_hash, code.freeze());
         }
-    }
-}
-
-pub trait Lane: NativeSet {
-    fn begin(&self);
-    fn tainted(&self) -> bool;
-}
-
-pub trait Lanes {
-    type Lane: Lane;
-    fn open(&self) -> Self::Lane;
-}
-
-pub struct SharedNatives<'a, N> {
-    pub natives: &'a N,
-}
-
-pub struct SharedLane<'a, N> {
-    natives: &'a N,
-}
-
-impl<'a, N: NativeSet> NativeSet for SharedLane<'a, N> {
-    const COMPILES: bool = N::COMPILES;
-
-    #[inline]
-    #[never_panics]
-    fn ready(&self, script: &Script, cell: u32) -> u32 {
-        self.natives.ready(script, cell)
-    }
-
-    #[inline]
-    fn fly<D: Database>(&self, flight: Flight, desk: &mut Desk<D>) -> Option<Landing> {
-        self.natives.fly(flight, desk)
-    }
-
-    #[inline]
-    #[never_panics]
-    fn board<D: Database>(&self, script: &Script, gate: &mut Gate) -> bool {
-        self.natives.board::<D>(script, gate)
-    }
-
-    #[inline]
-    #[never_panics]
-    fn settle(&self, script: &Script, cell: u32, gate: &mut Gate) -> u64 {
-        self.natives.settle(script, cell, gate)
-    }
-
-    #[never_panics]
-    fn contains(&self, address: &Address) -> bool {
-        self.natives.contains(address)
-    }
-
-    fn run<D: Database>(
-        &self,
-        journal: &mut Journal<D>,
-        env: &Env,
-        spec: &Spec,
-        call: &NativeCall,
-        input: &[u8],
-    ) -> PrecompileResult {
-        self.natives.run(journal, env, spec, call, input)
-    }
-
-    #[never_panics]
-    fn prewarmed(&self, address: &Address) -> bool {
-        self.natives.prewarmed(address)
-    }
-
-    fn run_native<D: Database>(
-        &self,
-        journal: &mut Journal<D>,
-        env: &Env,
-        spec: &Spec,
-        call: &NativeCall,
-        input: &[u8],
-    ) -> NativeResult {
-        self.natives.run_native(journal, env, spec, call, input)
-    }
-}
-
-impl<'a, N: NativeSet> Lane for SharedLane<'a, N> {
-    #[never_panics]
-    fn begin(&self) {}
-
-    #[never_panics]
-    fn tainted(&self) -> bool {
-        false
-    }
-}
-
-impl<'a, N: NativeSet> Lanes for SharedNatives<'a, N> {
-    type Lane = SharedLane<'a, N>;
-
-    #[never_panics]
-    fn open(&self) -> SharedLane<'a, N> {
-        SharedLane { natives: self.natives }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub struct OwnedNatives<N> {
-    pub natives: N,
-}
-
-impl<N: NativeSet> NativeSet for OwnedNatives<N> {
-    const COMPILES: bool = N::COMPILES;
-
-    #[inline]
-    #[never_panics]
-    fn ready(&self, script: &Script, cell: u32) -> u32 {
-        self.natives.ready(script, cell)
-    }
-
-    #[inline]
-    fn fly<D: Database>(&self, flight: Flight, desk: &mut Desk<D>) -> Option<Landing> {
-        self.natives.fly(flight, desk)
-    }
-
-    #[inline]
-    #[never_panics]
-    fn board<D: Database>(&self, script: &Script, gate: &mut Gate) -> bool {
-        self.natives.board::<D>(script, gate)
-    }
-
-    #[inline]
-    #[never_panics]
-    fn settle(&self, script: &Script, cell: u32, gate: &mut Gate) -> u64 {
-        self.natives.settle(script, cell, gate)
-    }
-
-    #[never_panics]
-    fn contains(&self, address: &Address) -> bool {
-        self.natives.contains(address)
-    }
-
-    fn run<D: Database>(
-        &self,
-        journal: &mut Journal<D>,
-        env: &Env,
-        spec: &Spec,
-        call: &NativeCall,
-        input: &[u8],
-    ) -> PrecompileResult {
-        self.natives.run(journal, env, spec, call, input)
-    }
-
-    #[never_panics]
-    fn prewarmed(&self, address: &Address) -> bool {
-        self.natives.prewarmed(address)
-    }
-
-    fn run_native<D: Database>(
-        &self,
-        journal: &mut Journal<D>,
-        env: &Env,
-        spec: &Spec,
-        call: &NativeCall,
-        input: &[u8],
-    ) -> NativeResult {
-        self.natives.run_native(journal, env, spec, call, input)
-    }
-}
-
-impl<N: NativeSet> Lane for OwnedNatives<N> {
-    #[never_panics]
-    fn begin(&self) {}
-
-    #[never_panics]
-    fn tainted(&self) -> bool {
-        false
-    }
-}
-
-impl<N: NativeSet + Clone> Lanes for OwnedNatives<N> {
-    type Lane = OwnedNatives<N>;
-
-    #[never_panics]
-    fn open(&self) -> OwnedNatives<N> {
-        OwnedNatives { natives: self.natives.clone() }
     }
 }
 
@@ -352,42 +90,6 @@ impl<'a, S: StateReader> ReaderDb<'a, S> {
 }
 
 #[never_panics]
-pub fn load_code_patient<S: StateReader>(
-    base: &S,
-    cache: &mut HashMap<B256, Rc<Bytecode>>,
-    empty: &Rc<Bytecode>,
-    code_hash: &B256,
-) -> Option<Rc<Bytecode>> {
-    if *code_hash == KECCAK_EMPTY {
-        return Some(Rc::clone(empty));
-    }
-    let cached: Option<Rc<Bytecode>> = match cache.get(code_hash) {
-        Some(code) => Some(Rc::clone(code)),
-        None => None,
-    };
-    match cached {
-        Some(code) => return Some(code),
-        None => {}
-    }
-    match base.image(code_hash) {
-        Some(image) => {
-            let code = Rc::new(Bytecode::thaw(&image));
-            cache.insert(*code_hash, Rc::clone(&code));
-            return Some(code);
-        }
-        None => {}
-    }
-    match base.code(code_hash) {
-        Some(bytes) => {
-            let code = Rc::new(Bytecode::new(bytes.as_slice()));
-            cache.insert(*code_hash, Rc::clone(&code));
-            Some(code)
-        }
-        None => None,
-    }
-}
-
-#[never_panics]
 pub fn load_code<S: StateReader>(
     base: &S,
     cache: &mut HashMap<B256, Rc<Bytecode>>,
@@ -398,30 +100,15 @@ pub fn load_code<S: StateReader>(
     if *code_hash == KECCAK_EMPTY {
         return Some(Rc::clone(empty));
     }
-    let cached: Option<Rc<Bytecode>> = match cache.get(code_hash) {
-        Some(code) => Some(Rc::clone(code)),
-        None => None,
-    };
-    match cached {
-        Some(code) => return Some(code),
-        None => {}
+    if let Some(code) = cache.get(code_hash) {
+        return Some(Rc::clone(code));
     }
-    match base.image(code_hash) {
-        Some(image) => {
-            let code = Rc::new(Bytecode::thaw(&image));
-            cache.insert(*code_hash, Rc::clone(&code));
-            return Some(code);
-        }
-        None => {}
-    }
-    match base.code_within(code_hash, wait) {
-        Some(bytes) => {
-            let code = Rc::new(Bytecode::new(bytes.as_slice()));
-            cache.insert(*code_hash, Rc::clone(&code));
-            Some(code)
-        }
-        None => None,
-    }
+    let code = Rc::new(match base.image(code_hash) {
+        Some(image) => Bytecode::thaw(&image),
+        None => Bytecode::new(base.within(&Key::Code(*code_hash), wait)?.code()?.as_slice()),
+    });
+    cache.insert(*code_hash, Rc::clone(&code));
+    Some(code)
 }
 
 impl<'a, S: StateReader> Database for ReaderDb<'a, S> {
@@ -438,7 +125,7 @@ impl<'a, S: StateReader> Database for ReaderDb<'a, S> {
 
     #[never_panics]
     fn code_by_hash(&mut self, code_hash: &B256) -> Rc<Bytecode> {
-        match load_code_patient(self.base, &mut self.codes, &self.empty, code_hash) {
+        match load_code(self.base, &mut self.codes, &self.empty, code_hash, &mut Wait::patient()) {
             Some(code) => code,
             None => {
                 self.missing = self.missing.saturating_add(1);

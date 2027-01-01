@@ -1,15 +1,10 @@
-mod archive;
 mod cases;
-mod chain;
 mod fork_choice;
 mod gossip;
-mod profile;
+mod light;
+mod names;
 mod replay;
 mod source;
-mod speed;
-mod steps;
-mod tree;
-mod walk;
 mod yaml;
 
 use std::collections::BTreeMap;
@@ -18,8 +13,8 @@ use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
 
-use beaconstate::preset::{MAINNET, MINIMAL};
-use beaconstate::{Config, Fork, Forms};
+use beacon::preset::{MAINNET, MINIMAL};
+use beaconstate::{Config, Fork};
 
 use cases::{Env, Outcome};
 use source::{Case, Keep};
@@ -75,20 +70,19 @@ struct Count {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: consensus_driver cases FOLDER|ARCHIVE.tar.gz... [--only RUNNER[/HANDLER]] [--fork NAME] [--preset NAME] [--threads N] [--show N]");
-    eprintln!("       consensus_driver walk FOLDER [HOPS]");
-    eprintln!("       consensus_driver chain FOLDER");
-    eprintln!("       consensus_driver gossip-speed [--block FILE.ssz_snappy] [--count N] [--threads N]");
+    eprintln!("usage: consensus_driver cases ARCHIVE.tar.gz... [--only RUNNER[/HANDLER]] [--fork NAME] [--preset NAME] [--threads N] [--show N]");
+    eprintln!("       consensus_driver replay FOLDER [--signatures on|off|both] [--threads N] [--blocks N] [--no-undo]");
     std::process::exit(2);
 }
 
 fn envs() -> BTreeMap<(String, String), Env> {
     let mut out = BTreeMap::new();
     for (preset_name, preset, config) in [("mainnet", MAINNET, Config::mainnet()), ("minimal", MINIMAL, Config::minimal())] {
-        let fulu = Arc::new(Forms::new(&preset, Fork::Fulu));
-        let gloas = Arc::new(Forms::new(&preset, Fork::Gloas));
-        out.insert((preset_name.to_string(), "fulu".to_string()), Env { forms: fulu.clone(), config: config.clone(), earlier: None });
-        out.insert((preset_name.to_string(), "gloas".to_string()), Env { forms: gloas, config: config.clone(), earlier: Some(fulu) });
+        let (fulu, fulu_names) = names::named(&preset, Fork::Fulu);
+        let (gloas, gloas_names) = names::named(&preset, Fork::Gloas);
+        let fulu = Arc::new(fulu);
+        out.insert((preset_name.to_string(), "fulu".to_string()), Env { forms: fulu.clone(), names: fulu_names, config: config.clone(), earlier: None });
+        out.insert((preset_name.to_string(), "gloas".to_string()), Env { forms: Arc::new(gloas), names: gloas_names, config, earlier: Some(fulu) });
     }
     out
 }
@@ -129,26 +123,15 @@ fn run_cases(words: &[String]) -> bool {
         usage();
     }
     let envs = envs();
-    let sort = |parts: &[&str]| -> Keep {
-        if !envs.contains_key(&(parts[0].to_string(), parts[1].to_string())) {
+    let sort = |case: &Case| -> Keep {
+        if !envs.contains_key(&(case.preset.clone(), case.fork.clone())) {
             return Keep::OtherFork;
         }
-        if fork.as_ref().is_some_and(|fork| fork != parts[1]) || preset.as_ref().is_some_and(|preset| preset != parts[0]) {
-            return Keep::Skip;
-        }
-        if let Some(only) = &only {
-            let wanted = match only.split_once('/') {
-                Some((runner, handler)) => parts[2] == runner && parts[3] == handler,
-                None => parts[2] == only,
-            };
-            if !wanted {
-                return Keep::Skip;
-            }
-        }
-        if name.as_ref().is_some_and(|name| !parts[5].contains(name.as_str())) {
-            return Keep::Skip;
-        }
-        Keep::Run
+        let wanted = fork.as_ref().is_none_or(|fork| *fork == case.fork)
+            && preset.as_ref().is_none_or(|preset| *preset == case.preset)
+            && only.as_ref().is_none_or(|only| *only == case.runner || *only == format!("{}/{}", case.runner, case.handler))
+            && name.as_ref().is_none_or(|name| case.name.contains(name.as_str()));
+        if wanted { Keep::Run } else { Keep::Skip }
     };
     let queue = Queue::new();
     let tally: Mutex<BTreeMap<(String, String, String, String), Count>> = Mutex::new(BTreeMap::new());
@@ -190,22 +173,14 @@ fn run_cases(words: &[String]) -> bool {
         let mut other: BTreeMap<String, usize> = BTreeMap::new();
         let mut read = true;
         for path in &paths {
-            let mut count_other = |preset: &str, fork: &str| *other.entry(format!("{preset} {fork}")).or_default() += 1;
-            if path.is_file() {
-                if let Err(fault) = source::archive_cases(path, &sort, &mut |case| queue.push(case), &mut count_other) {
-                    println!("FAILED {}: {fault}", path.display());
-                    read = false;
-                }
-                continue;
-            }
-            let mut all: Vec<Case> = Vec::new();
-            source::folder_cases(path, &mut all);
-            for case in all {
-                match sort(&[case.preset.as_str(), case.fork.as_str(), case.runner.as_str(), case.handler.as_str(), case.suite.as_str(), case.name.as_str()]) {
-                    Keep::Run => queue.push(case),
-                    Keep::OtherFork => count_other(&case.preset, &case.fork),
-                    Keep::Skip => {}
-                }
+            let mut emit = |case: Case, keep: Keep| match keep {
+                Keep::Run => queue.push(case),
+                Keep::OtherFork => *other.entry(format!("{} {}", case.preset, case.fork)).or_default() += 1,
+                Keep::Skip => {}
+            };
+            if let Err(fault) = source::cases(path, &sort, &mut emit) {
+                println!("FAILED {}: {fault}", path.display());
+                read = false;
             }
         }
         queue.close();
@@ -260,11 +235,6 @@ fn run_cases(words: &[String]) -> bool {
     if failures.len() > show {
         println!("... and {} more failures", failures.len() - show);
     }
-    let accepted = cases::ENVELOPES_ACCEPTED.load(Ordering::Relaxed);
-    let refused = cases::ENVELOPES_REFUSED.load(Ordering::Relaxed);
-    if accepted + refused > 0 {
-        println!("envelopes in the gloas fork_choice cases: {accepted} accepted and {refused} refused, as the cases say");
-    }
     let bent_refused = cases::BENT_REFUSED.load(Ordering::Relaxed);
     let bent_applied = cases::BENT_APPLIED.load(Ordering::Relaxed);
     if bent_refused + bent_applied > 0 {
@@ -288,9 +258,6 @@ fn main() {
     let fine = match words.first().map(|word| word.as_str()) {
         Some("cases") => run_cases(&words[1..]),
         Some("replay") => replay::run(&words[1..]),
-        Some("walk") if words.len() > 1 => walk::run(&words[1..]),
-        Some("chain") if words.len() > 1 => chain::run(&words[1..]),
-        Some("gossip-speed") => speed::run(&words[1..]),
         _ => usage(),
     };
     std::process::exit(if fine { 0 } else { 1 });

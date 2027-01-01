@@ -38,8 +38,6 @@ from Rattle.rlp.specs use header
 from Rattle.keccak.specs use keccak
 from Rattle.evm.crate.needs use
     journal-world-impl-World-bring-returns-clause-room-goal, journal-impl-Journal-D-load_account_commit-returns-clause-kept-goal,
-    journal-impl-Journal-D-commit_delta-returns-clause-kept-goal,
-    journal-impl-Journal-D-commit_delta-returns-goal, journal-impl-Journal-D-commit_delta-returns-in-Some-clause-kept-goal,
     journal-impl-Journal-D-commit_touch-returns-clause-kept-goal,
     journal-impl-Journal-D-commit_created-returns-clause-kept-goal,
     journal-impl-Journal-D-commit_balance-returns-clause-kept-goal,
@@ -48,7 +46,6 @@ from Rattle.evm.crate.needs use
     journal-impl-Journal-D-commit_code-returns-clause-kept-goal,
     journal-impl-Journal-D-commit_slot-returns-in-Some-clause-kept-goal,
     journal-impl-Journal-D-commit_slot-returns-clause-kept-goal,
-    journal-impl-Journal-D-commit_delta-returns-in-Some-goal,
     journal-impl-Journal-D-selfdestruct-returns-clause-gone-goal,
     journal-impl-Journal-D-sload-returns-goal,
     journal-impl-Journal-D-sstore-returns-goal,
@@ -130,7 +127,7 @@ from Rattle.evm.specs use
 from Rattle.evm.specs use
     Applied, Delegates, Invalid, Same, open_code, text, Turned, Warmed, account_place, balance_in, delegation_message, designator, empty_code_hash, face, face_of, nobody,
     pointed, pointing, set_nonce, with_mark, changed_names, created_now, held_word, merged, merged_all, merged_with, places_of, rewritten, run, same, selfdestruct, slot_place, warm
-from Rattle.evm.specs.Lemmas.Asking use added_held, added_none, ended, shown
+from Rattle.evm.specs.Lemmas.Asking use ended, shown
 from Rattle.evm.specs.Lemmas.Merging use
     apart_merged, both_of, dry_next, merged_here, merged_new, names_set, rewritten_end, rewritten_here, rewritten_past
 from Rattle.evm.specs.Lemmas.Bounds use
@@ -229,11 +226,11 @@ journal-world-impl-World-sstore-returns-clause-step known =
     in
     elim known.if-not-same_word.branch [
       inl way ↦
-        stored_run i j word known.args.tag false known.args.self.old known.borrow-warm_slot.new known.if-not-same_word.self
+        stored_run i j word false known.args.self.old known.borrow-warm_slot.new known.if-not-same_word.self
           known.args.self.new (same_word ∙ sym known.same_word.ensures.value ∙ way.if-not-same_word.is)
           known.warm_slot-cold.ensures.step (way.self-is ∙ way.touch.ensures.step) known.store.ensures.step
       | inr way ↦
-        stored_run i j word known.args.tag true known.args.self.old known.borrow-warm_slot.new known.if-not-same_word.self
+        stored_run i j word true known.args.self.old known.borrow-warm_slot.new known.if-not-same_word.self
           known.args.self.new (same_word ∙ sym known.same_word.ensures.value ∙ way.if-not-same_word.is)
           known.warm_slot-cold.ensures.step way.self-is known.store.ensures.step
     ]
@@ -698,7 +695,7 @@ journal-world-impl-World-revert-take_back-allowed known outside =
 pub journal-world-impl-World-load_slot-invariant_of-self {𝓁} : journal-world-impl-World-load_slot-invariant_of-self-goal {𝓁}
 journal-world-impl-World-load_slot-invariant_of-self known =
     let slot : Slot = record {
-      accessed_tx = 0; tag = 0; key = known.args.key; present = known.args.value; original = known.args.value;
+      accessed_tx = 0; key = known.args.key; present = known.args.value; original = known.args.value;
       db_value = known.args.value; from_base = known.args.from_base
     } in
     let set_to : known.borrow-deref_mut.new ≡ set known.fields_of-self.accounts known.args.account known.borrow-file.new =
@@ -993,38 +990,6 @@ journal-impl-Journal-D-sstore-returns generics known it from =
     ((seen.0 ∙ s.present, grind only (seen.1, s.accessed, s.tx), grind only (seen.2, s.accessed, s.tx, s.present, s.original)),
       grind only (known.sstore_at.ensures.db, got.1))
 
-pub journal-impl-Journal-D-commit_delta-returns-in-Some {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-commit_delta-returns-in-Some-goal {𝓁}
-journal-impl-Journal-D-commit_delta-returns-in-Some generics known it from =
-    let key : known.whole-key.result ≡ known.args.key = known.whole-key.ensures.value in
-    (added_held it.now known.args.account known.in-Some.field-0 known.args.key known.args.delta known.whole-next.result
-        known.args.self.old.world known.args.self.new.world known.account.result.now known.element-value.value
-        known.account.ensures.value
-        (ap (λ k. slot_place known.args.account k.field-0 known.args.self.old.world) (sym key) ∙ sym known.held_slot.ensures.place ∙ known.in-Some.is)
-        (grind only (known.element-value.is, known.deref.ensures.value, known.fields_of-value.is))
-        (ap value known.whole-next.ensures.value ∙ known.add.ensures.value)
-        (ap (λ j. j.world) known.end-self ∙ known.amend.ensures.step),
-      ap (λ j. generics.D-Database.state j.db) known.end-self ∙ from)
-
-pub journal-impl-Journal-D-commit_delta-returns {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-commit_delta-returns-goal {𝓁}
-journal-impl-Journal-D-commit_delta-returns generics known it from =
-    let key : known.whole-key.result ≡ known.args.key = known.whole-key.ensures.value in
-    let read : (known.if-storage_cleared.db_value ≡ held_word it.now known.account-2.result.now known.args.key.field-0) × (generics.D-Database.state known.if-storage_cleared.self-db ≡ Some it) =
-      elim known.if-storage_cleared.branch [
-        inl way ↦ (grind only (way.db_value-is, way.if-storage_cleared.is, known.fields_of-value.is), grind only (way.self-db-is, from))
-        | inr way ↦
-          let got = way.storage-db_value.ensures.value it from in
-          (grind only (way.db_value-is, got.0, way.if-storage_cleared.is, known.fields_of-value.is, way.fields_of-value-2.is, way.account-address.ensures.value, known.account-2.ensures.value, key),
-            grind only (way.self-db-is, got.1))
-      ] in
-    (added_none it.now known.args.account known.args.key known.args.delta known.whole-next-2.result known.if-storage_cleared.db_value
-        known.args.self.old.world known.args.self.new.world known.account-2.result.now
-        known.account-2.ensures.value
-        (ap (λ k. slot_place known.args.account k.field-0 known.args.self.old.world) (sym key) ∙ sym known.held_slot.ensures.place ∙ known.in-None.is)
-        read.0
-        (ap value known.whole-next-2.ensures.value ∙ known.add-2.ensures.value)
-        (grind only (known.end-self, known.bring.ensures.step, key)),
-      ap (λ j. generics.D-Database.state j.db) known.end-self ∙ read.1)
-
 pub journal-impl-Journal-D-selfdestruct-returns-clause-gone {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-selfdestruct-returns-clause-gone-goal {𝓁}
 journal-impl-Journal-D-selfdestruct-returns-clause-gone generics known =
     let same_world = known.balance-balance.ensures.world in
@@ -1304,14 +1269,14 @@ types-text-impl-Bytecode-new-returns known =
       equal_appends known.extend_from_slice.ensures.value
         ∙ ap (λ start. start ++ code) known.with_capacity-padded.ensures.value in
     let grown = known.resize.ensures.value in
-    let made = known.new-9.ensures.value in
+    let made = known.new-8.ensures.value in
     let whole : take (count + 33) known.borrow-extend_from_slice.new ≡ code =
       ap (take (count + 33)) copied ∙ take_of_length-le code (grind only counted) in
-    let padded : known.new-9.result.padded ≡ code ++ grown.0 =
+    let padded : known.new-8.result.padded ≡ code ++ grown.0 =
       ap (λ image. image.padded) made ∙ grown.2 ∙ ap (λ start. start ++ grown.0) whole in
-    let long : known.new-9.result.len ≡ length code = ap (λ image. image.len) made ∙ counted in
-    let held : take known.new-9.result.len known.new-9.result.padded ≡ code =
-      ap (λ n. take n known.new-9.result.padded) long ∙ ap (take (length code)) padded ∙ take_left code grown.0 in
+    let long : known.new-8.result.len ≡ length code = ap (λ image. image.len) made ∙ counted in
+    let held : take known.new-8.result.len known.new-8.result.padded ≡ code =
+      ap (λ n. take n known.new-8.result.padded) long ∙ ap (take (length code)) padded ∙ take_left code grown.0 in
     λ i. (held i, long i)
 
 pub auth-authorization_digest-returns {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → auth-authorization_digest-returns-goal {𝓁}
@@ -1631,21 +1596,6 @@ journal-impl-Journal-D-commit_slot-returns-clause-kept generics known under =
       (ap (λ j. j.world) known.end-self ∙ known.bring.ensures.step)
       (under_bringing known.args.self.old.commit_touched known.args.account known.whole-key.result known.if-storage_cleared.db_value known.whole-value.result
         (same known.if-storage_cleared.db_value.field-0 known.whole-value.result.field-0) known.args.self.old.world
-        (subst (λ w. (a : Account) → get_elem? w.accounts known.args.account ≡ Some a → length a.slots < 2 ^ 32) known.bring.ensures.step known.bring.ensures.room) under)
-
-pub journal-impl-Journal-D-commit_delta-returns-in-Some-clause-kept {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-commit_delta-returns-in-Some-clause-kept-goal {𝓁}
-journal-impl-Journal-D-commit_delta-returns-in-Some-clause-kept generics known under =
-    under_same _ _ _ _ (ap (λ j. j.commit_touched) known.end-self ∙ known.amend.ensures.listed)
-      (ap (λ j. j.world) known.end-self ∙ known.amend.ensures.step)
-      (under_amended known.args.self.old.commit_touched known.args.account known.in-Some.field-0 known.whole-next.result
-        (unchanged known.args.account known.in-Some.field-0 known.whole-next.result known.args.self.old.world) known.args.self.old.world under)
-
-pub journal-impl-Journal-D-commit_delta-returns-clause-kept {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-commit_delta-returns-clause-kept-goal {𝓁}
-journal-impl-Journal-D-commit_delta-returns-clause-kept generics known under =
-    under_same _ _ _ _ (ap (λ j. j.commit_touched) known.end-self ∙ known.bring.ensures.listed)
-      (ap (λ j. j.world) known.end-self ∙ known.bring.ensures.step)
-      (under_bringing known.args.self.old.commit_touched known.args.account known.whole-key.result known.if-storage_cleared.db_value known.whole-next-2.result
-        (same known.if-storage_cleared.db_value.field-0 known.whole-next-2.result.field-0) known.args.self.old.world
         (subst (λ w. (a : Account) → get_elem? w.accounts known.args.account ≡ Some a → length a.slots < 2 ^ 32) known.bring.ensures.step known.bring.ensures.room) under)
 
 pub journal-world-impl-World-bring-returns-clause-room {𝓁} : journal-world-impl-World-bring-returns-clause-room-goal {𝓁}

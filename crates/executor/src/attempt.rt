@@ -1,0 +1,58 @@
+#![dialect(Rust)]
+
+use evm::Address;
+use evm::Database;
+use evm::Journal;
+use evm::NativeSet;
+use gas::GasUse;
+use precompiles::BasePrecompiles;
+use types::Transaction;
+use u256::U256;
+
+use crate::engine::Driver;
+use crate::ethereum::execute_ethereum;
+use crate::ethereum::Room;
+use crate::fees::FeeCredits;
+use crate::paying::Limits;
+use crate::running::run_transaction;
+use crate::transaction::BlockContext;
+use crate::transaction::TxOutcome;
+use crate::validity::TxError;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fees {
+    Paid,
+    Deferred,
+}
+
+pub enum Owed {
+    Vaults(Option<FeeCredits>),
+    Tip(U256),
+}
+
+pub struct Done {
+    pub outcome: TxOutcome,
+    pub gas: GasUse,
+    pub owed: Owed,
+}
+
+pub(crate) fn attempt<M: Driver<D, BasePrecompiles, N>, D: Database, N: NativeSet>(
+    machine: &mut M,
+    journal: &mut Journal<D>,
+    context: &BlockContext,
+    natives: &N,
+    tx: &Transaction,
+    sender: &Address,
+    fees: Fees,
+) -> Result<Done, TxError>
+    panics_only_if { bounds-panic ⊎ specs.Unmarked }
+{
+    if context.ethereum {
+        let (outcome, gas, tip) = execute_ethereum(machine, journal, context, natives, tx, sender, &Room::whole(context), fees)?;
+        return Ok(Done { outcome, gas, owed: Owed::Tip(tip) });
+    }
+    let limits = Limits { gas: context.block.gas_limit, footprint: context.block.gas_limit, size: None };
+    let (outcome, deferred) = run_transaction(machine, journal, context, natives, tx, sender, limits, fees == Fees::Deferred)?;
+    let gas = GasUse::plain(outcome.gas_used);
+    Ok(Done { outcome, gas, owed: Owed::Vaults(deferred) })
+}

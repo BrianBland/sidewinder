@@ -1,59 +1,56 @@
+
 from Prim.Native.Nat use suc, zero
-from Rattle.core.specs.Lemmas.Unsafe.Elements use
-    at_back, at_bound, at_drop, at_end, at_front, at_take, drop_next, has_some, same_elements,
-    take_next
-from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_drop, drop_next, has_some
+from Rattle.core.specs.Numbers.Bits use big_endian
 from Rattle.rlp.specs.Lemmas.Digits use value-big_endian
 from native.Bits use bit_or_comm
-from Rattle.derive.crate.proofs.Varint use bit_or_add_shift
 from Rattle.derive.specs use
     NoIdBefore, ValidFrame, ValidFrames, ValidPair, ValidQueue, all_bytes, be_bytes_u16,
-    be_bytes_u32, encode_frames, frame_encode, last_frame, nat_list_eq, prune_go, prune_queue,
-    take_before_id
-from Rattle.derive.types use frame-Frame as Frame
+    be_bytes_u32, encode_frames, frame_encode, last_frame, same_bytes, prune_go, take_before_id
+from Rattle.derive.types use
+    frame-Frame as Frame
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], bit_or, cond, drop, eqb, false, inl, inr, leb, length, ltb,
-    not, refl, take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌,
-    ◌⊎◌
+    List, Some, [], bit_or, cond, drop, false, inl, inr, length, refl, take, true, ℕ, ◌%◌, ◌*◌,
+    ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use
-    drop-append, drop-append_of_le, drop-drop, drop-take, drop_left, drop_of_length-le, get_elem?,
-    get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append, length-drop, length-take,
-    length-take_of_le, take-append, take-append-drop, take-append_of_le, take-take, take_left,
-    take_of_length-le
+    drop-append, drop-drop, drop_left, drop_of_length-le, get_elem?, length-append, length-drop,
+    length-take_of_le, take-append-drop, take-append_of_le, take_left, take_of_length-le
 from std.List use append-nil, append_assoc
 from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.derive.crate.proofs.Varint use
+    bit_or_add_shift
 
 pub each_byte : (xs : List ℕ) → ((i x : ℕ) → get_elem? xs i ≡ Some x → x < 2 ^ 8) → all_bytes xs
 each_byte [] _ = tt
 each_byte (x ∷ rest) every = (every 0 x refl, each_byte rest (λ i. every (suc i)))
 
-pub nat_list_eq_refl : (xs : List ℕ) → nat_list_eq xs xs ≡ true
-nat_list_eq_refl [] = refl
-nat_list_eq_refl (x ∷ xs) = grind only (nat_list_eq_refl xs)
+pub same_bytes_refl : (xs : List ℕ) → same_bytes xs xs ≡ true
+same_bytes_refl [] = refl
+same_bytes_refl (x ∷ xs) = grind only (same_bytes_refl xs)
 
-pub nat_list_eq_sound : (xs ys : List ℕ) → nat_list_eq xs ys ≡ true → xs ≡ ys
-nat_list_eq_sound [] [] _ = refl
-nat_list_eq_sound [] (_ ∷ _) h = absurd (grind only (h))
-nat_list_eq_sound (_ ∷ _) [] h = absurd (grind only (h))
-nat_list_eq_sound (x ∷ xs) (y ∷ ys) h =
-  let parts : (x ≡ y) × (nat_list_eq xs ys ≡ true) = grind only (h) in
-  grind only (parts.0, nat_list_eq_sound xs ys parts.1)
+pub same_bytes_sound : (xs ys : List ℕ) → same_bytes xs ys ≡ true → xs ≡ ys
+same_bytes_sound [] [] _ = refl
+same_bytes_sound [] (_ ∷ _) h = absurd (grind only (h))
+same_bytes_sound (_ ∷ _) [] h = absurd (grind only (h))
+same_bytes_sound (x ∷ xs) (y ∷ ys) h =
+  let parts : (x ≡ y) × (same_bytes xs ys ≡ true) = grind only (h) in
+  grind only (parts.0, same_bytes_sound xs ys parts.1)
 
-pub nat_list_eq_complete : (xs ys : List ℕ) → xs ≡ ys → nat_list_eq xs ys ≡ true
-nat_list_eq_complete xs ys eq = subst (λ z. nat_list_eq xs z ≡ true) eq (nat_list_eq_refl xs)
+pub same_bytes_complete : (xs ys : List ℕ) → xs ≡ ys → same_bytes xs ys ≡ true
+same_bytes_complete xs ys eq = subst (λ z. same_bytes xs z ≡ true) eq (same_bytes_refl xs)
 
-pub nat_list_eq_snoc : (xs ys : List ℕ) (x y : ℕ)
-    → nat_list_eq xs ys ≡ true → x ≡ y → nat_list_eq (xs ++ [ x ]) (ys ++ [ y ]) ≡ true
-nat_list_eq_snoc xs ys x y eq xy =
-  nat_list_eq_complete (xs ++ [ x ]) (ys ++ [ y ]) (grind only (nat_list_eq_sound xs ys eq, xy))
+pub same_bytes_snoc : (xs ys : List ℕ) (x y : ℕ)
+    → same_bytes xs ys ≡ true → x ≡ y → same_bytes (xs ++ [ x ]) (ys ++ [ y ]) ≡ true
+same_bytes_snoc xs ys x y eq xy =
+  same_bytes_complete (xs ++ [ x ]) (ys ++ [ y ]) (grind only (same_bytes_sound xs ys eq, xy))
 
-pub nat_list_eq_false_at : (xs ys : List ℕ) (i x y : ℕ)
-    → get_elem? xs i ≡ Some x → get_elem? ys i ≡ Some y → x ≢ y → nat_list_eq xs ys ≡ false
-nat_list_eq_false_at xs ys i x y hx hy ne =
-  let split : (nat_list_eq xs ys ≡ true) ⊎ (nat_list_eq xs ys ≡ false) = grind in
+pub same_bytes_false_at : (xs ys : List ℕ) (i x y : ℕ)
+    → get_elem? xs i ≡ Some x → get_elem? ys i ≡ Some y → x ≢ y → same_bytes xs ys ≡ false
+same_bytes_false_at xs ys i x y hx hy ne =
+  let split : (same_bytes xs ys ≡ true) ⊎ (same_bytes xs ys ≡ false) = grind in
   elim split [
     inl t ↦
-      let eq : xs ≡ ys = nat_list_eq_sound xs ys t in
+      let eq : xs ≡ ys = same_bytes_sound xs ys t in
       absurd (grind only (eq, hx, hy, ne))
   | inr f ↦ f
   ]
@@ -274,10 +271,6 @@ drain_step q s r h =
     grind only (s1, s2, s3, s4) in
   grind only (t_eq, d_eq)
 
-pub last_frame_snoc : (x : Frame) (xs : List Frame) (y : Frame) → last_frame x (xs ++ [ y ]) ≡ y
-last_frame_snoc x [] y = refl
-last_frame_snoc _ (z ∷ zs) y = last_frame_snoc z zs y
-
 pub take_succ_last : (q : List Frame) (i : ℕ) (x : Frame)
     → get_elem? q i ≡ Some x
     → (hd : Frame) × (tl : List Frame) × (take (i + 1) q ≡ hd ∷ tl) × (last_frame hd tl ≡ x)
@@ -320,14 +313,14 @@ valid_queue_pair_at (x ∷ y ∷ rest) (suc k) a b vq ha hb =
   valid_queue_pair_at (y ∷ rest) k a b vq.1 ha hb'
 
 pub take_before_id_eq : (cid : List ℕ) (q : List Frame) (k : ℕ) (f : Frame)
-    → NoIdBefore cid q k → get_elem? q k ≡ Some f → nat_list_eq f.id cid ≡ true
+    → NoIdBefore cid q k → get_elem? q k ≡ Some f → same_bytes f.id cid ≡ true
     → take_before_id cid q ≡ take k q
 take_before_id_eq cid [] _ _ _ hf _ = absurd (grind only (hf))
 take_before_id_eq cid (x ∷ xs) zero f _ hf hit =
   let xf : x ≡ f = grind only (hf) in
   grind only (xf, hit)
 take_before_id_eq cid (x ∷ xs) (suc k) f no_before hf hit =
-  let x_ne : nat_list_eq x.id cid ≡ false = no_before 0 omega x refl in
+  let x_ne : same_bytes x.id cid ≡ false = no_before 0 omega x refl in
   let no_xs : NoIdBefore cid xs k = λ j lt g hg. no_before (suc j) omega g hg in
   let ih : take_before_id cid xs ≡ take k xs = take_before_id_eq cid xs k f no_xs hf hit in
   grind only (x_ne, ih)
@@ -342,13 +335,13 @@ prune_go_drop_next q i h =
    ap (λ n. drop n (take (i + 1) q ++ drop (i + 2) q)) (sym l) ∙ drop_left (take (i + 1) q) (drop (i + 2) q))
 
 pub length_take_before_id_le : (cid : List ℕ) (l : List Frame) (j : ℕ) (x : Frame)
-    → get_elem? l j ≡ Some x → nat_list_eq x.id cid ≡ true → length (take_before_id cid l) ≤ j
+    → get_elem? l j ≡ Some x → same_bytes x.id cid ≡ true → length (take_before_id cid l) ≤ j
 length_take_before_id_le _ [] _ _ h _ = absurd (grind only (h))
 length_take_before_id_le cid (u ∷ us) zero x hx tx =
   let ux : u ≡ x = grind only (hx) in
   grind only (ux, tx)
 length_take_before_id_le cid (u ∷ us) (suc j) x hx tx =
-  let c : (nat_list_eq u.id cid ≡ true) ⊎ (nat_list_eq u.id cid ≡ false) = grind in
+  let c : (same_bytes u.id cid ≡ true) ⊎ (same_bytes u.id cid ≡ false) = grind in
   elim c [
     inl t ↦ grind only (t)
   | inr f ↦
@@ -358,9 +351,9 @@ length_take_before_id_le cid (u ∷ us) (suc j) x hx tx =
 
 pub prune_go_drain_step : (acc : List Frame) (hd : Frame) (tl : List Frame) (prev next : Frame) (rest : List Frame) (first : ℕ)
     → acc ≡ hd ∷ tl → last_frame hd tl ≡ prev → ValidQueue acc
-    → nat_list_eq prev.id next.id ≡ false → prev.is_last ≡ false → next.number ≡ 0
+    → same_bytes prev.id next.id ≡ false → prev.is_last ≡ false → next.number ≡ 0
     → first < length acc → take_before_id prev.id acc ≡ take first acc
-    → get_elem? acc first ≡ Some prev ⊎ ((pf : Frame) × (get_elem? acc first ≡ Some pf) × (nat_list_eq pf.id prev.id ≡ true))
+    → get_elem? acc first ≡ Some prev ⊎ ((pf : Frame) × (get_elem? acc first ≡ Some pf) × (same_bytes pf.id prev.id ≡ true))
     → ((first ≡ 0) × (prune_go [ next ] rest ≡ prune_go acc (next ∷ rest)))
       ⊎ ((0 < first)
          × ValidQueue (take first acc)
@@ -377,16 +370,16 @@ prune_go_drain_step acc hd tl prev next rest (suc k) eq_acc eq_last vq ne_id not
   let tk_eq : take (suc k) acc ≡ ts.0 ∷ ts.1 = ap (λ n. take n acc) sk_eq ∙ ts.2 in
   let tbi_cons : take_before_id prev.id (hd ∷ tl) ≡ ts.0 ∷ ts.1 =
     ap (take_before_id prev.id) (sym eq_acc) ∙ eq_tbi ∙ tk_eq in
-  let first_f : (pf : Frame) × (get_elem? acc (suc k) ≡ Some pf) × (nat_list_eq pf.id prev.id ≡ true) =
+  let first_f : (pf : Frame) × (get_elem? acc (suc k) ≡ Some pf) × (same_bytes pf.id prev.id ≡ true) =
     elim hit [
-      inl g ↦ (prev, g, nat_list_eq_refl prev.id)
+      inl g ↦ (prev, g, same_bytes_refl prev.id)
     | inr p ↦ p
     ] in
   let top_ne_prev : top.id ≢ first_f.0.id =
     λ same.
       let tbi_same : take_before_id prev.id acc ≡ take (suc k) acc = eq_tbi in
-      let top_eq_prev : nat_list_eq top.id prev.id ≡ true =
-        subst (λ z. nat_list_eq z prev.id ≡ true) (sym same) first_f.2 in
+      let top_eq_prev : same_bytes top.id prev.id ≡ true =
+        subst (λ z. same_bytes z prev.id ≡ true) (sym same) first_f.2 in
       let le_k : length (take_before_id prev.id acc) ≤ k = length_take_before_id_le prev.id acc k top top_h.1 top_eq_prev in
       let eq_sk : length (take_before_id prev.id acc) ≡ suc k = ap length eq_tbi ∙ length-take_of_le (suc k) acc omega in
       absurd (omega (le_k, eq_sk)) in
@@ -398,10 +391,10 @@ prune_go_drain_step acc hd tl prev next rest (suc k) eq_acc eq_last vq ne_id not
     | inr diff_ch ↦ diff_ch.1
     ] in
   let vq_tk : ValidQueue (take (suc k) acc) = valid_queue_take (suc k) acc vq in
-  let rhs : prune_go acc (next ∷ rest) ≡ cond (nat_list_eq top.id next.id) (prune_go (ts.0 ∷ ts.1) rest) (prune_go ((ts.0 ∷ ts.1) ++ [ next ]) rest) =
+  let rhs : prune_go acc (next ∷ rest) ≡ cond (same_bytes top.id next.id) (prune_go (ts.0 ∷ ts.1) rest) (prune_go ((ts.0 ∷ ts.1) ++ [ next ]) rest) =
     grind only (eq_acc, eq_last, ne_id, not_last, z_num, tbi_cons, ts.3) in
-  let lhs : prune_go (take (suc k) acc) (next ∷ rest) ≡ cond (nat_list_eq top.id next.id) (prune_go (ts.0 ∷ ts.1) rest) (prune_go ((ts.0 ∷ ts.1) ++ [ next ]) rest) =
-    let split : (nat_list_eq top.id next.id ≡ true) ⊎ (nat_list_eq top.id next.id ≡ false) = grind in
+  let lhs : prune_go (take (suc k) acc) (next ∷ rest) ≡ cond (same_bytes top.id next.id) (prune_go (ts.0 ∷ ts.1) rest) (prune_go ((ts.0 ∷ ts.1) ++ [ next ]) rest) =
+    let split : (same_bytes top.id next.id ≡ true) ⊎ (same_bytes top.id next.id ≡ false) = grind in
     elim split [
       inl t ↦ grind only (tk_eq, ts.3, top_last, t)
     | inr f ↦ grind only (tk_eq, ts.3, top_last, z_num, f)

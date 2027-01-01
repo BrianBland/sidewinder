@@ -37,7 +37,7 @@ shrunk_below (SlotWarmed _ _) _ _ below = below
 shrunk_below (Balance _ _) _ _ below = below
 shrunk_below (Nonce _ _) _ _ below = below
 shrunk_below (Code _ _) _ _ below = below
-shrunk_below (Storage _ _ _ _) _ _ below = below
+shrunk_below (Storage _ _ _) _ _ below = below
 shrunk_below (Transient _ _) _ _ below = below
 shrunk_below (Touched _) _ _ below = below
 shrunk_below (Created i _ true count) _ _ below = below
@@ -64,7 +64,7 @@ within_below (SlotWarmed i j) less more _ _ below _ held = slot_below i j less m
 within_below (Balance i _) less more _ _ below _ held = counted_below i less more below held
 within_below (Nonce i _) less more _ _ below _ held = counted_below i less more below held
 within_below (Code i _) less more _ _ below _ held = counted_below i less more below held
-within_below (Storage i j _ _) less more _ _ below _ held = slot_below i j less more below held
+within_below (Storage i j _) less more _ _ below _ held = slot_below i j less more below held
 within_below (Transient p _) _ _ few many _ le held = omega only (le, held)
 within_below (Touched i) less more _ _ below _ held = counted_below i less more below held
 within_below (Created i _ _ _) less more _ _ below _ held = counted_below i less more below held
@@ -203,9 +203,9 @@ mod _ (undo : List Undo) (xs : List Account) (fleeting i : ℕ) (x : Account)
       → Undoable (undo ++ [ SlotWarmed (u32 i) (u32 j) ]) (counts xs) fleeting
   undoable_slot_warmed j below room = undoable_push undo _ (counts xs) fleeting all (there j below room) refl
 
-  pub undoable_storage : (j tag : ℕ) (v : U256) → j < length x.slots → length x.slots ≤ 2 ^ 32
-      → Undoable (undo ++ [ Storage (u32 i) (u32 j) tag v ]) (counts xs) fleeting
-  undoable_storage j tag v below room = undoable_push undo _ (counts xs) fleeting all (there j below room) refl
+  pub undoable_storage : (j : ℕ) (v : U256) → j < length x.slots → length x.slots ≤ 2 ^ 32
+      → Undoable (undo ++ [ Storage (u32 i) (u32 j) v ]) (counts xs) fleeting
+  undoable_storage j v below room = undoable_push undo _ (counts xs) fleeting all (there j below room) refl
 
 pub undoable_transient : (undo : List Undo) (sizes : List ℕ) (fleeting p : ℕ) (v : U256)
     → Undoable undo sizes fleeting
@@ -235,7 +235,7 @@ undone_counts (SlotWarmed i j) w = kept_counts i _ w.accounts (λ x. adjust_leng
 undone_counts (Balance i _) w = kept_counts i _ w.accounts (λ _. refl)
 undone_counts (Nonce i _) w = kept_counts i _ w.accounts (λ _. refl)
 undone_counts (Code i _) w = kept_counts i _ w.accounts (λ _. refl)
-undone_counts (Storage i j _ _) w = kept_counts i _ w.accounts (λ x. adjust_length j _ x.slots)
+undone_counts (Storage i j _) w = kept_counts i _ w.accounts (λ x. adjust_length j _ x.slots)
 undone_counts (Transient _ _) _ = refl
 undone_counts (Touched i) w = kept_counts i _ w.accounts (λ _. refl)
 undone_counts (Created i _ true _) w = kept_counts i _ w.accounts (λ _. refl)
@@ -248,7 +248,7 @@ undone_fleeting (SlotWarmed _ _) _ = refl
 undone_fleeting (Balance _ _) _ = refl
 undone_fleeting (Nonce _ _) _ = refl
 undone_fleeting (Code _ _) _ = refl
-undone_fleeting (Storage _ _ _ _) _ = refl
+undone_fleeting (Storage _ _ _) _ = refl
 undone_fleeting (Transient p _) w = adjust_length p _ w.fleeting
 undone_fleeting (Touched _) _ = refl
 undone_fleeting (Created _ _ _ _) _ = refl
@@ -290,7 +290,7 @@ shrunk_size (SlotWarmed _ _) _ = refl
 shrunk_size (Balance _ _) _ = refl
 shrunk_size (Nonce _ _) _ = refl
 shrunk_size (Code _ _) _ = refl
-shrunk_size (Storage _ _ _ _) _ = refl
+shrunk_size (Storage _ _ _) _ = refl
 shrunk_size (Transient _ _) _ = refl
 shrunk_size (Touched _) _ = refl
 shrunk_size (Created _ _ true _) _ = refl
@@ -310,7 +310,7 @@ marked_within (SlotWarmed _ _) _ _ _ is _ = absurd (grind only is)
 marked_within (Balance _ _) _ _ _ is _ = absurd (grind only is)
 marked_within (Nonce _ _) _ _ _ is _ = absurd (grind only is)
 marked_within (Code _ _) _ _ _ is _ = absurd (grind only is)
-marked_within (Storage _ _ _ _) _ _ _ is _ = absurd (grind only is)
+marked_within (Storage _ _ _) _ _ _ is _ = absurd (grind only is)
 marked_within (Transient _ _) _ _ _ is _ = absurd (grind only is)
 marked_within (Created _ _ _ _) _ _ _ is _ = absurd (grind only is)
 
@@ -363,7 +363,7 @@ shrunk_under (SlotWarmed _ _) sizes = below_self sizes
 shrunk_under (Balance _ _) sizes = below_self sizes
 shrunk_under (Nonce _ _) sizes = below_self sizes
 shrunk_under (Code _ _) sizes = below_self sizes
-shrunk_under (Storage _ _ _ _) sizes = below_self sizes
+shrunk_under (Storage _ _ _) sizes = below_self sizes
 shrunk_under (Transient _ _) sizes = below_self sizes
 shrunk_under (Touched _) sizes = below_self sizes
 shrunk_under (Created _ _ true _) sizes = below_self sizes

@@ -20,14 +20,6 @@ impl Stream {
         Stream { depth: depth, end: end, carry: Leaves::new(), carry_prefix: 0 }
     }
 
-    pub fn depth(&self) -> usize {
-        self.depth
-    }
-
-    pub fn reset(&mut self) {
-        self.carry.clear();
-    }
-
     pub fn close(&mut self, verifier: &mut Verifier, out: &mut Vec<Cell>) -> Result<(), Error> {
         if self.carry.len() > 0 {
             if self.depth > 64 {

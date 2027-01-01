@@ -128,18 +128,12 @@ impl Lookups {
         if let Some(address) = &asked.account {
             self.account(address);
             if asked.delegates {
-                let place = match journal.held_account(address) {
-                    Some(place) => Some(place),
-                    None if journal.account_count() < u32::MAX as usize => Some(journal.fetch_account(address)),
-                    None => {
-                        self.full = true;
-                        None
-                    }
+                let Some(place) = journal.seat(address) else {
+                    self.full = true;
+                    return;
                 };
-                if let Some(place) = place {
-                    if let Some(target) = journal.code(place).delegation_target() {
-                        self.account(&target);
-                    }
+                if let Some(target) = journal.code(place).delegation_target() {
+                    self.account(&target);
                 }
             }
         }

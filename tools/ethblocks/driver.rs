@@ -1,5 +1,4 @@
 mod lies;
-mod speed;
 mod world;
 
 use std::collections::BTreeMap;
@@ -9,11 +8,10 @@ use std::sync::Mutex;
 
 use bal::Bal;
 use chainspec::{BlobParams, EthereumConfig};
-use ethereum::{build_list, check_body, check_header, draft_header, execute_block, read_list, Assembly, BlockError, EthBlock, EthOutput, Intent, Passed, Rules, StateDb, BLOCK_SLACK, LARGEST_BLOCK};
+use ethereum::{build_list, check_body, check_header, execute_block, read_list, BlockError, EthBlock, EthOutput, Rules};
 use evm::NoNatives;
-use executor::{Senders, Speculation};
+use executor::Senders;
 use json::{Document, Value};
-use sched::SharedNatives;
 use types::Header;
 
 use lies::{Accounts, Dice, Entry};
@@ -43,7 +41,6 @@ impl Tally {
 struct Args {
     files: Vec<String>,
     only: String,
-    way: String,
     every: usize,
     from: usize,
     threads: usize,
@@ -140,7 +137,7 @@ impl Ground<'_> {
     }
 
     fn run(&self, list: Option<&Bal>) -> Result<EthOutput, BlockError> {
-        execute_block(&self.rules, self.world, &NoNatives, &SharedNatives { natives: &NoNatives }, self.block, list, Senders::Unknown, self.workers)
+        execute_block(&self.rules, self.world, &NoNatives, self.block, list, Senders::Unknown, self.workers)
     }
 
     fn scheduled(&self) -> Outcome {
@@ -164,58 +161,6 @@ impl Ground<'_> {
         });
         (outcome, Some(raw))
     }
-}
-
-fn assembled(ground: &Ground, config: &EthereumConfig, parent: &Header, list: Option<&Vec<u8>>, ahead: bool) -> String {
-    let header = &ground.block.header;
-    let intent = Intent {
-        timestamp: header.timestamp,
-        prev_randao: header.mix_hash,
-        fee_recipient: header.beneficiary,
-        withdrawals: ground.block.withdrawals.clone(),
-        parent_beacon_block_root: header.parent_beacon_block_root.unwrap_or([0; 32]),
-        slot_number: header.slot_number,
-        gas_target: header.gas_limit,
-        extra_data: header.extra_data.to_vec(),
-    };
-    let (rules, draft) = match draft_header(config, parent, &header.parent_hash, &intent) {
-        Ok(drafted) => drafted,
-        Err(error) => return format!("{error:?}"),
-    };
-    let mut assembly = Assembly::open(rules, draft, &intent, StateDb::new(ground.world), &NoNatives);
-    let raws = ground.block.transactions.as_slice();
-    let first: Vec<Option<Speculation>> = raws.iter().map(|raw| ahead.then(|| assembly.speculate(raw, None))).collect();
-    for (at, (raw, first)) in raws.iter().zip(first).enumerate() {
-        let mut done = Err(Passed::Stale);
-        if let Some(speculation) = first {
-            done = assembly.commit(raw, None, &speculation);
-        }
-        if done.is_err() {
-            let speculation = assembly.speculate(raw, None);
-            done = assembly.commit(raw, None, &speculation);
-        }
-        if done == Err(Passed::TooLarge) && ground.block.size > LARGEST_BLOCK - BLOCK_SLACK - 64 * intent.withdrawals.len() {
-            return "valid".to_string();
-        }
-        if let Err(passed) = done {
-            return format!("transaction {at}: {passed:?}");
-        }
-    }
-    let (built, db) = match assembly.close(|at| raws[at]) {
-        Ok(closed) => closed,
-        Err(error) => return format!("{error:?}"),
-    };
-    let mut sealed = built.header;
-    let mut after = ground.world.clone();
-    after.apply(&built.state);
-    sealed.state_root = after.root();
-    if db.missing != 0 || built.list.as_ref() != list {
-        return "the list differs".to_string();
-    }
-    if header_bytes(&sealed) != header_bytes(header) {
-        return format!("the header differs: {} gas instead of {}", sealed.gas_used, header.gas_used);
-    }
-    "valid".to_string()
 }
 
 fn brief(outcome: &Outcome) -> String {
@@ -332,11 +277,6 @@ fn run_test(args: &Args, tally: &mut Tally, label: &str, test: &Value) {
                         former = Some(built.clone());
                     }
                 }
-                if expected.is_none() {
-                    let list = if rules.has_list() { built.as_ref() } else { None };
-                    verdicts.push(("assembled", assembled(&ground, &config, &parent, list, false)));
-                    verdicts.push(("assembled ahead", assembled(&ground, &config, &parent, list, true)));
-                }
                 if let Ok((_, after)) = serial {
                     next = Some(after);
                 }
@@ -397,21 +337,19 @@ fn networks(dir: &str) {
 }
 
 fn main() {
-    let mut args = Args { files: Vec::new(), only: String::new(), way: String::new(), every: 1, from: 0, threads: 16, workers: 4, lies: 0, show: 30 };
+    let mut args = Args { files: Vec::new(), only: String::new(), every: 1, from: 0, threads: 16, workers: 4, lies: 0, show: 30 };
     let mut words = std::env::args().skip(1);
     while let Some(word) = words.next() {
         let mut value = || words.next().expect("a value");
         match word.as_str() {
             "--files" => args.files = std::fs::read_to_string(value()).expect("a list of files").lines().map(str::to_string).collect(),
             "--only" => args.only = value(),
-            "--way" => args.way = value(),
             "--every" => args.every = value().parse().unwrap(),
             "--from" => args.from = value().parse().unwrap(),
             "--threads" => args.threads = value().parse().unwrap(),
             "--workers" => args.workers = value().parse().unwrap(),
             "--lies" => args.lies = value().parse().unwrap(),
             "--show" => args.show = value().parse().unwrap(),
-            "--speed" => return speed::run(value().parse().unwrap(), &args.only, &args.way, args.threads),
             "--networks" => return networks(&value()),
             other => panic!("unknown word {other}"),
         }

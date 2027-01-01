@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
 use bal::{Audit, Bal, Builder, Sink};
-use beacon::config::{Fork, MINIMAL_PRESET};
+use beacon::config::Fork;
+use beacon::preset::MINIMAL;
 use beacon::types::Types;
 use chainspec::EthereumConfig;
 use ethereum::{
@@ -15,7 +16,7 @@ use executor::{AccountWrite, Senders, SlotWrite, BEACON_ROOTS_ADDRESS, HISTORY_S
 use fuzz_engine::Digest;
 use payload::Withdrawal;
 use record::account::{AccountValue, EMPTY_STORAGE_ROOT};
-use sched::{Crew, Lanes, OwnedNatives, Parked, SharedNatives, StateReader};
+use sched::{Crew, Parked, StateReader};
 use types::Header;
 use u256::U256;
 
@@ -470,9 +471,9 @@ fn beacon_exec_types(gloas: bool) -> &'static Types {
     static FULU: OnceLock<Types> = OnceLock::new();
     static GLOAS: OnceLock<Types> = OnceLock::new();
     if gloas {
-        GLOAS.get_or_init(|| Types::new(MINIMAL_PRESET, Fork::Gloas))
+        GLOAS.get_or_init(|| Types::new(MINIMAL, Fork::Gloas))
     } else {
-        FULU.get_or_init(|| Types::new(MINIMAL_PRESET, Fork::Fulu))
+        FULU.get_or_init(|| Types::new(MINIMAL, Fork::Fulu))
     }
 }
 
@@ -716,7 +717,7 @@ fn compute_exec_header_hash(types: &Types, payload: &[u8], requests: &[u8], pbr:
     rlp::encode_u64(&mut fields, beacon::light::number(spans[16].of(payload)));
     rlp::encode_bytes(&mut fields, pbr);
     rlp::encode_bytes(&mut fields, &req_hash);
-    if types.fork.at_least(Fork::Gloas) {
+    if types.fork.is_gloas() {
         rlp::encode_bytes(&mut fields, &keccak::keccak256(spans[17].of(payload)));
         rlp::encode_u64(&mut fields, beacon::light::number(spans[18].of(payload)));
     }
@@ -1235,17 +1236,6 @@ fn mutate_bal_once(honest: &[PlainAccount], last: u32, kind: u8, pick_byte: u8) 
     Some(told)
 }
 
-#[derive(Clone, Copy)]
-struct PlainLanes;
-
-impl Lanes for PlainLanes {
-    type Lane = OwnedNatives<NoNatives>;
-
-    fn open(&self) -> OwnedNatives<NoNatives> {
-        OwnedNatives { natives: NoNatives }
-    }
-}
-
 pub fn eth_blocks(input: &[u8]) -> u64 {
     let mut take = Take(input);
     let flags = take.byte();
@@ -1379,12 +1369,11 @@ pub fn eth_blocks(input: &[u8]) -> u64 {
     block.header.withdrawals_root = Some(block.withdrawals_root());
 
     let known = Senders::Known(senders.as_slice());
-    let lanes = SharedNatives { natives: &NoNatives };
     let serial = match build_list(&rules, &state, &NoNatives, &block, known) {
         Ok(output) => output,
         Err(serial_err) => {
             if !rules.has_list() {
-                let sched_err = execute_block(&rules, &state, &NoNatives, &lanes, &block, None, known, workers).err();
+                let sched_err = execute_block(&rules, &state, &NoNatives, &block, None, known, workers).err();
                 assert_eq!(sched_err, Some(serial_err), "scheduler error differs from serial");
             }
             let mut digest = Digest::new();
@@ -1411,38 +1400,34 @@ pub fn eth_blocks(input: &[u8]) -> u64 {
     };
     let expected = describe_output(&serial);
 
-    let listed = execute_block(&rules, &state, &NoNatives, &lanes, &block, Some(&list), known, workers)
+    let listed = execute_block(&rules, &state, &NoNatives, &block, Some(&list), known, workers)
         .expect("listed execution refused honest block");
     assert_eq!(describe_output(&listed), expected, "listed differs from serial");
 
     let parked = Parked::new();
-    parked.set_ahead(salt & 1 != 0);
     let source = RefCell::new(Delayed::new(&state, salt));
     if salt & 2 != 0 {
         foretell(&parked, &source, &list);
     }
-    let served = execute_block_served(&rules, &parked, &source, &NoNatives, &lanes, &block, &list, known, workers)
+    let served = execute_block_served(&rules, &parked, &source, &NoNatives, &block, &list, known, workers)
         .expect("served listed execution refused honest block");
     assert_eq!(describe_output(&served), expected, "served listed differs from serial");
 
     if !rules.has_list() {
-        let scheduled = execute_block(&rules, &state, &NoNatives, &lanes, &block, None, known, workers)
+        let scheduled = execute_block(&rules, &state, &NoNatives, &block, None, known, workers)
             .expect("scheduled execution refused honest block");
         assert_eq!(describe_output(&scheduled), expected, "scheduled differs from serial");
         state_agrees(&state, &list, scheduled.state.as_ref().unwrap());
 
         let parked2 = Arc::new(Parked::new());
-        parked2.set_ahead(salt & 1 != 0);
-        parked2.set_scouts(salt & 4 != 0);
         let crew = Crew::new(parked2);
         let source2 = RefCell::new(Delayed::new(&state, salt.wrapping_add(1)));
-        let owned_lanes = PlainLanes;
-        let (crewed, _) = execute_block_crewed(&rules, &crew, &source2, &NoNatives, &owned_lanes, &block, known, workers)
+        let (crewed, _) = execute_block_crewed(&rules, &crew, &source2, &NoNatives, &block, known, workers)
             .expect("crewed scheduled execution refused honest block");
         assert_eq!(describe_output(&crewed), expected, "crewed scheduled differs from serial");
         state_agrees(&state, &list, crewed.state.as_ref().unwrap());
     } else {
-        let serial2 = execute_block(&rules, &state, &NoNatives, &lanes, &block, None, known, workers)
+        let serial2 = execute_block(&rules, &state, &NoNatives, &block, None, known, workers)
             .expect("amsterdam serial execute_block refused honest block");
         assert_eq!(describe_output(&serial2), expected);
         assert_eq!(serial2.list.as_deref(), Some(raw_list.as_slice()), "amsterdam list differs");
@@ -1463,14 +1448,14 @@ pub fn eth_blocks(input: &[u8]) -> u64 {
                 if amsterdam {
                     lying_block.header.block_access_list_hash = Some(Bal::hash(&lying_raw));
                 }
-                let err = execute_block(&rules, &state, &NoNatives, &lanes, &lying_block, Some(&lying_list), known, workers)
+                let err = execute_block(&rules, &state, &NoNatives, &lying_block, Some(&lying_list), known, workers)
                     .err()
                     .expect("lying BAL was accepted by execute_block");
                 assert!(err.is_verdict(), "lying BAL gave non-verdict error {err:?}");
                 if salt & 1 != 0 {
                     let parked3 = Parked::new();
                     let source3 = RefCell::new(Delayed::new(&state, salt));
-                    let err2 = execute_block_served(&rules, &parked3, &source3, &NoNatives, &lanes, &lying_block, &lying_list, known, workers)
+                    let err2 = execute_block_served(&rules, &parked3, &source3, &NoNatives, &lying_block, &lying_list, known, workers)
                         .err()
                         .expect("lying BAL was accepted by execute_block_served");
                     assert!(err2.is_verdict(), "lying BAL gave non-verdict served error {err2:?}");

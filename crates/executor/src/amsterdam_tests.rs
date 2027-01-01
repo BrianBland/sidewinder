@@ -1,5 +1,5 @@
 use crate::speculate;
-use crate::speculate_absolute;
+use crate::Capture;
 use crate::system_call;
 use crate::take_touched;
 use crate::AccountWrite;
@@ -87,8 +87,8 @@ fn state(outer: &[u8], inner: &[u8]) -> InMemoryDb {
 
 fn both(context: &BlockContext, raw: &[u8], state: impl Fn() -> InMemoryDb) -> [Speculation; 2] {
     let mut machine = Machine::new(context.spec);
-    let (relative, _) = speculate(&mut machine, context, &NoNatives, state(), raw, Some(&SENDER));
-    let (absolute, _) = speculate_absolute(&mut machine, context, &NoNatives, state(), raw, Some(&SENDER));
+    let (relative, _) = speculate(&mut machine, context, &NoNatives, state(), raw, Some(&SENDER), Capture::Reads);
+    let (absolute, _) = speculate(&mut machine, context, &NoNatives, state(), raw, Some(&SENDER), Capture::Absolute);
     [relative, absolute]
 }
 
@@ -183,7 +183,7 @@ fn balances_no_chain_could_hold_end_the_run_without_a_trace() {
         db
     };
     let mut machine = Machine::new(context.spec);
-    let (speculation, _) = speculate_absolute(&mut machine, &context, &NoNatives, rich(), &sent(1_000_000), Some(&SENDER));
+    let (speculation, _) = speculate(&mut machine, &context, &NoNatives, rich(), &sent(1_000_000), Some(&SENDER), Capture::Absolute);
     assert!(matches!(speculation.result, Err(TxError::ImpossibleState)));
     assert!(speculation.writes.is_empty() && speculation.touched == Touched::default());
 }

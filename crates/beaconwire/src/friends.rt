@@ -2,7 +2,7 @@
 use beacon::custody;
 use clnet::swarm::Now;
 use keyops::KeyOps;
-use multiaddr::PeerId;
+use clnet::PeerId;
 
 use crate::wire::Status;
 
@@ -30,18 +30,14 @@ pub struct Friends<X> {
 }
 
 pub fn node_id_of<K: KeyOps>(peer: &PeerId) -> Option<[u8; 32]> {
-    let key = peer.secp256k1_key()?;
-    let point = K::decompress(&key)?;
+    let point = K::decompress(&peer.0)?;
     Some(keccak::keccak256(point.as_slice()))
 }
 
 pub fn columns_of(node_id: &[u8; 32], custody: u64) -> Vec<u64> {
     let mut held: Vec<u64> = Vec::new();
-    let groups = custody::groups(node_id, custody);
-    let mut at: usize = 0;
-    while at < groups.len() {
-        held.extend_from_slice(custody::columns_of_group(groups[at]).as_slice());
-        at += 1;
+    for group in custody::groups(node_id, custody) {
+        held.extend_from_slice(custody::columns_of_group(group).as_slice());
     }
     held
 }

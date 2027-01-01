@@ -1,0 +1,231 @@
+use std::collections::VecDeque;
+
+use discv5::entropy::Entropy;
+use discv5::Contact;
+use discv5::Discv5;
+use discv5::Endpoint;
+use discv5::Enr;
+use ethwire::ForkId;
+use keyed::lawful::HashSet;
+use keyops::KeyOps;
+use sys::numbers::*;
+
+use crate::config::Chain;
+use crate::config::Config;
+
+const LOOKUP_MS: u64 = 1_000;
+const BOOTSTRAP_MS: u64 = 2_000;
+const CRAWL_MS: u64 = 100;
+const CRAWL_QUERIES: usize = 8;
+const CRAWL_DISTANCES: [u16; 4] = [256, 255, 254, 253];
+const MAX_CRAWL_SEEN: usize = 16384;
+const MAX_CRAWL_QUEUE: usize = 4096;
+const DATAGRAM_ROOM: usize = 2048;
+
+pub struct Met {
+    pub record: Enr,
+    pub at: Option<([u8; 4], u16)>,
+}
+
+pub struct Finder {
+    fd: i32,
+    newer: Discv5,
+    older: Option<discv4::Crawler>,
+    revived: u64,
+    bootnodes: Vec<Contact>,
+    bootstrap: u64,
+    next_lookup: u64,
+    crawl: u64,
+    seen: HashSet<[u8; 32]>,
+    queue: VecDeque<Enr>,
+    pub datagrams_in: u64,
+    pub datagrams_out: u64,
+}
+
+pub fn fork_id_of(record: &Enr) -> Option<ForkId> {
+    let value = match record.get(b"opel") {
+        Some(value) => value,
+        None => record.get(b"eth")?,
+    };
+    let outer = rlp::decode_exact(value).ok()?;
+    let entry = outer.items().ok()?.next()?.ok()?;
+    let mut fields = entry.items().ok()?;
+    let hash = fields.next()?.ok()?.as_bytes().ok()?;
+    let next = fields.next()?.ok()?.as_u64().ok()?;
+    match *hash {
+        [first, second, third, fourth] => Some(ForkId { hash: [first, second, third, fourth], next: next }),
+        _ => None,
+    }
+}
+
+fn own_record<K: KeyOps>(config: &Config) -> Option<Enr> {
+    let mut entry: Vec<u8> = Vec::new();
+    let mut entries: Vec<(&[u8], &[u8])> = Vec::new();
+    if let Chain::Ethereum { .. } = config.chain {
+        let ours = config.fork_id();
+        let outer = rlp::begin_list(&mut entry);
+        let inner = rlp::begin_list(&mut entry);
+        rlp::encode_bytes(&mut entry, &ours.hash);
+        rlp::encode_u64(&mut entry, ours.next);
+        rlp::end_list(&mut entry, inner);
+        rlp::end_list(&mut entry, outer);
+        entries.push((b"eth".as_slice(), entry.as_slice()));
+    }
+    Enr::sign_by::<K>(&config.secret, 1, entries.as_slice()).ok()
+}
+
+impl Finder {
+    pub fn new<K: KeyOps>(config: &Config, fd: i32, udp_port: u16, tcp_port: u16, entropy: &mut Entropy, unix_ms_at_zero: u64) -> Option<Finder> {
+        let record = own_record::<K>(config)?;
+        let mut older: Option<discv4::Crawler> = None;
+        if let Chain::Ethereum { .. } = config.chain {
+            let endpoint = discv4::Endpoint { ip: config.bind_ip, udp: udp_port, tcp: tcp_port };
+            older = Some(discv4::Crawler::new_by::<K>(config.secret, endpoint, record.clone(), unix_ms_at_zero)?);
+        }
+        let identity = match config.chain {
+            Chain::Base => discv5::BASE_V0,
+            Chain::Ethereum { .. } => discv5::DISCV5,
+        };
+        let mut seed = [0u8; 32];
+        entropy.fill(seed.as_mut_slice());
+        Some(Finder {
+            fd: fd,
+            newer: Discv5::new_by::<K>(&config.secret, record, identity, &seed)?,
+            older: older,
+            revived: 0,
+            bootnodes: Vec::new(),
+            bootstrap: 0,
+            next_lookup: 0,
+            crawl: 0,
+            seen: HashSet::default(),
+            queue: VecDeque::new(),
+            datagrams_in: 0,
+            datagrams_out: 0,
+        })
+    }
+
+    pub fn fd(&self) -> i32 {
+        self.fd
+    }
+
+    pub fn table(&self) -> usize {
+        self.newer.table().len()
+    }
+
+    pub fn sessions(&self) -> usize {
+        self.newer.session_count()
+    }
+
+    pub fn add_bootnode(&mut self, contact: Contact) {
+        self.bootnodes.push(contact);
+    }
+
+    pub fn drive<K: KeyOps>(&mut self, wanted: bool, entropy: &mut Entropy, now: u64) -> Vec<Met> {
+        self.receive::<K>(now);
+        self.newer.tick(now);
+        if wanted {
+            self.search(now);
+        }
+        let mut met = self.gather();
+        for datagram in self.newer.take_datagrams() {
+            self.send(datagram.to.ip, datagram.to.port, datagram.bytes.as_slice());
+        }
+        self.search_older::<K>(wanted, entropy, now, &mut met);
+        met
+    }
+
+    fn search_older<K: KeyOps>(&mut self, wanted: bool, entropy: &mut Entropy, now: u64, met: &mut Vec<Met>) {
+        let Some(older) = &mut self.older else { return };
+        if wanted && now.saturating_sub(self.revived) >= BOOTSTRAP_MS {
+            self.revived = now;
+            if older.proved(now) == 0 {
+                for contact in self.bootnodes.iter() {
+                    let to = contact.seat.endpoint;
+                    older.add(&discv4::Node { endpoint: discv4::Endpoint { ip: to.ip, udp: to.port, tcp: to.port }, key: contact.public_key });
+                }
+            }
+        }
+        let mut target = [0u8; 64];
+        entropy.fill(target.as_mut_slice());
+        older.poll_by::<K>(if wanted { Some(&target) } else { None }, now);
+        for found in older.take_found() {
+            met.push(Met { record: found.record, at: Some((found.node.endpoint.ip, found.node.endpoint.tcp)) });
+        }
+        for datagram in older.take_datagrams() {
+            self.send(datagram.to.ip, datagram.to.udp, datagram.bytes.as_slice());
+        }
+    }
+
+    fn send(&mut self, ip: [u8; 4], port: u16, bytes: &[u8]) {
+        if sys::net::sendto(self.fd, bytes, MSG_DONTWAIT | MSG_NOSIGNAL, Endpoint { ip, port }).is_ok() {
+            self.datagrams_out = self.datagrams_out.saturating_add(1);
+        }
+    }
+
+    fn receive<K: KeyOps>(&mut self, now: u64) {
+        let mut buffer = [0u8; DATAGRAM_ROOM];
+        while let Ok((count, from)) = sys::net::recvfrom(self.fd, buffer.as_mut_slice(), MSG_DONTWAIT) {
+            self.datagrams_in = self.datagrams_in.saturating_add(1);
+            let Some(datagram) = buffer.get(0..count) else { continue };
+            let taken = match &mut self.older {
+                Some(older) => older.handle_by::<K>((from.ip, from.port), datagram, now),
+                None => false,
+            };
+            if !taken {
+                self.newer.handle_datagram_by::<K>(from, datagram, now);
+            }
+        }
+    }
+
+    fn search(&mut self, now: u64) {
+        let empty = self.newer.table().len() == 0;
+        if empty && now.saturating_sub(self.bootstrap) >= BOOTSTRAP_MS {
+            self.bootstrap = now;
+            for contact in self.bootnodes.iter() {
+                self.newer.find_node(contact, &[0], now);
+            }
+        }
+        if !empty && self.newer.lookup_count() == 0 && now >= self.next_lookup {
+            let target = self.newer.random_node_id();
+            self.newer.start_lookup(&target, now);
+            self.next_lookup = now.saturating_add(LOOKUP_MS);
+        }
+        if now.saturating_sub(self.crawl) >= CRAWL_MS {
+            self.crawl = now;
+            for _ in 0..CRAWL_QUERIES {
+                let Some(record) = self.queue.pop_front() else { break };
+                if let Some(contact) = Contact::from_enr(&record) {
+                    self.newer.find_node(&contact, &CRAWL_DISTANCES, now);
+                }
+            }
+        }
+    }
+
+    fn gather(&mut self) -> Vec<Met> {
+        let mut met: Vec<Met> = Vec::new();
+        for event in self.newer.take_events() {
+            let records = match event {
+                discv5::Event::Nodes(records) | discv5::Event::LookupFinished(records) => records,
+                discv5::Event::Session(_) => continue,
+            };
+            for record in records {
+                self.newer.add_node(record.clone());
+                self.crawl_later(&record);
+                met.push(Met { record: record, at: None });
+            }
+        }
+        met
+    }
+
+    fn crawl_later(&mut self, record: &Enr) {
+        let id = *record.node_id();
+        if self.queue.len() >= MAX_CRAWL_QUEUE || id == *self.newer.local_id() || self.seen.contains(&id) {
+            return;
+        }
+        if self.seen.len() >= MAX_CRAWL_SEEN {
+            self.seen = HashSet::default();
+        }
+        self.seen.insert(id);
+        self.queue.push_back(record.clone());
+    }
+}

@@ -14,17 +14,14 @@ Constants are parsed at run time out of the official Base node checkout
   crates/common/genesis/src/feature.rs         features! table (feature -> upgrade)
   crates/common/genesis/src/chain/upgrade.rs   BaseUpgrade variant order, EXECUTION_VARIANTS
   crates/common/genesis/src/schedule.rs        DenimTimestampSchedule (ported in src/denim.rs)
-  crates/common/genesis/src/rollup.rs          DENIM_GAS_PARAMETER_SCALING_FACTOR,
-                                               DENIM_MAX_SEQUENCER_DRIFT
+  crates/common/genesis/src/rollup.rs          DENIM_MAX_SEQUENCER_DRIFT
   crates/common/genesis/src/params.rs          FeeConfig
-  crates/common/consensus/src/predeploys.rs    Predeploys::ALL, SystemAddresses
+  crates/common/consensus/src/predeploys.rs    Predeploys, SystemAddresses
   crates/common/consensus/src/base_time.rs     BaseTimePredeploy, BaseTimeUpdateTx
-  crates/common/consensus/src/source.rs        BaseTimeDepositSource (domain 3)
   crates/common/consensus/src/extra/*.rs       Holocene / Jovian extraData layout
   crates/execution/chainspec/src/basefee.rs    decode_holocene_base_fee, compute_jovian_base_fee
   crates/execution/chainspec/src/spec.rs       next_block_base_fee dispatch on the parent timestamp
   crates/execution/consensus/src/lib.rs        header timestamp rules
-  crates/consensus/derive/src/attributes/stateful.rs   Denim activation gas limit / denominator scaling
   alloy-eips 2.5.0 src/eip1559/helpers.rs      calc_next_block_base_fee
 
 Chain data comes from a Base mainnet node (SW_BASE_RPC):
@@ -51,26 +48,24 @@ FORKS = [
     "Bedrock", "Regolith", "Canyon", "Delta", "Ecotone", "Fjord", "Granite", "Holocene",
     "PectraBlobSchedule", "Isthmus", "Jovian", "Azul", "Beryl", "Cobalt", "Denim", "Everest",
 ]
+NOT_OF_EXECUTION = ("Delta", "PectraBlobSchedule")
 SPECS = ["MERGE", "SHANGHAI", "CANCUN", "PRAGUE", "OSAKA"]
 FORK_FIELDS = {
-    "Regolith": "regolith_timestamp", "Canyon": "canyon_timestamp", "Delta": "delta_timestamp",
+    "Regolith": "regolith_timestamp", "Canyon": "canyon_timestamp",
     "Ecotone": "ecotone_timestamp", "Fjord": "fjord_timestamp", "Granite": "granite_timestamp",
-    "Holocene": "holocene_timestamp", "PectraBlobSchedule": "pectra_blob_schedule_timestamp",
+    "Holocene": "holocene_timestamp",
     "Isthmus": "isthmus_timestamp", "Jovian": "jovian_timestamp", "Azul": "azul_timestamp",
     "Beryl": "beryl_timestamp", "Cobalt": "cobalt_timestamp", "Denim": "denim_timestamp",
     "Everest": "everest_timestamp",
 }
 NUMBER_FIELDS = [
-    "chain_id", "l1_chain_id", "block_time", "seq_window_size", "max_sequencer_drift",
-    "channel_timeout", "bedrock_block", "genesis_l1_number", "genesis_l2_number", "genesis_l2_time",
-    "genesis_gas_limit", "eip1559_elasticity", "eip1559_denominator", "eip1559_denominator_canyon",
+    "chain_id", "l1_chain_id", "block_time", "seq_window_size", "genesis_l1_number", "genesis_l2_number", "genesis_l2_time",
+    "eip1559_elasticity", "eip1559_denominator", "eip1559_denominator_canyon",
 ]
-UINT_FIELDS = ["genesis_overhead", "genesis_scalar"]
 ADDRESS_FIELDS = [
     "genesis_batcher_address", "batch_inbox_address", "deposit_contract_address",
-    "system_config_address", "protocol_versions_address", "unsafe_block_signer",
+    "system_config_address", "unsafe_block_signer",
 ]
-HASH_FIELDS = ["genesis_l1_hash", "genesis_l2_hash"]
 CHAINS = [("MAINNET", 0), ("SEPOLIA", 1)]
 
 BASE_FEE_RANGES = [
@@ -144,48 +139,34 @@ def parse_chains():
     parsed = {}
     for name, index in CHAINS:
         body = chain_literal(source, name)
-        entry = {"forks": {}, "numbers": [], "addresses": [], "hashes": []}
+        entry = {"forks": {}, "numbers": [], "addresses": []}
         for fork, field in FORK_FIELDS.items():
             text = raw_field(body, field)
             entry["forks"][fork] = optional_number(text) if "Some" in text or text == "None" else number(text)
         for field in NUMBER_FIELDS:
             entry["numbers"].append(number(raw_field(body, field)))
-        for field in UINT_FIELDS:
-            entry["numbers"].append(int(re.search(r"uint!\(0x([0-9a-f]+)_U256\)", raw_field(body, field)).group(1), 16))
         for field in ADDRESS_FIELDS:
             entry["addresses"].append(hex_bytes(raw_field(body, field)))
         entry["addresses"].append(named_constant(source, name + "_BERYL_ACTIVATION_ADMIN_ADDRESS"))
-        for field in HASH_FIELDS:
-            entry["hashes"].append(hex_bytes(raw_field(body, field)))
+        entry["hash"] = hex_bytes(raw_field(body, "genesis_l2_hash"))
         parsed[index] = entry
     return parsed
 
 
 def parse_predeploys():
     source = read("crates/common/consensus/src/predeploys.rs")
-    listing = re.search(r"pub const ALL: \[Address; (\d+)\] = \[(.*?)\];", source, re.S)
-    names = re.findall(r"Self::([A-Z0-9_]+)", listing.group(2))
-    if len(names) != int(listing.group(1)):
-        raise SystemExit("predeploy count mismatch")
-    table = [named_constant(source, name) for name in names]
     named = {}
     for name in ["SEQUENCER_FEE_VAULT", "BASE_FEE_VAULT", "L1_FEE_VAULT", "OPERATOR_FEE_VAULT", "L1_BLOCK_INFO",
-                 "GAS_PRICE_ORACLE", "L2_TO_L1_MESSAGE_PASSER", "BASE_TIME", "DEPOSITOR_ACCOUNT"]:
+                 "L2_TO_L1_MESSAGE_PASSER", "BASE_TIME", "DEPOSITOR_ACCOUNT"]:
         named[name] = named_constant(source, name)
     base_time = read("crates/common/consensus/src/base_time.rs")
-    named["BASE_TIME_IMPLEMENTATION"] = named_constant(base_time, "IMPLEMENTATION_ADDRESS")
-    hashes = {
-        "BASE_TIME_IMPLEMENTATION_CODE_HASH": named_constant(base_time, "IMPLEMENTATION_CODE_HASH"),
-        "BASE_TIME_PROXY_CODE_HASH": named_constant(base_time, "PROXY_CODE_HASH"),
-    }
-    selectors = {}
-    for rust, name in [("SET", "SET_TIMESTAMP_MILLIS_PART_SELECTOR"), ("MILLIS_PART", "TIMESTAMP_MILLIS_PART_SELECTOR"),
-                       ("MS", "TIMESTAMP_MS_SELECTOR")]:
-        selectors[rust] = bytes.fromhex(re.search(r'pub const %s: \[u8; 4\] = hex!\("([0-9a-f]{8})"\)' % name, base_time).group(1))
-    return table, named, hashes, selectors
+    selector = re.search(r'pub const SET: \[u8; 4\] = hex!\("([0-9a-f]{8})"\)', base_time).group(1)
+    return named, bytes.fromhex(selector)
 
 
 def parse_features():
+    with open(os.path.join(os.path.dirname(OUT), "fork.rt")) as handle:
+        ours = re.findall(r"^    (\w+),$", re.search(r"pub enum Feature \{(.*?)\}", handle.read(), re.S).group(1), re.M)
     source = read("crates/common/genesis/src/feature.rs")
     body = source[source.index("features! {\n") :]
     body = body[: body.index("\n}\n")]
@@ -206,14 +187,15 @@ def parse_features():
         if not item or fork is None:
             raise SystemExit("unexpected feature line: " + line)
         pairs.append((item.group(1), fork))
-    return pairs
+    forks = dict(pairs)
+    return [(name, forks[name]) for name in ours]
 
 
 def parse_specs():
     source = read("crates/common/chains/src/upgrade.rs")
     table = source[source.index("fn check_base_upgrade_eth_spec_mapping") :]
     pairs = re.findall(r"\(BaseUpgrade::([A-Za-z]+), SpecId::([A-Z]+)\)", table[: table.index("for (")])
-    return [(fork, spec) for fork, spec in pairs if fork != "Zenith"]
+    return [(fork, spec) for fork, spec in pairs if fork != "Zenith" and fork not in NOT_OF_EXECUTION]
 
 
 def parse_fork_order():
@@ -228,14 +210,13 @@ def parse_fork_order():
 
 def parse_rollup_constants():
     source = read("crates/common/genesis/src/rollup.rs")
-    factor = int(re.search(r"DENIM_GAS_PARAMETER_SCALING_FACTOR: u32 = (\d+);", source).group(1))
     drift = re.search(r"DENIM_MAX_SEQUENCER_DRIFT: u64 = ([0-9 *]+);", source).group(1)
     product = 1
     for part in drift.split("*"):
         product *= int(part)
     schedule = read("crates/common/genesis/src/schedule.rs")
     interval = int(re.search(r"DENIM_BLOCK_INTERVAL_MILLIS: u64 = (\d+);", schedule).group(1))
-    return factor, product, interval
+    return product, interval
 
 
 def model_calc(gas_used, gas_limit, base_fee, denominator, elasticity):
@@ -342,16 +323,16 @@ def rust_option(value):
 def main():
     commit = subprocess.run(["git", "-C", BASE_REPO, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
     chains = parse_chains()
-    predeploys, named, hashes, selectors = parse_predeploys()
+    named, selector = parse_predeploys()
     features = parse_features()
     specs = parse_specs()
     order, ladder = parse_fork_order()
-    factor, drift, interval = parse_rollup_constants()
+    drift, interval = parse_rollup_constants()
     if [name for name in order if name != "Zenith"] != FORKS:
         raise SystemExit("BaseUpgrade order changed: " + ", ".join(order))
 
     genesis = rpc_batch([("eth_getBlockByNumber", ["0x0", False]), ("eth_chainId", [])])
-    if bytes.fromhex(genesis[0]["hash"][2:]) != chains[0]["hashes"][1]:
+    if bytes.fromhex(genesis[0]["hash"][2:]) != chains[0]["hash"]:
         raise SystemExit("node genesis hash differs from config.rs")
     if int(genesis[1], 16) != chains[0]["numbers"][0]:
         raise SystemExit("node chain id differs from config.rs")
@@ -359,17 +340,17 @@ def main():
         raise SystemExit("node genesis time differs from config.rs")
 
     fee_cases = base_fee_cases(chains[0])
-    schedule_cases = denim_cases(chains[0], interval, selectors["SET"])
+    schedule_cases = denim_cases(chains[0], interval, selector)
 
-    out = []
+    out = ["use crate::Feature;", ""]
     emit = out.append
     emit("pub const FORK_TIMES: &[(u8, u8, Option<u64>)] = &[")
     for index in sorted(chains):
-        for fork in FORKS[1:]:
+        for fork in FORK_FIELDS:
             emit("    (%d, %d, %s)," % (index, FORKS.index(fork), rust_option(chains[index]["forks"][fork])))
     emit("];")
     emit("")
-    emit("pub const CHAIN_NUMBERS: &[(u8, [u64; %d])] = &[" % (len(NUMBER_FIELDS) + len(UINT_FIELDS)))
+    emit("pub const CHAIN_NUMBERS: &[(u8, [u64; %d])] = &[" % len(NUMBER_FIELDS))
     for index in sorted(chains):
         emit("    (%d, [%s])," % (index, ", ".join(str(value) for value in chains[index]["numbers"])))
     emit("];")
@@ -382,35 +363,23 @@ def main():
         emit("    ]),")
     emit("];")
     emit("")
-    emit("pub const CHAIN_HASHES: &[(u8, [[u8; 32]; 2])] = &[")
+    emit("pub const CHAIN_HASHES: &[(u8, [u8; 32])] = &[")
     for index in sorted(chains):
-        emit("    (%d, [%s, %s])," % (index, rust_bytes(chains[index]["hashes"][0]), rust_bytes(chains[index]["hashes"][1])))
+        emit("    (%d, %s)," % (index, rust_bytes(chains[index]["hash"])))
     emit("];")
     emit("")
     emit("pub const NODE_GENESIS_HASH: [u8; 32] = %s;" % rust_bytes(bytes.fromhex(genesis[0]["hash"][2:])))
-    emit("")
-    emit("pub const PREDEPLOY_TABLE: &[[u8; 20]] = &[")
-    for address in predeploys:
-        emit("    %s," % rust_bytes(address))
-    emit("];")
     emit("")
     emit("pub const NAMED_ADDRESSES: [[u8; 20]; %d] = [" % len(named))
     for name in named:
         emit("    %s," % rust_bytes(named[name]))
     emit("];")
     emit("")
-    emit("pub const NAMED_HASHES: [[u8; 32]; %d] = [" % len(hashes))
-    for name in hashes:
-        emit("    %s," % rust_bytes(hashes[name]))
-    emit("];")
+    emit("pub const DENIM_CONSTANTS: [u64; 2] = [%d, %d];" % (drift, interval))
     emit("")
-    emit("pub const BASE_TIME_SELECTORS: [[u8; 4]; 3] = [%s];" % ", ".join(rust_bytes(selectors[key]) for key in ["SET", "MILLIS_PART", "MS"]))
-    emit("")
-    emit("pub const DENIM_CONSTANTS: [u64; 3] = [%d, %d, %d];" % (factor, drift, interval))
-    emit("")
-    emit("pub const FEATURE_FORKS: &[(usize, u8)] = &[")
-    for index, (_, fork) in enumerate(features):
-        emit("    (%d, %d)," % (index, FORKS.index(fork)))
+    emit("pub const FEATURE_FORKS: &[(Feature, u8)] = &[")
+    for name, fork in features:
+        emit("    (Feature::%s, %d)," % (name, FORKS.index(fork)))
     emit("];")
     emit("")
     emit("pub const EVM_SPECS: &[(u8, u8)] = &[")

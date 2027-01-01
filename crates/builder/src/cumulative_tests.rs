@@ -11,7 +11,6 @@ use u256::U256;
 
 use crate::cumulative::ChangeSink;
 use crate::cumulative::Cumulative;
-use crate::cumulative::Dropped;
 
 type Slots = BTreeMap<[u8; 32], U256>;
 type Model = BTreeMap<Address, (u64, u64, Slots)>;
@@ -139,9 +138,7 @@ fn collected() -> Collected {
 #[test]
 fn a_reseal_carries_every_earlier_write_of_the_buckets_it_touches() {
     let mut draw = Draw { state: 7 };
-    let mut crowded: usize = 0;
-    let mut dropped_accounts: usize = 0;
-    let mut dropped_slots: usize = 0;
+    let (mut crowded, mut lost_accounts, mut lost_slots) = (0, 0, 0);
     for round in 0..60u64 {
         let mut model = Model::new();
         let first = random_delta(&mut draw, 90);
@@ -165,33 +162,21 @@ fn a_reseal_carries_every_earlier_write_of_the_buckets_it_touches() {
                 let mut sink = collected();
                 let dropped = state.undo_recent(depth, &mut sink);
                 assert!(sink.accounts == neighbourhood(&before, &touched, depth));
-                let mut lost: BTreeSet<(Address, Option<[u8; 32]>)> = BTreeSet::new();
-                for (address, (_, _, slots)) in model.iter() {
-                    let kept = before.get(address);
-                    if kept.is_none() {
-                        lost.insert((*address, None));
-                        dropped_accounts += 1;
-                    }
-                    for slot in slots.keys() {
-                        if kept.map(|(_, _, kept)| kept.contains_key(slot)) != Some(true) {
-                            lost.insert((*address, Some(*slot)));
-                            dropped_slots += 1;
-                        }
+                for lost in &dropped {
+                    let (_, _, slots) = model.get_mut(&lost.address).unwrap();
+                    assert!(lost.slots.iter().all(|slot| slots.remove(&slot.to_be_bytes()).is_some()));
+                    lost_slots += lost.slots.len();
+                    if lost.whole {
+                        assert!(model.remove(&lost.address).unwrap().2.is_empty());
+                        lost_accounts += 1;
                     }
                 }
-                let reported: BTreeSet<(Address, Option<[u8; 32]>)> = dropped
-                    .iter()
-                    .map(|entry| match entry {
-                        Dropped::Account(address) => (*address, None),
-                        Dropped::Slot(address, slot) => (*address, Some(slot.to_be_bytes())),
-                    })
-                    .collect();
-                assert!(reported == lost);
+                assert!(model.keys().eq(before.keys()) && model.iter().all(|(address, (_, _, slots))| slots.keys().eq(before[address].2.keys())));
                 model = before;
             }
             assert!(diff_of(&state) == model);
             assert!(overlay_of(&state) == model);
         }
     }
-    assert!(crowded > 1000 && dropped_accounts > 100 && dropped_slots > 300);
+    assert!(crowded > 1000 && lost_accounts > 100 && lost_slots > 300);
 }

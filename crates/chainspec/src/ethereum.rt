@@ -146,15 +146,6 @@ impl EthereumConfig {
         }
     }
 
-    pub fn by_chain_id(chain_id: u64) -> Option<EthereumConfig> {
-        match chain_id {
-            1 => Some(EthereumConfig::mainnet()),
-            11_155_111 => Some(EthereumConfig::sepolia()),
-            560_048 => Some(EthereumConfig::hoodi()),
-            _ => None,
-        }
-    }
-
     #[total]
     pub fn fork_at(&self, time: u64) -> EthereumFork
         ensures { result ≡ specs.fork_by_time self.now time }

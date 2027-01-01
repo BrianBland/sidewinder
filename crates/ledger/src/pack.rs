@@ -1,263 +1,199 @@
-const SLOTS: usize = 65536;
-const WIDE: usize = 4;
-pub const PIECE: usize = 262_144;
-pub const BLOCKS: usize = 16;
+use evm::{Log, B256};
+use keccak::keccak256_many;
+use seglog::bytes::{push_count, Reader};
 
-pub struct Packer {
-    pub bytes: Vec<u8>,
-    pub blocks: usize,
-    pub words: crate::words::Words,
-    pub check: crate::bytes::Prefix,
-    shared: Vec<u32>,
-    here: Vec<(u32, u32)>,
-    section: u32,
+use crate::record::{Block, Receipt};
+
+const SUCCESS: u8 = 1;
+const HAS_NONCE: u8 = 2;
+const HAS_VERSION: u8 = 4;
+const OWN_TOTAL: u8 = 8;
+const SIGNATURE: usize = 64;
+const SIGNED_TAIL: usize = 66;
+const LEAST_TRANSACTION: usize = 26;
+const LEAST_LOG: usize = 22;
+const WORD: usize = 32;
+
+pub struct Packed {
+    pub head: Vec<u8>,
+    pub signatures: Vec<u8>,
+    pub body: Vec<u8>,
 }
 
-fn slot(word: u32) -> usize {
-    (word.wrapping_mul(0x9e37_79b1) >> 16) as usize
+fn padding(word: &[u8]) -> usize {
+    word.iter().take_while(|byte| **byte == 0).count()
 }
 
-fn word(bytes: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(*bytes.get(at..)?.first_chunk::<WIDE>()?))
-}
-
-fn same(left: &[u8], right: &[u8]) -> usize {
-    let mut count = 0usize;
-    let mut a = left;
-    let mut b = right;
-    while let (Some((x, more_a)), Some((y, more_b))) = (a.split_first_chunk::<8>(), b.split_first_chunk::<8>()) {
-        let diff = u64::from_le_bytes(*x) ^ u64::from_le_bytes(*y);
-        if diff != 0 {
-            return count.saturating_add(diff.trailing_zeros() as usize / 8);
+fn push_words(out: &mut Vec<u8>, bytes: &[u8]) {
+    for word in bytes.chunks(WORD) {
+        if word.len() < WORD {
+            return out.extend_from_slice(word);
         }
-        count = count.saturating_add(8);
-        a = more_a;
-        b = more_b;
+        let rest = word.get(padding(word)..).unwrap_or(&[]);
+        out.push(rest.len() as u8);
+        out.extend_from_slice(rest);
     }
-    while let (Some((x, more_a)), Some((y, more_b))) = (a.split_first(), b.split_first()) {
-        if x != y {
-            break;
-        }
-        count = count.saturating_add(1);
-        a = more_a;
-        b = more_b;
-    }
-    count
 }
 
-fn count(out: &mut Vec<u8>, value: usize) {
-    let mut left = value;
-    while left >= 255 {
-        out.push(255);
-        left = left.saturating_sub(255);
+fn take_words(reader: &mut Reader, len: usize) -> Option<Vec<u8>> {
+    if len / WORD > reader.left() {
+        return None;
     }
-    out.push(left as u8);
+    let mut out = Vec::with_capacity(len);
+    while len.saturating_sub(out.len()) >= WORD {
+        let rest = reader.byte()? as usize;
+        out.resize(out.len().saturating_add(WORD.checked_sub(rest)?), 0);
+        out.extend_from_slice(reader.take(rest)?);
+    }
+    out.extend_from_slice(reader.take(len.saturating_sub(out.len()))?);
+    Some(out)
 }
 
-fn token(out: &mut Vec<u8>, literals: &[u8], matched: usize, reference: usize) {
-    let plain = literals.len();
-    let copied = matched.saturating_sub(WIDE);
-    out.push(((plain.min(15) << 4) | copied.min(15)) as u8);
-    if plain >= 15 {
-        count(out, plain.saturating_sub(15));
-    }
-    out.extend_from_slice(literals);
-    if matched != 0 {
-        put_ref(out, reference);
-        if copied >= 15 {
-            count(out, copied.saturating_sub(15));
+fn start_of_words(bytes: &[u8]) -> usize {
+    let (mut zeros, mut run) = ([0usize; WORD], 0usize);
+    for (at, byte) in bytes.iter().enumerate().rev() {
+        run = if *byte == 0 { run.saturating_add(1).min(WORD) } else { 0 };
+        if let Some(sum) = zeros.get_mut(at % WORD).filter(|_| bytes.len().saturating_sub(at) >= WORD) {
+            *sum = sum.saturating_add(run);
         }
     }
+    let most = zeros.iter().fold(0usize, |most, sum| most.max(*sum));
+    zeros.iter().position(|sum| *sum == most).unwrap_or(0)
 }
 
-impl Packer {
-    pub fn new() -> Packer {
-        let mut shared = Vec::new();
-        shared.resize(SLOTS, u32::MAX);
-        let mut here = Vec::new();
-        here.resize(SLOTS, (0, 0));
-        Packer { bytes: Vec::new(), blocks: 0, words: crate::words::Words::new(), check: crate::bytes::Prefix::new(0), shared, here, section: 0 }
+fn push_receipt(out: &mut Vec<u8>, receipt: &Receipt, total: u64) {
+    let (nonce, version, own) = (receipt.deposit_nonce, receipt.deposit_receipt_version, receipt.cumulative_gas_used != total);
+    let flag = |set: bool, flag: u8| if set { flag } else { 0 };
+    out.push(receipt.type_byte);
+    out.push(flag(receipt.success, SUCCESS) | flag(nonce.is_some(), HAS_NONCE) | flag(version.is_some(), HAS_VERSION) | flag(own, OWN_TOTAL));
+    push_count(out, receipt.gas_used);
+    for number in [nonce, version, if own { Some(receipt.cumulative_gas_used) } else { None }].into_iter().flatten() {
+        push_count(out, number);
     }
-
-    pub fn reset(&mut self) {
-        self.bytes.clear();
-        self.blocks = 0;
-        self.words.reset();
-        self.shared.fill(u32::MAX);
-    }
-
-    pub fn starts(&self, incoming: usize) -> bool {
-        self.blocks == BLOCKS || incoming > PIECE
-    }
-
-    pub fn remember(&mut self, literal: &[u8], at: usize) {
-        let mut pos = 0usize;
-        while let Some(value) = word(literal, pos) {
-            if let Some(saved) = self.shared.get_mut(slot(value)) {
-                *saved = at.saturating_add(pos) as u32;
-            }
-            pos = pos.saturating_add(2);
-        }
-    }
-
-    pub fn encode(&mut self, input: &[u8], out: &mut Vec<u8>) {
-        let start = out.len();
-        if input.is_empty() || input.len() > PIECE {
-            out.extend_from_slice(input);
-            return;
-        }
-        self.section = self.section.wrapping_add(1);
-        let mut pos = 0usize;
-        let mut plain = 0usize;
-        let mut skip = 0usize;
-        while let Some(value) = word(input, pos) {
-            let key = slot(value);
-            let prior = self.here.get(key).copied();
-            if let Some(saved) = self.here.get_mut(key) {
-                *saved = (self.section, pos as u32);
-            }
-            let Some(suffix) = input.get(pos..) else { break };
-            let mut length = 0;
-            let mut reference = 0;
-            if let Some((section, candidate)) = prior {
-                let candidate = candidate as usize;
-                if section == self.section && candidate < pos && word(input, candidate) == Some(value) {
-                    length = input.get(candidate..).map_or(0, |other| same(suffix, other));
-                    reference = pos.saturating_sub(candidate) << 1;
-                }
-            }
-            if let Some(&candidate) = self.shared.get(key) {
-                let candidate = candidate as usize;
-                if word(self.bytes.as_slice(), candidate) == Some(value) {
-                    let shared = self.bytes.get(candidate..).map_or(0, |other| same(suffix, other));
-                    if shared > length {
-                        length = shared;
-                        reference = (candidate << 1) | 1;
-                    }
-                }
-            }
-            if length >= WIDE {
-                let Some(literal) = input.get(plain..pos) else { break };
-                token(out, literal, length, reference);
-                let end = pos.saturating_add(length);
-                let mut last = end.saturating_sub(3).max(pos.saturating_add(1));
-                while last < end {
-                    if let Some(value) = word(input, last) {
-                        if let Some(saved) = self.here.get_mut(slot(value)) {
-                            *saved = (self.section, last as u32);
-                        }
-                    }
-                    last = last.saturating_add(1);
-                }
-                pos = end;
-                plain = pos;
-                skip = 0;
+    push_count(out, receipt.logs.len() as u64);
+    for log in receipt.logs.iter() {
+        let topics = log.topics.get(..log.topic_count).unwrap_or(log.topics.as_slice());
+        out.push(topics.len() as u8);
+        push_count(out, log.data.len() as u64);
+        out.extend_from_slice(log.address.as_slice());
+        for (at, topic) in topics.iter().enumerate() {
+            if at == 0 {
+                out.extend_from_slice(topic.as_slice());
             } else {
-                pos = pos.saturating_add(1 + (skip >> 5));
-                skip = skip.saturating_add(1);
+                push_words(out, topic.as_slice());
             }
         }
-        if let Some(literal) = input.get(plain..) {
-            token(out, literal, 0, 0);
-        }
-        if out.len().saturating_sub(start) >= input.len() {
-            out.truncate(start);
-            out.extend_from_slice(input);
-        }
-    }
-
-    pub fn remember_stream(&mut self, encoded: &[u8], offset: usize) {
-        let mut reader = crate::bytes::Reader::new(encoded);
-        while let Some(code) = reader.byte() {
-            let Some(n) = length(&mut reader, (code >> 4) as usize) else { return };
-            let at = encoded.len().saturating_sub(reader.left());
-            let Some(literals) = reader.take(n) else { return };
-            self.remember(literals, offset.saturating_add(at));
-            if reader.left() == 0 || read_ref(&mut reader).is_none() || length(&mut reader, (code & 15) as usize).is_none() {
-                return;
-            }
-        }
+        push_words(out, log.data.as_slice());
     }
 }
 
-fn put_ref(out: &mut Vec<u8>, reference: usize) {
-    if reference < 128 {
-        out.push(reference as u8);
-    } else {
-        out.push((reference as u8) | 128);
-        if reference < 16384 {
-            out.push((reference >> 7) as u8);
-        } else {
-            out.push(((reference >> 7) as u8) | 128);
-            out.push((reference >> 14) as u8);
-        }
+fn take_log(reader: &mut Reader) -> Option<Log> {
+    let (topic_count, len, address) = (reader.byte()? as usize, reader.count()? as usize, reader.address()?);
+    let mut topics = [[0u8; WORD]; 4];
+    for (at, topic) in topics.get_mut(..topic_count)?.iter_mut().enumerate() {
+        *topic = if at == 0 { reader.word()? } else { *take_words(reader, WORD)?.first_chunk::<WORD>()? };
     }
+    Some(Log { address, topics, topic_count, data: take_words(reader, len)? })
 }
 
-fn read_ref(reader: &mut crate::bytes::Reader<'_>) -> Option<usize> {
-    let first = reader.byte()? as usize;
-    if first < 128 {
-        return Some(first);
+fn take_receipt(reader: &mut Reader, before: u64) -> Option<Receipt> {
+    let (type_byte, flags, gas_used) = (reader.byte()?, reader.byte()?, reader.count()?);
+    let deposit_nonce = if flags & HAS_NONCE != 0 { Some(reader.count()?) } else { None };
+    let deposit_receipt_version = if flags & HAS_VERSION != 0 { Some(reader.count()?) } else { None };
+    let cumulative_gas_used = if flags & OWN_TOTAL != 0 { reader.count()? } else { before.wrapping_add(gas_used) };
+    let count = reader.count()? as usize;
+    if count > reader.left() / LEAST_LOG {
+        return None;
     }
-    let second = reader.byte()? as usize;
-    let pair = (first & 127) | ((second & 127) << 7);
-    if second < 128 { Some(pair) } else { Some(pair | ((reader.byte()? as usize) << 14)) }
+    let mut logs: Vec<Log> = Vec::with_capacity(count);
+    while logs.len() < count {
+        logs.push(take_log(reader)?);
+    }
+    Some(Receipt { type_byte, success: flags & SUCCESS != 0, gas_used, cumulative_gas_used, logs, deposit_nonce, deposit_receipt_version })
 }
 
-fn length(reader: &mut crate::bytes::Reader<'_>, base: usize) -> Option<usize> {
-    let mut size = base;
-    if base == 15 {
-        loop {
-            let next = reader.byte()?;
-            size = size.checked_add(next as usize)?;
-            if next < 255 {
-                break;
-            }
-        }
-    }
-    Some(size)
+fn signature_of(raw: &[u8]) -> Option<(&[u8], [u8; SIGNATURE])> {
+    let at = raw.len().checked_sub(SIGNED_TAIL)?;
+    let (left, right) = (raw.get(at..)?.first_chunk::<33>()?, raw.last_chunk::<33>()?);
+    let mut signature = [0u8; SIGNATURE];
+    let (first, second) = signature.split_first_chunk_mut::<32>()?;
+    *first = *left.get(1..)?.first_chunk::<32>()?;
+    *second.first_chunk_mut::<32>()? = *right.get(1..)?.first_chunk::<32>()?;
+    if left.first() == Some(&0xa0) && right.first() == Some(&0xa0) { Some((raw.get(..at)?, signature)) } else { None }
 }
 
-pub fn expand(bytes: &[u8], earlier: &[u8], size: usize, out: &mut Vec<u8>) -> Option<()> {
-    if bytes.len() == size {
-        out.extend_from_slice(bytes);
-        return Some(());
+pub fn pack(block: &Block) -> Packed {
+    let (mut head, mut signatures, mut body) = (Vec::new(), Vec::new(), Vec::new());
+    head.push(block.timestamp_millis.is_some() as u8);
+    push_count(&mut head, block.timestamp_millis.unwrap_or(0));
+    head.extend_from_slice(block.header.as_slice());
+    let mut total = 0u64;
+    for (receipt, (raw, sender)) in block.receipts.iter().zip(block.transactions.iter().zip(block.senders.iter())) {
+        let signed = signature_of(raw.as_slice());
+        let rest = signed.as_ref().map_or(raw.as_slice(), |signed| signed.0);
+        let (start, words) = rest.split_at(start_of_words(rest).min(rest.len()));
+        push_count(&mut body, (words.len() as u64).wrapping_mul(2).wrapping_add(signed.is_some() as u64));
+        body.push(start.len() as u8);
+        body.extend_from_slice(start);
+        push_words(&mut body, words);
+        body.extend_from_slice(sender.as_slice());
+        signatures.extend_from_slice(signed.as_ref().map_or(&[], |signed| signed.1.as_slice()));
+        total = total.wrapping_add(receipt.gas_used);
+        push_receipt(&mut body, receipt, total);
+        total = receipt.cumulative_gas_used;
     }
-    let mut reader = crate::bytes::Reader::new(bytes);
-    let start = out.len();
-    let end = start.checked_add(size)?;
-    while let Some(code) = reader.byte() {
-        let plain = length(&mut reader, (code >> 4) as usize)?;
-        if plain > end.checked_sub(out.len())? {
-            return None;
-        }
-        out.extend_from_slice(reader.take(plain)?);
-        if reader.left() == 0 {
-            return if out.len() == end && code & 15 == 0 { Some(()) } else { None };
-        }
-        let tag = read_ref(&mut reader)?;
-        let matched = length(&mut reader, (code & 15) as usize)?.checked_add(WIDE)?;
-        if matched > end.checked_sub(out.len())? {
-            return None;
-        }
-        let at = tag >> 1;
-        if tag & 1 == 1 {
-            out.extend_from_slice(earlier.get(at..)?.get(..matched)?);
-        } else {
-            if at == 0 || at > out.len().checked_sub(start)? {
-                return None;
-            }
-            let from = out.len().checked_sub(at)?;
-            let mut left = matched;
-            while left > 0 {
-                let have = out.len();
-                let len = left.min(have.checked_sub(from)?);
-                let until = from.checked_add(len)?;
-                out.resize(have.checked_add(len)?, 0);
-                out.copy_within(from..until, have);
-                left = left.saturating_sub(len);
-            }
+    body.extend_from_slice(block.withdrawals.as_slice());
+    Packed { head, signatures, body }
+}
+
+pub fn unpack_head(number: u64, hash: &B256, head: &[u8]) -> Option<Block> {
+    let mut reader = Reader::new(head);
+    let (stamped, millis) = (reader.byte()? != 0, reader.count()?);
+    Some(Block {
+        number,
+        hash: *hash,
+        header: reader.take(reader.left())?.to_vec(),
+        timestamp_millis: if stamped { Some(millis) } else { None },
+        transactions: Vec::new(),
+        tx_hashes: Vec::new(),
+        senders: Vec::new(),
+        receipts: Vec::new(),
+        withdrawals: Vec::new(),
+    })
+}
+
+fn take_transaction(body: &mut Reader, signatures: &mut Reader) -> Option<Vec<u8>> {
+    let (coded, start) = (body.count()?, body.byte()? as usize);
+    let mut raw = body.take(start)?.to_vec();
+    raw.append(&mut take_words(body, (coded / 2) as usize)?);
+    if coded % 2 == 1 {
+        for _ in 0..2 {
+            raw.push(0xa0);
+            raw.extend_from_slice(signatures.take(SIGNATURE / 2)?);
         }
     }
-    None
+    Some(raw)
+}
+
+pub fn unpack_body(block: &mut Block, count: usize, signatures: &[u8], body: &[u8]) -> Option<()> {
+    let (mut body, mut signatures) = (Reader::new(body), Reader::new(signatures));
+    if count > body.left() / LEAST_TRANSACTION {
+        return None;
+    }
+    (block.receipts, block.transactions, block.senders) = (Vec::with_capacity(count), Vec::with_capacity(count), Vec::with_capacity(count));
+    let mut total = 0u64;
+    while block.receipts.len() < count {
+        block.transactions.push(take_transaction(&mut body, &mut signatures)?);
+        block.senders.push(body.address()?);
+        let receipt = take_receipt(&mut body, total)?;
+        total = receipt.cumulative_gas_used;
+        block.receipts.push(receipt);
+    }
+    block.withdrawals = body.take(body.left())?.to_vec();
+    block.tx_hashes.resize(count, [0u8; 32]);
+    let views: Vec<&[u8]> = block.transactions.iter().map(|raw| raw.as_slice()).collect();
+    if views.len() == block.tx_hashes.len() {
+        keccak256_many(views.as_slice(), block.tx_hashes.as_mut_slice());
+    }
+    Some(())
 }

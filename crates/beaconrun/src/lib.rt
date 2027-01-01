@@ -23,6 +23,5 @@ pub use crate::runner::Replay;
 pub use crate::runner::Runner;
 pub use crate::runner::Sidecars;
 pub use crate::runner::Start;
-pub use crate::runner::Step;
 pub use crate::runner::Task;
 pub use crate::runner::Word;

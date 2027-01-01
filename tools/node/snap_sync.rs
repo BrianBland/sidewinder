@@ -4,15 +4,14 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use chainspec::EthereumConfig;
-use lightclient::HeadEvent;
+use elnet::blocks::{Extra, Fate, Floor, Target, Want};
 use elnet::node::FIRST_RELAYED_ID;
-use elnet::tail::Tail;
 use elnet::Node;
 use evm::B256;
 use import::{Hand, Shared};
 use keyed::HashMap;
 use rootd::RootState;
-use snap::sync::{Engine, Fault, Pivot, Ticket, LANE_MAIN};
+use snap::sync::{Cause, Engine, Fault, Pivot, Ticket, LANE_MAIN};
 use snap::work::{Done, Job, Worker};
 
 use crate::archive;
@@ -21,6 +20,7 @@ use crate::ethereum::Event;
 use crate::halt;
 use crate::peers::Known;
 use crate::run::*;
+use crate::worker::next;
 
 const BEHIND_THE_HEAD: u64 = 2;
 const HEADS_KEPT: usize = 64;
@@ -47,9 +47,8 @@ fn now_ms() -> u64 {
 }
 
 fn stop_if_asked() {
-    if let Some(signal) = crate::ethereum::asked_to_stop() {
-        println!("I\tstopping\tsignal={}", signal);
-        println!("I\tsnap_sync\tstopped, the next start goes on from what is on the disk");
+    if crate::run::stop_asked() {
+        news!("I\tsnap_sync\tstopped, the next start goes on from what is on the disk");
         let _ = std::io::stdout().flush();
         std::process::exit(0);
     }
@@ -58,13 +57,13 @@ fn stop_if_asked() {
 #[derive(Default)]
 struct Heads {
     numbers: HashMap<B256, u64>,
-    confirmed: VecDeque<Pivot>,
+    chosen: VecDeque<Pivot>,
 }
 
 impl Heads {
     fn see(&mut self, event: Event) {
         match event {
-            Event::Sight(Sight::Head(HeadEvent::Payload { hash, header, .. })) => {
+            Event::Sight(Sight::Payload { hash, header, .. }) => {
                 if let Ok(fields) = types::decode_header(&header) {
                     if self.numbers.len() >= 4 * HEADS_KEPT {
                         self.numbers.clear();
@@ -72,12 +71,12 @@ impl Heads {
                     let _ = self.numbers.insert(hash, fields.number);
                 }
             }
-            Event::Sight(Sight::Head(HeadEvent::Confirmed(head) | HeadEvent::Revealed(head))) => {
-                let Some(number) = self.numbers.get(&head.hash).copied() else { return };
-                self.confirmed.retain(|known| known.number < number);
-                self.confirmed.push_back(Pivot { number, hash: head.hash });
-                if self.confirmed.len() > HEADS_KEPT {
-                    let _ = self.confirmed.pop_front();
+            Event::Sight(Sight::Chosen { head, .. }) => {
+                let Some(number) = self.numbers.get(&head).copied() else { return };
+                self.chosen.retain(|known| known.number < number);
+                self.chosen.push_back(Pivot { number, hash: head });
+                if self.chosen.len() > HEADS_KEPT {
+                    let _ = self.chosen.pop_front();
                 }
             }
             Event::Sight(Sight::Contradiction) => halt::stop("the light client's sources contradict each other: start again with a checkpoint that you trust"),
@@ -92,8 +91,8 @@ impl Heads {
     }
 
     fn pivot(&self) -> Option<Pivot> {
-        let newest = self.confirmed.back()?.number;
-        self.confirmed.iter().rev().find(|head| head.number + BEHIND_THE_HEAD <= newest).copied()
+        let newest = self.chosen.back()?.number;
+        self.chosen.iter().rev().find(|head| head.number + BEHIND_THE_HEAD <= newest).copied()
     }
 }
 
@@ -120,17 +119,18 @@ impl Recent {
         Recent { path, file: BufWriter::with_capacity(1 << 20, file), len: 0, rows: Vec::new() }
     }
 
-    fn keep(&mut self, block: elnet::tail::Block) {
-        let Ok(time) = types::decode_header(&block.header).map(|header| header.timestamp) else { return };
-        for part in [&block.header, &block.body, &block.receipts] {
+    fn keep(&mut self, block: elnet::Block) {
+        let (Ok(time), Extra::Receipts(receipts)) = (types::decode_header(&block.header).map(|header| header.timestamp), block.extra) else {
+            halt::stop(&format!("block {} came without a header or receipts that can be read", block.number));
+        };
+        for part in [&block.header, &block.body, &receipts] {
             self.file.write_all(part).unwrap_or_else(|error| halt::stop(&format!("{}: {}", self.path, error)));
         }
-        self.rows.push(Row { number: block.number, hash: block.hash, time, at: self.len, header: block.header.len(), body: block.body.len(), receipts: block.receipts.len() });
-        self.len += (block.header.len() + block.body.len() + block.receipts.len()) as u64;
+        self.rows.push(Row { number: block.number, hash: block.hash, time, at: self.len, header: block.header.len(), body: block.body.len(), receipts: receipts.len() });
+        self.len += (block.header.len() + block.body.len() + receipts.len()) as u64;
     }
 
-    fn sorted(&mut self) {
-        self.rows.sort_unstable_by_key(|row| row.number);
+    fn save(&mut self) {
         self.file.flush().unwrap_or_else(|error| halt::stop(&format!("{}: {}", self.path, error)));
     }
 
@@ -152,7 +152,6 @@ struct Session<'s> {
     known: Known,
     heads: Heads,
     inbox: &'s Receiver<Event>,
-    tail: Tail,
     recent: Recent,
     told_at: u64,
 }
@@ -165,45 +164,7 @@ impl Session<'_> {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         self.known.see(&self.node, now_ns() / 1_000_000);
-        let events = self.node.take_events();
-        for event in events.iter() {
-            match event {
-                elnet::Event::Ready { peer } => {
-                    if let Some(info) = self.node.peers().iter().find(|info| info.id == *peer) {
-                        self.tail.peer_ready(*peer, info.version);
-                    }
-                }
-                elnet::Event::Dropped { peer, .. } => self.tail.peer_gone(*peer),
-                _ => {}
-            }
-        }
-        events
-    }
-
-    fn is_for_the_tail(&mut self, reply: &elnet::Reply) -> bool {
-        let owned = !reply.snap && snap::message::request_id_of(&reply.data).is_ok_and(|id| self.tail.owns(id));
-        if owned {
-            self.tail.reply(reply.peer, reply.code, &reply.data);
-        }
-        owned
-    }
-
-    fn step_tail(&mut self, now: u64) {
-        self.tail.poll(now);
-        for ask in self.tail.take_asks() {
-            if !self.node.request(ask.peer, false, ask.code, &ask.payload) {
-                self.tail.peer_gone(ask.peer);
-            }
-        }
-        for dropped in self.tail.take_drops() {
-            if dropped.lied {
-                println!("I\tsnap_sync\tpeer {} banned\t{:?}", dropped.peer, dropped.fault);
-            }
-            self.node.drop_peer(dropped.peer, dropped.lied);
-        }
-        for block in self.tail.take_blocks() {
-            self.recent.keep(block);
-        }
+        self.node.take_events()
     }
 
     fn is_time_to_tell(&mut self, now: u64) -> bool {
@@ -223,7 +184,7 @@ impl Session<'_> {
                 return pivot;
             }
             if self.is_time_to_tell(now_ms()) {
-                println!("Y\tlooking for peers and a confirmed head\tpeers={}\tconfirmed={}", ready, self.heads.confirmed.back().map_or(0, |head| head.number));
+                news!("Y\tlooking for peers and a confirmed head\tpeers={}\tconfirmed={}", ready, self.heads.chosen.back().map_or(0, |head| head.number));
             }
         }
     }
@@ -235,16 +196,14 @@ impl Session<'_> {
         let (finished, dones) = channel::<Done>();
         let (stored, acks) = channel::<Result<u64, import::Error>>();
         for peer in self.node.peers().iter().filter(|peer| peer.ready && peer.snap != 0) {
-            engine.peer_ready(peer.id, peer.snap, peer.version);
+            engine.peer_ready(peer.id);
         }
         std::thread::scope(|scope| {
             for _ in 0..self.settings.workers.max(1) {
                 let (taken, finished) = (Arc::clone(&taken), finished.clone());
                 let _ = scope.spawn(move || {
                     let mut worker = Worker::new(rules);
-                    loop {
-                        let job = taken.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).recv();
-                        let Ok(job) = job else { return };
+                    while let Some(job) = next(&taken) {
                         if finished.send(job.run(&mut worker)).is_err() {
                             return;
                         }
@@ -281,26 +240,19 @@ impl Session<'_> {
     }
 
     fn fetch(&mut self, shared: &Shared, engine: &mut Engine, jobs: &Sender<Job>, dones: &Receiver<Done>, lanes: &[Sender<Ticket>], acks: &Receiver<Result<u64, import::Error>>) {
-        let (mut waiting, mut stored, mut proving): (VecDeque<Ticket>, usize, usize) = (VecDeque::new(), 0, 0);
+        let (mut stored, mut proving) = (0usize, 0usize);
         let mut turned_at = now_ms();
         loop {
             for event in self.poll(if stored + proving > 0 { 1 } else { 10 }) {
                 match event {
-                    elnet::Event::Ready { peer } => {
-                        if let Some(info) = self.node.peers().iter().find(|info| info.id == peer && info.snap != 0) {
-                            engine.peer_ready(peer, info.snap, info.version);
-                        }
-                    }
+                    elnet::Event::Ready { peer } => engine.peer_ready(peer),
                     elnet::Event::Dropped { peer, .. } => engine.peer_gone(peer),
                     _ => {}
                 }
             }
             let now = now_ms();
             for reply in self.node.take_replies() {
-                if self.is_for_the_tail(&reply) {
-                    continue;
-                }
-                if let Some(job) = engine.reply(reply.peer, reply.snap, reply.code, reply.data, now) {
+                if let Some(job) = engine.reply(reply.peer, reply.snap, reply.code, reply.data) {
                     proving += 1;
                     jobs.send(job).unwrap_or_else(|_| halt::stop("snap sync: the workers are gone"));
                 }
@@ -315,14 +267,10 @@ impl Session<'_> {
             }
             if now >= turned_at + PIVOT_EVERY_MS {
                 turned_at = now;
-                if let Some(plan) = engine.plan() {
-                    self.tail.anchor(plan.first.number, plan.first.hash);
-                    if let Some(pivot) = self.heads.pivot() {
-                        engine.pivot(pivot);
-                    }
+                if let (Some(_), Some(pivot)) = (engine.plan(), self.heads.pivot()) {
+                    engine.pivot(pivot);
                 }
             }
-            self.step_tail(now);
             engine.poll(now);
             for send in engine.take_sends() {
                 if !self.node.request(send.peer, send.snap, send.code, &send.payload) {
@@ -330,45 +278,38 @@ impl Session<'_> {
                 }
             }
             for dropped in engine.take_drops() {
-                if dropped.lied {
-                    println!("I\tsnap_sync\tpeer {} banned\t{:?}", dropped.peer, dropped.why);
+                if let Cause::Lied(error) = &dropped.cause {
+                    news!("I\tsnap_sync\tpeer {} banned\t{:?}", dropped.peer, error);
                 }
-                self.node.drop_peer(dropped.peer, dropped.lied);
+                self.node.drop_peer(dropped.peer, matches!(dropped.cause, Cause::Lied(_)));
             }
-            waiting.extend(engine.take_orders());
-            while let Some(ticket) = waiting.pop_front() {
-                if ticket.lane != LANE_MAIN {
-                    stored += 1;
-                    let lane = (ticket.lane % lanes.len() as u64) as usize;
-                    if !lanes.get(lane).is_some_and(|lane| lane.send(ticket).is_ok()) {
-                        halt::stop("snap sync: a store thread is gone");
-                    }
+            for ticket in engine.take_orders() {
+                if ticket.lane == LANE_MAIN {
+                    shared.main(ticket.order).unwrap_or_else(|error| halt::stop(&format!("snap sync: the store {:?}", error)));
+                    engine.stored(ticket.id);
                     continue;
                 }
-                if stored > 0 {
-                    waiting.push_front(ticket);
-                    break;
+                stored += 1;
+                let lane = (ticket.lane % lanes.len() as u64) as usize;
+                if !lanes.get(lane).is_some_and(|lane| lane.send(ticket).is_ok()) {
+                    halt::stop("snap sync: a store thread is gone");
                 }
-                let id = ticket.id;
-                shared.main(ticket.order).unwrap_or_else(|error| halt::stop(&format!("snap sync: the store {:?}", error)));
-                engine.stored(id);
             }
             if let Some(fault) = engine.fault() {
                 self.give_up(shared, fault);
             }
-            if engine.finished() && waiting.is_empty() && stored == 0 {
+            if engine.finished() && stored == 0 {
                 return;
             }
             if self.is_time_to_tell(now) {
                 let stats = engine.stats;
                 let accounts = engine.plan().map_or(0, |plan| plan.accounts).max(1);
-                println!(
-                    "Y\tstate={}%\taccounts={}\tslots={}\tcodes={}\tblocks={}\tup_to={}\tpeers={}",
+                news!(
+                    "Y\tstate={}%\taccounts={}\tslots={}\tcodes={}\tup_to={}\tpeers={}",
                     (stats.accounts * 100 / accounts).min(100),
                     stats.accounts,
                     stats.slots,
                     stats.codes,
-                    self.recent.rows.len(),
                     engine.head().map_or(0, |head| head.0.number),
                     engine.peers()
                 );
@@ -387,28 +328,26 @@ impl Session<'_> {
     }
 
     fn last_blocks(&mut self, last: &Pivot) {
-        self.tail.anchor(last.number, last.hash);
-        while !self.tail.done() {
+        self.node.start_fetch(Target { hash: last.hash, number: Some(last.number) }, Floor::Count(self.settings.blocks.max(HASHES_NEEDED)));
+        while self.node.fate() == Fate::Going {
             let _ = self.poll(5);
-            for reply in self.node.take_replies() {
-                let _ = self.is_for_the_tail(&reply);
+            for block in self.node.take_blocks() {
+                self.recent.keep(block);
             }
-            let now = now_ms();
-            self.step_tail(now);
-            if let Some(fault) = self.tail.fault() {
-                halt::stop(&format!("the last blocks before {}: {:?}", last.number, fault));
-            }
-            if self.is_time_to_tell(now) {
-                println!("Y\tblocks={}\tof={}\tup_to={}\tpeers={}", self.recent.rows.len(), self.settings.blocks, last.number, self.node.peers().iter().filter(|peer| peer.ready).count());
+            if self.is_time_to_tell(now_ms()) {
+                news!("Y\tblocks={}\tof={}\tup_to={}\tpeers={}", self.recent.rows.len(), self.settings.blocks, last.number, self.node.stats().ready);
             }
         }
-        self.recent.sorted();
+        if self.node.fate() != Fate::Done {
+            halt::stop(&format!("the last blocks before {}: {:?}", last.number, self.node.fate()));
+        }
+        self.recent.save();
     }
 }
 
-fn receipts_of(raw: &[u8]) -> Option<Vec<ledger::Receipt>> {
+pub fn receipts_of(raw: &[u8]) -> Option<Vec<ledger::Receipt>> {
     let list = rlp::decode_exact(raw).ok()?;
-    let mut cursor = ethwire::message::ReceiptCursor::over(&list, 69).ok()?;
+    let mut cursor = ethwire::message::ReceiptCursor::of(&list).ok()?;
     let (mut out, mut before) = (Vec::new(), 0);
     while let Some(receipt) = cursor.next() {
         let receipt = receipt.ok()?;
@@ -447,8 +386,8 @@ fn keep_history(settings: &Settings, recent: &mut Recent) {
         recent.rows.get(at).map(|row| archive::Past { number: row.number, hash: row.hash, header, body, receipts })
     });
     match archive::fill(&format!("{}/rpc-history", settings.datadir), settings.config.chain_id, settings.history_gb << 30, blocks) {
-        Ok(kept) => println!("I\tsnap_sync\tkept\tblocks={}", kept),
-        Err(reason) => halt::say(&format!("E\trpc_history\tthe blocks before the first one are missing: {}", reason)),
+        Ok(kept) => news!("I\tsnap_sync\tkept\tblocks={}", kept),
+        Err(reason) => crate::say::alarm(&format!("E\trpc_history\tthe blocks before the first one are missing: {}", reason)),
     }
 }
 
@@ -463,7 +402,7 @@ fn prove(settings: &Settings, shared: &Shared, last: &Pivot) {
     config.arena_bytes = settings.arena_mb << 20;
     config.backing = sysraw::PageBacking::Transparent;
     let first = shared.first().unwrap_or_else(|error| fault("the plan", format!("{:?}", error)));
-    println!("Y\tproving the state\tfrom={}\tup_to={}", store.head().number, last.number);
+    news!("Y\tproving the state\tfrom={}\tup_to={}", store.head().number, last.number);
     let mut roots = if store.head().number == first.number {
         let mut roots = RootState::empty(config).unwrap_or_else(|error| fault("the state trie", format!("{:?}", error)));
         let _ = shared.plant(&mut store, &mut roots).unwrap_or_else(|error| fault("the state trie", format!("{:?}", error)));
@@ -478,8 +417,8 @@ fn prove(settings: &Settings, shared: &Shared, last: &Pivot) {
         other => fault("the access lists", format!("{:?}", other)),
     });
     store.checkpoint().unwrap_or_else(|error| fault("the store cannot be saved", format!("{:?}", error)));
-    roots.save(format!("{}/roots", settings.datadir).as_bytes()).unwrap_or_else(|error| fault("the state trie cannot be saved", format!("{:?}", error)));
-    println!("I\tsnap_sync\tproved\t{}\t0x{}\troot=0x{}", last.number, hex(&last.hash), hex(&root));
+    roots.persist(format!("{}/roots", settings.datadir).as_bytes()).unwrap_or_else(|error| fault("the state trie cannot be saved", format!("{:?}", error)));
+    news!("I\tsnap_sync\tproved\t{}\t0x{}\troot=0x{}", last.number, hex(&last.hash), hex(&root));
 }
 
 fn settle(settings: &Settings, recent: &mut Recent, last: &Pivot) {
@@ -489,7 +428,6 @@ fn settle(settings: &Settings, recent: &mut Recent, last: &Pivot) {
     let lines: String = recent.rows.iter().filter(|row| row.number >= lowest).map(|row| format!("{} {} {}\n", row.number, hex(&row.hash), row.time)).collect();
     let at = recent.rows.iter().position(|row| row.hash == last.hash).unwrap_or_else(|| halt::stop("the header of the last block is missing"));
     let [header, ..] = recent.read(at).unwrap_or_else(|error| halt::stop(&format!("{}: {}", recent.path, error)));
-    write(name("chain_id"), format!("{}\n", settings.config.chain_id).as_bytes());
     write(name("hashes"), lines.as_bytes());
     write(name("anchor"), &header);
 }
@@ -501,7 +439,8 @@ pub fn is_needed(datadir: &str) -> bool {
 pub fn run(settings: Settings, peers: crate::peers::Settings, inbox: &Receiver<Event>) {
     let base = format!("{}/base", settings.datadir);
     let mut peers = peers;
-    peers.config.require_snap = true;
+    peers.config.snap = elnet::config::Snap::Required;
+    peers.config.want = Want::Receipts;
     let mut node = Node::new(peers.config).unwrap_or_else(|error| halt::stop(&format!("--p2p-port: {:?}", error)));
     let known = Known::offered(&peers.directory, &mut node);
     for contact in peers.bootnodes {
@@ -510,8 +449,7 @@ pub fn run(settings: Settings, peers: crate::peers::Settings, inbox: &Receiver<E
     for (key, ip, port) in peers.known {
         let _ = node.add_peer(&key, ip, port);
     }
-    let tail = Tail::new(settings.blocks.max(HASHES_NEEDED), FIRST_RELAYED_ID + (1 << 60), TIMEOUT_MS);
-    let mut session = Session { settings: &settings, node, known, heads: Heads::default(), inbox, tail, recent: Recent::create(format!("{}.blocks", base)), told_at: 0 };
+    let mut session = Session { settings: &settings, node, known, heads: Heads::default(), inbox, recent: Recent::create(format!("{}.blocks", base)), told_at: 0 };
     let mut config = snap::sync::Config::new();
     config.first_id = FIRST_RELAYED_ID;
     config.timeout_ms = TIMEOUT_MS;
@@ -524,18 +462,18 @@ pub fn run(settings: Settings, peers: crate::peers::Settings, inbox: &Receiver<E
         opened => {
             let (shared, engine) = match opened {
                 Some((shared, resume)) => {
-                    println!("I\tsnap_sync\tgoing_on\tfirst={}\tparts={}", resume.plan.first.number, resume.sealed.len());
+                    news!("I\tsnap_sync\tgoing_on\tfirst={}\tparts={}", resume.plan.first.number, resume.sealed.len());
                     (shared, Engine::resumed(config, resume))
                 }
                 None => {
                     let first = session.first();
-                    println!("I\tsnap_sync\tfirst\t{}\t0x{}", first.number, hex(&first.hash));
+                    news!("I\tsnap_sync\tfirst\t{}\t0x{}", first.number, hex(&first.hash));
                     let shared = Shared::create(base.as_bytes()).unwrap_or_else(|error| halt::stop(&format!("snap sync: {}: {:?}", base, error)));
                     (shared, Engine::new(config, first))
                 }
             };
             let last = session.ranges(&shared, engine);
-            let _ = shared.finish().unwrap_or_else(|error| halt::stop(&format!("snap sync: the store {:?}", error)));
+            shared.finish().unwrap_or_else(|error| halt::stop(&format!("snap sync: the store {:?}", error)));
             (shared, last)
         }
     };
@@ -549,7 +487,7 @@ pub fn run(settings: Settings, peers: crate::peers::Settings, inbox: &Receiver<E
     settle(&settings, &mut recent, &last);
     let _ = std::fs::remove_file(&recent.path);
     shared.remove_working_files();
-    println!("I\tsnap_sync\tdone\t{}", last.number);
+    news!("I\tsnap_sync\tdone\t{}", last.number);
 }
 
 #[cfg(test)]
@@ -636,42 +574,42 @@ mod tests {
     }
 
     fn payload(number: u64) -> Event {
-        Event::Sight(Sight::Head(HeadEvent::Payload { hash: [number as u8; 32], header: header(number), body: Vec::new(), bal: Vec::new() }))
+        Event::Sight(Sight::Payload { hash: [number as u8; 32], header: header(number), body: Vec::new(), list: Vec::new() })
     }
 
-    fn confirmed(number: u64) -> Event {
-        Event::Sight(Sight::Head(HeadEvent::Confirmed(lightclient::Confirmed { hash: [number as u8; 32], slot: 1_000 + number, beacon_root: [0; 32], signers: 512 })))
+    fn chosen(number: u64) -> Event {
+        Event::Sight(Sight::Chosen { head: [number as u8; 32], safe: [0; 32], finalized: [0; 32] })
     }
 
     #[test]
-    fn a_pivot_is_a_confirmed_block_two_behind_the_newest() {
+    fn a_pivot_is_a_chosen_block_two_behind_the_newest() {
         let mut heads = Heads::default();
         heads.see(payload(20));
         assert_eq!(heads.pivot(), None);
-        heads.see(confirmed(20));
-        heads.see(confirmed(21));
+        heads.see(chosen(20));
+        heads.see(chosen(21));
         assert_eq!(heads.pivot(), None);
         for number in 21..=24 {
             heads.see(payload(number));
         }
-        heads.see(confirmed(21));
+        heads.see(chosen(21));
         assert_eq!(heads.pivot(), None);
-        heads.see(confirmed(23));
+        heads.see(chosen(23));
         assert_eq!(heads.pivot(), Some(Pivot { number: 21, hash: [21; 32] }));
-        heads.see(confirmed(24));
+        heads.see(chosen(24));
         assert_eq!(heads.pivot(), Some(Pivot { number: 21, hash: [21; 32] }));
     }
 
     #[test]
-    fn a_block_confirmed_again_at_a_height_takes_the_place_of_the_later_ones() {
+    fn a_block_chosen_again_at_a_height_takes_the_place_of_the_later_ones() {
         let mut heads = Heads::default();
         for number in 30..=33 {
             heads.see(payload(number));
-            heads.see(confirmed(number));
+            heads.see(chosen(number));
         }
-        heads.see(Event::Sight(Sight::Head(HeadEvent::Payload { hash: [99; 32], header: header(31), body: Vec::new(), bal: Vec::new() })));
-        heads.see(Event::Sight(Sight::Head(HeadEvent::Confirmed(lightclient::Confirmed { hash: [99; 32], slot: 1_040, beacon_root: [0; 32], signers: 512 }))));
-        assert_eq!(heads.confirmed.iter().map(|head| (head.number, head.hash[0])).collect::<Vec<_>>(), [(30, 30), (31, 99)]);
+        heads.see(Event::Sight(Sight::Payload { hash: [99; 32], header: header(31), body: Vec::new(), list: Vec::new() }));
+        heads.see(Event::Sight(Sight::Chosen { head: [99; 32], safe: [0; 32], finalized: [0; 32] }));
+        assert_eq!(heads.chosen.iter().map(|head| (head.number, head.hash[0])).collect::<Vec<_>>(), [(30, 30), (31, 99)]);
         assert_eq!(heads.pivot(), None);
     }
 
@@ -695,10 +633,10 @@ mod tests {
         let settings = Settings { datadir: directory.clone(), config, workers: 1, pool_mb: 0, arena_mb: 0, blocks: 4, history_gb: 1 };
         let mut recent = Recent::create(format!("{}/blocks", directory));
         let hash = |number: u64| keccak::keccak256(&header(number));
-        for number in [503u64, 501, 502, 500] {
-            recent.keep(elnet::tail::Block { number, hash: hash(number), header: header(number), body: body(&[number, number + 1]), receipts: receipts(&[21_000, 42_000]) });
+        for number in 500..=503u64 {
+            recent.keep(elnet::Block { number, hash: hash(number), parent: hash(number - 1), header: header(number), body: body(&[number, number + 1]), extra: Extra::Receipts(receipts(&[21_000, 42_000])), transaction_count: 2, supplier: 1 });
         }
-        recent.sorted();
+        recent.save();
         keep_history(&settings, &mut recent);
         settle(&settings, &mut recent, &Pivot { number: 503, hash: hash(503) });
         let known = (500..=503).map(|number| (number, hash(number))).collect();

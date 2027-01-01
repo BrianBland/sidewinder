@@ -12,11 +12,8 @@ use crate::host::Step;
 use crate::raw::dispatch::turn;
 use crate::types::HaltReason;
 
-const WARM_BACK_JUMPS: u32 = 512;
-
 pub enum Reached {
     On,
-    Pause,
     Halt(HaltReason),
     Leave,
 }
@@ -28,8 +25,6 @@ pub trait Outside {
     ghost input_fits: { Self → Type 0 } = { λ _. ⊤ };
     ghost way: { Self → types.host-Step } = { λ _. types.host-Step.Stop };
     ghost led: { Self → Self → Type 0 } = { λ _ _. ⊤ };
-
-    fn learn(&self, pc: usize, taken: bool);
 
     fn reach(
         &mut self,
@@ -68,8 +63,6 @@ pub trait Outside {
 pub enum Ended {
     Once(usize, usize, u64),
     Open(usize, usize, u64),
-    Warm(usize, usize, u64),
-    Pause(usize, usize, u64),
     Halt(HaltReason),
     Stop(usize, usize, u64),
     Leave(usize, usize, u64),
@@ -79,8 +72,6 @@ pub enum Ended {
 pub(crate) enum Turn {
     On(usize, usize, u64),
     Open(usize, usize, u64),
-    Warm(usize, usize, u64),
-    Pause(usize, usize, u64),
     Halt(HaltReason),
     Stop(usize, usize, u64),
     Leave(usize, usize, u64),
@@ -110,23 +101,11 @@ fn open(blocks: &Analysis, compiled: bool, sp: usize, pc: usize, gas: u64) -> Tu
 }
 
 #[inline(always)]
-fn returns(jumps: &mut u32, target: U256, pc: usize) -> bool {
-    if target.fits_u64() && (target.low_u64() as usize) < pc {
-        *jumps = jumps.wrapping_add(1);
-        return *jumps == WARM_BACK_JUMPS;
-    }
-    false
-}
-
-#[inline(always)]
 fn leap(
     blocks: &Analysis,
     compiled: bool,
-    fast: bool,
-    jumps: &mut u32,
     target: U256,
     sp: usize,
-    pc: usize,
     gas: u64,
 ) -> Turn
     ensures value {
@@ -138,12 +117,8 @@ fn leap(
         specs.turn_pc result ≤ blocks.now.span
     }
 {
-    let warm = fast && !compiled && returns(jumps, target, pc);
     match land(blocks, target) {
         Some((at, word)) => {
-            if warm {
-                return Turn::Warm(sp, at, gas);
-            }
             if compiled {
                 return Turn::Open(sp, at, gas);
             }
@@ -167,7 +142,6 @@ fn told(reached: Reached, sp: usize, next: usize, gas: u64) -> Turn
 {
     match reached {
         Reached::On => Turn::On(sp, next, gas),
-        Reached::Pause => Turn::Pause(sp, next, gas),
         Reached::Halt(reason) => Turn::Halt(reason),
         Reached::Leave => Turn::Leave(sp, next, gas),
     }
@@ -186,8 +160,6 @@ pub(crate) fn settle(end: &mut Ended, turn: Turn) -> Option<(usize, usize, u64)>
     match turn {
         Turn::On(sp, pc, gas) => return Some((sp, pc, gas)),
         Turn::Open(sp, pc, gas) => *end = Ended::Open(sp, pc, gas),
-        Turn::Warm(sp, pc, gas) => *end = Ended::Warm(sp, pc, gas),
-        Turn::Pause(sp, pc, gas) => *end = Ended::Pause(sp, pc, gas),
         Turn::Halt(reason) => *end = Ended::Halt(reason),
         Turn::Stop(sp, pc, gas) => *end = Ended::Stop(sp, pc, gas),
         Turn::Leave(sp, pc, gas) => *end = Ended::Leave(sp, pc, gas),
@@ -240,7 +212,7 @@ fn later<O: Outside>(
 }
 
 #[inline(always)]
-pub(crate) fn act<O: Outside, const LEARN: bool, const FAST: bool>(
+pub(crate) fn act<O: Outside>(
     op: u8,
     end: &mut Ended,
     outside: &mut O,
@@ -249,7 +221,6 @@ pub(crate) fn act<O: Outside, const LEARN: bool, const FAST: bool>(
     clz: bool,
     amsterdam: bool,
     compiled: bool,
-    jumps: &mut u32,
     stack: &mut [U256; 1024],
     memory: &mut Vec<u8>,
     base: usize,
@@ -258,7 +229,7 @@ pub(crate) fn act<O: Outside, const LEARN: bool, const FAST: bool>(
     gas: u64,
 ) -> Option<(usize, usize, u64)>
     spec {
-        λ run. partial (λ call op _ outside code _ _ _ _ _ _ memory base _ next _. panics_only_if (
+        λ run. partial (λ call op _ outside code _ _ _ _ _ memory base _ next _. panics_only_if (
             bounds-panic call ⊎ (O-Outside.floor outside.old ≢ base) ⊎ (length memory.old < base) ⊎ ((length memory.old - base) % 32 ≢ 0) ⊎ ((op ≢ 0) × (length code.now < next + 32))
         )) requires run ensures
     }
@@ -324,22 +295,18 @@ pub(crate) fn act<O: Outside, const LEARN: bool, const FAST: bool>(
         0x5e => step(0x5e, code, stack, sp, next, memory, base, gas),
         0x5f => step(0x5f, code, stack, sp, next, memory, base, gas),
         0x60 => step(0x60, code, stack, sp, next, memory, base, gas),
-        0x61..=0x67 => step(op, code, stack, sp, next, memory, base, gas),
-        0x68..=0x7f => step(op, code, stack, sp, next, memory, base, gas),
+        0x61..=0x7f => step(op, code, stack, sp, next, memory, base, gas),
         0x80..=0x8f => step(op, code, stack, sp, next, memory, base, gas),
         0x90..=0x9f => step(op, code, stack, sp, next, memory, base, gas),
         0x00 => settle(end, Turn::Stop(sp, next, gas)),
-        0x56 => settle(end, leap(blocks, compiled, FAST && !LEARN, jumps, peek(stack, sp, 1), sp.wrapping_sub(1), next, gas)),
+        0x56 => settle(end, leap(blocks, compiled, peek(stack, sp, 1), sp.wrapping_sub(1), gas)),
         0x57 => {
             let target = peek(stack, sp, 1);
             let condition = peek(stack, sp, 2);
-            if LEARN {
-                outside.learn(next.wrapping_sub(1), !condition.is_zero());
-            }
             if condition.is_zero() {
                 settle(end, open(blocks, compiled, sp.wrapping_sub(2), next, gas))
             } else {
-                settle(end, leap(blocks, compiled, FAST && !LEARN, jumps, target, sp.wrapping_sub(2), next, gas))
+                settle(end, leap(blocks, compiled, target, sp.wrapping_sub(2), gas))
             }
         }
         0x5a => {
@@ -360,7 +327,7 @@ pub(crate) fn act<O: Outside, const LEARN: bool, const FAST: bool>(
 }
 
 #[inline(always)]
-pub fn walk<O: Outside, const LEARN: bool, const FAST: bool>(
+pub fn walk<O: Outside>(
     outside: &mut O,
     code: &[u8],
     blocks: &Analysis,
@@ -369,7 +336,6 @@ pub fn walk<O: Outside, const LEARN: bool, const FAST: bool>(
     compiled: bool,
     opening: bool,
     once: bool,
-    jumps: &mut u32,
     stack: &mut [U256; 1024],
     memory: &mut Vec<u8>,
     base: usize,
@@ -422,8 +388,8 @@ pub fn walk<O: Outside, const LEARN: bool, const FAST: bool>(
     }
     loop {
         let op = code[pc];
-        match turn::<O, LEARN, FAST>(
-            op, &mut end, outside, code, blocks, clz, amsterdam, compiled, jumps, stack, memory, base, sp, pc.wrapping_add(1), gas,
+        match turn(
+            op, &mut end, outside, code, blocks, clz, amsterdam, compiled, stack, memory, base, sp, pc.wrapping_add(1), gas,
         ) {
             Some((height, next, left)) => {
                 sp = height;

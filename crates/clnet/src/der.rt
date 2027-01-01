@@ -1,0 +1,47 @@
+#![dialect(Rust)]
+fn put_integer(out: &mut Vec<u8>, value: &[u8]) {
+    let digits = value.iter().position(|byte| *byte != 0).and_then(|start| value.get(start..)).unwrap_or(&[0]);
+    let pad: &[u8] = if digits.first().is_some_and(|first| first & 0x80 != 0) { &[0] } else { &[] };
+    out.push(0x02);
+    out.push(digits.len().saturating_add(pad.len()) as u8);
+    out.extend_from_slice(pad);
+    out.extend_from_slice(digits);
+}
+
+pub fn encode_ecdsa_signature(signature: &[u8; 64], out: &mut Vec<u8>) {
+    let mut body = Vec::new();
+    for half in signature.chunks(32) {
+        put_integer(&mut body, half);
+    }
+    out.push(0x30);
+    out.push(body.len() as u8);
+    out.extend_from_slice(&body);
+}
+
+fn read_integer(input: &[u8]) -> Option<([u8; 32], &[u8])> {
+    let ([0x02, length], rest) = input.split_first_chunk::<2>()? else { return None };
+    let (number, rest) = rest.split_at_checked(*length as usize)?;
+    let digits = match number {
+        [0, tail @ ..] if tail.first().is_some_and(|first| first & 0x80 != 0) => tail,
+        [first, ..] if *first != 0 && first & 0x80 == 0 => number,
+        _ => return None,
+    };
+    let mut value = [0u8; 32];
+    for (place, digit) in value.iter_mut().skip(32usize.checked_sub(digits.len())?).zip(digits) {
+        *place = *digit;
+    }
+    Some((value, rest))
+}
+
+pub fn decode_ecdsa_signature(input: &[u8]) -> Option<[u8; 64]> {
+    let ([0x30, length], rest) = input.split_first_chunk::<2>()? else { return None };
+    if *length >= 0x80 || rest.len() != *length as usize {
+        return None;
+    }
+    let (r, rest) = read_integer(rest)?;
+    let (s, rest) = read_integer(rest)?;
+    if !rest.is_empty() {
+        return None;
+    }
+    [r, s].concat().first_chunk().copied()
+}

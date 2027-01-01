@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 #![never_panics]
-pub mod base64url;
+pub mod base64;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -8,84 +8,42 @@ mod vectors;
 
 use keccak::Keccak256;
 use keyops::KeyOps;
-use keyops::Native;
+use rlp::ListCursor;
 use rlp::Rlp;
 
 pub const MAX_RECORD_BYTES: usize = 300;
-pub const TEXT_PREFIX: &[u8] = b"enr:";
-pub const KEY_ID: &[u8] = b"id";
-pub const KEY_SECP256K1: &[u8] = b"secp256k1";
-pub const KEY_IP: &[u8] = b"ip";
-pub const KEY_IP6: &[u8] = b"ip6";
-pub const KEY_TCP: &[u8] = b"tcp";
-pub const KEY_UDP: &[u8] = b"udp";
-pub const KEY_ETH: &[u8] = b"eth";
-pub const SCHEME_V4: &[u8] = b"v4";
+pub const SIGNATURE_BYTES: usize = 64;
+const TEXT_PREFIX: &[u8] = b"enr:";
+const KEY_ID: &[u8] = b"id";
+const KEY_SECP256K1: &[u8] = b"secp256k1";
+const SCHEME_V4: &[u8] = b"v4";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Error {
+pub enum EnrError {
     TooLarge,
-    Rlp(rlp::Error),
-    MissingSignature,
-    SignatureLength,
-    MissingSequence,
-    KeyWithoutValue,
-    KeysNotSorted,
-    UnknownIdentityScheme,
-    MissingPublicKey,
-    InvalidPublicKey,
-    InvalidSignature,
-    InvalidSecret,
-    MissingTextPrefix,
-    InvalidBase64,
+    Shape,
+    KeyOrder,
+    Scheme,
+    PublicKey,
+    Signature,
+    Text,
+    SecretKey,
 }
 
-fn rlp_error(error: rlp::Error) -> Error {
-    Error::Rlp(error)
+#[derive(Clone)]
+pub struct Enr {
+    raw: Vec<u8>,
+    seq: u64,
+    node_id: [u8; 32],
+    public_key: [u8; 64],
 }
 
-fn less_than(left: &[u8], right: &[u8]) -> bool {
-    let mut i: usize = 0;
-    while i < left.len() && i < right.len() {
-        if left[i] != right[i] {
-            return left[i] < right[i];
-        }
-        i += 1;
-    }
-    left.len() < right.len()
+fn shape(_: rlp::Error) -> EnrError {
+    EnrError::Shape
 }
 
-fn equal(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut i: usize = 0;
-    while i < left.len() {
-        if left[i] != right[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
-pub fn node_id_of(public_key: &[u8; 64]) -> [u8; 32] {
-    keccak::keccak256_64(public_key)
-}
-
-pub fn compress_public_key(public_key: &[u8; 64]) -> [u8; 33] {
-    let mut compressed = [0u8; 33];
-    compressed[0] = 2 + public_key[63] % 2;
-    let mut i: usize = 0;
-    while i < 32 {
-        compressed[1 + i] = public_key[i];
-        i += 1;
-    }
-    compressed
-}
-
-fn content_hash(content: &[u8]) -> [u8; 32] {
-    let mut header = Vec::with_capacity(9);
+fn content_digest(content: &[u8]) -> [u8; 32] {
+    let mut header: Vec<u8> = Vec::new();
     rlp::encode_list_header(&mut header, content.len());
     let mut hasher = Keccak256::new();
     hasher.update(header.as_slice());
@@ -93,393 +51,177 @@ fn content_hash(content: &[u8]) -> [u8; 32] {
     hasher.finalize()
 }
 
-#[derive(Clone, Copy)]
-pub struct Record<'a> {
-    raw: &'a [u8],
-    signature: [u8; 64],
-    sequence: u64,
-    content: &'a [u8],
-    pairs: &'a [u8],
-}
-
-#[derive(Clone, Copy)]
-pub struct PairCursor<'a> {
-    pairs: &'a [u8],
-    at: usize,
-}
-
-impl<'a> PairCursor<'a> {
-    pub fn next(&mut self) -> Option<(&'a [u8], Rlp<'a>)> {
-        if self.at >= self.pairs.len() {
-            return None;
-        }
-        let (key, after_key) = match rlp::decode_prefix(self.pairs, self.at) {
-            Ok(found) => found,
-            Err(_) => return None,
-        };
-        let (value, after_value) = match rlp::decode_prefix(self.pairs, after_key) {
-            Ok(found) => found,
-            Err(_) => return None,
-        };
-        self.at = after_value;
-        Some((key.payload(), value))
+fn next<'a>(cursor: &mut ListCursor<'a>) -> Result<Rlp<'a>, EnrError> {
+    match cursor.next() {
+        Some(Ok(item)) => Ok(item),
+        Some(Err(_)) | None => Err(EnrError::Shape),
     }
 }
 
-impl<'a> Record<'a> {
-    pub fn decode(raw: &'a [u8]) -> Result<Record<'a>, Error> {
+fn point_of<K: KeyOps>(value: &Rlp) -> Option<[u8; 64]> {
+    let bytes = value.as_bytes().ok()?;
+    if bytes.len() != 33 {
+        return None;
+    }
+    let mut compressed = [0u8; 33];
+    compressed.copy_from_slice(bytes);
+    K::decompress(&compressed)
+}
+
+fn identity<K: KeyOps>(pairs: &mut ListCursor) -> Result<[u8; 64], EnrError> {
+    let mut previous: Option<&[u8]> = None;
+    let mut is_v4 = false;
+    let mut public_key: Option<[u8; 64]> = None;
+    while let Some(item) = pairs.next() {
+        let key = item.map_err(shape)?.as_bytes().map_err(shape)?;
+        let value = next(pairs)?;
+        if let Some(earlier) = previous {
+            if earlier >= key {
+                return Err(EnrError::KeyOrder);
+            }
+        }
+        previous = Some(key);
+        if key == KEY_ID {
+            is_v4 = value.as_bytes() == Ok(SCHEME_V4);
+        } else if key == KEY_SECP256K1 {
+            public_key = point_of::<K>(&value);
+        }
+    }
+    if is_v4 { public_key.ok_or(EnrError::PublicKey) } else { Err(EnrError::Scheme) }
+}
+
+fn is_signed<K: KeyOps>(signature: &[u8], content: &[u8], public_key: &[u8; 64]) -> bool {
+    if signature.len() != SIGNATURE_BYTES {
+        return false;
+    }
+    let mut whole = [0u8; 64];
+    whole.copy_from_slice(signature);
+    let mut s = [0u8; 32];
+    s.copy_from_slice(&whole[32..64]);
+    K::is_low_s(&s) && K::verify(&content_digest(content), &whole, public_key)
+}
+
+impl Enr {
+    pub fn decode_by<K: KeyOps>(raw: &[u8]) -> Result<Enr, EnrError> {
         if raw.len() > MAX_RECORD_BYTES {
-            return Err(Error::TooLarge);
+            return Err(EnrError::TooLarge);
         }
-        let outer = rlp::decode_exact(raw).map_err(rlp_error)?;
-        if !outer.is_list() {
-            return Err(Error::Rlp(rlp::Error::ExpectedList));
+        let item = rlp::decode_exact(raw).map_err(shape)?;
+        let mut cursor = item.items().map_err(shape)?;
+        let signature = next(&mut cursor)?.as_bytes().map_err(shape)?;
+        let content = item.payload().get(cursor.position()..).ok_or(EnrError::Shape)?;
+        let seq = next(&mut cursor)?.as_u64().map_err(shape)?;
+        let public_key = identity::<K>(&mut cursor)?;
+        if !is_signed::<K>(signature, content, &public_key) {
+            return Err(EnrError::Signature);
         }
-        let body = outer.payload();
-        if body.len() == 0 {
-            return Err(Error::MissingSignature);
+        let mut owned: Vec<u8> = Vec::with_capacity(raw.len());
+        owned.extend_from_slice(raw);
+        Ok(Enr { raw: owned, seq: seq, node_id: keccak::keccak256_64(&public_key), public_key: public_key })
+    }
+
+    pub fn sign_by<K: KeyOps>(secret: &[u8; 32], seq: u64, entries: &[(&[u8], &[u8])]) -> Result<Enr, EnrError> {
+        let public = K::public_key(secret).ok_or(EnrError::SecretKey)?;
+        let compressed = K::compress(&public).ok_or(EnrError::SecretKey)?;
+        let mut id_value: Vec<u8> = Vec::new();
+        rlp::encode_bytes(&mut id_value, SCHEME_V4);
+        let mut key_value: Vec<u8> = Vec::new();
+        rlp::encode_bytes(&mut key_value, compressed.as_slice());
+        let mut all: Vec<(&[u8], &[u8])> = Vec::new();
+        all.extend_from_slice(entries);
+        all.push((KEY_ID, id_value.as_slice()));
+        all.push((KEY_SECP256K1, key_value.as_slice()));
+        all.sort_by(|left, right| left.0.cmp(right.0));
+        let mut content: Vec<u8> = Vec::new();
+        rlp::encode_u64(&mut content, seq);
+        for (key, value) in all.iter() {
+            rlp::encode_bytes(&mut content, key);
+            content.extend_from_slice(value);
         }
-        let (signature_item, content_start) = rlp::decode_prefix(body, 0).map_err(rlp_error)?;
-        let signature_bytes = signature_item.as_bytes().map_err(rlp_error)?;
-        if signature_bytes.len() != 64 {
-            return Err(Error::SignatureLength);
+        let signature = K::sign(secret, &content_digest(content.as_slice())).ok_or(EnrError::SecretKey)?;
+        let mut body: Vec<u8> = Vec::new();
+        rlp::encode_bytes(&mut body, signature.as_slice());
+        body.extend_from_slice(content.as_slice());
+        let mut raw: Vec<u8> = Vec::new();
+        rlp::encode_list_header(&mut raw, body.len());
+        raw.extend_from_slice(body.as_slice());
+        Enr::decode_by::<K>(raw.as_slice())
+    }
+
+    pub fn from_text_by<K: KeyOps>(text: &[u8]) -> Result<Enr, EnrError> {
+        let (Some(prefix), Some(body)) = (text.get(0..TEXT_PREFIX.len()), text.get(TEXT_PREFIX.len()..)) else { return Err(EnrError::Text) };
+        if prefix != TEXT_PREFIX {
+            return Err(EnrError::Text);
         }
-        let mut signature = [0u8; 64];
-        signature.copy_from_slice(signature_bytes);
-        if content_start >= body.len() {
-            return Err(Error::MissingSequence);
+        if body.len() > (MAX_RECORD_BYTES * 4 + 2) / 3 {
+            return Err(EnrError::TooLarge);
         }
-        let (sequence_item, pairs_start) = rlp::decode_prefix(body, content_start).map_err(rlp_error)?;
-        let sequence = sequence_item.as_u64().map_err(rlp_error)?;
-        if pairs_start > body.len() {
-            return Err(Error::Rlp(rlp::Error::InputTooShort));
+        let mut raw: Vec<u8> = Vec::new();
+        if !base64::decode_url(body, &mut raw) {
+            return Err(EnrError::Text);
         }
-        let pairs = &body[pairs_start..];
-        let mut at: usize = 0;
-        let mut previous: &[u8] = &[];
-        let mut first = true;
-        while at < pairs.len() {
-            let (key, after_key) = rlp::decode_prefix(pairs, at).map_err(rlp_error)?;
-            let key_bytes = key.as_bytes().map_err(rlp_error)?;
-            if after_key >= pairs.len() {
-                return Err(Error::KeyWithoutValue);
+        Enr::decode_by::<K>(raw.as_slice())
+    }
+
+    pub fn to_text(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(TEXT_PREFIX);
+        base64::encode_url(self.raw.as_slice(), out);
+    }
+
+    pub fn raw(&self) -> &[u8] {
+        self.raw.as_slice()
+    }
+
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    pub fn node_id(&self) -> &[u8; 32] {
+        &self.node_id
+    }
+
+    pub fn public_key(&self) -> &[u8; 64] {
+        &self.public_key
+    }
+
+    fn value(&self, key: &[u8]) -> Option<Rlp> {
+        let mut cursor = rlp::decode_exact(self.raw.as_slice()).ok()?.items().ok()?;
+        let _signature = next(&mut cursor).ok()?;
+        let _seq = next(&mut cursor).ok()?;
+        while let Ok(found) = next(&mut cursor) {
+            let value = next(&mut cursor).ok()?;
+            if found.as_bytes() == Ok(key) {
+                return Some(value);
             }
-            let (_, after_value) = rlp::decode_prefix(pairs, after_key).map_err(rlp_error)?;
-            if !first && !less_than(previous, key_bytes) {
-                return Err(Error::KeysNotSorted);
-            }
-            previous = key_bytes;
-            first = false;
-            at = after_value;
         }
-        Ok(Record { raw: raw, signature: signature, sequence: sequence, content: &body[content_start..], pairs: pairs })
+        None
     }
 
-    pub fn raw(&self) -> &'a [u8] {
-        self.raw
+    pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
+        Some(self.value(key)?.raw())
     }
 
-    pub fn sequence(&self) -> u64 {
-        self.sequence
+    pub fn get_bytes(&self, key: &[u8]) -> Option<&[u8]> {
+        self.value(key)?.as_bytes().ok()
     }
 
-    pub fn signature(&self) -> [u8; 64] {
-        self.signature
-    }
-
-    pub fn pairs(&self) -> PairCursor<'a> {
-        PairCursor { pairs: self.pairs, at: 0 }
-    }
-
-    pub fn get(&self, key: &[u8]) -> Option<Rlp<'a>> {
-        let mut cursor = self.pairs();
-        loop {
-            match cursor.next() {
-                None => return None,
-                Some((found, value)) => {
-                    if equal(found, key) {
-                        return Some(value);
-                    }
-                }
-            }
-        }
-    }
-
-    pub fn get_bytes(&self, key: &[u8]) -> Option<&'a [u8]> {
-        match self.get(key) {
-            Some(value) => match value.as_bytes() {
-                Ok(bytes) => Some(bytes),
-                Err(_) => None,
-            },
-            None => None,
+    pub fn ip4(&self) -> Option<[u8; 4]> {
+        match *self.get_bytes(b"ip")? {
+            [first, second, third, fourth] => Some([first, second, third, fourth]),
+            _ => None,
         }
     }
 
     fn port(&self, key: &[u8]) -> Option<u16> {
-        match self.get(key) {
-            Some(value) => match value.as_u64() {
-                Ok(port) => {
-                    if port <= 0xffff {
-                        Some(port as u16)
-                    } else {
-                        None
-                    }
-                }
-                Err(_) => None,
-            },
-            None => None,
-        }
+        let port = self.value(key)?.as_u64().ok()?;
+        if port > 0 && port <= 0xffff { Some(port as u16) } else { None }
     }
 
-    pub fn tcp_port(&self) -> Option<u16> {
-        self.port(KEY_TCP)
+    pub fn udp4(&self) -> Option<u16> {
+        self.port(b"udp")
     }
 
-    pub fn udp_port(&self) -> Option<u16> {
-        self.port(KEY_UDP)
+    pub fn tcp4(&self) -> Option<u16> {
+        self.port(b"tcp")
     }
-
-    pub fn ip4(&self) -> Option<[u8; 4]> {
-        match self.get_bytes(KEY_IP) {
-            Some(bytes) => {
-                if bytes.len() != 4 {
-                    return None;
-                }
-                let mut ip = [0u8; 4];
-                ip.copy_from_slice(bytes);
-                Some(ip)
-            }
-            None => None,
-        }
-    }
-
-    pub fn ip6(&self) -> Option<[u8; 16]> {
-        match self.get_bytes(KEY_IP6) {
-            Some(bytes) => {
-                if bytes.len() != 16 {
-                    return None;
-                }
-                let mut ip = [0u8; 16];
-                ip.copy_from_slice(bytes);
-                Some(ip)
-            }
-            None => None,
-        }
-    }
-
-    pub fn eth_fork_id(&self) -> Option<([u8; 4], u64)> {
-        let entry = match self.get(KEY_ETH) {
-            Some(value) => value,
-            None => return None,
-        };
-        let mut outer = match entry.items() {
-            Ok(cursor) => cursor,
-            Err(_) => return None,
-        };
-        let fork_id = match outer.next() {
-            Some(Ok(item)) => item,
-            _ => return None,
-        };
-        let mut fields = match fork_id.items() {
-            Ok(cursor) => cursor,
-            Err(_) => return None,
-        };
-        let hash_bytes = match fields.next() {
-            Some(Ok(item)) => match item.as_bytes() {
-                Ok(bytes) => bytes,
-                Err(_) => return None,
-            },
-            _ => return None,
-        };
-        if hash_bytes.len() != 4 {
-            return None;
-        }
-        let next = match fields.next() {
-            Some(Ok(item)) => match item.as_u64() {
-                Ok(value) => value,
-                Err(_) => return None,
-            },
-            _ => return None,
-        };
-        let mut hash = [0u8; 4];
-        hash.copy_from_slice(hash_bytes);
-        Some((hash, next))
-    }
-
-    pub fn compressed_public_key(&self) -> Option<[u8; 33]> {
-        match self.get_bytes(KEY_SECP256K1) {
-            Some(bytes) => {
-                if bytes.len() != 33 || (bytes[0] != 2 && bytes[0] != 3) {
-                    return None;
-                }
-                let mut key = [0u8; 33];
-                key.copy_from_slice(bytes);
-                Some(key)
-            }
-            None => None,
-        }
-    }
-
-    pub fn signing_hash(&self) -> [u8; 32] {
-        content_hash(self.content)
-    }
-
-    fn claimed_key(&self) -> Result<[u8; 33], Error> {
-        match self.get_bytes(KEY_ID) {
-            Some(scheme) => {
-                if !equal(scheme, SCHEME_V4) {
-                    return Err(Error::UnknownIdentityScheme);
-                }
-            }
-            None => return Err(Error::UnknownIdentityScheme),
-        }
-        if self.get(KEY_SECP256K1).is_none() {
-            return Err(Error::MissingPublicKey);
-        }
-        match self.compressed_public_key() {
-            Some(key) => Ok(key),
-            None => Err(Error::InvalidPublicKey),
-        }
-    }
-
-    pub fn verify(&self) -> Result<[u8; 64], Error>
-    panics_only_if { specs.Unmarked }
-    {
-        self.verify_by::<Native>()
-    }
-
-    pub fn verify_by<K: KeyOps>(&self) -> Result<[u8; 64], Error> {
-        let claimed = self.claimed_key()?;
-        let public_key = match K::decompress(&claimed) {
-            Some(key) => key,
-            None => return Err(Error::InvalidPublicKey),
-        };
-        if K::verify(&self.signing_hash(), &self.signature, &public_key) {
-            Ok(public_key)
-        } else {
-            Err(Error::InvalidSignature)
-        }
-    }
-
-    pub fn node_id(&self) -> Result<[u8; 32], Error>
-    panics_only_if { specs.Unmarked }
-    {
-        self.node_id_by::<Native>()
-    }
-
-    pub fn node_id_by<K: KeyOps>(&self) -> Result<[u8; 32], Error> {
-        let public_key = self.verify_by::<K>()?;
-        Ok(node_id_of(&public_key))
-    }
-}
-
-pub struct Pair<'a> {
-    pub key: &'a [u8],
-    pub encoded_value: &'a [u8],
-}
-
-fn content_for<'a>(public_key: &[u8; 64], sequence: u64, pairs: &[Pair<'a>]) -> Result<Vec<u8>, Error> {
-    if pairs.len() > MAX_RECORD_BYTES {
-        return Err(Error::TooLarge);
-    }
-    let compressed = compress_public_key(public_key);
-    let mut scheme_value = Vec::with_capacity(3);
-    rlp::encode_bytes(&mut scheme_value, SCHEME_V4);
-    let mut key_value = Vec::with_capacity(35);
-    rlp::encode_bytes(&mut key_value, &compressed);
-    let total = pairs.len() + 2;
-    let mut order: Vec<usize> = Vec::with_capacity(total);
-    let mut index: usize = 0;
-    while index < total {
-        order.push(index);
-        index += 1;
-    }
-    let mut sorted: usize = 1;
-    while sorted < total {
-        let mut slot = sorted;
-        while slot > 0 {
-            let left = pair_key(pairs, order[slot - 1]);
-            let right = pair_key(pairs, order[slot]);
-            if less_than(right, left) {
-                let moved = order[slot];
-                order[slot] = order[slot - 1];
-                order[slot - 1] = moved;
-                slot -= 1;
-            } else if equal(left, right) {
-                return Err(Error::KeysNotSorted);
-            } else {
-                break;
-            }
-        }
-        sorted += 1;
-    }
-    let mut content = Vec::with_capacity(MAX_RECORD_BYTES);
-    rlp::encode_u64(&mut content, sequence);
-    let mut position: usize = 0;
-    while position < total {
-        let which = order[position];
-        rlp::encode_bytes(&mut content, pair_key(pairs, which));
-        if which < pairs.len() {
-            content.extend_from_slice(pairs[which].encoded_value);
-        } else if which == pairs.len() {
-            content.extend_from_slice(scheme_value.as_slice());
-        } else {
-            content.extend_from_slice(key_value.as_slice());
-        }
-        position += 1;
-    }
-    Ok(content)
-}
-
-fn put_signed(signature: &[u8; 64], content: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
-    let payload_len = rlp::encoded_len_bytes(signature).saturating_add(content.len());
-    if rlp::encoded_len_list_header(payload_len).saturating_add(payload_len) > MAX_RECORD_BYTES {
-        return Err(Error::TooLarge);
-    }
-    rlp::encode_list_header(out, payload_len);
-    rlp::encode_bytes(out, signature);
-    out.extend_from_slice(content);
-    Ok(())
-}
-
-pub fn sign_record<'a>(secret: &[u8; 32], sequence: u64, pairs: &[Pair<'a>], out: &mut Vec<u8>) -> Result<(), Error>
-panics_only_if { specs.Unmarked }
-{
-    sign_record_by::<Native>(secret, sequence, pairs, out)
-}
-
-pub fn sign_record_by<'a, K: KeyOps>(secret: &[u8; 32], sequence: u64, pairs: &[Pair<'a>], out: &mut Vec<u8>) -> Result<(), Error> {
-    let public_key = match K::public_key(secret) {
-        Some(key) => key,
-        None => return Err(Error::InvalidSecret),
-    };
-    let content = content_for(&public_key, sequence, pairs)?;
-    let hash = content_hash(content.as_slice());
-    let (signature, _) = match K::sign_recoverable(secret, &hash) {
-        Some(signed) => signed,
-        None => return Err(Error::InvalidSecret),
-    };
-    put_signed(&signature, content.as_slice(), out)
-}
-
-fn pair_key<'a, 'b>(pairs: &'b [Pair<'a>], which: usize) -> &'b [u8] {
-    if which < pairs.len() {
-        pairs[which].key
-    } else if which == pairs.len() {
-        KEY_ID
-    } else {
-        KEY_SECP256K1
-    }
-}
-
-pub fn to_text(raw: &[u8], out: &mut Vec<u8>) {
-    out.extend_from_slice(TEXT_PREFIX);
-    base64url::encode(raw, out);
-}
-
-pub fn from_text(text: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
-    if text.len() < TEXT_PREFIX.len() || !equal(&text[0..TEXT_PREFIX.len()], TEXT_PREFIX) {
-        return Err(Error::MissingTextPrefix);
-    }
-    base64url::decode(&text[TEXT_PREFIX.len()..], out)
 }

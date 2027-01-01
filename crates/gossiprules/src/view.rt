@@ -1,16 +1,20 @@
 #![dialect(Rust)]
 
+use beacon::signing::signing_root;
 use bls12_381::g1::G1Projective;
 use bls12_381::g1::g1_from_affine;
 
 use crate::chain::Chain;
 use crate::chain::Status;
+use crate::claim::SignatureSet;
 use crate::epochs::Committees;
 use crate::epochs::Epochs;
 use crate::epochs::Known;
+use crate::rules::DOMAIN_BEACON_PROPOSER;
 use crate::rules::Rules;
 use crate::seen::Seen;
 use crate::verdict::Awaited;
+use crate::verdict::Refusal;
 use crate::verdict::Verdict;
 
 pub struct View<'a, C: Chain> {
@@ -27,10 +31,8 @@ pub fn key_of(epochs: &Epochs, validator: u64) -> Option<G1Projective>
     if validator >= epochs.validator_count {
         return None;
     }
-    match epochs.keys.point(validator) {
-        Some(point) => Some(g1_from_affine(&point)),
-        None => None,
-    }
+    let point = epochs.keys.point(validator)?;
+    Some(g1_from_affine(&point))
 }
 
 impl<'a, C: Chain> View<'a, C> {
@@ -40,10 +42,7 @@ impl<'a, C: Chain> View<'a, C> {
 
     pub fn finalized_above(&self, root: &[u8; 32]) -> bool {
         let (epoch, held) = self.chain.finalized();
-        match self.chain.ancestor(root, self.rules.clock.first_slot_capped(epoch)) {
-            Some(found) => found == held,
-            None => false,
-        }
+        self.checkpoint_block(root, epoch) == Some(held)
     }
 
     pub fn checkpoint_block(&self, root: &[u8; 32], epoch: u64) -> Option<[u8; 32]> {
@@ -52,27 +51,48 @@ impl<'a, C: Chain> View<'a, C> {
 
     pub fn known_block(&self, root: &[u8; 32], unseen: &'static str, failed: &'static str) -> Verdict {
         match self.chain.status(root) {
-            Status::Unknown => Verdict::Wait(unseen, Awaited::Block(*root)),
-            Status::Pending => Verdict::Wait(unseen, Awaited::Import(*root)),
-            Status::Failed => Verdict::Reject(failed),
-            Status::Imported => Verdict::Accept,
+            Status::Unknown => Err(Refusal::Wait(unseen, Awaited::Block(*root))),
+            Status::Pending => Err(Refusal::Wait(unseen, Awaited::Import(*root))),
+            Status::Failed => Err(Refusal::Reject(failed)),
+            Status::Imported => Ok(()),
         }
     }
 
     pub fn committees(&self, root: &[u8; 32], epoch: u64) -> Result<(&'a Epochs, &'a Committees), Awaited> {
         let decision = self.chain.decision(root, self.rules.clock.decision_slot(epoch));
-        match self.known.committees(epoch, &decision) {
-            Some(found) => Ok(found),
-            None => Err(Awaited::Shuffling(epoch, decision)),
+        self.known.committees(epoch, &decision).ok_or(Awaited::Shuffling(epoch, decision))
+    }
+
+    pub fn expected_proposer(&self, slot: u64, parent: &[u8; 32], proposer: u64, reason: &'static str) -> Verdict {
+        let clock = &self.rules.clock;
+        let epoch = clock.epoch_of(slot);
+        let decision = self.chain.decision(parent, clock.decision_slot(epoch));
+        match self.known.proposer(clock.slots_per_epoch, slot, &decision) {
+            Some(expected) if expected == proposer => Ok(()),
+            Some(_) => Err(Refusal::Reject(reason)),
+            None => Err(Refusal::Wait("the proposers of the epoch are not known", Awaited::Shuffling(epoch, decision))),
         }
     }
 
-    pub fn proposer(&self, parent: &[u8; 32], slot: u64) -> Result<u64, Awaited> {
-        let epoch = self.rules.clock.epoch_of(slot);
-        let decision = self.chain.decision(parent, self.rules.clock.decision_slot(epoch));
-        match self.known.proposer(self.rules.clock.slots_per_epoch, slot, &decision) {
-            Some(found) => Ok(found),
-            None => Err(Awaited::Shuffling(epoch, decision)),
+    pub fn lineage(&self, slot: u64, parent: &[u8; 32], higher: &'static str, finalized: &'static str) -> Verdict {
+        if !self.chain.slot(parent).is_some_and(|parent_slot| slot > parent_slot) {
+            return Err(Refusal::Reject(higher));
         }
+        if !self.finalized_above(parent) {
+            return Err(Refusal::Reject(finalized));
+        }
+        Ok(())
+    }
+
+    pub fn proposer_set(&self, proposer: u64, slot: u64, object: &[u8; 32], signature: [u8; 96], reason: &'static str) -> Result<SignatureSet, Refusal>
+        panics_only_if { specs.Unmarked }
+    {
+        let head = &self.known.head;
+        if proposer >= head.validator_count {
+            return Err(Refusal::Reject("proposer index out of range"));
+        }
+        let key = key_of(head, proposer).ok_or(Refusal::Reject(reason))?;
+        let domain = head.domain(&DOMAIN_BEACON_PROPOSER, self.rules.clock.epoch_of(slot));
+        Ok(SignatureSet { key, message: signing_root(object, &domain), signature, reason })
     }
 }

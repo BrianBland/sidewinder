@@ -563,10 +563,6 @@ mod _ {padded : List ℕ} {size : ℕ} {rules : Spec} {table : List OpInfo} {sta
         → Told does way op base (gas_of table more) mu s t new after (reached, h, left_) → Settled old_end new_end (answered h next left_ reached) result
         → Acted (take size padded) rules table starts base does way from first compiled new after t old_end new_end result
     not-going compiled old_end new_end Reached.On h left_ result off _ _ = absurd (off refl)
-    not-going compiled old_end new_end Reached.Pause h left_ result _ it (end, none) =
-        let place : pc + width op ≡ next = omega (there, wide-one op out) in
-        subst (Acted (take size padded) rules table starts base does way from first compiled new after t old_end new_end) (sym none)
-          (subst (Walked_ new after t) (sym end) (more, out-goes h left_ it, subst (λ p. Dark starts p more) place (onto-dark at.held)))
     not-going compiled old_end new_end (Reached.Halt reason) h left_ result _ it (end, none) =
         subst (Acted (take size padded) rules table starts base does way from first compiled new after t old_end new_end) (sym none)
           (subst (Walked_ new after t) (sym end) (out-halts it))
@@ -584,7 +580,6 @@ mod _ {padded : List ℕ} {size : ℕ} {rules : Spec} {table : List OpInfo} {sta
         subst (Acted (take size padded) rules table starts base does way from first compiled new after t old_end new_end) (sym some)
           (end, (more, out-goes h left_ it, subst (λ p. Fresh (take size padded) p more) place (onto-fresh at.held valid on),
             (λ _. subst (λ p. Dark starts p more) place (onto-dark at.held))))
-    outgoing compiled old_end new_end Reached.Pause h left_ result _ told settled = not-going compiled old_end new_end Reached.Pause h left_ result (λ e. grind only e) told settled
     outgoing compiled old_end new_end (Reached.Halt reason) h left_ result _ told settled = not-going compiled old_end new_end (Reached.Halt reason) h left_ result (λ e. grind only e) told settled
     outgoing compiled old_end new_end Reached.Leave h left_ result _ told settled = not-going compiled old_end new_end Reached.Leave h left_ result (λ e. grind only e) told settled
 
@@ -597,9 +592,6 @@ mod _ {padded : List ℕ} {size : ℕ} {rules : Spec} {table : List OpInfo} {sta
   leapt-acts compiled memory slots s sp target gas old new (Turn.Open h next left_) result lands strays (there, same, place, paid) (end, none) =
       subst (Acted (take size padded) rules table starts base does way from first compiled memory slots s old new) (sym none)
         (subst (Walked_ memory slots s) (sym end) (carry (λ h n l. At_ memory slots s h n l []) same place paid (lands there)))
-  leapt-acts compiled memory slots s sp target gas old new (Turn.Warm h next left_) result lands strays (there, same, place, paid) (end, none) =
-      subst (Acted (take size padded) rules table starts base does way from first compiled memory slots s old new) (sym none)
-        (subst (Walked_ memory slots s) (sym end) (carry (λ h n l. At_ memory slots s h n l []) same place paid (lands there), ap (lit starts) place ∙ so.analysed.targets target there))
   leapt-acts compiled memory slots s sp target gas old new (Turn.On h next left_) result lands strays (there, off, same, into) settled =
       opened-acts compiled memory slots s sp target gas old new (Turn.On h next left_) result (lands there) (off, same, into) settled
   leapt-acts compiled memory slots s sp target gas old new (Turn.Halt reason) result lands strays (inl nowhere) (end, none) =

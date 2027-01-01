@@ -138,12 +138,6 @@ def main():
         lines.append(f"    ({count}, {limit}, {text(root)}),")
     lines.append("];")
     lines.append("")
-    lines.append("pub const MIX: &[(&str, u64, &str)] = &[")
-    for seed, length in [(1, 0), (2, 1), (3, 255), (4, 1 << 32), (5, (1 << 64) - 1)]:
-        root = pattern(seed, 32)
-        lines.append(f"    ({text(root)}, {length}, {text(mix(root, length))}),")
-    lines.append("];")
-    lines.append("")
     lines.append("pub const BYTE_LISTS: &[(usize, u64, &str)] = &[")
     for length, max_bytes in [
         (0, 32), (1, 32), (31, 32), (32, 32), (0, 1 << 30), (1, 1 << 30), (32, 1 << 30),

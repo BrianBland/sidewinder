@@ -56,7 +56,6 @@ pub const MAP_FP2_TO_G2_ADDRESS: u8 = 0x11;
 pub const FP_ENCODED_BYTES: usize = 64;
 pub const G1_ENCODED_BYTES: usize = 128;
 pub const G2_ENCODED_BYTES: usize = 256;
-pub const SCALAR_BYTES: usize = 32;
 pub const G1_MSM_ITEM_BYTES: usize = 160;
 pub const G2_MSM_ITEM_BYTES: usize = 288;
 pub const PAIRING_ITEM_BYTES: usize = 384;

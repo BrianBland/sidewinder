@@ -4,7 +4,7 @@ use evm::Address;
 use evm::Log;
 use evm::B256;
 
-use crate::bytes::{get_u32, get_u64, push_u32, push_u64, put_u32, put_u64, set_u64, sum, u32_at, u64_at, Reader};
+use seglog::bytes::{get_u32, get_u64, push_u32, push_u64, put_u32, put_u64, set_u64, sum, u32_at, u64_at, Reader};
 
 pub const RECORD: usize = 64;
 pub const SUM: usize = 8;
@@ -13,16 +13,13 @@ const MOST_TRANSACTIONS: usize = 1_048_576;
 pub const MOST_SECTION: usize = 1_073_741_824;
 const MAGIC: u32 = 0x4b4c_4253;
 const KIND_BLOCK: u8 = 1;
-const KIND_CUT: u8 = 2;
 const STAMPED: u8 = 1;
 const EXTENDED: u8 = 2;
 const SUCCESS: u8 = 1;
 const HAS_NONCE: u8 = 2;
 const HAS_VERSION: u8 = 4;
-const BLOOM_AT: usize = 192;
-const BLOOM: usize = 256;
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Receipt {
     pub type_byte: u8,
     pub success: bool,
@@ -46,6 +43,7 @@ pub struct Draft<'a> {
     pub access_list: &'a [u8],
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub struct Block {
     pub number: u64,
     pub hash: B256,
@@ -74,10 +72,6 @@ pub struct Extent {
 }
 
 impl Extent {
-    pub fn none() -> Extent {
-        Extent { header_end: 0, logs_end: 0, len: 0, transactions: 0 }
-    }
-
     pub fn upto(&self, depth: Depth) -> usize {
         match depth {
             Depth::Header => self.header_end as usize,
@@ -87,18 +81,8 @@ impl Extent {
     }
 }
 
-pub enum Shape {
-    Block { number: u64, extent: Extent, list: u32 },
-    Cut { from: u64 },
-}
-
 pub fn padded(len: usize) -> usize {
     len.wrapping_add(7) & !7
-}
-
-pub fn span(extent: &Extent, list: u32) -> usize {
-    let whole = padded(extent.len as usize);
-    if list == 0 { whole } else { whole.saturating_add(SUM).saturating_add(padded(list as usize)) }
 }
 
 fn list_sum(record: &[u8], list: &[u8], seed: u64) -> Option<u64> {
@@ -107,15 +91,6 @@ fn list_sum(record: &[u8], list: &[u8], seed: u64) -> Option<u64> {
 
 fn list_at<'a>(record: &'a [u8], extent: &Extent, list: u32) -> Option<&'a [u8]> {
     record.get(padded(extent.len as usize).saturating_add(SUM)..)?.get(..list as usize)
-}
-
-pub fn list_holds(record: &[u8], extent: &Extent, list: u32, seed: u64) -> bool {
-    if list == 0 {
-        return true;
-    }
-    let held = u64_at(record, padded(extent.len as usize));
-    let found = list_at(record, extent, list).and_then(|listed| list_sum(record, listed, seed));
-    held.is_some() && held == found
 }
 
 fn receipts_size(receipts: &[Receipt]) -> usize {
@@ -258,44 +233,29 @@ pub fn append_block(out: &mut Vec<u8>, seed: u64, draft: &Draft) -> Extent {
     Extent { header_end: header_end as u32, logs_end: logs_end as u32, len: len as u32, transactions: draft.transactions.len() as u32 }
 }
 
-pub fn append_cut(out: &mut Vec<u8>, seed: u64, from: u64) {
-    let mut head = [0u8; RECORD];
-    put_u32(head.as_mut_slice(), 0, MAGIC);
-    head[4] = KIND_CUT;
-    put_u64(head.as_mut_slice(), 8, from);
-    seal(head.as_mut_slice(), seed);
-    out.extend_from_slice(head.as_slice());
-}
-
 fn head_sum(record: &[u8], header_end: usize, seed: u64) -> Option<u64> {
     Some(sum(sum(seed, record.get(..56)?), record.get(RECORD..header_end)?))
 }
 
 pub fn seal(record: &mut [u8], seed: u64) {
-    let Some(shape) = shape_of(record) else { return };
-    let header_end = match shape {
-        Shape::Cut { .. } => RECORD,
-        Shape::Block { extent, list, .. } => {
-            let logs = record.get(extent.header_end as usize..extent.logs_end as usize).map(|logs| sum(seed, logs));
-            let rest = record.get(extent.logs_end as usize..extent.len as usize).map(|rest| sum(seed, rest));
-            let (Some(logs), Some(rest)) = (logs, rest) else { return };
-            set_u64(record, 40, logs);
-            set_u64(record, 48, rest);
-            if list != 0 {
-                let held = list_at(record, &extent, list).and_then(|listed| list_sum(record, listed, seed));
-                if let Some(held) = held {
-                    set_u64(record, padded(extent.len as usize), held);
-                }
-            }
-            extent.header_end as usize
+    let Some((_, extent, list)) = shape_of(record) else { return };
+    let logs = record.get(extent.header_end as usize..extent.logs_end as usize).map(|logs| sum(seed, logs));
+    let rest = record.get(extent.logs_end as usize..extent.len as usize).map(|rest| sum(seed, rest));
+    let (Some(logs), Some(rest)) = (logs, rest) else { return };
+    set_u64(record, 40, logs);
+    set_u64(record, 48, rest);
+    if list != 0 {
+        let held = list_at(record, &extent, list).and_then(|listed| list_sum(record, listed, seed));
+        if let Some(held) = held {
+            set_u64(record, padded(extent.len as usize), held);
         }
-    };
-    if let Some(head) = head_sum(record, header_end, seed) {
+    }
+    if let Some(head) = head_sum(record, extent.header_end as usize, seed) {
         set_u64(record, 56, head);
     }
 }
 
-pub fn shape_of(whole: &[u8]) -> Option<Shape> {
+pub fn shape_of(whole: &[u8]) -> Option<(u64, Extent, u32)> {
     let head = whole.first_chunk::<RECORD>()?;
     let record = head.as_slice();
     if get_u32(record, 0) != MAGIC || head[6] != 0 || head[7] != 0 {
@@ -304,16 +264,6 @@ pub fn shape_of(whole: &[u8]) -> Option<Shape> {
     let number = get_u64(record, 8);
     if number == u64::MAX {
         return None;
-    }
-    if head[4] == KIND_CUT {
-        let mut at = 16;
-        while at < 56 {
-            if head[at] != 0 {
-                return None;
-            }
-            at += 1;
-        }
-        return if head[5] == 0 { Some(Shape::Cut { from: number }) } else { None };
     }
     let stamped = head[5] == STAMPED;
     let extended = head[5] == EXTENDED;
@@ -337,34 +287,26 @@ pub fn shape_of(whole: &[u8]) -> Option<Shape> {
     if len > MOST_SECTION {
         return None;
     }
-    Some(Shape::Block { number, extent: Extent { header_end: header_end as u32, logs_end: logs_end as u32, len: len as u32, transactions: count as u32 }, list })
+    Some((number, Extent { header_end: header_end as u32, logs_end: logs_end as u32, len: len as u32, transactions: count as u32 }, list))
 }
 
-pub fn head_holds(record: &[u8], header_end: usize, seed: u64) -> bool {
+fn head_holds(record: &[u8], header_end: usize, seed: u64) -> bool {
     let held = u64_at(record, 56);
     held.is_some() && held == head_sum(record, header_end, seed)
 }
 
-pub fn logs_hold(record: &[u8], extent: &Extent, seed: u64) -> bool {
+fn logs_hold(record: &[u8], extent: &Extent, seed: u64) -> bool {
     let held = u64_at(record, 40);
     held.is_some() && held == record.get(extent.header_end as usize..extent.logs_end as usize).map(|logs| sum(seed, logs))
 }
 
-pub fn rest_holds(record: &[u8], extent: &Extent, seed: u64) -> bool {
+fn rest_holds(record: &[u8], extent: &Extent, seed: u64) -> bool {
     let held = u64_at(record, 48);
     held.is_some() && held == record.get(extent.logs_end as usize..extent.len as usize).map(|rest| sum(seed, rest))
 }
 
 pub fn hash_in(record: &[u8]) -> Option<B256> {
     record.get(RECORD..)?.first_chunk::<32>().copied()
-}
-
-pub fn bloom_of(header: &[u8]) -> [u8; BLOOM] {
-    let mut bloom = [0xffu8; BLOOM];
-    if header.len() >= BLOOM_AT + BLOOM && header[0] == 0xf9 && header[BLOOM_AT - 3] == 0xb9 && header[BLOOM_AT - 2] == 1 && header[BLOOM_AT - 1] == 0 {
-        bloom.copy_from_slice(&header[BLOOM_AT..BLOOM_AT + BLOOM]);
-    }
-    bloom
 }
 
 fn read_receipt(reader: &mut Reader) -> Option<Receipt> {
@@ -401,7 +343,7 @@ fn read_receipt(reader: &mut Reader) -> Option<Receipt> {
 }
 
 pub fn list_of(record: &[u8], seed: u64) -> Option<(usize, usize)> {
-    let Some(Shape::Block { extent, list, .. }) = shape_of(record) else { return None };
+    let (_, extent, list) = shape_of(record)?;
     if record.len() < extent.header_end as usize || !head_holds(record, extent.header_end as usize, seed) {
         return None;
     }
@@ -416,7 +358,7 @@ pub fn list_in(section: &[u8], hash: &B256, seed: u64) -> Option<Vec<u8>> {
 }
 
 pub fn decode(record: &[u8], seed: u64, depth: Depth) -> Option<Block> {
-    let Some(Shape::Block { number, extent, .. }) = shape_of(record) else { return None };
+    let (number, extent, _) = shape_of(record)?;
     let header_end = extent.header_end as usize;
     let logs_end = extent.logs_end as usize;
     let len = extent.len as usize;

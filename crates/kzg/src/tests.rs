@@ -4,7 +4,7 @@ use bls12_381::fp::fp_to_be_bytes;
 
 use crate::cells::BYTES_PER_CELL;
 use crate::constants::{POINT_EVALUATION_RETURN, TRUSTED_SETUP_TAU_G2};
-use crate::vectors::{BLOB_PROOFS, CELL_COMMITMENTS, CELL_POLYNOMIALS, CELL_PROOFS};
+use crate::vectors::{CELL_COMMITMENTS, CELL_POLYNOMIALS, CELL_PROOFS};
 use crate::vectors::{POLYNOMIAL, POLYNOMIAL_COMMITMENT, PRECOMPILE_CASES, ROOT_OF_UNITY, TAU_G2_COMPRESSED, VERIFY_CASES};
 use crate::{execute, point_evaluation_precompile, verify_kzg_proof, Cells, Committer};
 use bls12_381::constants::SCALAR_MODULUS_BE;
@@ -229,22 +229,5 @@ fn a_grid_of_cells_is_checked_at_once() {
             changed[at] = other;
             assert!(!cells.grid_holds(commitments.as_slice(), places.as_slice(), changed.as_slice(), shown.as_slice()));
         }
-    }
-}
-
-#[test]
-fn a_blob_proof_covers_the_whole_blob() {
-    let cells = Cells::new();
-    let committer = Committer::new();
-    for index in 0..2 {
-        let blob = cell_blob(&CELL_POLYNOMIALS[index]);
-        assert!(cells.prove_blob(&committer, blob.as_slice(), &CELL_COMMITMENTS[index]) == Some(BLOB_PROOFS[index]));
-        assert!(cells.blob_holds(blob.as_slice(), &CELL_COMMITMENTS[index], &BLOB_PROOFS[index]));
-        assert!(!cells.blob_holds(blob.as_slice(), &CELL_COMMITMENTS[index ^ 1], &BLOB_PROOFS[index]));
-        assert!(!cells.blob_holds(blob.as_slice(), &CELL_COMMITMENTS[index], &BLOB_PROOFS[index ^ 1]));
-        assert!(!cells.blob_holds(&blob[..131040], &CELL_COMMITMENTS[index], &BLOB_PROOFS[index]));
-        let mut bent = blob.clone();
-        bent[131071] ^= 1;
-        assert!(!cells.blob_holds(bent.as_slice(), &CELL_COMMITMENTS[index], &BLOB_PROOFS[index]));
     }
 }

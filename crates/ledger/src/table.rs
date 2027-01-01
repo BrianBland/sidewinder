@@ -1,107 +1,110 @@
-use std::hash::BuildHasher;
-use std::hash::Hasher;
+use seglog::bytes::{push_count, push_u32, push_u64, Reader};
+use seglog::file::File;
+use seglog::{read_piece, Error, Gate, Pieces};
+use zstd::{Decoder, Encoder};
 
-const FREE: u32 = u32::MAX;
-const SMALLEST: usize = 1024;
+const CHUNK: usize = 4_000;
+const MOST_CHUNK: usize = 1 << 26;
+const FENCE: usize = 12;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Key {
-    pub tag: u64,
-    pub row: u32,
-    pub place: u32,
+struct Fence {
+    print: u32,
+    place: u64,
 }
-
-pub const WHOLE_BLOCK: u32 = u32::MAX;
 
 pub struct Table {
-    slots: Vec<Key>,
-    count: usize,
-    seed: keyed::Keyed,
+    fences: Vec<Fence>,
+    end: u64,
 }
 
-fn empty(len: usize) -> Vec<Key> {
-    let mut slots = Vec::new();
-    slots.resize(len, Key { tag: 0, row: FREE, place: 0 });
-    slots
+pub fn print_of(tag: u64) -> u32 {
+    (tag >> 32) as u32
+}
+
+fn rows_of(some: &[(u32, u32)], out: &mut Vec<u8>) {
+    let (mut rows, mut before) = (Vec::new(), 0u32);
+    for (_, row) in some {
+        push_count(&mut rows, row.saturating_sub(before) as u64);
+        before = *row;
+    }
+    push_count(out, rows.len() as u64);
+    out.extend_from_slice(rows.as_slice());
 }
 
 impl Table {
-    pub fn new() -> Table {
-        Table { slots: empty(SMALLEST), count: 0, seed: keyed::Keyed::default() }
-    }
-
-    pub fn len(&self) -> usize {
-        self.count
-    }
-
-    pub fn memory(&self) -> usize {
-        self.slots.len().saturating_mul(std::mem::size_of::<Key>())
-    }
-
-    fn home(&self, tag: u64) -> usize {
-        let mut hasher = self.seed.build_hasher();
-        hasher.write_u64(tag);
-        hasher.finish() as usize & self.slots.len().wrapping_sub(1)
-    }
-
-    fn place(&mut self, key: Key) {
-        let mask = self.slots.len().wrapping_sub(1);
-        let mut at = self.home(key.tag);
-        while let Some(slot) = self.slots.get_mut(at) {
-            if slot.row == FREE {
-                *slot = key;
-                self.count = self.count.saturating_add(1);
-                return;
+    pub fn press<G: Gate>(mut posts: Vec<(u32, u32)>, encoder: &mut Encoder, pieces: &mut Pieces<'_, G>) -> Result<Table, Error> {
+        posts.sort_unstable();
+        posts.dedup();
+        let mut table = Table { fences: Vec::new(), end: 0 };
+        let mut rest = posts.as_slice();
+        while let Some((first, _)) = rest.first().copied() {
+            let (mut chunk, mut before) = (Vec::new(), first);
+            while let Some((print, _)) = rest.first().copied().filter(|_| chunk.len() < CHUNK) {
+                let count = rest.partition_point(|post| post.0 == print);
+                push_count(&mut chunk, print.saturating_sub(before) as u64);
+                rows_of(rest.get(..count).unwrap_or(&[]), &mut chunk);
+                rest = rest.get(count.max(1)..).unwrap_or(&[]);
+                before = print;
             }
-            at = at.wrapping_add(1) & mask;
+            let mut packed = Vec::new();
+            encoder.compress(chunk.as_slice(), None, &mut packed);
+            let place = pieces.add(packed.as_slice())?;
+            table.fences.push(Fence { print: first, place });
+            table.end = place.saturating_add(packed.len() as u64).saturating_add(8);
+        }
+        Ok(table)
+    }
+
+    pub fn write(&self, out: &mut Vec<u8>) {
+        push_u64(out, self.end);
+        push_u32(out, self.fences.len() as u32);
+        for fence in self.fences.iter() {
+            push_u32(out, fence.print);
+            push_u64(out, fence.place);
         }
     }
 
-    fn rebuild(&mut self, len: usize, rows: u32) {
-        let old = std::mem::replace(&mut self.slots, empty(len));
-        self.count = 0;
-        for key in old.iter() {
-            if key.row != FREE && key.row < rows {
-                self.place(*key);
-            }
+    pub fn read(reader: &mut Reader) -> Option<Table> {
+        let (end, count) = (reader.u64()?, reader.u32()? as usize);
+        if count > reader.left() / FENCE {
+            return None;
         }
+        let mut fences = Vec::with_capacity(count);
+        while fences.len() < count {
+            fences.push(Fence { print: reader.u32()?, place: reader.u64()? });
+        }
+        Some(Table { fences, end })
     }
 
-    pub fn insert(&mut self, key: Key) {
-        if self.count.saturating_add(1).saturating_mul(4) > self.slots.len().saturating_mul(3) {
-            self.rebuild(self.slots.len().saturating_mul(2), FREE);
+    pub fn rows(&self, file: &File, seed: u64, print: u32) -> Result<Vec<u32>, Error> {
+        let Some(at) = self.fences.partition_point(|fence| fence.print <= print).checked_sub(1) else { return Ok(Vec::new()) };
+        let Some(fence) = self.fences.get(at) else { return Ok(Vec::new()) };
+        let end = self.fences.get(at.saturating_add(1)).map_or(self.end, |next| next.place);
+        let piece = read_piece(file, seed, fence.place, end.saturating_sub(fence.place).saturating_sub(8))?;
+        let mut chunk = Vec::new();
+        if Decoder::new().decompress(piece.as_slice(), None, MOST_CHUNK, &mut chunk).is_err() {
+            return Err(Error::Damaged);
         }
-        self.place(key);
+        rows_in(chunk.as_slice(), fence.print, print).ok_or(Error::Damaged)
     }
+}
 
-    pub fn cut(&mut self, rows: u32) {
-        self.rebuild(self.slots.len(), rows);
-    }
-
-    pub fn find(&self, tag: u64) -> Vec<Key> {
-        let mut found = Vec::new();
-        let mask = self.slots.len().wrapping_sub(1);
-        let mut at = self.home(tag);
-        while let Some(slot) = self.slots.get(at) {
-            if slot.row == FREE {
-                break;
-            }
-            if slot.tag == tag {
-                found.push(*slot);
-            }
-            at = at.wrapping_add(1) & mask;
+fn rows_in(chunk: &[u8], first: u32, print: u32) -> Option<Vec<u32>> {
+    let (mut reader, mut reached) = (Reader::new(chunk), first as u64);
+    while reader.left() > 0 {
+        reached = reached.saturating_add(reader.count()?);
+        let some = reader.bytes()?;
+        if reached > print as u64 {
+            break;
         }
-        found
-    }
-
-    pub fn sorted(&self) -> Vec<Key> {
-        let mut keys = Vec::with_capacity(self.count);
-        for key in self.slots.iter() {
-            if key.row != FREE {
-                keys.push(*key);
+        if reached == print as u64 {
+            let (mut rows, mut gaps, mut row) = (Vec::with_capacity(some.len()), Reader::new(some), 0u32);
+            while gaps.left() > 0 {
+                row = row.saturating_add(gaps.count()? as u32);
+                rows.push(row);
             }
+            return Some(rows);
         }
-        keys.sort_unstable_by_key(|key| (key.tag, key.row, key.place));
-        keys
     }
+    Some(Vec::new())
 }

@@ -1,5 +1,6 @@
+use beacon::signing::domain_of;
+use beacon::signing::fork_data_root;
 use beacon::hash::hash_bytes;
-use beacon::hash::hash_pair;
 use beaconstate::BeaconState;
 use beaconstate::Preset;
 use beaconstate::bytes::root_at;
@@ -16,9 +17,9 @@ use crate::refusal::add;
 use crate::refusal::ensure;
 use crate::refusal::item;
 use crate::refusal::mul;
-use crate::refusal::refuse;
 use crate::refusal::rem;
 use crate::refusal::sub;
+use crate::refusal::there;
 
 pub const DOMAIN_BEACON_PROPOSER: [u8; 4] = [0, 0, 0, 0];
 pub const DOMAIN_BEACON_ATTESTER: [u8; 4] = [1, 0, 0, 0];
@@ -31,7 +32,6 @@ pub const DOMAIN_BEACON_BUILDER: [u8; 4] = [11, 0, 0, 0];
 pub const DOMAIN_PTC_ATTESTER: [u8; 4] = [12, 0, 0, 0];
 pub const DOMAIN_BUILDER_DEPOSIT: [u8; 4] = [14, 0, 0, 0];
 
-pub const TIMELY_SOURCE: u8 = 0;
 pub const TIMELY_TARGET: u8 = 1;
 pub const TIMELY_HEAD: u8 = 2;
 pub const FLAG_WEIGHTS: [u64; 3] = [14, 26, 14];
@@ -118,13 +118,7 @@ pub fn is_active(state: &BeaconState, index: usize, epoch: u64) -> bool {
 }
 
 pub fn compute_domain(kind: &[u8; 4], version: &[u8; 4], genesis_validators_root: &[u8; 32]) -> [u8; 32] {
-    let mut chunk = [0u8; 32];
-    chunk[..4].copy_from_slice(version);
-    let fork_data_root = hash_pair(&chunk, genesis_validators_root);
-    let mut out = [0u8; 32];
-    out[..4].copy_from_slice(kind);
-    out[4..].copy_from_slice(&fork_data_root[..28]);
-    out
+    domain_of(kind, &fork_data_root(version, genesis_validators_root))
 }
 
 pub fn genesis_validators_root(state: &BeaconState) -> [u8; 32] {
@@ -135,10 +129,6 @@ pub fn domain(state: &BeaconState, kind: &[u8; 4], epoch: u64) -> [u8; 32] {
     let fork = state.blob(blob::FORK);
     let version = if epoch < u64_at(fork, 8) { version_at(fork, 0) } else { version_at(fork, 4) };
     compute_domain(kind, &version, &genesis_validators_root(state))
-}
-
-pub fn signing_root(object_root: &[u8; 32], domain: &[u8; 32]) -> [u8; 32] {
-    hash_pair(object_root, domain)
 }
 
 pub fn has_flag(flags: u8, flag: u8) -> bool {
@@ -163,20 +153,14 @@ pub fn max_effective_balance(preset: &Preset, credentials: &[u8; 32]) -> u64 {
 
 pub fn increase_balance(state: &mut BeaconState, index: usize, delta: u64) -> Result<(), Refusal> {
     use beaconstate::place::numbers::BALANCES;
-    let held = match state.numbers(BALANCES).get(index) {
-        Some(held) => *held,
-        None => return refuse("no such balance"),
-    };
+    let held = *there(state.numbers(BALANCES).get(index), "no such balance")?;
     state.set_number(BALANCES, index, add(held, delta)?);
     Ok(())
 }
 
 pub fn decrease_balance(state: &mut BeaconState, index: usize, delta: u64) -> Result<(), Refusal> {
     use beaconstate::place::numbers::BALANCES;
-    let held = match state.numbers(BALANCES).get(index) {
-        Some(held) => *held,
-        None => return refuse("no such balance"),
-    };
-    state.set_number(BALANCES, index, if held > delta { held - delta } else { 0 });
+    let held = *there(state.numbers(BALANCES).get(index), "no such balance")?;
+    state.set_number(BALANCES, index, held.saturating_sub(delta));
     Ok(())
 }

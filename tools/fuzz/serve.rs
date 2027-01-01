@@ -1,4 +1,6 @@
 use fuzz_engine::Digest;
+use rpc::engine;
+use rpc::{Answer, Request};
 
 pub const WORDS: &[&[u8]] = &[
     b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"",
@@ -86,6 +88,20 @@ struct Answers {
     digest: Digest,
 }
 
+fn payload_json(version: payload::Version, ssz: &[u8]) -> Option<Vec<u8>> {
+    let envelope = match version {
+        payload::Version::V4 => engine::EnvelopeVersion::V4,
+        _ => engine::EnvelopeVersion::V3,
+    };
+    let mut writer = json::Writer::new();
+    match engine::write_base_envelope(&mut writer, envelope, ssz, [0; 32], [0; 32]) {
+        Err(payload::Error::BaseFeeOverflow) => return None,
+        written => written.unwrap(),
+    }
+    let document = json::Document::parse(writer.as_slice()).unwrap();
+    Some(document.root().get(b"executionPayload").unwrap().raw().to_vec())
+}
+
 impl Answers {
     fn payload(&mut self, request: &engine::NewPayloadRequest) {
         self.digest.text(&request.check_block_hash());
@@ -96,133 +112,102 @@ impl Answers {
                     self.digest.word(types::decode(raw).is_ok() as u64);
                 }
             }
-            let mut writer = json::Writer::new();
-            engine::write_execution_payload(&mut writer, &payload);
-            let text = json::Document::parse(writer.as_slice()).unwrap();
-            let mut again = Vec::new();
-            engine::decode_execution_payload(text.root(), payload.version(), &mut again).unwrap();
-            assert_eq!(again, payload.raw());
+            if payload.extra_data().len() > 32 {
+                return;
+            }
+            if let Some(text) = payload_json(payload.version(), payload.raw()) {
+                let text = json::Document::parse(&text).unwrap();
+                assert_eq!(engine::decode_execution_payload(Some(text.root()), payload.version()).unwrap(), payload.raw());
+            }
+        }
+    }
+
+    fn answer(&mut self, request: Request) -> Answer {
+        match request {
+            Request::NewPayload(request) => {
+                self.payload(&request);
+                Answer::Flag(true)
+            }
+            Request::ForkchoiceUpdated(request) => {
+                self.digest.bytes(&request.state.head_block_hash);
+                let id = request.attributes.as_ref().map(|attributes| engine::payload_id(&request.state.head_block_hash, attributes, 3));
+                self.digest.text(&id);
+                Answer::Quantity(1)
+            }
+            Request::EthereumForkchoice(update) => {
+                self.digest.bytes(&update.state.head_block_hash);
+                self.digest.text(&update.wants_payload);
+                Answer::Quantity(1)
+            }
+            Request::GetBlobs { hashes, wanted } => {
+                assert!(hashes.as_ref().is_none_or(|hashes| hashes.len() <= 128));
+                self.digest.text(&(hashes, wanted));
+                Answer::Null
+            }
+            Request::SendRawTransaction(raw) => {
+                self.digest.bytes(&raw);
+                Answer::Word(types::tx_hash(&raw))
+            }
+            Request::Call { request, tag } | Request::EstimateGas { request, tag } => {
+                self.digest.text(&(request, tag));
+                Answer::Data(vec![1, 2])
+            }
+            Request::StorageAt { address, slot, tag } => {
+                self.digest.text(&(address, slot, tag));
+                Answer::Word(slot)
+            }
+            Request::Proof { address, keys, tag } => {
+                self.digest.text(&(address, &keys, tag));
+                Answer::Quantity(keys.len() as u64)
+            }
+            Request::Blocks(asked) => {
+                self.digest.text(&asked);
+                if let rpc::BlockRequest::GetLogs(filter) = &asked {
+                    let mut bloom = [0u8; 256];
+                    if let Some(address) = filter.addresses.first() {
+                        types::bloom_add(&mut bloom, address.as_slice());
+                    }
+                    self.digest.word(rpc::BloomProbe::new(filter).may_match(&bloom) as u64);
+                }
+                Answer::Json(b"[]".to_vec())
+            }
+            Request::Pool(asked) => {
+                self.digest.text(&asked);
+                Answer::Null
+            }
+            Request::Trace(asked) => {
+                self.digest.text(&asked);
+                Answer::Null
+            }
+            Request::Subscribe(kind) => {
+                self.digest.text(&kind);
+                Answer::Text(b"0x1".to_vec())
+            }
+            Request::Unsubscribe(id) | Request::GetFilterChanges(id) | Request::GetFilterLogs(id) | Request::UninstallFilter(id) => {
+                self.digest.bytes(&id);
+                Answer::Flag(true)
+            }
+            Request::NewFilter(filter) => {
+                self.digest.text(&filter);
+                Answer::Text(b"0x2".to_vec())
+            }
+            _ => Answer::Refused(rpc::Refusal::new(-32000, "no \"such\"\n thing\x01")),
         }
     }
 }
 
-impl rpc::Handler for Answers {
-    fn handle<'a>(&'a mut self, request: &rpc::Request) -> rpc::Reply<'a> {
-        match request {
-            rpc::Request::NewPayload(request) => {
-                self.payload(request);
-                rpc::Reply::Flag(true)
-            }
-            rpc::Request::ForkchoiceUpdated(request) => {
-                self.digest.bytes(&request.state.head_block_hash);
-                if let Some(attributes) = &request.attributes {
-                    self.digest.bytes(&engine::payload_id(&request.state.head_block_hash, attributes, 3));
-                }
-                rpc::Reply::Quantity(1)
-            }
-            rpc::Request::EthereumForkchoice(update) => {
-                self.digest.bytes(&update.state.head_block_hash);
-                if let Some(Some(attributes)) = &update.attributes {
-                    self.digest.bytes(&engine::ethereum_payload_id(&update.state.head_block_hash, attributes, 3));
-                    self.digest.text(attributes);
-                }
-                rpc::Reply::Quantity(1)
-            }
-            rpc::Request::GetBlobs { wanted, version } => {
-                assert!(wanted.hashes.as_ref().is_none_or(|hashes| hashes.len() <= 128));
-                self.digest.text(&(&wanted.hashes, wanted.columns, version));
-                rpc::Reply::Null
-            }
-            rpc::Request::SendRawTransaction(raw) => {
-                self.digest.bytes(raw);
-                rpc::Reply::Word(types::tx_hash(raw))
-            }
-            rpc::Request::Call { request, tag } | rpc::Request::EstimateGas { request, tag } => {
-                self.digest.text(request);
-                self.digest.text(tag);
-                rpc::Reply::Data(b"\x01\x02")
-            }
-            rpc::Request::GetClientVersion(version) => {
-                self.digest.bytes(version.name);
-                rpc::Reply::ClientVersion(b"fuzz")
-            }
-            rpc::Request::StorageAt { address, slot, tag } => {
-                self.digest.bytes(address);
-                self.digest.bytes(slot);
-                self.digest.text(tag);
-                rpc::Reply::Word(*slot)
-            }
-            rpc::Request::Proof { address, keys, tag } => {
-                self.digest.bytes(address);
-                self.digest.text(&(keys, tag));
-                rpc::Reply::Quantity(keys.len() as u64)
-            }
-            rpc::Request::BlockByNumber { tag, full } => {
-                self.digest.text(&(tag, full));
-                rpc::Reply::Null
-            }
-            rpc::Request::GetLogs(filter) => {
-                self.digest.text(filter);
-                let mut bloom = [0u8; 256];
-                if let Some(addr) = filter.addresses.first() {
-                    types::bloom_add(&mut bloom, addr.as_slice());
-                }
-                self.digest.word(rpc::BloomProbe::new(filter).may_match(&bloom) as u64);
-                rpc::Reply::Json(b"[]")
-            }
-            rpc::Request::FeeHistory(req) => {
-                self.digest.text(req);
-                rpc::Reply::Json(b"{\"oldestBlock\":\"0x0\",\"baseFeePerGas\":[],\"gasUsedRatio\":[]}")
-            }
-            rpc::Request::BlockTransactionCountByNumber(tag) => {
-                self.digest.text(tag);
-                rpc::Reply::Quantity(0)
-            }
-            rpc::Request::BlockTransactionCountByHash(hash) => {
-                self.digest.bytes(hash);
-                rpc::Reply::Null
-            }
-            rpc::Request::TransactionByBlockNumberAndIndex { tag, index } => {
-                self.digest.text(&(tag, index));
-                rpc::Reply::Null
-            }
-            rpc::Request::TransactionByBlockHashAndIndex { hash, index } => {
-                self.digest.bytes(hash);
-                self.digest.word(*index);
-                rpc::Reply::Null
-            }
-            rpc::Request::BlockReceipts(block_ref) => {
-                self.digest.text(block_ref);
-                rpc::Reply::Json(b"[]")
-            }
-            rpc::Request::Subscribe(kind) => {
-                self.digest.text(kind);
-                rpc::Reply::Text(b"0x1")
-            }
-            rpc::Request::Unsubscribe(id)
-            | rpc::Request::GetFilterChanges(id)
-            | rpc::Request::GetFilterLogs(id)
-            | rpc::Request::UninstallFilter(id) => {
-                self.digest.bytes(id);
-                rpc::Reply::Flag(true)
-            }
-            rpc::Request::NewFilter(filter) => {
-                self.digest.text(filter);
-                rpc::Reply::Text(b"0x2")
-            }
-            rpc::Request::NewBlockFilter => rpc::Reply::Text(b"0x3"),
-            rpc::Request::ExchangeCapabilities { .. } => rpc::Reply::Capabilities,
-            _ => rpc::Reply::Error { code: -32000, message: b"no \"such\"\n thing\x01" },
-        }
+impl http::Desk for Answers {
+    fn submit(&mut self, _client: u64, scope: http::Scope, _transport: http::Transport, body: &[u8]) -> http::Submitted {
+        http::Submitted::Now(rpc::decode_body(scope, body, 0).answered(http::DEFAULT_MAX_RESPONSE_BYTES, |request| self.answer(request)))
     }
 }
 
 pub fn rpc_body(input: &[u8]) -> u64 {
     let Some((kind, body)) = input.split_first() else { return 0 };
     let mut answers = Answers { digest: Digest::new() };
-    let mut out = Vec::new();
-    let scope = [rpc::Scope::Engine, rpc::Scope::Public, rpc::Scope::EthereumEngine, rpc::Scope::Ethereum][(kind & 3) as usize];
-    rpc::handle_body(&mut answers, scope, body, &mut out);
+    let scope = [http::Scope::Engine, http::Scope::Public, http::Scope::EthereumEngine, http::Scope::Ethereum][(kind & 3) as usize];
+    let chunks = rpc::decode_body(scope, body, 0).answered(http::DEFAULT_MAX_RESPONSE_BYTES, |request| answers.answer(request));
+    let out: Vec<u8> = chunks.iter().flat_map(|chunk| chunk.bytes().iter().copied()).collect();
     if !out.is_empty() {
         assert!(json::Document::parse(&out).is_ok());
     }
@@ -233,26 +218,26 @@ pub fn rpc_body(input: &[u8]) -> u64 {
 
 pub fn http_connection(input: &[u8]) -> u64 {
     let Some((kind, data)) = input.split_first() else { return 0 };
-    let mut policy = if kind & 1 == 0 {
-        rpc::Policy::engine(None, http::DEFAULT_LIMITS)
-    } else {
-        rpc::Policy::engine(Some([7; 32]), rpc::PUBLIC_LIMITS)
+    let cors = match (kind & 2 != 0, kind & 4 != 0) {
+        (true, _) => http::Cors::from_origin(b"https://app.example").unwrap(),
+        (false, true) => http::Cors::Any,
+        (false, false) => http::Cors::Off,
     };
-    if kind & 2 != 0 {
-        policy.cors = rpc::Cors::from_origin(b"https://app.example").unwrap();
-    } else if kind & 4 != 0 {
-        policy.cors = rpc::Cors::Any;
-    }
+    let mut policy = if kind & 1 == 0 {
+        http::Policy { service: http::Service::Rpc(cors), scope: http::Scope::Engine, ..http::Policy::public(http::DEFAULT_LIMITS) }
+    } else {
+        http::Policy::engine([7; 32], http::PUBLIC_LIMITS)
+    };
     if kind & 8 != 0 {
         policy.max_response_bytes = 256;
     }
     let mut whole = Answers { digest: Digest::new() };
     let mut parts = Answers { digest: Digest::new() };
-    let mut once = rpc::Connection::new();
-    let mut piecewise = rpc::Connection::new();
-    once.receive_for(&mut rpc::Direct { handler: &mut whole }, &policy, 1_700_000_000, data);
+    let mut once = http::Connection::new(0);
+    let mut piecewise = http::Connection::new(0);
+    once.receive(&mut whole, &policy, 1_700_000_000, data);
     for part in data.chunks(1 + (*kind as usize >> 1)) {
-        piecewise.receive_for(&mut rpc::Direct { handler: &mut parts }, &policy, 1_700_000_000, part);
+        piecewise.receive(&mut parts, &policy, 1_700_000_000, part);
     }
     assert_eq!(once.pending(), piecewise.pending());
     let mut digest = whole.digest;
@@ -265,146 +250,50 @@ pub fn http_connection(input: &[u8]) -> u64 {
     digest.finish()
 }
 
-fn download(data: &[u8], at_once: usize, most: usize) -> (Result<(), http::Error>, Option<u16>, bool, Vec<u8>) {
-    let mut download = http::Download::new(http::Limits { max_body_bytes: most, ..http::DEFAULT_LIMITS });
-    let mut body = Vec::new();
-    for part in data.chunks(at_once) {
-        if let Err(fault) = download.receive(part, &mut body) {
-            return (Err(fault), None, false, Vec::new());
-        }
-    }
-    (Ok(()), download.status(), download.is_done(), body)
-}
-
-pub fn downloads(input: &[u8]) -> u64 {
-    let Some((kind, data)) = input.split_first() else { return 0 };
-    let most = if kind & 1 == 0 { 1 << 20 } else { 40 };
-    let whole = download(data, usize::MAX, most);
-    assert!(whole == download(data, 1 + (*kind as usize >> 1), most) && whole.3.len() <= most.min(data.len()));
-    if let Ok(Some(response)) = http::parse_response(data, &http::DEFAULT_LIMITS) {
-        if response.status >= 200 && response.body.len() <= most {
-            assert!(whole.0.is_ok() && whole.2 && whole.3 == response.body.of(data) && whole.1 == Some(response.status));
-        }
-    }
-    let mut digest = Digest::new();
-    digest.word(whole.0.is_ok() as u64 | (whole.2 as u64) << 1 | (whole.1.unwrap_or(0) as u64) << 2);
-    digest.bytes(&whole.3);
-    digest.finish()
-}
-
-pub fn download_seeds() -> Vec<Vec<u8>> {
-    let mut seeds: Vec<Vec<u8>> = [
-        b"\x04HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4;a=b\r\nWiki\r\n5\r\npedia\r\n0\r\nA: b\r\n\r\n".as_slice(),
-        b"\x0bHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nWikipedia",
-        b"\x08HTTP/1.0 200 OK\r\nConnection: close\r\n\r\nuntil the end",
-        b"\x02HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\n\r\n",
-    ]
-    .iter()
-    .map(|seed| seed.to_vec())
-    .collect();
-    seeds.push([b"\x81HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec(), b"1\r\nx\r\n".repeat(39), b"0\r\n\r\n".to_vec()].concat());
-    seeds
-}
-
-fn hear(data: &[u8], at_once: usize) -> (Result<(), tls::Error>, Vec<u8>, Vec<u8>) {
-    let mut client = tls::Client::without_identity_check(b"localhost", &[1; 32], &[2; 32], &[3; 32]);
-    client.send(b"GET / HTTP/1.1\r\n\r\n");
-    let (mut plain, mut outcome) = (Vec::new(), Ok(()));
-    for part in data.chunks(at_once) {
-        outcome = client.receive(part, &mut plain);
-        if outcome.is_err() {
-            break;
-        }
-    }
-    (outcome, plain, client.take_output())
-}
-
-pub fn tls_server(input: &[u8]) -> u64 {
-    let Some((cut, data)) = input.split_first() else { return 0 };
-    let whole = hear(data, usize::MAX);
-    assert!(whole == hear(data, 1 + *cut as usize));
-    let mut digest = Digest::new();
-    digest.word(whole.0.is_ok() as u64);
-    digest.bytes(&whole.1);
-    digest.bytes(&whole.2);
-    digest.finish()
-}
-
-pub fn tls_seeds() -> Vec<Vec<u8>> {
-    let mut seeds = Vec::new();
-    for recorded in [crate::tls_vectors::OPENSSL_CHACHA_WITH_NEW_KEYS.as_slice(), &crate::tls_vectors::OPENSSL_AES_WITH_REQUEST] {
-        seeds.push([&[60], recorded].concat());
-        seeds.push([&[9], &recorded[..133]].concat());
-    }
-    seeds
-}
-
 pub fn ws_frames(input: &[u8]) -> u64 {
     let Some((kind, data)) = input.split_first() else { return 0 };
     let mut digest = Digest::new();
     let max_payload = if kind & 1 == 0 { 1024 } else { 65536 };
-    let require_mask = kind & 2 != 0;
     let mut pos: usize = 0;
     while pos < data.len() {
-        match rpc::ws::parse_frame(&data[pos..], max_payload, require_mask) {
-            rpc::ws::FrameStep::NeedMore => {
+        match http::ws::parse_frame(&data[pos..], max_payload) {
+            http::ws::FrameStep::NeedMore => {
                 digest.word(1);
                 break;
             }
-            rpc::ws::FrameStep::Error(code) => {
+            http::ws::FrameStep::Error(code) => {
                 digest.word(2);
                 digest.word(code as u64);
                 break;
             }
-            rpc::ws::FrameStep::Frame(frame) => {
-                assert!(frame.payload_start <= frame.payload_end);
-                assert!(frame.payload_end == frame.total_len);
-                assert!(pos + frame.total_len <= data.len());
-                if frame.total_len > 0 {
-                    assert!(matches!(
-                        rpc::ws::parse_frame(&data[pos..pos + frame.total_len - 1], max_payload, require_mask),
-                        rpc::ws::FrameStep::NeedMore
-                    ));
-                }
-                let mut payload = Vec::new();
-                rpc::ws::unmask_into(&data[pos + frame.payload_start..pos + frame.payload_end], frame.mask, &mut payload);
+            http::ws::FrameStep::Frame(frame) => {
+                assert!(frame.payload_start <= frame.total_len && pos + frame.total_len <= data.len());
+                let short = http::ws::parse_frame(&data[pos..pos + frame.total_len - 1], max_payload);
+                assert!(matches!(short, http::ws::FrameStep::NeedMore));
+                let payload = http::ws::unmask(&data[pos + frame.payload_start..pos + frame.total_len], frame.mask);
                 digest.word(frame.fin as u64);
-                digest.word(frame.opcode as u64);
-                digest.word(rpc::ws::is_valid_utf8(&payload) as u64);
-                if frame.opcode == rpc::ws::OPCODE_CLOSE && payload.len() >= 2 {
-                    let code = u16::from_be_bytes([payload[0], payload[1]]);
-                    digest.word(rpc::ws::is_valid_close_code(code) as u64);
-                }
-                let mut reencoded = Vec::new();
-                rpc::ws::write_frame_head(&mut reencoded, frame.fin, frame.opcode, payload.len());
-                reencoded.extend_from_slice(&payload);
-                match rpc::ws::parse_frame(&reencoded, max_payload.max(payload.len()), false) {
-                    rpc::ws::FrameStep::Frame(again) => {
-                        assert_eq!(again.fin, frame.fin);
-                        assert_eq!(again.opcode, frame.opcode);
-                        assert_eq!(&reencoded[again.payload_start..again.payload_end], payload.as_slice());
-                    }
-                    other => panic!("reencoded frame failed: {:?}", other),
-                }
+                digest.text(&frame.opcode);
+                digest.word(http::ws::is_valid_utf8(&payload) as u64);
+                digest.word(http::ws::close_code(&payload) as u64);
                 digest.bytes(&payload);
                 pos += frame.total_len;
             }
         }
     }
     let upgrade = b"GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
-    let mut policy = rpc::Policy::public(http::Limits { max_body_bytes: max_payload, ..rpc::PUBLIC_LIMITS });
+    let mut policy = http::Policy::public(http::Limits { max_body_bytes: max_payload, ..http::PUBLIC_LIMITS });
     if kind & 4 != 0 {
         policy.max_response_bytes = 256;
     }
     let mut whole = Answers { digest: Digest::new() };
     let mut parts = Answers { digest: Digest::new() };
-    let mut once = rpc::Connection::new();
-    let mut piecewise = rpc::Connection::new();
-    once.receive_for(&mut rpc::Direct { handler: &mut whole }, &policy, 1_700_000_000, upgrade);
-    once.receive_for(&mut rpc::Direct { handler: &mut whole }, &policy, 1_700_000_000, data);
-    piecewise.receive_for(&mut rpc::Direct { handler: &mut parts }, &policy, 1_700_000_000, upgrade);
+    let mut once = http::Connection::new(0);
+    let mut piecewise = http::Connection::new(0);
+    once.receive(&mut whole, &policy, 1_700_000_000, upgrade);
+    once.receive(&mut whole, &policy, 1_700_000_000, data);
+    piecewise.receive(&mut parts, &policy, 1_700_000_000, upgrade);
     for chunk in data.chunks(1 + ((*kind as usize) >> 3)) {
-        piecewise.receive_for(&mut rpc::Direct { handler: &mut parts }, &policy, 1_700_000_000, chunk);
+        piecewise.receive(&mut parts, &policy, 1_700_000_000, chunk);
     }
     assert_eq!(once.pending(), piecewise.pending());
     assert_eq!(once.finished(), piecewise.finished());
@@ -495,20 +384,21 @@ pub fn json_document(input: &[u8]) -> u64 {
     digest.finish()
 }
 
+const TOKEN: &[u8] = b"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpYXQiOjE3MDAwMDAwMDB9.q7vdxvYJozZ6UoScEnMgFSivYb-nzMGBXN-k-GD5t_8";
+
 pub fn jwt_token(input: &[u8]) -> u64 {
     let mut digest = Digest::new();
-    digest.text(&jwt::parse_secret(input));
-    if let Some(token) = jwt::bearer_token(input) {
-        digest.word(jwt::validate(&[7; 32], token, 1_700_000_000).is_ok() as u64);
+    digest.text(&http::jwt::parse_secret(input));
+    if let Some(token) = http::jwt::bearer_token(input) {
+        digest.word(http::jwt::validate(&[7; 32], token, 1_700_000_000).is_ok() as u64);
     }
-    digest.word(jwt::validate(&[7; 32], input, 1_700_000_000).is_ok() as u64);
+    digest.word(http::jwt::validate(&[7; 32], input, 1_700_000_000).is_ok() as u64);
     digest.finish()
 }
 
 pub fn jwt_seeds() -> Vec<Vec<u8>> {
     let mut token = Vec::new();
-    jwt::mint(&[7; 32], 1_700_000_000, &mut token);
-    vec![token.clone(), [b"Bearer ".to_vec(), token].concat(), [b"0x".to_vec(), vec![b'a'; 64]].concat()]
+        vec![token.clone(), [b"Bearer ".to_vec(), token].concat(), [b"0x".to_vec(), vec![b'a'; 64]].concat()]
 }
 
 fn call(method: &str, params: &str) -> Vec<u8> {
@@ -523,9 +413,7 @@ pub fn rpc_seeds() -> Vec<Vec<u8>> {
         let plain = crate::chain::sample_envelope(kind);
         let version_of = payload::Version::from_topic_index(kind).unwrap();
         let envelope = payload::Envelope::decode(version_of, &plain).unwrap();
-        let mut writer = json::Writer::new();
-        engine::write_execution_payload(&mut writer, &envelope.payload);
-        let block = String::from_utf8(writer.as_slice().to_vec()).unwrap();
+        let block = String::from_utf8(payload_json(version_of, envelope.payload.raw()).unwrap()).unwrap();
         bodies.push(call(version, &if kind == 2 { format!("[{block},[],{hash}]") } else { format!("[{block},[],{hash},[]]") }));
     }
     bodies.push(call(
@@ -585,8 +473,7 @@ pub fn http_seeds() -> Vec<Vec<u8>> {
         seeds.push([vec![40], head.clone().into_bytes(), body.to_vec(), head.into_bytes(), body.to_vec()].concat());
     }
     let mut token = Vec::new();
-    jwt::mint(&[7; 32], 1_700_000_000, &mut token);
-    let body = call("eth_chainId", "[]");
+        let body = call("eth_chainId", "[]");
     let head = [b"POST / HTTP/1.1\r\nAuthorization: Bearer ".to_vec(), token, format!("\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes()].concat();
     seeds.push([vec![41], head, body.clone()].concat());
     seeds.push([vec![40], format!("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n", body.len()).into_bytes(), body, b"\r\n0\r\n\r\n".to_vec()].concat());

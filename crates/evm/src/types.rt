@@ -25,7 +25,6 @@ pub const KECCAK_EMPTY: B256 = [
 
 pub const CODE_PADDING: usize = 33;
 pub const DELEGATION_LEN: usize = 23;
-const IDENTITY_SAMPLES: usize = 64;
 
 #[derive(Clone, Copy, Debug)]
 pub struct AccountInfo {
@@ -35,7 +34,6 @@ pub struct AccountInfo {
 }
 
 impl PartialEq for AccountInfo {
-    #[never_panics]
     fn eq(&self, other: &AccountInfo) -> bool {
         self.nonce == other.nonce && gas::same_word(self.balance, other.balance) && keyed::same_hash(&self.code_hash, &other.code_hash)
     }
@@ -46,41 +44,17 @@ impl Eq for AccountInfo {}
 impl AccountInfo {
     pub const EMPTY: AccountInfo = AccountInfo { balance: U256::ZERO, nonce: 0, code_hash: KECCAK_EMPTY };
 
-    #[never_panics]
     pub fn empty() -> AccountInfo {
         AccountInfo::EMPTY
     }
 
-    #[never_panics]
     pub fn is_empty(&self) -> bool {
         self.nonce == 0 && self.balance.is_zero() && self.code_hash == KECCAK_EMPTY
     }
 
-    #[never_panics]
     pub fn has_code(&self) -> bool {
         self.code_hash != KECCAK_EMPTY
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Glimpse {
-    Pending,
-    Known { info: Option<AccountInfo>, balance_unknown: bool },
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Vision {
-    pub work: u32,
-    pub guesses: u32,
-    pub skips: u32,
-    pub ending: Option<VisionEnd>,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct VisionEnd {
-    pub success: bool,
-    pub gas_left: u64,
-    pub output: Vec<u8>,
 }
 
 struct Image {
@@ -91,7 +65,6 @@ struct Image {
     merge: OnceLock<Box<Elder>>,
     shanghai: OnceLock<Box<Elder>>,
     amsterdam: OnceLock<Box<Elder>>,
-    identity: OnceLock<u64>,
     native: AtomicU64,
     native_clz: AtomicU64,
     ghost fit: { len + 33 ≡ length padded },
@@ -99,7 +72,6 @@ struct Image {
 }
 
 impl Image {
-    #[never_panics]
     fn elder_bytes(&self) -> usize {
         let mut total: usize = 0;
         for cell in [&self.merge, &self.shanghai, &self.amsterdam] {
@@ -128,29 +100,24 @@ pub struct FrozenCode {
 }
 
 impl FrozenCode {
-    #[never_panics]
     pub fn bytes(&self) -> usize {
         self.image.padded.len().saturating_mul(2).saturating_add(self.image.elder_bytes())
     }
 
-    #[never_panics]
     pub fn delegation_target(&self) -> Option<Address> {
         delegation_of(&self.image.padded[0..self.image.len])
     }
 }
 
 impl Bytecode {
-    #[never_panics]
     pub fn freeze(&self) -> FrozenCode {
         FrozenCode { image: Arc::clone(&self.image) }
     }
 
-    #[never_panics]
     pub fn thaw(frozen: &FrozenCode) -> Bytecode {
         Bytecode { image: Arc::clone(&frozen.image) }
     }
 
-    #[never_panics]
     pub fn analyzed(&self) -> bool {
         let image = &self.image;
         let elders = [&image.merge, &image.shanghai, &image.amsterdam];
@@ -158,13 +125,11 @@ impl Bytecode {
     }
 
     #[inline]
-    #[never_panics]
     pub fn padded(&self) -> &[u8] {
         self.image.padded.as_slice()
     }
 
     #[inline]
-    #[never_panics]
     pub(crate) fn script(&self, table: &[OpInfo; 256], fork: Fork) -> Option<(&[u8], &Analysis)>
         ensures padded {
             (c : _) (b : _) → result ≡ Some (c, b) → specs.Padded c.now
@@ -191,7 +156,6 @@ impl Bytecode {
     }
 
     #[inline]
-    #[never_panics]
     pub(crate) fn native(&self, fork: Fork) -> Option<&AtomicU64> {
         match fork {
             Fork::Osaka => Some(&self.image.native_clz),
@@ -203,7 +167,6 @@ impl Bytecode {
     }
 
     #[cold]
-    #[never_panics]
     fn elder<'a>(&'a self, cell: &'a OnceLock<Box<Elder>>, table: &[OpInfo; 256]) -> Option<(&'a [u8], &'a Analysis)>
         ensures padded {
             (c : _) (b : _) → result ≡ Some (c, b) → specs.Padded c.now
@@ -221,7 +184,6 @@ impl Bytecode {
         Some((elder.padded.as_slice(), &elder.analysis))
     }
 
-    #[never_panics]
     fn renewed(&self, table: &[OpInfo; 256]) -> Option<&Elder> {
         if self.image.len >= u32::MAX as usize - 64 {
             return None;
@@ -232,23 +194,6 @@ impl Bytecode {
             let analysis = analyze(padded.as_slice(), len, &reading_table(table));
             Box::new(Elder { padded, analysis, native: AtomicU64::new(0) })
         }))
-    }
-
-    #[never_panics]
-    pub(crate) fn identity(&self) -> u64 {
-        *self.image.identity.get_or_init(|| {
-            let mut mixed = (self.image.len as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            let stride = (self.image.len / IDENTITY_SAMPLES).max(8);
-            let mut at: usize = 0;
-            while at < self.image.len {
-                let window = &self.image.padded[at..at + 8];
-                let word = u64::from_le_bytes([window[0], window[1], window[2], window[3], window[4], window[5], window[6], window[7]]);
-                mixed = (mixed ^ word).wrapping_mul(0xd6e8_feb8_6659_fd93);
-                mixed ^= mixed >> 32;
-                at = at.saturating_add(stride);
-            }
-            mixed
-        })
     }
 }
 
@@ -289,7 +234,6 @@ pub struct Log {
 }
 
 impl Log {
-    #[never_panics]
     pub fn topics(&self) -> &[B256] {
         &self.topics[0..self.topic_count.min(self.topics.len())]
     }
@@ -314,7 +258,6 @@ pub enum HaltReason {
     PrecompileFailure,
 }
 
-#[never_panics]
 fn halt_tag(reason: HaltReason) -> u8 {
     match reason {
         HaltReason::OutOfGas => 0,
@@ -336,7 +279,6 @@ fn halt_tag(reason: HaltReason) -> u8 {
 }
 
 impl PartialEq for HaltReason {
-    #[never_panics]
     fn eq(&self, other: &HaltReason) -> bool {
         halt_tag(*self) == halt_tag(*other)
     }
@@ -352,7 +294,6 @@ pub enum ExitStatus {
 }
 
 impl PartialEq for ExitStatus {
-    #[never_panics]
     fn eq(&self, other: &ExitStatus) -> bool {
         match (*self, *other) {
             (ExitStatus::Success, ExitStatus::Success) => true,
@@ -366,7 +307,6 @@ impl PartialEq for ExitStatus {
 impl Eq for ExitStatus {}
 
 #[inline(always)]
-#[never_panics]
 pub fn word_to_address(word: U256) -> Address {
     let mut address = [0u8; 20];
     u256::slot::put_address(&mut address, &word);

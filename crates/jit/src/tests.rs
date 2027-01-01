@@ -275,8 +275,8 @@ fn boundary_inputs_do_not_panic() {
             _spec: &evm::Spec,
             _call: &evm::NativeCall,
             _input: &[u8],
-        ) -> evm::PrecompileResult {
-            evm::PrecompileResult { status: evm::PrecompileStatus::Failure, gas_used: 0, output: Vec::new() }
+        ) -> evm::NativeResult {
+            evm::NativeResult { status: evm::PrecompileStatus::Failure, gas_used: 0, gas_refund: 0, output: Vec::new() }
         }
     }
 
@@ -309,6 +309,6 @@ fn boundary_inputs_do_not_panic() {
         input: &[],
         gas_limit: 100_000,
     };
-    let _ = evm::transact_call(&mut journal, &env, &spec, &evm::NoPrecompiles, &probe, &msg);
+    let _ = evm::Machine::new(spec).transact(&mut journal, &env, &evm::NoPrecompiles, &probe, &msg);
     assert!(probe.ran.load(core::sync::atomic::Ordering::Relaxed));
 }

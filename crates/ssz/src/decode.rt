@@ -49,15 +49,8 @@ fn in_bounds(input: &[u8], at: usize, len: usize) -> bool
     at <= input.len() && len <= input.len() - at
 }
 
-pub fn slice<'a>(input: &'a [u8], at: usize, len: usize) -> Result<&'a [u8], Error> {
-    if !in_bounds(input, at, len) {
-        return Err(Error::Truncated);
-    }
-    Ok(&input[at..at + len])
-}
-
 #[total]
-pub fn fixed<const N: usize>(input: &[u8], at: usize) -> Result<[u8; N], Error>
+fn fixed<const N: usize>(input: &[u8], at: usize) -> Result<[u8; N], Error>
     ensures sound { (it : _) → result ≡ Ok it → (at + N ≤ length input.now) × (it ≡ take N (drop at input.now)) }
     ensures complete { (e : _) → result ≡ Err e → length input.now < at + N }
 {
@@ -74,34 +67,12 @@ pub fn fixed<const N: usize>(input: &[u8], at: usize) -> Result<[u8; N], Error>
 }
 
 #[total]
-pub fn uint64(input: &[u8], at: usize) -> Result<u64, Error>
-    ensures sound { (it : _) → result ≡ Ok it → (at + 8 ≤ length input.now) × (it ≡ of_little_endian (take 8 (drop at input.now))) }
-    ensures complete { (e : _) → result ≡ Err e → length input.now < at + 8 }
-{
-    let bytes: [u8; 8] = fixed(input, at)?;
-    Ok(u64::from_le_bytes(bytes))
-}
-
-#[total]
 pub fn offset(input: &[u8], at: usize) -> Result<usize, Error>
     ensures sound { (it : _) → result ≡ Ok it → (at + 4 ≤ length input.now) × (it ≡ specs.offset_at input.now at) }
     ensures complete { (e : _) → result ≡ Err e → length input.now < at + 4 }
 {
     let bytes: [u8; 4] = fixed(input, at)?;
     Ok(u32::from_le_bytes(bytes) as usize)
-}
-
-pub fn uint256_be(input: &[u8], at: usize) -> Result<[u8; 32], Error> {
-    if !in_bounds(input, at, 32) {
-        return Err(Error::Truncated);
-    }
-    let mut out = [0u8; 32];
-    let mut index: usize = 0;
-    while index < 32 {
-        out[31 - index] = input[at + index];
-        index += 1;
-    }
-    Ok(out)
 }
 
 #[total]

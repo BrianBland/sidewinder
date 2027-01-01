@@ -1,0 +1,150 @@
+use discv5::Contact;
+use ethwire::forkid;
+use ethwire::message;
+use ethwire::ForkId;
+use keyops::KeyOps;
+use keyops::Native;
+
+use crate::blocks::Want;
+use crate::networks;
+use crate::serve::Limits;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Chain {
+    Base,
+    Ethereum { now: u64 },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Snap {
+    Without,
+    Offered,
+    Required,
+}
+
+pub struct Config {
+    pub secret: [u8; 32],
+    pub seed: [u8; 32],
+    pub bind_ip: [u8; 4],
+    pub udp_port: Option<u16>,
+    pub tcp_port: Option<u16>,
+    pub chain: Chain,
+    pub network_id: u64,
+    pub genesis_hash: [u8; 32],
+    pub genesis_timestamp: u64,
+    pub block_forks: Vec<u64>,
+    pub time_forks: Vec<u64>,
+    pub versions: Vec<u64>,
+    pub snap: Snap,
+    pub relay: bool,
+    pub head_number: u64,
+    pub head_hash: [u8; 32],
+    pub head_timestamp: u64,
+    pub earliest: u64,
+    pub target_peers: usize,
+    pub max_peers: usize,
+    pub status_wait_ms: u64,
+    pub want: Want,
+    pub most_held: usize,
+    pub serve: Option<Limits>,
+    pub pool: bool,
+}
+
+impl Config {
+    pub fn ethereum(secret: &[u8; 32], seed: &[u8; 32], chain_id: u64, genesis_hash: &[u8; 32], genesis_timestamp: u64, block_forks: &[u64], time_forks: &[u64], now: u64) -> Config {
+        Config {
+            chain: Chain::Ethereum { now: now },
+            block_forks: block_forks.to_vec(),
+            versions: [message::ETH69, message::ETH70, message::ETH71].to_vec(),
+            snap: Snap::Offered,
+            want: Want::Receipts,
+            ..Config::of(secret, seed, chain_id, genesis_hash, genesis_timestamp, time_forks)
+        }
+    }
+
+    pub fn mainnet(secret: &[u8; 32], seed: &[u8; 32], now: u64) -> Config {
+        Config::ethereum(secret, seed, networks::MAINNET_CHAIN_ID, &networks::MAINNET_GENESIS_HASH, networks::MAINNET_GENESIS_TIMESTAMP, &networks::MAINNET_BLOCK_FORKS, &networks::MAINNET_TIME_FORKS, now)
+    }
+
+    pub fn sepolia(secret: &[u8; 32], seed: &[u8; 32], now: u64) -> Config {
+        Config::ethereum(secret, seed, networks::SEPOLIA_CHAIN_ID, &networks::SEPOLIA_GENESIS_HASH, networks::SEPOLIA_GENESIS_TIMESTAMP, &networks::SEPOLIA_BLOCK_FORKS, &networks::SEPOLIA_TIME_FORKS, now)
+    }
+
+    pub fn hoodi(secret: &[u8; 32], seed: &[u8; 32], now: u64) -> Config {
+        Config::ethereum(secret, seed, networks::HOODI_CHAIN_ID, &networks::HOODI_GENESIS_HASH, networks::HOODI_GENESIS_TIMESTAMP, &networks::HOODI_BLOCK_FORKS, &networks::HOODI_TIME_FORKS, now)
+    }
+
+    pub fn base_mainnet(secret: &[u8; 32], seed: &[u8; 32]) -> Config {
+        Config::of(secret, seed, forkid::BASE_MAINNET_CHAIN_ID, &forkid::BASE_MAINNET_GENESIS_HASH, forkid::BASE_MAINNET_GENESIS_TIMESTAMP, &forkid::BASE_MAINNET_TIME_FORKS)
+    }
+
+    pub fn base_sepolia(secret: &[u8; 32], seed: &[u8; 32]) -> Config {
+        Config::of(secret, seed, networks::BASE_SEPOLIA_CHAIN_ID, &networks::BASE_SEPOLIA_GENESIS_HASH, networks::BASE_SEPOLIA_GENESIS_TIMESTAMP, &networks::BASE_SEPOLIA_TIME_FORKS)
+    }
+
+    fn of(secret: &[u8; 32], seed: &[u8; 32], chain_id: u64, genesis_hash: &[u8; 32], genesis_timestamp: u64, time_forks: &[u64]) -> Config {
+        Config {
+            secret: *secret,
+            seed: *seed,
+            bind_ip: [0, 0, 0, 0],
+            udp_port: None,
+            tcp_port: None,
+            chain: Chain::Base,
+            network_id: chain_id,
+            genesis_hash: *genesis_hash,
+            genesis_timestamp: genesis_timestamp,
+            block_forks: Vec::new(),
+            time_forks: time_forks.to_vec(),
+            versions: [message::ETH69].to_vec(),
+            snap: Snap::Without,
+            relay: false,
+            head_number: 0,
+            head_hash: *genesis_hash,
+            head_timestamp: genesis_timestamp,
+            earliest: 0,
+            target_peers: 16,
+            max_peers: 25,
+            status_wait_ms: 1500,
+            want: Want::Bodies,
+            most_held: 32 * 1024 * 1024,
+            serve: None,
+            pool: false,
+        }
+    }
+
+    pub(crate) fn schedule(&self) -> forkid::Schedule<'_> {
+        forkid::Schedule {
+            genesis_hash: self.genesis_hash,
+            genesis_timestamp: self.genesis_timestamp,
+            block_forks: self.block_forks.as_slice(),
+            time_forks: self.time_forks.as_slice(),
+        }
+    }
+
+    pub(crate) fn fork_head(&self) -> (u64, u64) {
+        match self.chain {
+            Chain::Base => (self.head_number, self.head_timestamp),
+            Chain::Ethereum { now } => (u64::MAX, now),
+        }
+    }
+
+    pub fn fork_id(&self) -> ForkId {
+        let (number, timestamp) = self.fork_head();
+        forkid::fork_id(&self.schedule(), number, timestamp)
+    }
+}
+
+pub fn parse_enode(text: &[u8]) -> Option<([u8; 64], [u8; 4], u16)>
+    panics_only_if { specs.Unmarked }
+{
+    parse_enode_by::<Native>(text)
+}
+
+pub fn parse_enode_by<K: KeyOps>(text: &[u8]) -> Option<([u8; 64], [u8; 4], u16)> {
+    let mut end: usize = 0;
+    while end < text.len() && text[end] != b'?' {
+        end += 1;
+    }
+    let contact = Contact::from_enode_by::<K>(text.get(0..end)?)?;
+    Some((contact.public_key, contact.seat.endpoint.ip, contact.seat.endpoint.port))
+}

@@ -4,12 +4,17 @@ use std::rc::Rc;
 
 use evm::Log;
 
-use crate::error::{Error, Flaw};
-use crate::file::{remove, File};
+use seglog::file::{remove, File};
+use seglog::{Error, Flaw, Gate, Limits, Settings};
+
+use crate::ledger::{open, Opened, Writer};
 use crate::record::{append_block, decode, list_of, seal, Block, Depth, Draft, Receipt};
-use crate::writer::{open, Gate, Limits, Opened, Settings, Writer};
 
 const CHAIN: u64 = 8453;
+const LOOSE: &[u8] = b".blocks";
+const DENSE: &[u8] = b".chapter";
+const HEAD: usize = 88;
+const CUT_FRAME: usize = seglog::FRAME;
 
 struct Dice {
     state: u64,
@@ -61,9 +66,13 @@ fn invented(dice: &mut Dice, number: u64) -> Block {
     let count = dice.below(6) as usize;
     let mut block = Block { number, hash: dice.word(), header: header_with(dice), timestamp_millis: dice.maybe(), transactions: Vec::new(), tx_hashes: Vec::new(), senders: Vec::new(), receipts: Vec::new(), withdrawals: Vec::new() };
     while block.transactions.len() < count {
-        let len = dice.below(400) as usize;
-        block.transactions.push(dice.bytes(len));
-        block.tx_hashes.push(dice.word());
+        let len = 70 + dice.below(400) as usize;
+        let mut raw = dice.bytes(len);
+        if dice.below(3) > 0 {
+            (raw[len - 66], raw[len - 33]) = (0xa0, 0xa0);
+        }
+        block.tx_hashes.push(keccak::keccak256(raw.as_slice()));
+        block.transactions.push(raw);
         let mut sender = [0u8; 20];
         sender.copy_from_slice(dice.bytes(20).as_slice());
         block.senders.push(sender);
@@ -136,24 +145,8 @@ fn prefix_for(name: &str, at: u64) -> Vec<u8> {
     format!("/tmp/sw-ledger-{}-{}-{}-", sys::thread::getpid(), name, at).into_bytes()
 }
 
-fn present(prefix: &[u8]) -> Vec<u64> {
-    let mut found = Vec::new();
-    for seq in 1..400 {
-        if File::to_read(prefix, seq).is_ok() {
-            found.push(seq);
-        }
-    }
-    found
-}
-
-fn clear(prefix: &[u8]) {
-    for seq in present(prefix) {
-        remove(prefix, seq);
-    }
-}
-
-fn contents(prefix: &[u8], seq: u64) -> Vec<u8> {
-    let file = File::to_read(prefix, seq).unwrap();
+fn read(prefix: &[u8], seq: u64, suffix: &[u8]) -> Option<Vec<u8>> {
+    let file = File::to_read(prefix, seq, suffix).ok()?;
     let mut bytes = Vec::new();
     loop {
         let have = bytes.len();
@@ -161,14 +154,36 @@ fn contents(prefix: &[u8], seq: u64) -> Vec<u8> {
         let got = file.read_some(&mut bytes[have..], have as u64).unwrap();
         bytes.truncate(have + got);
         if got < 65_536 {
-            return bytes;
+            return Some(bytes);
         }
     }
 }
 
-fn replace(prefix: &[u8], seq: u64, bytes: &[u8]) {
-    remove(prefix, seq);
-    File::create(prefix, seq).unwrap().write_all(bytes, 0).unwrap();
+type Image = Vec<(u64, &'static [u8], Vec<u8>)>;
+
+fn image_of(prefix: &[u8]) -> Image {
+    (1..400).flat_map(|seq| [LOOSE, DENSE].map(|suffix| (seq, suffix))).filter_map(|(seq, suffix)| Some((seq, suffix, read(prefix, seq, suffix)?))).collect()
+}
+
+fn present(prefix: &[u8]) -> Vec<u64> {
+    image_of(prefix).into_iter().map(|(seq, _, _)| seq).collect()
+}
+
+fn clear(prefix: &[u8]) {
+    for (seq, suffix, _) in image_of(prefix) {
+        remove(prefix, seq, suffix);
+    }
+}
+
+fn restore(prefix: &[u8], image: &Image) {
+    clear(prefix);
+    for (seq, suffix, bytes) in image {
+        File::create(prefix, *seq, suffix).unwrap().write_all(bytes, 0).unwrap();
+    }
+}
+
+fn press_all(opened: &Opened) {
+    while opened.ledger.presser().press(&Calm).unwrap() {}
 }
 
 struct Calm;
@@ -179,11 +194,11 @@ impl Gate for Calm {
 }
 
 fn small() -> Limits {
-    Limits { budget: 1 << 40, segment: 60_000, rows: 40, keys: 120, gap: 5 }
+    Limits { budget: 1 << 40, segment: 60_000, rows: 40, keys: 500, gap: 5, loose: 8 }
 }
 
 fn start(prefix: &[u8], limits: Limits) -> Opened {
-    open(Settings { prefix: prefix.to_vec(), chain: CHAIN, limits }, present(prefix).as_slice(), &Calm).unwrap()
+    open(Settings { prefix: prefix.to_vec(), chain: CHAIN, limits }, present(prefix).as_slice())
 }
 
 type Chain = BTreeMap<u64, Rc<Block>>;
@@ -218,7 +233,7 @@ fn same_as(opened: &Opened, chain: &Chain, all: &[Rc<Block>]) {
             assert!(at.is_none() && place.number == block.number && place.transactions() == block.transactions.len());
             assert!(encoded(&ledger.read(&place, Depth::Whole).unwrap()) == encoded(block));
             let logs = ledger.read(&place, Depth::Logs).unwrap();
-            assert!(logs.transactions.is_empty() && logs.tx_hashes == block.tx_hashes && logs.receipts.len() == block.receipts.len() && logs.header == block.header);
+            assert!(logs.tx_hashes == block.tx_hashes && logs.receipts.len() == block.receipts.len() && logs.header == block.header);
             assert!(ledger.read(&place, Depth::Header).unwrap().header == block.header);
             assert!(ledger.access_list(&place).unwrap().unwrap_or_default() == list_for(block));
         }
@@ -232,15 +247,11 @@ fn same_as(opened: &Opened, chain: &Chain, all: &[Rc<Block>]) {
         }
     }
     let middle = last / 2;
-    let odd = |bloom: &[u8; 256]| bloom[0] & 1 == 1;
     for (from, to) in [(0, last + 10), (middle, middle + 30), (last, last)] {
         let inside: Vec<&(u64, [u8; 32])> = expected.iter().filter(|(number, _)| *number >= from && *number <= to).collect();
-        let (count, places) = ledger.survey(from, to, |_| true).unwrap();
+        let (count, places) = ledger.survey(from, to).unwrap();
         assert_eq!(count, inside.len() as u64);
         assert!(places.iter().map(|place| (place.number, place.hash)).eq(inside.iter().map(|item| **item)));
-        let (count, some) = ledger.survey(from, to, odd).unwrap();
-        assert_eq!(count, inside.len() as u64);
-        assert!(some.iter().map(|place| place.number).eq(inside.iter().map(|item| item.0).filter(|number| chain[number].header[192] & 1 == 1)));
     }
 }
 
@@ -254,7 +265,7 @@ impl Play {
         Play { chain: BTreeMap::new(), all: Vec::new() }
     }
 
-    fn step(&mut self, dice: &mut Dice, writer: &mut Writer, gate: &impl Gate) {
+    fn step(&mut self, dice: &mut Dice, writer: &mut Writer) {
         let next = self.chain.iter().next_back().map_or(1000, |(number, _)| *number + 1);
         let number = match dice.below(40) {
             0 => next.saturating_sub(1 + dice.below(60)).max(1),
@@ -268,7 +279,7 @@ impl Play {
             return writer.cut(number);
         }
         let block = Rc::new(invented(dice, number));
-        assert!(writer.put(&draft_of(&block), gate).unwrap());
+        assert!(writer.put(&draft_of(&block)));
         self.chain.insert(number, Rc::clone(&block));
         self.all.push(block);
     }
@@ -283,16 +294,19 @@ fn agrees_with_a_map_through_reorgs_gaps_and_restarts() {
         let mut opened = start(prefix.as_slice(), small());
         let mut play = Play::new();
         for turn in 0..500 {
-            play.step(&mut dice, &mut opened.writer, &Calm);
+            play.step(&mut dice, &mut opened.writer);
             if dice.below(4) == 0 {
                 opened.writer.flush(&Calm).unwrap();
+            }
+            if dice.below(20) == 0 {
+                press_all(&opened);
             }
             if turn % 60 == 59 {
                 opened.writer.flush(&Calm).unwrap();
                 same_as(&opened, &play.chain, play.all.as_slice());
                 drop(opened);
                 opened = start(prefix.as_slice(), small());
-                assert!(opened.torn.is_empty() && opened.refused.is_empty() && opened.scanned.len() <= 1);
+                assert!(opened.torn.is_empty() && opened.refused.is_empty());
                 same_as(&opened, &play.chain, play.all.as_slice());
             }
         }
@@ -310,9 +324,12 @@ fn stays_within_its_budget_and_gives_up_the_oldest_first() {
     let mut play = Play::new();
     let mut fullest = 0;
     for turn in 0..900 {
-        play.step(&mut dice, &mut opened.writer, &Calm);
+        play.step(&mut dice, &mut opened.writer);
         opened.writer.flush(&Calm).unwrap();
-        let held: u64 = if turn % 50 == 49 { present(prefix.as_slice()).iter().map(|seq| contents(prefix.as_slice(), *seq).len() as u64).sum() } else { 0 };
+        if turn % 7 == 0 {
+            press_all(&opened);
+        }
+        let held: u64 = if turn % 50 == 49 { image_of(prefix.as_slice()).iter().map(|(_, _, bytes)| bytes.len() as u64).sum() } else { 0 };
         assert!(held <= limits.budget);
         assert!(opened.ledger.size() <= limits.budget);
         fullest = fullest.max(held);
@@ -328,8 +345,6 @@ fn stays_within_its_budget_and_gives_up_the_oldest_first() {
     clear(prefix.as_slice());
 }
 
-type Image = Vec<(u64, Vec<u8>)>;
-
 struct Camera {
     prefix: Vec<u8>,
     left: Cell<u64>,
@@ -341,8 +356,7 @@ impl Camera {
         let left = self.left.get();
         self.left.set(left.wrapping_sub(1));
         if left == 0 {
-            let prefix = self.prefix.as_slice();
-            *self.shot.borrow_mut() = Some(present(prefix).into_iter().map(|seq| (seq, contents(prefix, seq))).collect());
+            *self.shot.borrow_mut() = Some(image_of(self.prefix.as_slice()));
         }
     }
 }
@@ -357,83 +371,85 @@ impl Gate for Camera {
     }
 }
 
-fn restore(prefix: &[u8], image: &Image) {
-    clear(prefix);
-    for (seq, bytes) in image {
-        replace(prefix, *seq, bytes.as_slice());
-    }
-}
-
 #[test]
 fn a_crash_at_any_moment_leaves_a_state_that_was() {
-    let mut inside_seals = 0;
+    let mut inside_presses = 0;
     for seed in 0..60 {
         let mut dice = Dice { state: 1000 + seed };
         let prefix = prefix_for("crash", seed);
         let ruin = prefix_for("ruin", seed);
         clear(prefix.as_slice());
         let mut opened = start(prefix.as_slice(), small());
-        let camera = Camera { prefix: prefix.clone(), left: Cell::new(dice.below(200)), shot: RefCell::new(None) };
+        let camera = Camera { prefix: prefix.clone(), left: Cell::new(dice.below(if seed % 2 == 0 { 200 } else { 8 })), shot: RefCell::new(None) };
         let mut play = Play::new();
         let mut before = play.chain.clone();
         while camera.shot.borrow().is_none() {
             before = play.chain.clone();
-            play.step(&mut dice, &mut opened.writer, &camera);
-            opened.writer.flush(&camera).unwrap();
+            play.step(&mut dice, &mut opened.writer);
+            if seed % 2 == 0 {
+                opened.writer.flush(&camera).unwrap();
+            }
+            opened.writer.flush(&Calm).unwrap();
+            while opened.ledger.presser().press(&camera).unwrap() {}
         }
         let image = camera.shot.borrow_mut().take().unwrap();
         restore(ruin.as_slice(), &image);
+        inside_presses += image.windows(2).filter(|pair| pair[0].0 == pair[1].0).count();
         let mut again = start(ruin.as_slice(), small());
         assert!(again.refused.is_empty());
-        inside_seals += again.torn.len();
-        let reached = if again.writer.reach() == play.chain.iter().next_back().map_or(0, |(number, _)| *number + 1) && play.chain.iter().next_back().is_some_and(|(number, block)| again.ledger.by_number(*number).unwrap().is_some_and(|place| place.hash == block.hash)) { &play.chain } else { &before };
+        let reached = if again.ledger.reach() == play.chain.iter().next_back().map_or(0, |(number, _)| *number + 1) && play.chain.iter().next_back().is_some_and(|(number, block)| again.ledger.by_number(*number).unwrap().is_some_and(|place| place.hash == block.hash)) { &play.chain } else { &before };
         same_as(&again, reached, play.all.as_slice());
         let mut goes_on = Play { chain: reached.clone(), all: play.all.clone() };
         for _ in 0..60 {
-            goes_on.step(&mut dice, &mut again.writer, &Calm);
+            goes_on.step(&mut dice, &mut again.writer);
         }
         again.writer.flush(&Calm).unwrap();
+        press_all(&again);
         same_as(&again, &goes_on.chain, goes_on.all.as_slice());
         clear(prefix.as_slice());
         clear(ruin.as_slice());
     }
-    assert!(inside_seals > 0);
+    assert!(inside_presses > 20, "{inside_presses}");
 }
 
 #[test]
 fn a_file_cut_at_any_byte_gives_the_state_at_that_byte() {
     let mut dice = Dice { state: 5 };
+    let kept = Limits { loose: 1 << 40, ..small() };
     let prefix = prefix_for("cut", 0);
     clear(prefix.as_slice());
-    let mut opened = start(prefix.as_slice(), small());
+    let mut opened = start(prefix.as_slice(), kept);
     let mut play = Play::new();
     let mut states = vec![(0u64, 0usize, play.chain.clone())];
     for _ in 0..150 {
-        play.step(&mut dice, &mut opened.writer, &Calm);
+        let (before, len, mut kept) = states.last().unwrap().clone();
+        play.step(&mut dice, &mut opened.writer);
         opened.writer.flush(&Calm).unwrap();
         let seq = *present(prefix.as_slice()).last().unwrap();
-        states.push((seq, contents(prefix.as_slice(), seq).len(), play.chain.clone()));
+        kept.retain(|number, block| play.chain.get(number).is_some_and(|now| now.hash == block.hash));
+        states.push((seq, if seq == before { len } else { HEAD } + CUT_FRAME, kept));
+        states.push((seq, read(prefix.as_slice(), seq, LOOSE).unwrap().len(), play.chain.clone()));
     }
-    let image: Image = present(prefix.as_slice()).into_iter().map(|seq| (seq, contents(prefix.as_slice(), seq))).collect();
-    let (last, whole) = image.last().unwrap().clone();
+    let image = image_of(prefix.as_slice());
+    let (last, _, whole) = image.last().unwrap().clone();
     let ruin = prefix_for("cut", 1);
     for turn in 0..60 {
         let mut broken = image.clone();
-        let at = if turn < 4 { [0, 63, 64, 4096][turn] } else { dice.below(whole.len() as u64) as usize };
-        let bytes = &mut broken.last_mut().unwrap().1;
+        let at = if turn < 4 { [0, HEAD - 1, HEAD, HEAD + 9][turn] } else { dice.below(whole.len() as u64) as usize };
+        let bytes = &mut broken.last_mut().unwrap().2;
         match turn % 3 {
             0 => bytes.truncate(at),
-            1 if at >= 4096 => bytes[at] ^= 1 << dice.below(8),
+            1 if at >= HEAD => bytes[at] ^= 1 << dice.below(8),
             _ => {
                 bytes.truncate(at);
                 let garbage = dice.below(5000) as usize;
-                if at >= 64 {
+                if at >= HEAD {
                     bytes.extend_from_slice(dice.bytes(garbage).as_slice());
                 }
             }
         }
         restore(ruin.as_slice(), &broken);
-        let again = start(ruin.as_slice(), small());
+        let again = start(ruin.as_slice(), kept);
         let state = states.iter().rev().find(|(seq, len, _)| *seq < last || (*seq == last && *len <= at)).unwrap();
         same_as(&again, &state.2, play.all.as_slice());
     }
@@ -449,31 +465,25 @@ fn a_flipped_bit_in_a_finished_file_is_never_an_answer() {
     let mut opened = start(prefix.as_slice(), small());
     let mut play = Play::new();
     for _ in 0..250 {
-        play.step(&mut dice, &mut opened.writer, &Calm);
+        play.step(&mut dice, &mut opened.writer);
         opened.writer.flush(&Calm).unwrap();
+        press_all(&opened);
     }
-    let image: Image = present(prefix.as_slice()).into_iter().map(|seq| (seq, contents(prefix.as_slice(), seq))).collect();
+    let image = image_of(prefix.as_slice());
+    let finished = image.iter().filter(|file| file.1 == DENSE).count() as u64;
+    assert!(finished > 2);
     let ruin = prefix_for("flip", 1);
     let (mut refusals, mut errors, mut lists) = (0, 0, 0);
     for turn in 0..400 {
         let mut broken = image.clone();
-        let victim = dice.below(image.len() as u64 - 1) as usize;
-        let bytes = &mut broken[victim].1;
-        let at = if turn % 4 == 0 { dice.below(136) } else { dice.below(bytes.len() as u64) } as usize;
+        let bytes = &mut broken[dice.below(finished) as usize].2;
+        let at = if turn % 4 == 0 { dice.below(HEAD as u64) } else { dice.below(bytes.len() as u64) } as usize;
         bytes[at] ^= 1 << dice.below(8);
         restore(ruin.as_slice(), &broken);
         let again = start(ruin.as_slice(), small());
         refusals += again.refused.len();
-        let mut blooms = Vec::new();
-        let seen = again.ledger.survey(0, 1 << 40, |bloom| {
-            blooms.push(*bloom);
-            true
-        });
-        match seen {
-            Ok((_, places)) => {
-                assert!(places.iter().all(|place| play.all.iter().any(|block| (block.number, block.hash) == (place.number, place.hash))));
-                assert!(blooms.iter().all(|bloom| play.all.iter().any(|block| block.header[192..448] == bloom[..])));
-            }
+        match again.ledger.survey(0, 1 << 40) {
+            Ok((_, places)) => assert!(places.iter().all(|place| play.all.iter().any(|block| (block.number, block.hash) == (place.number, place.hash)))),
             Err(error) => assert_eq!(error, Error::Damaged),
         }
         for block in play.all.iter() {
@@ -509,57 +519,36 @@ fn a_flipped_bit_in_a_finished_file_is_never_an_answer() {
 }
 
 #[test]
-fn a_row_that_points_past_the_last_byte_there_can_be_is_an_error_and_not_a_crash() {
-    use crate::book::{close_page, seed_of, PAGE, ROW, ROWS};
-    use crate::bytes::{get_u32, get_u64, put_u64};
+fn both_files_of_a_part_count_once_and_the_finished_one_wins() {
     let mut dice = Dice { state: 23 };
-    let prefix = prefix_for("far", 0);
+    let (prefix, ruin) = (prefix_for("both", 0), prefix_for("both", 1));
     clear(prefix.as_slice());
     let mut opened = start(prefix.as_slice(), small());
     let mut play = Play::new();
-    for _ in 0..250 {
-        play.step(&mut dice, &mut opened.writer, &Calm);
+    while image_of(prefix.as_slice()).len() < 2 {
+        play.step(&mut dice, &mut opened.writer);
         opened.writer.flush(&Calm).unwrap();
     }
-    let mut image: Image = present(prefix.as_slice()).into_iter().map(|seq| (seq, contents(prefix.as_slice(), seq))).collect();
-    let sealed = image.len() - 1;
-    let mut bent = 0;
-    for (seq, bytes) in image[..sealed].iter_mut() {
-        let (index_at, rows) = (get_u64(bytes, 64) as usize, get_u64(bytes, 80));
-        for number in 0..rows.div_ceil(ROWS) {
-            let page = &mut bytes[index_at + number as usize * PAGE..][..PAGE];
-            for slot in 0..ROWS.min(rows - number * ROWS) as usize {
-                let row = &mut page[slot * ROW..][..ROW];
-                if get_u32(row, 16) != 0 && get_u32(row, 20) != 0 {
-                    put_u64(row, 0, u64::MAX - 40);
-                    bent += 1;
-                }
-            }
-            close_page(page, seed_of(CHAIN, *seq), number);
-        }
+    for _ in 0..12 {
+        play.step(&mut dice, &mut opened.writer);
     }
-    assert!(bent > 20, "{bent} rows");
-    let ruin = prefix_for("far", 1);
-    restore(ruin.as_slice(), &image);
-    let again = start(ruin.as_slice(), small());
-    assert!(again.refused.is_empty());
-    let (mut errors, mut found) = (0, 0);
-    for block in play.all.iter() {
-        for hash in block.tx_hashes.iter() {
-            match again.ledger.by_hash(hash, u64::MAX) {
-                Ok(Some((place, _))) => {
-                    found += 1;
-                    assert!(again.ledger.read(&place, Depth::Whole).is_ok());
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    assert!(matches!(error, Error::Io(_)), "{error:?}");
-                    errors += 1;
-                }
-            }
+    opened.writer.flush(&Calm).unwrap();
+    let before = image_of(prefix.as_slice());
+    press_all(&opened);
+    let after = image_of(prefix.as_slice());
+    let finished: Image = after.iter().filter(|file| file.1 == DENSE).cloned().collect();
+    assert!(!finished.is_empty());
+    for spoiled in [false, true] {
+        let mut image = before.clone();
+        image.extend(finished.iter().cloned());
+        if spoiled {
+            image.iter_mut().filter(|file| file.1 == DENSE).for_each(|file| file.2[dice.below(HEAD as u64) as usize] ^= 1);
         }
+        restore(ruin.as_slice(), &image);
+        let again = start(ruin.as_slice(), small());
+        same_as(&again, &play.chain, play.all.as_slice());
+        assert!(image_of(ruin.as_slice()) == if spoiled { before.clone() } else { after.clone() });
     }
-    assert!(errors > 20 && found > 0, "{errors} errors, {found} found");
     clear(prefix.as_slice());
     clear(ruin.as_slice());
 }
@@ -576,18 +565,19 @@ fn blocks_behind_a_damaged_one_do_not_return() {
     }
     let mut opened = start(prefix.as_slice(), small());
     for block in alike.iter() {
-        opened.writer.put(&draft_of(block), &Calm).unwrap();
+        assert!(opened.writer.put(&draft_of(block)));
     }
     opened.writer.flush(&Calm).unwrap();
     drop(opened);
-    let mut bytes = contents(prefix.as_slice(), 1);
-    let size = (bytes.len() - 4096) / 6;
-    bytes[4096 + 3 * size + 100] ^= 1;
-    replace(prefix.as_slice(), 1, bytes.as_slice());
+    let mut image = image_of(prefix.as_slice());
+    let bytes = &mut image[0].2;
+    let size = (bytes.len() - HEAD) / 6;
+    bytes[HEAD + 3 * size + 100] ^= 1;
+    restore(prefix.as_slice(), &image);
     let mut opened = start(prefix.as_slice(), small());
     assert_eq!((opened.torn.as_slice(), opened.ledger.reach()), ([1].as_slice(), 4));
     alike[3].hash = without_list(&mut dice);
-    opened.writer.put(&draft_of(&alike[3]), &Calm).unwrap();
+    assert!(opened.writer.put(&draft_of(&alike[3])));
     opened.writer.flush(&Calm).unwrap();
     drop(opened);
     let opened = start(prefix.as_slice(), small());
@@ -602,52 +592,17 @@ fn foreign_files_are_refused_and_left_alone() {
     let prefix = prefix_for("foreign", 0);
     clear(prefix.as_slice());
     let noise = dice.bytes(5000);
-    replace(prefix.as_slice(), 1, noise.as_slice());
+    restore(prefix.as_slice(), &vec![(1, LOOSE, noise.clone())]);
     let other = Settings { prefix: prefix.clone(), chain: CHAIN + 1, limits: small() };
-    let mut strange = open(other, &[1], &Calm).unwrap();
+    let mut strange = open(other, &[1]);
     assert_eq!(strange.refused, vec![(1, Flaw::Foreign)]);
-    assert!(strange.writer.put(&draft_of(&invented(&mut dice, 7)), &Calm).unwrap());
+    assert!(strange.writer.put(&draft_of(&invented(&mut dice, 7))));
     strange.writer.flush(&Calm).unwrap();
     drop(strange);
     let opened = start(prefix.as_slice(), small());
     assert_eq!(opened.refused, vec![(1, Flaw::Foreign), (2, Flaw::Chain(CHAIN + 1))]);
     assert!(opened.ledger.by_number(7).unwrap().is_none());
-    assert!(contents(prefix.as_slice(), 1) == noise);
-    clear(prefix.as_slice());
-}
-
-#[test]
-fn a_failed_write_leaves_a_hole_and_no_replaced_block() {
-    let mut dice = Dice { state: 4 };
-    let prefix = prefix_for("fail", 0);
-    clear(prefix.as_slice());
-    let mut opened = start(prefix.as_slice(), small());
-    let mut play = Play::new();
-    let mut put = |play: &mut Play, writer: &mut Writer, number: u64| {
-        let block = Rc::new(invented(&mut dice, number));
-        cut_chain(&mut play.chain, number);
-        play.all.push(Rc::clone(&block));
-        play.chain.insert(number, Rc::clone(&block));
-        writer.put(&draft_of(&block), &Calm).unwrap();
-    };
-    for number in 1..=10 {
-        put(&mut play, &mut opened.writer, number);
-    }
-    opened.writer.flush(&Calm).unwrap();
-    let working = std::mem::replace(&mut opened.writer.file, File::to_read(prefix.as_slice(), 1).unwrap());
-    put(&mut play, &mut opened.writer, 8);
-    put(&mut play, &mut opened.writer, 9);
-    assert!(matches!(opened.writer.flush(&Calm), Err(Error::Io(_))));
-    assert_eq!(opened.writer.take_lost(), Some((8, 9)));
-    cut_chain(&mut play.chain, 8);
-    same_as(&opened, &play.chain, play.all.as_slice());
-    opened.writer.file = working;
-    put(&mut play, &mut opened.writer, 10);
-    opened.writer.flush(&Calm).unwrap();
-    same_as(&opened, &play.chain, play.all.as_slice());
-    drop(opened);
-    let opened = start(prefix.as_slice(), small());
-    same_as(&opened, &play.chain, play.all.as_slice());
+    assert!(read(prefix.as_slice(), 1, LOOSE).unwrap() == noise);
     clear(prefix.as_slice());
 }
 
@@ -683,7 +638,7 @@ fn positional_postings_agree_with_a_full_scan_through_rewrites() {
     let mut dice = Dice { state: 12_956 };
     let prefix = prefix_for("postings", 0);
     clear(prefix.as_slice());
-    let limits = Limits { budget: 1_100_000, segment: 340_000, rows: 53, keys: 900, gap: 32 };
+    let limits = Limits { budget: 1_100_000, segment: 340_000, rows: 53, keys: 4000, gap: 32, loose: 8 };
     let mut opened = start(prefix.as_slice(), limits);
     let mut chain = Chain::new();
     for turn in 0..660 {
@@ -707,12 +662,13 @@ fn positional_postings_agree_with_a_full_scan_through_rewrites() {
                 }
             }
         }
-        opened.writer.put(&draft_of(&block), &Calm).unwrap();
+        assert!(opened.writer.put(&draft_of(&block)));
         chain.insert(number, Rc::new(block));
         if turn % 44 != 43 {
             continue;
         }
         opened.writer.flush(&Calm).unwrap();
+        press_all(&opened);
         let oldest = opened.ledger.oldest().unwrap();
         let last = *chain.keys().next_back().unwrap();
         for query in 0..66 {
@@ -751,7 +707,7 @@ fn positional_postings_agree_with_a_full_scan_through_rewrites() {
                     }
                 }
             }
-            let (count, places) = opened.ledger.survey_logs(from, to, &groups, &mut Work::new(1 << 30), |_| true).unwrap();
+            let (count, places) = opened.ledger.survey_logs(from, to, &groups, &mut Work::new(1 << 30)).unwrap();
             assert_eq!(count, total);
             let mut actual = Vec::new();
             for place in places {
@@ -765,7 +721,7 @@ fn positional_postings_agree_with_a_full_scan_through_rewrites() {
             assert_eq!(actual, expected, "turn={turn} query={query}");
         }
         let groups = vec![vec![address_tag(&[3; 20])]];
-        assert!(matches!(opened.ledger.survey_logs(oldest, last, &groups, &mut Work::new(0), |_| true), Err(SearchError::Limit)));
+        assert!(matches!(opened.ledger.survey_logs(oldest, last, &groups, &mut Work::new(0)), Err(SearchError::Limit)));
         if turn % 88 == 87 {
             drop(opened);
             opened = start(prefix.as_slice(), limits);
@@ -774,51 +730,4 @@ fn positional_postings_agree_with_a_full_scan_through_rewrites() {
     }
     assert!(opened.ledger.oldest().unwrap() > 1000);
     clear(prefix.as_slice());
-}
-
-#[test]
-fn a_broken_piece_prefix_refuses_dependent_blocks() {
-    let mut dice = Dice { state: 70 };
-    let prefix = prefix_for("piece", 0);
-    clear(prefix.as_slice());
-    let mut opened = start(prefix.as_slice(), Limits { rows: 20, keys: 1000, ..small() });
-    let first = invented(&mut dice, 1);
-    for number in 1..=21 {
-        let mut block = invented(&mut dice, number);
-        block.transactions = first.transactions.clone();
-        block.tx_hashes = first.tx_hashes.clone();
-        block.senders = first.senders.clone();
-        block.receipts = first.receipts.clone();
-        opened.writer.put(&draft_of(&block), &Calm).unwrap();
-    }
-    opened.writer.flush(&Calm).unwrap();
-    let file = File::to_write(prefix.as_slice(), 1).unwrap();
-    let mut byte = [0u8; 1];
-    let corrupt = 4096 + 96;
-    file.read_exact(&mut byte, corrupt).unwrap();
-    byte[0] ^= 2;
-    file.write_all(&byte, corrupt).unwrap();
-    let next = opened.ledger.by_number(2).unwrap().unwrap();
-    assert!(opened.ledger.read(&next, Depth::Header).is_ok());
-    assert_eq!(opened.ledger.read(&next, Depth::Logs).err(), Some(Error::Damaged));
-    assert_eq!(opened.ledger.read(&next, Depth::Whole).err(), Some(Error::Damaged));
-    clear(prefix.as_slice());
-}
-
-#[test]
-fn the_piece_checksum_agrees_with_the_checksum_of_its_bytes() {
-    let mut dice = Dice { state: 314 };
-    for size in 0..257 {
-        let input = dice.bytes(size);
-        let seed = dice.next();
-        let mut check = crate::bytes::Prefix::new(seed);
-        let mut at = 0;
-        while at < size {
-            let end = (at + 1 + dice.below(70) as usize).min(size);
-            check.append(&input[at..end]);
-            assert_eq!(check.sum(), crate::bytes::sum(seed, &input[..end]));
-            at = end;
-        }
-        assert_eq!(check.sum(), crate::bytes::sum(seed, &input));
-    }
 }

@@ -111,10 +111,6 @@ def train(samples, size):
         return open(target, "rb").read()
 
 
-def skippable(payload, nibble):
-    return (0x184D2A50 + nibble).to_bytes(4, "little") + len(payload).to_bytes(4, "little") + payload
-
-
 def hex_chunks(data):
     digits = data.hex()
     parts = [digits[at:at + HEX_CHUNK_DIGITS] for at in range(0, len(digits), HEX_CHUNK_DIGITS)]
@@ -157,10 +153,6 @@ def main():
     add("trained_long", b"".join(records(12, 12)), ["-3"], dictionary=1)
     add("raw_dictionary_3", raw_dictionary[400:900] + text(13, 300), ["-3"], dictionary=2)
     add("raw_dictionary_19", text(14, 200) + raw_dictionary[100:1400], ["-19"], dictionary=2)
-    first = compress(text(15, 700), ["-3"])
-    second = compress(text(16, 900), ["-19"])
-    small.append(("two_frames", 0, first + second, text(15, 700) + text(16, 900)))
-    small.append(("skippable", 0, skippable(b"sidewinder", 3) + first + skippable(b"", 15), text(15, 700)))
 
     large = []
 

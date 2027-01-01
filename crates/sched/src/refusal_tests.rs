@@ -20,7 +20,6 @@ use crate::tests::word;
 use crate::tests::VectorState;
 use crate::vectors::BLOCKS;
 use crate::ReaderDb;
-use crate::SharedNatives;
 
 const UNIT: u64 = 1_000_000_000_000;
 const PEOPLE: u64 = 5;
@@ -108,7 +107,6 @@ fn outcome(done: Result<BlockOutput, BlockError>) -> Result<(Vec<u8>, BTreeMap<A
 
 fn commit_guesses_made_on_the_parent_state(block: &Wild, input: &BlockInput) -> (Result<BlockOutput, BlockError>, usize) {
     let natives = NoNatives;
-    let lanes = SharedNatives { natives: &natives };
     let l1_info = types::decode(input.transactions[0]).ok().and_then(|first| l1fee::parse_l1_info(first.input()).ok());
     let mut executor = executor::BlockExecutor::new(&chainspec::BASE_MAINNET, ReaderDb::new(&block.state), &natives, input, l1_info).unwrap();
     let mut kept = 0;
@@ -118,9 +116,9 @@ fn commit_guesses_made_on_the_parent_state(block: &Wild, input: &BlockInput) -> 
             None
         } else {
             let alone = std::slice::from_ref(raw);
-            crate::speculate_all(executor.context(), &block.state, &lanes, &[], &[], alone, Some(std::slice::from_ref(sender)), 1).0.remove(0)
+            crate::speculate_all(executor.context().clone(), &block.state, natives, (&[], &[]), alone, std::slice::from_ref(sender), 1).0.remove(0)
         };
-        if guess.is_some_and(|guess| executor.commit(guess)) {
+        if guess.is_some_and(|guess| executor.commit(guess, executor::Base::Moved)) {
             kept += 1;
         } else if let Err(error) = executor.execute(raw, Some(sender)) {
             return (Err(BlockError { transaction_index: position, error }), kept);
@@ -132,7 +130,6 @@ fn commit_guesses_made_on_the_parent_state(block: &Wild, input: &BlockInput) -> 
 #[test]
 fn blocks_with_invalid_transactions_are_refused_at_the_same_place_however_they_were_guessed() {
     let natives = NoNatives;
-    let lanes = SharedNatives { natives: &natives };
     let mut refusals: Vec<TxError> = Vec::new();
     let (mut accepted, mut kept) = (0, 0);
     for seed in 0..1500 {
@@ -151,7 +148,7 @@ fn blocks_with_invalid_transactions_are_refused_at_the_same_place_however_they_w
         kept += held;
         assert_eq!(outcome(stale), serial, "seed {seed}, guesses made on the parent state");
         let workers = 1 + (seed % 4) as usize;
-        let parallel = crate::execute_block(config, &block.state, &natives, &lanes, &input, workers).map(|(output, _)| output);
+        let parallel = crate::execute_block(config, &block.state, &natives, &input, workers).map(|(output, _)| output);
         assert_eq!(outcome(parallel), serial, "seed {seed}, {workers} workers");
     }
     assert!(accepted > 100 && kept > 1000, "{accepted} accepted, {kept} guesses kept");

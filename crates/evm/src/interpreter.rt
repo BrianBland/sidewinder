@@ -6,15 +6,14 @@ use u256::{slot, U256};
 
 use crate::amsterdam::{act, is_outer, shuffle, Scene, OPERAND};
 use crate::answering::{give, note};
-use crate::branch::observe;
 use crate::desk::Desk;
 use crate::flight::{Flight, Script, Touch};
 use crate::gas::{
-    CALL_VALUE, COLD_ACCOUNT_ACCESS, NEW_ACCOUNT, WARM_ACCESS, call_cap,
+    CALL_VALUE, COLD_ACCOUNT_ACCESS, NEW_ACCOUNT, call_cap,
     call_gas, copy_cost, create_cost,
 };
 use crate::host::{
-    access_account, access_held, copy_padded, CallKind, CallRequest, CreateRequest, Frame, Step, STACK_LIMIT, STACK_ROOM,
+    access_account, copy_padded, CallKind, CallRequest, CreateRequest, Frame, Step, STACK_LIMIT, STACK_ROOM,
 };
 use crate::journal::{Journal, ENV_NUMBER, ENV_TIMESTAMP};
 use crate::kcache::keccak_cached;
@@ -22,12 +21,11 @@ use crate::looking::{look, Digest};
 use crate::opcode::OpInfo;
 use crate::precompile::{NativeSet, PrecompileSet};
 use crate::chosen::{HAS_RAW, run_raw};
-use crate::runahead::{run_ahead, Backdrop, Rules, Stall};
 use step::memory::memory_region;
 use step::stack::{peek, poke, poke_low};
 
-use crate::storing::{keep, load, recall, store, Ahead};
-use crate::types::{word_to_address, Address, Database, Env, HaltReason, Spec, Bytecode};
+use crate::storing::{keep, load, recall, store};
+use crate::types::{word_to_address, Database, Env, HaltReason, Spec, Bytecode};
 use crate::walk::{walk, Ended, Outside, Reached};
 
 macro_rules! charge {
@@ -54,84 +52,17 @@ macro_rules! region {
     }};
 }
 
-macro_rules! ahead {
-    ($frame:ident, $pc:ident, $sp:expr, $gas:expr, $stack:ident, $memory:ident, $return_data:ident, $journal:ident, $env:ident, $spec:ident, $table:ident, $precompiles:ident, $natives:ident, $backdrop:ident) => {
-        run_ahead(
-            Stall {
-                frame: $frame,
-                pc: $pc.wrapping_sub(1),
-                sp: $sp,
-                gas: $gas,
-                stack: $stack,
-                memory: $memory.as_slice(),
-                return_data: $return_data,
-            },
-            $journal,
-            Rules { env: $env, spec: $spec, table: $table, precompiles: $precompiles, natives: $natives },
-            $backdrop,
-        )
-    };
-}
-
-#[cold]
-#[inline(never)]
-#[never_panics]
-fn fetch_checked<D: Database>(journal: &mut Journal<D>, address: &Address) -> Option<usize>
-    ensures there { (a : _) → result ≡ Some a → a < length journal.new.world.accounts }
-    ensures grew { length journal.old.world.accounts ≤ length journal.new.world.accounts }
-{
-    if journal.account_count() >= u32::MAX as usize {
-        return None;
-    }
-    Some(journal.fetch_account(address))
-}
-
 macro_rules! reach {
-    ($way:expr, $frame:ident, $pc:ident, $sp:expr, $gas:ident, $stack:ident, $memory:ident, $return_data:ident, $journal:ident, $env:ident, $spec:ident, $table:ident, $precompiles:ident, $natives:ident, $backdrop:ident, $address:expr, $owed:expr) => {{
-        let address: &Address = $address;
-        let mut stalled = false;
-        let account = match $journal.held_account(address) {
-            Some(account) => account,
-            None => {
-                if $journal.db.stalls(address, None) {
-                    let owed: u64 = $owed;
-                    if $gas >= owed {
-                        ahead!($frame, $pc, $sp, $gas - owed, $stack, $memory, $return_data, $journal, $env, $spec, $table, $precompiles, $natives, $backdrop);
-                    }
-                    stalled = !LEARN;
-                }
-                match fetch_checked($journal, address) {
-                    Some(account) => account,
-                    None => {
-                        *$way = Step::Astray;
-                        return (Reached::Leave, $sp, $gas);
-                    }
-                }
-            }
+    ($way:expr, $journal:ident, $precompiles:ident, $natives:ident, $address:expr, $sp:expr, $gas:ident) => {{
+        let Some(reached) = access_account($journal, $precompiles, $natives, $address) else {
+            *$way = Step::Astray;
+            return (Reached::Leave, $sp, $gas);
         };
-        (account, access_held($journal, $precompiles, $natives, account, address), stalled)
+        reached
     }};
 }
 
 pub(crate) use crate::chosen::Choice;
-pub fn run<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool>(
-    frame: &mut Frame,
-    room: &mut [U256; STACK_ROOM],
-    memory: &mut Vec<u8>,
-    return_data: &[u8],
-    journal: &mut Journal<D>,
-    env: &Env,
-    spec: &Spec,
-    table: &[OpInfo; 256],
-    precompiles: &P,
-    natives: &N,
-    backdrop: &mut Backdrop,
-) -> Step {
-    if matches!(crate::chosen::choice::get(), Choice::Plain) {
-        return run_inner::<D, P, N, LEARN, false>(frame, room, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop);
-    }
-    run_inner::<D, P, N, LEARN, true>(frame, room, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop)
-}
 
 struct Memo;
 
@@ -142,32 +73,7 @@ impl Digest for Memo {
     }
 }
 
-struct Behind<'a, 'b, P, N> {
-    frame: &'a Frame,
-    pc: usize,
-    return_data: &'a [u8],
-    env: &'a Env,
-    spec: &'a Spec,
-    table: &'a [OpInfo; 256],
-    precompiles: &'a P,
-    natives: &'a N,
-    backdrop: &'a mut Backdrop<'b>,
-}
-
-impl<'a, 'b, D: Database, P: PrecompileSet, N: NativeSet> Ahead<D> for Behind<'a, 'b, P, N> {
-    #[inline(always)]
-    fn ahead(&mut self, journal: &mut Journal<D>, stack: &[U256; STACK_LIMIT], sp: usize, memory: &[u8], gas: u64) {
-        let Behind { frame, pc, return_data, env, spec, table, precompiles, natives, .. } = *self;
-        run_ahead(
-            Stall { frame, pc: pc.wrapping_sub(1), sp, gas, stack, memory, return_data },
-            journal,
-            Rules { env, spec, table, precompiles, natives },
-            self.backdrop,
-        );
-    }
-}
-
-pub(crate) struct Around<'a, 'b, D, P, N, const LEARN: bool> {
+pub(crate) struct Around<'a, D, P, N> {
     pub(crate) frame: &'a mut Frame,
     pub(crate) code: &'a Bytecode,
     pub(crate) return_data: &'a [u8],
@@ -177,25 +83,21 @@ pub(crate) struct Around<'a, 'b, D, P, N, const LEARN: bool> {
     pub(crate) table: &'a [OpInfo; 256],
     pub(crate) precompiles: &'a P,
     pub(crate) natives: &'a N,
-    pub(crate) backdrop: &'a mut Backdrop<'b>,
     pub(crate) way: Step,
 }
 
 #[cold]
 #[inline(never)]
-#[never_panics]
-fn act_later<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool>(
+fn act_later<D: Database, P: PrecompileSet, N: NativeSet>(
     op: u8,
     frame: &mut Frame,
     code: &Bytecode,
-    return_data: &[u8],
     journal: &mut Journal<D>,
     env: &Env,
     spec: &Spec,
     table: &[OpInfo; 256],
     precompiles: &P,
     natives: &N,
-    backdrop: &mut Backdrop,
     stack: &mut [U256; STACK_LIMIT],
     mut sp: usize,
     pc: usize,
@@ -238,16 +140,13 @@ fn act_later<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool>(
                 frame: &mut *frame,
                 stack: &mut *stack,
                 memory: &mut *memory,
-                return_data,
                 journal: &mut *journal,
-                env,
                 spec,
                 table,
                 precompiles,
                 natives,
-                backdrop: &mut *backdrop,
             };
-            let step = act::<D, P, N, LEARN>(op, &mut scene);
+            let step = act(op, &mut scene);
             (sp, gas) = (frame.sp, frame.gas);
             if let Some(step) = step {
                 return (Reached::Leave, Some(step), sp, gas);
@@ -258,7 +157,7 @@ fn act_later<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool>(
     (Reached::On, None, sp, gas)
 }
 
-impl<'a, 'b, D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool> Outside for Around<'a, 'b, D, P, N, LEARN> {
+impl<'a, D: Database, P: PrecompileSet, N: NativeSet> Outside for Around<'a, D, P, N> {
     ghost floor = { λ s. s.frame.old.memory_base };
     ghost input_fits = {
         λ s. (s.frame.old.input_offset + s.frame.old.input_len ≤ s.frame.old.memory_base)
@@ -266,33 +165,22 @@ impl<'a, 'b, D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool> Out
     };
 
     #[inline(always)]
-    fn learn(&self, pc: usize, taken: bool) {
-        observe(self.code.identity(), pc, taken);
-    }
-
-    #[inline(always)]
     fn reach(
         &mut self,
         op: u8,
         stack: &mut [U256; STACK_LIMIT],
         mut sp: usize,
-        pc: usize,
+        _pc: usize,
         memory: &mut Vec<u8>,
         mut gas: u64,
     ) -> (Reached, usize, u64) {
-        let Around { return_data, code, env, spec, table, precompiles, natives, .. } = *self;
+        let Around { return_data, code, env, spec, precompiles, natives, .. } = *self;
         let frame = &mut *self.frame;
         let journal = &mut *self.journal;
-        let backdrop = &mut *self.backdrop;
         let base = frame.memory_base;
         macro_rules! look {
             ($op:expr) => {
                 return look::<Memo, D>($op, stack, sp, memory, base, gas, frame, code, return_data, journal, env)
-            };
-        }
-        macro_rules! behind {
-            () => {
-                Behind { frame, pc, return_data, env, spec, table, precompiles, natives, backdrop }
             };
         }
         match op {
@@ -320,49 +208,37 @@ impl<'a, 'b, D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool> Out
             0x4a => look!(0x4a),
             0x31 => {
                 let address = word_to_address(peek(stack, sp, 1));
-                let (account, cost, stalled) = reach!(&mut self.way, frame, pc, sp, gas, stack, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop, &address, 0);
+                let (account, cost) = reach!(&mut self.way, journal, precompiles, natives, &address, sp, gas);
                 charge!(gas, cost);
                 poke(stack, sp, 1, journal.balance(account));
-                if stalled {
-                    return (Reached::Pause, sp, gas);
-                }
             }
             0x3b => {
                 let address = word_to_address(peek(stack, sp, 1));
-                let (account, cost, stalled) = reach!(&mut self.way, frame, pc, sp, gas, stack, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop, &address, 0);
+                let (account, cost) = reach!(&mut self.way, journal, precompiles, natives, &address, sp, gas);
                 charge!(gas, cost);
                 let target_code = journal.code(account);
                 poke(stack, sp, 1, U256::from_u64(target_code.len() as u64));
-                if stalled {
-                    return (Reached::Pause, sp, gas);
-                }
             }
             0x3c => {
                 let address = word_to_address(peek(stack, sp, 1));
                 let source_offset = peek(stack, sp, 3);
-                let (account, cost, stalled) = reach!(&mut self.way, frame, pc, sp, gas, stack, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop, &address, 0);
+                let (account, cost) = reach!(&mut self.way, journal, precompiles, natives, &address, sp, gas);
                 charge!(gas, cost);
                 let (start, len) = region!(gas, memory, base, peek(stack, sp, 2), peek(stack, sp, 4));
                 charge!(gas, copy_cost(len as u64));
                 let target_code = journal.code(account);
                 copy_padded(memory, start, len, target_code.bytes(), source_offset);
                 sp = sp.wrapping_sub(4);
-                if stalled {
-                    return (Reached::Pause, sp, gas);
-                }
             }
             0x3f => {
                 let address = word_to_address(peek(stack, sp, 1));
-                let (account, cost, stalled) = reach!(&mut self.way, frame, pc, sp, gas, stack, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop, &address, 0);
+                let (account, cost) = reach!(&mut self.way, journal, precompiles, natives, &address, sp, gas);
                 charge!(gas, cost);
                 if journal.is_empty(account) {
                     poke(stack, sp, 1, U256::ZERO);
                 } else {
                     let code_hash = journal.code_hash(account);
                     poke(stack, sp, 1, U256::from_be_bytes(&code_hash));
-                }
-                if stalled {
-                    return (Reached::Pause, sp, gas);
                 }
             }
             0x40 => {
@@ -389,7 +265,7 @@ impl<'a, 'b, D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool> Out
                     self.way = Step::Astray;
                     return (Reached::Leave, sp, gas);
                 }
-                return load::<D, _, LEARN>(stack, sp, memory, gas, journal, account, &mut behind!());
+                return load(stack, sp, gas, journal, account);
             }
             0x55 => {
                 let (account, is_static) = (frame.account, frame.is_static);
@@ -398,7 +274,7 @@ impl<'a, 'b, D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool> Out
                     return (Reached::Leave, sp, gas);
                 }
                 let mut refund = 0;
-                let after = store::<D, _, LEARN>(stack, sp, memory, gas, journal, account, is_static, &mut refund, &mut behind!());
+                let after = store(stack, sp, gas, journal, account, is_static, &mut refund);
                 frame.refund = frame.refund.saturating_add(refund);
                 return after;
             }
@@ -446,14 +322,13 @@ impl<'a, 'b, D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool> Out
                 }
                 let (input_start, input_len) = region!(gas, memory, base, input_offset, input_size);
                 let (output_start, output_len) = region!(gas, memory, base, output_offset, output_size);
-                let entry = top.wrapping_add(if has_value { 3 } else { 2 });
-                let (account, mut cost, _) = reach!(&mut self.way, frame, pc, entry, gas, stack, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop, &target, 0);
+                let (account, mut cost) = reach!(&mut self.way, journal, precompiles, natives, &target, sp, gas);
                 let mut code_address = target;
                 if spec.eip7702_delegation {
                     let target_code = journal.code(account);
                     match target_code.delegation_target() {
                         Some(delegate) => {
-                            let (_, delegate_cost, _) = reach!(&mut self.way, frame, pc, entry, gas, stack, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop, &delegate, cost - WARM_ACCESS);
+                            let (_, delegate_cost) = reach!(&mut self.way, journal, precompiles, natives, &delegate, sp, gas);
                             cost = cost.saturating_add(delegate_cost);
                             code_address = delegate;
                         }
@@ -499,10 +374,7 @@ impl<'a, 'b, D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool> Out
                 }
                 let beneficiary = word_to_address(peek(stack, sp, 1));
                 sp = sp.wrapping_sub(1);
-                let Some((target, access_cost)) = access_account(journal, precompiles, natives, &beneficiary) else {
-                    self.way = Step::Astray;
-                    return (Reached::Leave, sp, gas);
-                };
+                let (target, access_cost) = reach!(&mut self.way, journal, precompiles, natives, &beneficiary, sp, gas);
                 let mut cost: u64 = 0;
                 if access_cost == COLD_ACCOUNT_ACCESS {
                     cost = cost.saturating_add(COLD_ACCOUNT_ACCESS);
@@ -530,18 +402,16 @@ impl<'a, 'b, D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool> Out
         memory: &mut Vec<u8>,
         gas: u64,
     ) -> (Reached, usize, u64) {
-        let (reached, step, height, left) = act_later::<D, P, N, LEARN>(
+        let (reached, step, height, left) = act_later(
             op,
             &mut *self.frame,
             self.code,
-            self.return_data,
             &mut *self.journal,
             self.env,
             self.spec,
             self.table,
             self.precompiles,
             self.natives,
-            &mut *self.backdrop,
             stack,
             sp,
             pc,
@@ -556,7 +426,6 @@ impl<'a, 'b, D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool> Out
 }
 
 #[inline(never)]
-#[never_panics]
 fn try_fly<'a, D: Database, N: NativeSet>(
     natives: &N,
     journal: &'a mut Journal<D>,
@@ -622,7 +491,7 @@ fn try_fly<'a, D: Database, N: NativeSet>(
 static SPARE: AtomicU64 = AtomicU64::new(0);
 
 #[inline(never)]
-fn walk_loop<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool, const FAST: bool>(
+fn walk_loop<D: Database, P: PrecompileSet, N: NativeSet>(
     frame: &mut Frame,
     room: &mut [U256; STACK_ROOM],
     memory: &mut Vec<u8>,
@@ -633,7 +502,6 @@ fn walk_loop<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool, con
     table: &[OpInfo; 256],
     precompiles: &P,
     natives: &N,
-    backdrop: &mut Backdrop,
     code_handle: &Bytecode,
     code: &[u8],
     blocks: &crate::analysis::Analysis,
@@ -649,12 +517,11 @@ fn walk_loop<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool, con
             × (blocks.now.span + 33 ≤ length code.now)
     }
 {
-    let compiled = N::COMPILES && !LEARN && native.is_some();
+    let compiled = N::COMPILES && native.is_some();
     let memory_base = frame.memory_base;
     let mut pc = frame.pc;
     let mut sp = frame.sp;
     let mut gas = frame.gas;
-    let mut jumps: u32 = 0;
     let script = Script {
         handle: native.unwrap_or(&SPARE),
         code,
@@ -668,8 +535,8 @@ fn walk_loop<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool, con
     let mut flying: u32 = 0;
     let mut resuming: u32 = 0;
     let mut opening = true;
-    let mut around = Around::<D, P, N, LEARN> {
-        frame, code: code_handle, return_data, journal, env, spec, table, precompiles, natives, backdrop, way: Step::Stop,
+    let mut around = Around::<D, P, N> {
+        frame, code: code_handle, return_data, journal, env, spec, table, precompiles, natives, way: Step::Stop,
     };
     loop {
         if N::COMPILES && resuming != 0 {
@@ -728,8 +595,8 @@ fn walk_loop<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool, con
                 }
             }
             let once = N::COMPILES && resuming != 0;
-            walk::<_, LEARN, false>(
-                &mut around, code, blocks, spec.eip7939_clz, spec.amsterdam, compiled, opening, once, &mut jumps, stack, memory, memory_base, sp, pc, gas,
+            walk(
+                &mut around, code, blocks, spec.eip7939_clz, spec.amsterdam, compiled, opening, once, stack, memory, memory_base, sp, pc, gas,
             )
         };
         let (height, next, left) = match ended {
@@ -737,17 +604,13 @@ fn walk_loop<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool, con
                 (opening, sp, pc, gas) = (false, height, next, left);
                 continue;
             }
-            Ended::Open(height, next, left) | Ended::Warm(height, next, left) => {
+            Ended::Open(height, next, left) => {
                 (opening, sp, pc, gas) = (true, height, next, left);
                 continue;
             }
             Ended::Halt(reason) => return Step::Halt(reason),
             Ended::Astray => return Step::Astray,
             Ended::Stop(height, next, left) | Ended::Leave(height, next, left) => (height, next, left),
-            Ended::Pause(height, next, left) => {
-                around.way = Step::Resume;
-                (height, next, left)
-            }
         };
         let frame = &mut *around.frame;
         frame.pc = next;
@@ -757,7 +620,7 @@ fn walk_loop<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool, con
     }
 }
 
-fn run_inner<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool, const FAST: bool>(
+pub fn run<D: Database, P: PrecompileSet, N: NativeSet>(
     frame: &mut Frame,
     room: &mut [U256; STACK_ROOM],
     memory: &mut Vec<u8>,
@@ -768,7 +631,6 @@ fn run_inner<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool, con
     table: &[OpInfo; 256],
     precompiles: &P,
     natives: &N,
-    backdrop: &mut Backdrop,
 ) -> Step {
     let code_handle = Rc::clone(&frame.code);
     let Some((code, blocks)) = code_handle.script(table, spec.fork) else {
@@ -787,11 +649,11 @@ fn run_inner<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool, con
     if frame.pc >= code.len() {
         return Step::Stop;
     }
-    if FAST && !LEARN && HAS_RAW {
-        return run_raw(frame, room, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop, &code_handle, code, blocks);
+    if HAS_RAW && !matches!(crate::chosen::choice::get(), Choice::Plain) {
+        return run_raw(frame, room, memory, return_data, journal, env, spec, table, precompiles, natives, &code_handle, code, blocks);
     }
-    let native = if N::COMPILES && !LEARN { code_handle.native(spec.fork) } else { None };
-    walk_loop::<D, P, N, LEARN, FAST>(
-        frame, room, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop, &code_handle, code, blocks, native,
+    let native = if N::COMPILES { code_handle.native(spec.fork) } else { None };
+    walk_loop(
+        frame, room, memory, return_data, journal, env, spec, table, precompiles, natives, &code_handle, code, blocks, native,
     )
 }

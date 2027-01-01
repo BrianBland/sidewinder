@@ -1,6 +1,6 @@
 use std::cell::RefCell;
-use std::sync::atomic::AtomicU32;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::OnceLock;
 
 use bal::Bal;
@@ -16,12 +16,8 @@ use executor::TxError;
 use keyed::HashMap;
 use keyed::HashSet;
 use payload::Withdrawal;
-use sched::Fetch;
-use sched::Lane;
-use sched::Lanes;
-use sched::OwnedNatives;
+use sched::Read;
 use sched::Parked;
-use sched::SharedNatives;
 use sched::Source;
 use sched::StateReader;
 use types::Header;
@@ -199,7 +195,7 @@ impl Scene {
     }
 
     fn run(&self, block: &EthBlock, list: Option<&Bal>, workers: usize) -> Result<EthOutput, BlockError> {
-        execute_block(&rules(), &self.world, &NoNatives, &SharedNatives { natives: &NoNatives }, block, list, Senders::Known(self.senders.as_slice()), workers)
+        execute_block(&rules(), &self.world, &NoNatives, block, list, Senders::Known(self.senders.as_slice()), workers)
     }
 }
 
@@ -334,17 +330,17 @@ impl Slow<'_> {
 }
 
 impl Source for Slow<'_> {
-    fn account(&mut self, address: &Address) -> Fetch<Option<Option<AccountInfo>>> {
-        if self.arrived(address.as_slice()) { Fetch::Ready(self.world.account(address)) } else { Fetch::Pending(0) }
+    fn account(&mut self, address: &Address) -> Read<Option<AccountInfo>> {
+        if self.arrived(address.as_slice()) { Read::of(self.world.account(address)) } else { Read::Pending(0) }
     }
 
-    fn storage(&mut self, address: &Address, slot: &U256) -> Fetch<Option<U256>> {
+    fn storage(&mut self, address: &Address, slot: &U256) -> Read<U256> {
         let key = [address.as_slice(), slot.to_be_bytes().as_slice()].concat();
-        if self.arrived(key.as_slice()) { Fetch::Ready(self.world.storage(address, slot)) } else { Fetch::Pending(0) }
+        if self.arrived(key.as_slice()) { Read::of(self.world.storage(address, slot)) } else { Read::Pending(0) }
     }
 
-    fn code(&mut self, code_hash: &B256) -> Fetch<Option<Vec<u8>>> {
-        if self.arrived(code_hash.as_slice()) { Fetch::Ready(self.world.code(code_hash)) } else { Fetch::Pending(0) }
+    fn code(&mut self, code_hash: &B256) -> Read<Vec<u8>> {
+        if self.arrived(code_hash.as_slice()) { Read::of(self.world.code(code_hash)) } else { Read::Pending(0) }
     }
 
     fn block_hash(&mut self, number: u64) -> Option<B256> {
@@ -364,7 +360,6 @@ fn workers_over_a_slow_store_give_the_same_receipts_and_every_name_is_asked_for_
     let (block, raw, serial) = scene.sealed();
     let list = parse(raw.as_slice(), &block);
     let senders = Senders::Known(scene.senders.as_slice());
-    let lanes = SharedNatives { natives: &NoNatives };
     for workers in [1usize, 4] {
         let source = RefCell::new(Slow { world: &scene.world, landed: HashSet::default(), issued: Vec::new() });
         let parked = Parked::new();
@@ -375,62 +370,27 @@ fn workers_over_a_slow_store_give_the_same_receipts_and_every_name_is_asked_for_
                 assert!(source.borrow().landed.contains([entry.address.as_slice(), key.to_be_bytes().as_slice()].concat().as_slice()));
             }
         }
-        let output = execute_block_served(&rules(), &parked, &source, &NoNatives, &lanes, &block, &list, senders, workers).unwrap();
+        let output = execute_block_served(&rules(), &parked, &source, &NoNatives, &block, &list, senders, workers).unwrap();
         assert_eq!(output.receipts_root, serial.receipts_root);
     }
     scene.world.lost.set(scene.senders[5]).unwrap();
     let source = RefCell::new(Slow { world: &scene.world, landed: HashSet::default(), issued: Vec::new() });
-    let fault = execute_block_served(&rules(), &Parked::new(), &source, &NoNatives, &lanes, &block, &list, senders, 3).err();
+    let fault = execute_block_served(&rules(), &Parked::new(), &source, &NoNatives, &block, &list, senders, 3).err();
     assert_eq!(fault, Some(BlockError::StateUnavailable));
 }
 
-struct Doubtful {
-    asked: AtomicU32,
-}
+#[derive(Clone)]
+struct Counting(Arc<Mutex<HashSet<Address>>>);
 
-struct DoubtfulLane<'a> {
-    inner: OwnedNatives<NoNatives>,
-    asked: &'a AtomicU32,
-}
-
-impl NativeSet for DoubtfulLane<'_> {
+impl NativeSet for Counting {
     fn contains(&self, address: &Address) -> bool {
-        self.inner.contains(address)
+        self.0.lock().unwrap().insert(*address);
+        false
     }
 
-    fn run<D: evm::Database>(&self, journal: &mut evm::Journal<D>, env: &evm::Env, spec: &evm::Spec, call: &evm::NativeCall, input: &[u8]) -> evm::PrecompileResult {
-        self.inner.run(journal, env, spec, call, input)
+    fn run<D: evm::Database>(&self, journal: &mut evm::Journal<D>, env: &evm::Env, spec: &evm::Spec, call: &evm::NativeCall, input: &[u8]) -> evm::NativeResult {
+        NoNatives.run(journal, env, spec, call, input)
     }
-}
-
-impl Lane for DoubtfulLane<'_> {
-    fn begin(&self) {}
-
-    fn tainted(&self) -> bool {
-        self.asked.fetch_add(1, Ordering::Relaxed) % 3 == 0
-    }
-}
-
-struct DoubtfulLanes<'a>(&'a Doubtful);
-
-impl<'a> Lanes for DoubtfulLanes<'a> {
-    type Lane = DoubtfulLane<'a>;
-
-    fn open(&self) -> DoubtfulLane<'a> {
-        DoubtfulLane { inner: OwnedNatives { natives: NoNatives }, asked: &self.0.asked }
-    }
-}
-
-#[test]
-fn a_unit_a_lane_doubts_runs_again_and_counts_once() {
-    let scene = scene(30);
-    let (block, raw, serial) = scene.sealed();
-    let list = parse(raw.as_slice(), &block);
-    let doubtful = Doubtful { asked: AtomicU32::new(0) };
-    let senders = Senders::Known(scene.senders.as_slice());
-    let output = execute_block(&rules(), &scene.world, &NoNatives, &DoubtfulLanes(&doubtful), &block, Some(&list), senders, 3).unwrap();
-    assert_eq!(output.receipts_root, serial.receipts_root);
-    assert_eq!(doubtful.asked.load(Ordering::Relaxed), 32);
 }
 
 #[test]
@@ -439,11 +399,12 @@ fn units_past_the_gas_of_the_header_do_not_run() {
     let (mut block, raw, _) = scene.sealed();
     block.header.gas_used = 21_000 * 3;
     let list = parse(raw.as_slice(), &block);
-    let doubtful = Doubtful { asked: AtomicU32::new(1) };
+    let counting = Counting(Arc::new(Mutex::new(HashSet::default())));
     let senders = Senders::Known(scene.senders.as_slice());
-    let output = execute_block(&rules(), &scene.world, &NoNatives, &DoubtfulLanes(&doubtful), &block, Some(&list), senders, 1);
+    let output = execute_block(&rules(), &scene.world, &counting, &block, Some(&list), senders, 1);
     assert_eq!(output.err(), Some(BlockError::GasUsed));
-    assert!(doubtful.asked.load(Ordering::Relaxed) < 12);
+    let asked = counting.0.lock().unwrap().len();
+    assert!(0 < asked && asked < 12, "{asked}");
 }
 
 #[test]

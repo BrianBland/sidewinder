@@ -24,6 +24,7 @@ pub const WINDOW: u64 = 64;
 const PLAIN_BUMP: u32 = 110;
 const BLOB_BUMP: u32 = 200;
 const NONE: u32 = u32::MAX;
+const SWEPT_A_TURN: usize = 1_024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Code {
@@ -128,7 +129,6 @@ pub struct Counts {
     pub pending: usize,
     pub queued: usize,
     pub senders: usize,
-    pub moved: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -148,8 +148,6 @@ struct Entry {
     sender: u32,
     nonce: u64,
     born: u64,
-    older: u32,
-    newer: u32,
     local: bool,
 }
 
@@ -161,7 +159,6 @@ struct Sender {
     ready: u32,
     gapless: u32,
     taken: u32,
-    blob_at: u32,
     away: bool,
     kept: bool,
     blob: bool,
@@ -173,12 +170,6 @@ struct Sender {
 struct Side {
     count: usize,
     bytes: usize,
-}
-
-pub struct Line {
-    pub sender: Address,
-    pub account: Account,
-    pub txs: Vec<Arc<Vetted>>,
 }
 
 pub struct Pool {
@@ -200,8 +191,7 @@ pub struct Pool {
     least_tips: Heap,
     least_caps: Heap,
     blobbers: Vec<u32>,
-    oldest: u32,
-    newest: u32,
+    swept: usize,
     log: Vec<(u32, bool)>,
     dirty: Vec<u32>,
     kept: Vec<u32>,
@@ -211,7 +201,6 @@ pub struct Pool {
     left: [u64; CAUSES],
     quiet: bool,
     pending: usize,
-    moved: u64,
 }
 
 #[never_panics]
@@ -272,8 +261,7 @@ impl Pool {
             least_tips: Heap::new(),
             least_caps: Heap::new(),
             blobbers: Vec::new(),
-            oldest: NONE,
-            newest: NONE,
+            swept: 0,
             log: Vec::new(),
             dirty: Vec::new(),
             kept: Vec::new(),
@@ -283,24 +271,12 @@ impl Pool {
             left: [0u64; CAUSES],
             quiet: false,
             pending: 0,
-            moved: 0,
         }
     }
 
     #[never_panics]
     pub fn law(&self) -> &Law {
         &self.law
-    }
-
-    #[never_panics]
-    pub fn limits(&self) -> &Limits {
-        &self.limits
-    }
-
-    #[never_panics]
-    pub fn set_limits(&mut self, limits: Limits) {
-        self.limits = Limits { by_arrival: self.limits.by_arrival, ..limits };
-        self.shed();
     }
 
     #[never_panics]
@@ -321,14 +297,6 @@ impl Pool {
     }
 
     #[never_panics]
-    pub fn is_ready(&self, hash: &B256) -> bool {
-        let Some(id) = self.places.get(hash) else { return false };
-        let Some(entry) = self.entries.get(*id as usize) else { return false };
-        let Some(sender) = self.senders.get(entry.sender as usize) else { return false };
-        spot(sender.held.as_slice(), entry.nonce).is_ok_and(|at| at < sender.ready as usize)
-    }
-
-    #[never_panics]
     pub fn senders(&self) -> Vec<Address> {
         self.named.keys().copied().collect()
     }
@@ -343,11 +311,6 @@ impl Pool {
     #[never_panics]
     pub fn take_departed(&mut self) -> Vec<Departed> {
         std::mem::take(&mut self.departed)
-    }
-
-    #[never_panics]
-    pub fn departed(&self) -> usize {
-        self.departed.len()
     }
 
     #[never_panics]
@@ -380,7 +343,7 @@ impl Pool {
 
     #[never_panics]
     pub fn counts(&self) -> Counts {
-        Counts { pending: self.pending, queued: self.len().saturating_sub(self.pending), senders: self.named.len(), moved: self.moved }
+        Counts { pending: self.pending, queued: self.len().saturating_sub(self.pending), senders: self.named.len() }
     }
 
     #[never_panics]
@@ -391,11 +354,6 @@ impl Pool {
     #[never_panics]
     pub fn sender_of(&self, address: &Address) -> Option<u32> {
         self.named.get(address).copied()
-    }
-
-    #[never_panics]
-    pub fn address_of(&self, sender: u32) -> Option<Address> {
-        Some(self.senders.get(sender as usize)?.address)
     }
 
     #[never_panics]
@@ -412,18 +370,6 @@ impl Pool {
 
     #[never_panics]
     fn forget(&mut self, id: u32, cause: Cause) {
-        let Some(entry) = self.entries.get(id as usize) else { return };
-        let (older, newer) = (entry.older, entry.newer);
-        if older == NONE {
-            self.oldest = newer;
-        } else if let Some(entry) = self.entries.get_mut(older as usize) {
-            entry.newer = newer;
-        }
-        if newer == NONE {
-            self.newest = older;
-        } else if let Some(entry) = self.entries.get_mut(newer as usize) {
-            entry.older = older;
-        }
         let Some(entry) = self.entries.get_mut(id as usize) else { return };
         let Some(tx) = entry.tx.take() else { return };
         self.spare_entries.push(id);
@@ -449,13 +395,13 @@ impl Pool {
 
     #[never_panics]
     fn enter(&mut self, tx: Arc<Vetted>, sender: u32, local: bool) -> u32 {
-        let entry = Entry { nonce: tx.nonce, tx: Some(tx), sender, born: self.now, older: self.newest, newer: NONE, local };
+        let entry = Entry { nonce: tx.nonce, tx: Some(tx), sender, born: self.now, local };
         let reused = self.spare_entries.pop();
         let place = match reused {
             Some(id) => self.entries.get_mut(id as usize),
             None => None,
         };
-        let id = match place {
+        match place {
             Some(place) => {
                 *place = entry;
                 reused.unwrap_or(NONE)
@@ -464,14 +410,7 @@ impl Pool {
                 self.entries.push(entry);
                 (self.entries.len() as u32).wrapping_sub(1)
             }
-        };
-        if self.newest == NONE {
-            self.oldest = id;
-        } else if let Some(entry) = self.entries.get_mut(self.newest as usize) {
-            entry.newer = id;
         }
-        self.newest = id;
-        id
     }
 
     #[never_panics]
@@ -516,14 +455,13 @@ impl Pool {
             Some(link) => link.seq,
             None => {
                 self.pending = self.pending.wrapping_sub(sender.ready as usize);
-                let (address, blob_at, account) = (sender.address, sender.blob_at, sender.account);
-                *sender = Sender { address, account, held: Vec::new(), spent: U256::ZERO, ready: 0, gapless: 0, taken: 0, blob_at: NONE, away: false, kept: false, blob: false, dirty: false, live: false };
+                let (address, account) = (sender.address, sender.account);
+                *sender = Sender { address, account, held: Vec::new(), spent: U256::ZERO, ready: 0, gapless: 0, taken: 0, away: false, kept: false, blob: false, dirty: false, live: false };
                 self.named.remove(&address);
                 self.tips.remove(who);
                 self.caps.remove(who);
                 self.least_tips.remove(who);
                 self.least_caps.remove(who);
-                self.unlist(blob_at);
                 self.spare_senders.push(who);
                 return;
             }
@@ -552,35 +490,17 @@ impl Pool {
             sender.taken = sender.ready;
         }
         let loose = ready < sender.held.len();
-        let (blob, blob_at) = (sender.blob, sender.blob_at);
-        if blob {
+        if sender.blob {
             self.least_tips.remove(who);
             self.least_caps.remove(who);
-            if blob_at == NONE {
-                sender.blob_at = self.blobbers.len() as u32;
+            if !self.blobbers.contains(&who) {
                 self.blobbers.push(who);
             }
         } else {
-            sender.blob_at = NONE;
-            self.unlist(blob_at);
             self.least_tips.set(who, !(if loose { 0 } else { least_tip.saturating_add(1) }), !last);
             self.least_caps.set(who, !(if loose { 0 } else { least_cap.saturating_add(1) }), !last);
         }
         self.offer(who, base);
-    }
-
-    #[never_panics]
-    fn unlist(&mut self, blob_at: u32) {
-        if blob_at == NONE {
-            return;
-        }
-        let Some(moved) = self.blobbers.pop() else { return };
-        if let Some(place) = self.blobbers.get_mut(blob_at as usize) {
-            *place = moved;
-            if let Some(sender) = self.senders.get_mut(moved as usize) {
-                sender.blob_at = blob_at;
-            }
-        }
     }
 
     #[never_panics]
@@ -597,10 +517,19 @@ impl Pool {
         }
         self.tips.remove(who);
         self.caps.remove(who);
-        if self.limits.by_arrival {
-            self.tips.put(who, 0, link.seq, link.gas, link.size);
-        } else if tip_bound(link.tip, link.fee, base) {
-            self.tips.put(who, link.tip, link.seq, link.gas, link.size);
+        self.put(who, &link, base);
+    }
+
+    #[never_panics]
+    fn goes_by_tip(&self, link: &Link, base: u128) -> bool {
+        self.limits.by_arrival || tip_bound(link.tip, link.fee, base)
+    }
+
+    #[never_panics]
+    fn put(&mut self, who: u32, link: &Link, base: u128) {
+        if self.goes_by_tip(link, base) {
+            let key = if self.limits.by_arrival { 0 } else { link.tip };
+            self.tips.put(who, key, link.seq, link.gas, link.size);
         } else {
             self.caps.put(who, link.fee, link.seq, link.gas, link.size);
         }
@@ -635,18 +564,6 @@ impl Pool {
                 link.gas <= gas && link.size <= size
             };
             let tip = self.tips.top_fit(gas, size, fits);
-            if self.limits.by_arrival {
-                let slot = tip?;
-                let Some(link) = self.head(slot.who) else {
-                    self.tips.remove(slot.who);
-                    continue;
-                };
-                if link.fee < base || !self.pays_blobs(slot.who, link.id) {
-                    self.pass(slot.who);
-                    continue;
-                }
-                return Some(Pick { sender: slot.who, entry: link.id });
-            }
             let cap = self.caps.top_fit(gas, size, fits).filter(|slot| slot.key >= base);
             let from_tips = match (tip, cap) {
                 (None, None) => return None,
@@ -660,19 +577,13 @@ impl Pool {
                 self.caps.remove(slot.who);
                 continue;
             };
-            let bound_by_tip = tip_bound(link.tip, link.fee, base);
-            if bound_by_tip != from_tips {
-                self.moved = self.moved.wrapping_add(1);
-                if from_tips {
-                    self.tips.remove(slot.who);
-                    self.caps.put(slot.who, link.fee, link.seq, link.gas, link.size);
-                } else {
-                    self.caps.remove(slot.who);
-                    self.tips.put(slot.who, link.tip, link.seq, link.gas, link.size);
-                }
+            if self.goes_by_tip(&link, base) != from_tips {
+                self.tips.remove(slot.who);
+                self.caps.remove(slot.who);
+                self.put(slot.who, &link, base);
                 continue;
             }
-            if !self.pays_blobs(slot.who, link.id) {
+            if link.fee < base || !self.pays_blobs(slot.who, link.id) {
                 self.pass(slot.who);
                 continue;
             }
@@ -764,11 +675,6 @@ impl Pool {
     }
 
     #[never_panics]
-    pub fn began(&self, who: u32) -> bool {
-        self.senders.get(who as usize).is_some_and(|sender| sender.taken > 0)
-    }
-
-    #[never_panics]
     pub fn deferred(&self) -> usize {
         self.deferred.len()
     }
@@ -795,26 +701,6 @@ impl Pool {
     #[never_panics]
     pub fn set_base_fee(&mut self, base_fee: u128) {
         self.law.base_fee = base_fee;
-    }
-
-    #[never_panics]
-    pub fn set_order(&mut self, by_arrival: bool) {
-        if self.limits.by_arrival == by_arrival {
-            return;
-        }
-        self.limits.by_arrival = by_arrival;
-        for who in 0..self.senders.len() as u32 {
-            self.tips.remove(who);
-            self.caps.remove(who);
-            if self.senders.get(who as usize).is_some_and(|sender| sender.live) {
-                self.offer(who, self.law.base_fee);
-            }
-        }
-    }
-
-    #[never_panics]
-    pub fn taken(&self) -> usize {
-        self.log.len()
     }
 
     #[never_panics]
@@ -927,7 +813,7 @@ impl Pool {
         let who = match known {
             Some((who, _)) => who,
             None => {
-                let sender = Sender { address: tx.sender, account, held: Vec::new(), spent: U256::ZERO, ready: 0, gapless: 0, taken: 0, blob_at: NONE, away: false, kept: false, blob, dirty: false, live: true };
+                let sender = Sender { address: tx.sender, account, held: Vec::new(), spent: U256::ZERO, ready: 0, gapless: 0, taken: 0, away: false, kept: false, blob, dirty: false, live: true };
                 let reused = self.spare_senders.pop();
                 let place = match reused {
                     Some(who) => self.senders.get_mut(who as usize),
@@ -1020,7 +906,7 @@ impl Pool {
         let mut worst: Option<(i128, u64, u32)> = None;
         for who in self.blobbers.iter() {
             let Some(sender) = self.senders.get(*who as usize) else { continue };
-            let Some(newest) = sender.held.last() else { continue };
+            let Some(newest) = sender.held.last().filter(|_| sender.blob) else { continue };
             let last = newest.seq;
             let mut worth = if (sender.ready as usize) < sender.held.len() { i128::MIN } else { i128::MAX };
             for link in sender.held.iter() {
@@ -1089,10 +975,6 @@ impl Pool {
         }
     }
 
-    pub fn follow(&mut self, law: Law, height: u64, included: &[B256], touched: &[(Address, Account)], returned: Vec<(Arc<Vetted>, Option<Account>)>) {
-        self.advance(law, height, self.now, included, touched, returned);
-    }
-
     pub fn advance(&mut self, law: Law, height: u64, now: u64, included: &[B256], touched: &[(Address, Account)], returned: Vec<(Arc<Vetted>, Option<Account>)>) {
         self.rewind();
         self.now = self.now.max(now);
@@ -1130,6 +1012,7 @@ impl Pool {
             }
         }
         self.flush();
+        self.blobbers = self.blobbers.iter().copied().filter(|who| self.senders.get(*who as usize).is_some_and(|sender| sender.blob)).collect();
         self.expire();
         self.shed();
     }
@@ -1138,7 +1021,7 @@ impl Pool {
         let mut lost: Vec<B256> = Vec::new();
         for entry in self.entries.iter() {
             if let Some(tx) = &entry.tx {
-                if lawful(tx.raw.as_slice(), &tx.sender, tx.sidecar.as_deref(), &self.law).is_err() {
+                if !lawful(tx.raw.as_slice(), &tx.sender, &self.law) {
                     lost.push(tx.hash);
                 }
             }
@@ -1155,92 +1038,22 @@ impl Pool {
         if self.limits.lifetime == 0 {
             return;
         }
-        while self.oldest != NONE {
-            let id = self.oldest;
-            let Some(entry) = self.entries.get(id as usize) else { break };
-            let (who, nonce, born, newer) = (entry.sender, entry.nonce, entry.born, entry.newer);
-            if born.saturating_add(self.limits.lifetime) > self.now {
-                break;
-            }
-            let Some(sender) = self.senders.get(who as usize) else { break };
-            let Ok(at) = spot(sender.held.as_slice(), nonce) else { break };
-            if self.limits.keeps_ready && at < sender.ready as usize {
-                let (newest, now) = (self.newest, self.now);
-                if newer != NONE {
-                    self.oldest = newer;
-                    if let Some(entry) = self.entries.get_mut(newer as usize) {
-                        entry.older = NONE;
-                    }
-                    if let Some(entry) = self.entries.get_mut(newest as usize) {
-                        entry.newer = id;
-                    }
-                    self.newest = id;
-                }
-                if let Some(entry) = self.entries.get_mut(id as usize) {
-                    if newer != NONE {
-                        entry.older = newest;
-                        entry.newer = NONE;
-                    }
-                    entry.born = now;
-                }
+        for _ in 0..self.entries.len().min(SWEPT_A_TURN) {
+            self.swept = if self.swept.wrapping_add(1) < self.entries.len() { self.swept.wrapping_add(1) } else { 0 };
+            let Some(entry) = self.entries.get_mut(self.swept) else { break };
+            if entry.tx.is_none() || entry.born.saturating_add(self.limits.lifetime) > self.now {
                 continue;
             }
-            self.cut(who, at, Cause::Old);
-            self.flush();
-        }
-    }
-
-    #[never_panics]
-    pub fn lines(&mut self, most_gas: u64, kept: &[(Address, usize)]) -> Vec<Line> {
-        self.rewind();
-        let mut lines: Vec<Line> = Vec::new();
-        let mut spots: HashMap<u32, usize> = HashMap::default();
-        let mut gas: u64 = 0;
-        for (address, count) in kept.iter() {
-            let Some(who) = self.named.get(address).copied() else { continue };
-            for _ in 0..*count {
-                let Some(entry) = self.next_of(who) else { break };
-                gas = gas.saturating_add(self.line_up(&mut lines, &mut spots, Pick { sender: who, entry }));
+            let who = entry.sender;
+            let Some(sender) = self.senders.get(who as usize) else { continue };
+            let Ok(at) = spot(sender.held.as_slice(), entry.nonce) else { continue };
+            if self.limits.keeps_ready && at < sender.ready as usize {
+                entry.born = self.now;
+            } else {
+                self.cut(who, at, Cause::Old);
             }
         }
-        while gas < most_gas {
-            let Some(pick) = self.best() else { break };
-            gas = gas.saturating_add(self.line_up(&mut lines, &mut spots, pick));
-        }
-        self.rewind();
-        lines
-    }
-
-    #[never_panics]
-    fn next_of(&self, who: u32) -> Option<u32> {
-        let sender = self.senders.get(who as usize)?;
-        if !sender.live || sender.away || sender.taken >= sender.ready {
-            return None;
-        }
-        let link = self.head(who)?;
-        (link.fee >= self.law.base_fee && self.pays_blobs(who, link.id)).then_some(link.id)
-    }
-
-    #[never_panics]
-    fn line_up(&mut self, lines: &mut Vec<Line>, spots: &mut HashMap<u32, usize>, pick: Pick) -> u64 {
-        let (Some(tx), Some(sender)) = (self.tx(pick.entry).cloned(), self.senders.get(pick.sender as usize)) else {
-            self.pass(pick.sender);
-            return 0;
-        };
-        let gas = tx.gas_limit;
-        let listed = match spots.get(&pick.sender) {
-            Some(spot) => lines.get_mut(*spot),
-            None => None,
-        };
-        match listed {
-            Some(line) => line.txs.push(tx),
-            None => {
-                spots.insert(pick.sender, lines.len());
-                lines.push(Line { sender: sender.address, account: sender.account, txs: vec![tx] });
-            }
-        }
-        self.take(pick.sender);
-        gas
+        self.flush();
     }
 
     #[never_panics]
@@ -1296,7 +1109,7 @@ impl Pool {
                     return false;
                 }
             }
-            if sender.blob == self.least_tips.find(who as u32).is_some() || sender.blob == self.least_caps.find(who as u32).is_some() || sender.blob != (sender.blob_at != NONE) {
+            if sender.blob == self.least_tips.find(who as u32).is_some() || sender.blob == self.least_caps.find(who as u32).is_some() || (sender.blob && !self.blobbers.contains(&(who as u32))) {
                 return false;
             }
         }

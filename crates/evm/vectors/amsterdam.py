@@ -22,4 +22,4 @@ for op, table in ((0xE6, single), (0xE7, single), (0xE8, pair)):
         moved = f"Some({table[operand]})" if operand in table else "None"
         lines.append(f"    (0x{op:x}, {operand}, {moved}),")
 lines += ["];", ""]
-(Path(__file__).resolve().parents[1] / "src/amsterdam_vectors.rs").write_text("\n".join(lines))
+(Path(__file__).resolve().parents[1] / "src/tests/amsterdam_vectors.rs").write_text("\n".join(lines))

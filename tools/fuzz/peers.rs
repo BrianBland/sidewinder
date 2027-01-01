@@ -1,21 +1,7 @@
 use elnet::fetch::{Blame, Fetcher, Request, Told, MOST_BYTES, MOST_HASHES, MOST_PER_PEER, MOST_WAITING, WAIT_MS};
-use elnet::serve::{self, Backlog, Cost, Desk, Limits, Seat, Verdict};
+use elnet::serve::{self, Backlog, Cost, Desk, Kind, Limits, Seat, Verdict};
 use ethwire::message;
 use fuzz_engine::Digest;
-
-const ASKED: [(bool, u64); 11] = [
-    (false, message::GET_BLOCK_HEADERS),
-    (false, message::GET_BLOCK_BODIES),
-    (false, message::GET_RECEIPTS),
-    (false, message::GET_BLOCK_ACCESS_LISTS),
-    (false, message::GET_POOLED_TRANSACTIONS),
-    (false, message::GET_CELLS),
-    (true, snap::message::GET_ACCOUNT_RANGE),
-    (true, snap::message::GET_STORAGE_RANGES),
-    (true, snap::message::GET_BYTE_CODES),
-    (true, snap::message::GET_TRIE_NODES),
-    (true, snap::message::GET_BLOCK_ACCESS_LISTS),
-];
 
 fn list(parts: &[Vec<u8>]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -70,10 +56,6 @@ fn reply_id(snap: bool, code: u64, version: u64, reply: &[u8]) -> Option<(u64, b
         let mut receipts = message::decode_receipts(reply, version).ok()?;
         return Some((receipts.request_id, receipts.blocks.next().is_none() && !receipts.last_incomplete));
     }
-    if code == message::CELLS {
-        let mut cells = message::decode_cells(reply).ok()?;
-        return Some((cells.request_id, cells.hashes.next().is_none() && cells.groups.next().is_none() && cells.cells == 0));
-    }
     let mut response = message::decode_response(reply).ok()?;
     Some((response.request_id, response.items.next().is_none()))
 }
@@ -83,27 +65,26 @@ pub fn peer_requests(input: &[u8]) -> u64 {
     if input.len() < 2 {
         return 0;
     }
-    let (snap, code) = ASKED[input[0] as usize % ASKED.len()];
-    let version = if snap { 1 + u64::from(input[1] % 2) } else { 68 + u64::from(input[1] % 5) };
+    let kind = Kind::ALL[input[0] as usize % (serve::KINDS - 2)];
+    let snap = kind.is_snap();
+    let version = if snap { 1 + u64::from(input[1] % 2) } else { 69 + u64::from(input[1] % 3) };
     let data = &input[2..];
-    let kind = serve::kind_of(snap, code).expect("every request a peer may send has a kind");
     digest.word(kind as u64);
-    let Some(id) = serve::request_id(snap, code, version, data) else { return digest.finish() };
+    let Some(id) = serve::request_id(kind, version, data) else { return digest.finish() };
     digest.word(id);
     let limits = Limits::of(100, 1);
     let mut desk = Desk::new(limits, 0);
     let mut seat = Seat::new(&limits, 0);
     let Verdict::Take(ticket) = desk.admit(&mut seat, kind, data.len().min(limits.request_bytes), Backlog { own: 0, all: 0 }, true, 0) else { panic!("the first request of a peer was refused") };
     let mut reply = Vec::new();
-    let answer = serve::empty_reply(snap, code, version, id, &mut reply);
-    assert_eq!(answer, code + 1);
+    serve::empty_reply(kind, version, id, &mut reply);
     assert!(reply.len() <= 48, "an empty answer of {} bytes", reply.len());
-    let (told, empty) = reply_id(snap, answer, version, &reply).expect("an empty answer that its reader refuses");
+    let (told, empty) = reply_id(snap, kind.answer_code(), version, &reply).expect("an empty answer that its reader refuses");
     assert_eq!(told, id);
     assert!(empty);
-    assert!(desk.settle(&mut seat, ticket, reply.len(), Cost { reads: 0, micros: 0 }));
+    assert_eq!(desk.settle(&mut seat, ticket, reply.len(), Cost { reads: 0, micros: 0 }), Some(kind));
     assert_eq!(desk.waiting(), 0);
-    if snap && code == snap::message::GET_ACCOUNT_RANGE {
+    if kind == Kind::AccountRange {
         if let Ok(request) = snap::message::decode_get_account_range(data) {
             let mut again = Vec::new();
             snap::message::encode_get_account_range(&request, &mut again);
@@ -111,7 +92,7 @@ pub fn peer_requests(input: &[u8]) -> u64 {
             assert!(read.request_id == request.request_id && read.root == request.root && read.origin == request.origin && read.limit == request.limit && read.bytes == request.bytes);
             digest.bytes(&again);
         }
-    } else if snap && code == snap::message::GET_STORAGE_RANGES {
+    } else if kind == Kind::StorageRanges {
         if let Ok(mut request) = snap::message::decode_get_storage_ranges(data) {
             let mut accounts = Vec::new();
             while let Some(Ok(account)) = request.accounts.next() {
@@ -134,14 +115,14 @@ pub fn peer_requests(input: &[u8]) -> u64 {
             assert!(count * 33 <= data.len());
             digest.word(request.bytes);
         }
-    } else if code == message::GET_BLOCK_HEADERS {
+    } else if kind == Kind::Headers {
         if let Ok(request) = message::decode_get_block_headers(data) {
             let mut again = Vec::new();
             message::encode_get_block_headers(&request, &mut again);
             assert!(message::decode_get_block_headers(&again) == Ok(request));
             digest.bytes(&again);
         }
-    } else if code == message::GET_RECEIPTS && version >= message::ETH70 {
+    } else if kind == Kind::Receipts && version >= message::ETH70 {
         if let Ok(mut request) = message::decode_get_receipts70(data) {
             let mut hashes = Vec::new();
             while let Some(Ok(hash)) = request.hashes.next() {
@@ -151,18 +132,6 @@ pub fn peer_requests(input: &[u8]) -> u64 {
             message::encode_get_receipts70(request.request_id, request.first_receipt, &hashes, &mut again);
             let read = message::decode_get_receipts70(&again).expect("our own request");
             assert!(read.request_id == request.request_id && read.first_receipt == request.first_receipt && read.hashes.count() == Ok(hashes.len()));
-            digest.bytes(&again);
-        }
-    } else if code == message::GET_CELLS {
-        if let Ok(mut request) = message::decode_get_cells(data) {
-            let mut hashes = Vec::new();
-            while let Some(Ok(hash)) = request.hashes.next() {
-                hashes.push(hash);
-            }
-            let mut again = Vec::new();
-            message::encode_get_cells(request.request_id, &hashes, request.cells, &mut again);
-            let read = message::decode_get_cells(&again).expect("our own request");
-            assert!(read.request_id == request.request_id && read.cells == request.cells && read.hashes.count() == Ok(hashes.len()));
             digest.bytes(&again);
         }
     } else if let Ok(mut request) = message::decode_hash_request(data) {
@@ -180,20 +149,19 @@ pub fn peer_request_seeds() -> Vec<Vec<u8>> {
     let hash = string(&[7u8; 32]);
     let hashes = list(&[hash.clone(), string(&[9u8; 32])]);
     vec![
-        seed(0, 1, list(&[number(5), list(&[number(100), number(3), number(1), number(0)])])),
-        seed(0, 3, list(&[number(5), list(&[hash.clone(), number(3), number(0), number(1)])])),
-        seed(1, 1, list(&[number(6), hashes.clone()])),
-        seed(2, 1, list(&[number(7), hashes.clone()])),
-        seed(2, 2, list(&[number(7), number(3), hashes.clone()])),
-        seed(3, 3, list(&[number(8), hashes.clone()])),
+        seed(0, 0, list(&[number(5), list(&[number(100), number(3), number(1), number(0)])])),
+        seed(0, 2, list(&[number(5), list(&[hash.clone(), number(3), number(0), number(1)])])),
+        seed(1, 0, list(&[number(6), hashes.clone()])),
+        seed(2, 0, list(&[number(7), hashes.clone()])),
+        seed(2, 1, list(&[number(7), number(3), hashes.clone()])),
+        seed(3, 2, list(&[number(8), hashes.clone()])),
         seed(4, 0, list(&[number(9), hashes.clone()])),
-        seed(5, 4, list(&[number(10), hashes.clone(), string(&[0xffu8; 16])])),
-        seed(6, 0, list(&[number(11), hash.clone(), string(&[0u8; 32]), string(&[0xffu8; 32]), number(1 << 20)])),
-        seed(7, 1, list(&[number(12), hash.clone(), hashes.clone(), string(&[]), string(&[]), number(1 << 20)])),
-        seed(7, 1, list(&[number(12), hash.clone(), hashes.clone(), string(&[1u8; 32]), string(&[0xf0u8; 32]), number(500)])),
-        seed(8, 0, list(&[number(13), hashes.clone(), number(1 << 20)])),
-        seed(9, 0, list(&[number(14), hash.clone(), list(&[list(&[string(&[1, 2])])]), number(1 << 20)])),
-        seed(10, 1, list(&[number(15), hashes, number(1 << 20)])),
+        seed(5, 0, list(&[number(11), hash.clone(), string(&[0u8; 32]), string(&[0xffu8; 32]), number(1 << 20)])),
+        seed(6, 1, list(&[number(12), hash.clone(), hashes.clone(), string(&[]), string(&[]), number(1 << 20)])),
+        seed(6, 1, list(&[number(12), hash.clone(), hashes.clone(), string(&[1u8; 32]), string(&[0xf0u8; 32]), number(500)])),
+        seed(7, 0, list(&[number(13), hashes.clone(), number(1 << 20)])),
+        seed(8, 0, list(&[number(14), hash.clone(), list(&[list(&[string(&[1, 2])])]), number(1 << 20)])),
+        seed(9, 1, list(&[number(15), hashes, number(1 << 20)])),
     ]
 }
 
@@ -229,7 +197,7 @@ fn fetched(got: &[Told], digest: &mut Digest) {
 pub fn peer_transactions(input: &[u8]) -> u64 {
     let mut digest = Digest::new();
     let Some((kind, data)) = input.split_first() else { return 0 };
-    match kind % 6 {
+    match kind % 4 {
         0 => {
             if let Ok(mut heard) = message::decode_new_pooled_transaction_hashes(data) {
                 if let Some((types, sizes, hashes)) = told_of(&mut heard, &mut digest) {
@@ -241,18 +209,8 @@ pub fn peer_transactions(input: &[u8]) -> u64 {
                 }
             }
         }
-        1 => {
-            if let Ok((mut heard, mask)) = message::decode_new_pooled_transaction_hashes72(data) {
-                if let Some((types, sizes, hashes)) = told_of(&mut heard, &mut digest) {
-                    let mut again = Vec::new();
-                    message::encode_new_pooled_transaction_hashes72(&types, &sizes, &hashes, mask, &mut again).expect("what was read can be written");
-                    let (_, read) = message::decode_new_pooled_transaction_hashes72(&again).expect("our own announcement");
-                    assert_eq!(read, mask);
-                }
-            }
-        }
-        2 | 3 => {
-            let decoded = if kind % 6 == 2 { message::decode_transactions(data).map(|cursor| (0, cursor)) } else { message::decode_pooled_transactions(data) };
+        1 | 2 => {
+            let decoded = if kind % 4 == 1 { message::decode_transactions(data).map(|cursor| (0, cursor)) } else { message::decode_pooled_transactions(data) };
             if let Ok((id, mut cursor)) = decoded {
                 digest.word(id);
                 let mut envelopes = Vec::new();
@@ -269,24 +227,6 @@ pub fn peer_transactions(input: &[u8]) -> u64 {
                 for envelope in envelopes.iter() {
                     assert!(read.next() == Some(Ok(*envelope)));
                 }
-            }
-        }
-        4 => {
-            if let Ok(mut reply) = message::decode_cells(data) {
-                let (mut hashes, mut groups) = (Vec::new(), Vec::new());
-                while let (Some(Ok(hash)), Some(Ok(group))) = (reply.hashes.next(), reply.groups.next()) {
-                    let mut cells = Vec::new();
-                    let Ok(count) = message::cells_in(group, &mut cells) else { return digest.finish() };
-                    assert!(cells.len() == count * message::CELL_BYTES && cells.len() <= data.len());
-                    hashes.push(hash);
-                    groups.push(cells);
-                }
-                let parts: Vec<&[u8]> = groups.iter().map(|group| group.as_slice()).collect();
-                let mut again = Vec::new();
-                message::encode_cells(reply.request_id, &hashes, &parts, reply.cells, &mut again).expect("what was read can be written");
-                let read = message::decode_cells(&again).expect("our own cells");
-                assert!(read.request_id == reply.request_id && read.cells == reply.cells);
-                digest.bytes(&again);
             }
         }
         _ => {
@@ -318,14 +258,12 @@ pub fn peer_transaction_seeds() -> Vec<Vec<u8>> {
         out
     };
     vec![
-        one(0, list(&[string(&[2, 3]), sizes.clone(), hashes.clone()])),
-        one(1, list(&[string(&[2, 3]), sizes, hashes.clone(), string(&[0xffu8; 16])])),
-        one(2, list(&[body.clone(), string(&typed(2, &body))])),
-        one(3, list(&[number(9), list(&[body.clone(), string(&typed(2, &body)), string(&blob)])])),
-        one(4, list(&[number(9), list(&[string(&[7u8; 32])]), list(&[list(&[string(&[4u8; 2048])])]), string(&[1u8; 16])])),
-        one(5, blob),
-        one(5, typed(4, &body)),
-        one(5, body),
+        one(0, list(&[string(&[2, 3]), sizes, hashes])),
+        one(1, list(&[body.clone(), string(&typed(2, &body))])),
+        one(2, list(&[number(9), list(&[body.clone(), string(&typed(2, &body)), string(&blob)])])),
+        one(3, blob),
+        one(3, typed(4, &body)),
+        one(3, body),
     ]
 }
 
@@ -434,7 +372,7 @@ pub fn peer_desk(input: &[u8]) -> u64 {
         let waiting_before: usize = parked.iter().map(|marks| marks.len()).sum();
         match step[0] % 7 {
             0 | 1 => {
-                let kind = argument as usize % serve::KINDS;
+                let kind = Kind::ALL[argument as usize % serve::KINDS];
                 let size = if argument == 255 { limits.request_bytes + 1 } else { usize::from(argument) };
                 let backlog = backlog_of(argument);
                 let resting: usize = parked[seat].iter().map(|kept| kept.1).sum();
@@ -450,8 +388,7 @@ pub fn peer_desk(input: &[u8]) -> u64 {
                     Verdict::Hold => {
                         assert!(size <= limits.request_bytes && parked[seat].len() < limits.held && resting + size <= limits.held_bytes);
                         marks += 1;
-                        let code = if kind < 5 { [message::GET_BLOCK_HEADERS, message::GET_BLOCK_BODIES, message::GET_RECEIPTS, message::GET_BLOCK_ACCESS_LISTS, message::GET_CELLS][kind] } else { message::GET_BLOCK_HEADERS };
-                        desk.hold(&mut seats[seat], serve::Ask { peer: seat as u64, ticket: 0, snap: false, code: code, version: marks, data: vec![0; size] });
+                        desk.hold(&mut seats[seat], serve::Ask { peer: seat as u64, ticket: 0, kind, version: marks, data: vec![0; size] });
                         parked[seat].push((marks, size));
                     }
                     Verdict::Refuse => assert!(size > limits.request_bytes || parked[seat].len() == limits.held || resting + size > limits.held_bytes),
@@ -462,8 +399,8 @@ pub fn peer_desk(input: &[u8]) -> u64 {
                 let known = held[seat].first().copied();
                 let ticket = if argument & 1 == 0 { known.unwrap_or(last + 1) } else { last + 1 + u64::from(argument) };
                 let settled = desk.settle(&mut seats[seat], ticket, usize::from(argument) * 9_000, Cost { reads: u64::from(argument), micros: u64::from(argument) * 500 });
-                assert_eq!(settled, known == Some(ticket));
-                if settled {
+                assert_eq!(settled.is_some(), known == Some(ticket));
+                if settled.is_some() {
                     held[seat].remove(0);
                 }
             }
@@ -485,7 +422,7 @@ pub fn peer_desk(input: &[u8]) -> u64 {
                     parked[seat].remove(0);
                 }
             }
-            _ => digest.word(u64::from(desk.hears(&mut seats[seat], usize::from(argument) * 100, now))),
+            _ => digest.word(u64::from(desk.hears(&mut seats[seat], Kind::Broadcast, usize::from(argument) * 100, now))),
         }
         let waiting: usize = held.iter().map(|tickets| tickets.len()).sum();
         let resting: usize = parked.iter().map(|marks| marks.len()).sum();

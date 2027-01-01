@@ -24,6 +24,10 @@ SOURCES = [
     ("txcontext", "precompiles/src/tx_context/abi.rs", "ITransactionContext", None),
 ]
 
+SHARED_ERRORS = {"DelegateCallNotAllowed", "NonPayable"}
+
+VERSIONED = {"ib20", "ib20_v1", "asset", "asset_v1", "policy", "policy_v1", "policy_v2"}
+
 NAMESPACES = [
     ("ACTIVATION_ROOT", "base.activation_registry"),
     ("POLICY_ROOT", "base.policy_registry"),
@@ -38,7 +42,6 @@ B256_SOURCES = [
     "precompiles/src/common/policy_type.rs",
     "precompiles/src/common/ops/roles.rs",
     "precompiles/src/common/ops/permit.rs",
-    "precompiles/src/b20_factory/storage.rs",
     "precompiles/src/b20_asset/logic/v3.rs",
 ]
 
@@ -147,11 +150,12 @@ def main():
                 selectors.append((snake(ident), digest[:8]))
                 if only is None:
                     lines.append("    pub const F_%s: u32 = 0x%s;" % (snake(ident), digest[:8]))
-            elif only is None and kind == "error":
+            elif only is None and kind == "error" and ident not in SHARED_ERRORS:
                 lines.append("    pub const E_%s: u32 = 0x%s;" % (snake(ident), digest[:8]))
             elif only is None and kind == "event":
                 lines.append("    pub const T_%s: [u8; 32] = %s;" % (snake(ident), bytes_literal(digest)))
-        lines.append("    pub const FUNCTIONS: [u32; %d] = [%s];" % (len(selectors), ", ".join("0x" + s for _, s in selectors)))
+        if module in VERSIONED:
+            lines.append("    pub const FUNCTIONS: [u32; %d] = [%s];" % (len(selectors), ", ".join("0x" + s for _, s in selectors)))
         if os.environ.get("NATIVE_GEN_NAMES") == "1" or only is None:
             lines.append("    #[cfg(test)]")
             lines.append("    pub const SIGNATURES: [(&str, &str, u32); %d] = [" % len(items))
@@ -162,6 +166,7 @@ def main():
         lines.append("")
     lines.append("pub const E_PANIC: u32 = 0x%s;" % keccak_text("Panic(uint256)")[:8])
     lines.append("pub const E_DELEGATE_CALL_NOT_ALLOWED: u32 = 0x%s;" % keccak_text("DelegateCallNotAllowed()")[:8])
+    lines.append("pub const E_NON_PAYABLE: u32 = 0x%s;" % keccak_text("NonPayable()")[:8])
     lines.append("")
     for const, namespace in NAMESPACES:
         inner = int(keccak_text(namespace), 16) - 1

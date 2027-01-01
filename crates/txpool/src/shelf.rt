@@ -91,9 +91,7 @@ impl Shelf {
 
     #[never_panics]
     pub fn find(&self, hash: &B256) -> Option<Found> {
-        let places = self.blobs.get(hash)?;
-        let whole = places.iter().find(|place| place.found.sidecar.whole());
-        whole.or_else(|| places.first()).map(|place| place.found.clone())
+        self.blobs.get(hash)?.first().map(|place| place.found.clone())
     }
 
     #[never_panics]

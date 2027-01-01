@@ -8,18 +8,14 @@ use keyed::HashMap;
 use keyed::HashSet;
 
 use crate::execute_block;
-use crate::execute_block_served;
-use crate::park::HINT_CREDIT;
-use crate::Fetch;
+use crate::Read;
 use crate::Lens;
 use crate::Parked;
-use crate::Sight;
 use crate::Source;
 use crate::vectors::BlockVector;
 use crate::vectors::BLOCKS;
 use crate::vectors::CODES;
 use crate::vectors::NO_CODE;
-use crate::SharedNatives;
 use crate::StateReader;
 use evm::AccountInfo;
 use evm::Address;
@@ -245,6 +241,16 @@ fn post_state_mismatches(vector: &BlockVector, db: &InMemoryDb) -> usize {
     mismatches
 }
 
+fn served<S: Source, N: evm::NativeSet + Clone + Send + Sync + 'static>(
+    parked: &Arc<Parked>,
+    source: &RefCell<S>,
+    natives: &N,
+    input: &BlockInput,
+    workers: usize,
+) -> Result<(BlockOutput, crate::Report), executor::BlockError> {
+    crate::execute_block_crewed(&chainspec::BASE_MAINNET, &crate::Crew::new(parked.clone()), source, natives, input, workers)
+}
+
 pub(crate) fn block_input<'a>(vector: &BlockVector, transactions: &'a [&'a [u8]]) -> BlockInput<'a> {
     BlockInput {
         number: vector.number,
@@ -407,21 +413,21 @@ impl<'a> LaggingSource<'a> {
 }
 
 impl<'a> Source for LaggingSource<'a> {
-    fn account(&mut self, address: &Address) -> Fetch<Option<Option<AccountInfo>>> {
+    fn account(&mut self, address: &Address) -> Read<Option<AccountInfo>> {
         let mut key = vec![0u8];
         key.extend_from_slice(address);
-        if self.arrived(key) { Fetch::Ready(self.state.account(address)) } else { Fetch::Pending(0) }
+        if self.arrived(key) { Read::of(self.state.account(address)) } else { Read::Pending(0) }
     }
 
-    fn storage(&mut self, address: &Address, slot: &U256) -> Fetch<Option<U256>> {
+    fn storage(&mut self, address: &Address, slot: &U256) -> Read<U256> {
         let mut key = vec![1u8];
         key.extend_from_slice(address);
         key.extend_from_slice(&slot.to_be_bytes());
-        if self.arrived(key) { Fetch::Ready(self.state.storage(address, slot)) } else { Fetch::Pending(0) }
+        if self.arrived(key) { Read::of(self.state.storage(address, slot)) } else { Read::Pending(0) }
     }
 
-    fn code(&mut self, code_hash: &B256) -> Fetch<Option<Vec<u8>>> {
-        if self.arrived(code_key(code_hash)) { Fetch::Ready(self.state.code(code_hash)) } else { Fetch::Pending(0) }
+    fn code(&mut self, code_hash: &B256) -> Read<Vec<u8>> {
+        if self.arrived(code_key(code_hash)) { Read::of(self.state.code(code_hash)) } else { Read::Pending(0) }
     }
 
     fn block_hash(&mut self, number: u64) -> Option<B256> {
@@ -439,12 +445,11 @@ impl<'a> Source for LaggingSource<'a> {
 }
 
 fn replays_to_node(workers: usize) {
-    assert_eq!(replays(workers, false, 0), 0);
+    replays(workers, false);
 }
 
-fn replays(workers: usize, served: bool, probe_rounds: u32) -> usize {
+fn replays(workers: usize, served: bool) {
     assert!(BLOCKS.len() >= 2);
-    let mut converged: usize = 0;
     let mut index: usize = 0;
     while index < BLOCKS.len() {
         let vector = &BLOCKS[index];
@@ -458,32 +463,20 @@ fn replays(workers: usize, served: bool, probe_rounds: u32) -> usize {
         let input = block_input(vector, transactions.as_slice());
         let state = shared_state(vector);
         let natives = NoNatives;
-        let lanes = SharedNatives { natives: &natives };
-        let parked = Parked::new();
+        let parked = Arc::new(Parked::new());
         let source =
             RefCell::new(LaggingSource { state: &state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 });
         let result = if served {
-            execute_block_served(&chainspec::BASE_MAINNET, &parked, &source, &natives, &lanes, &input, workers, probe_rounds)
+            self::served(&parked, &source, &natives, &input, workers)
         } else {
-            execute_block(&chainspec::BASE_MAINNET, &state, &natives, &lanes, &input, workers)
+            execute_block(&chainspec::BASE_MAINNET, &state, &natives, &input, workers)
         };
         let (output, report) = match result {
             Ok(done) => done,
             Err(error) => panic!("block {} failed at {}: {:?}", vector.number, error.transaction_index, error.error),
         };
-        if served && probe_rounds == 0 {
-            assert!(parked.stats().parks > 0, "no worker parked in block {}", vector.number);
-        }
-        if served && probe_rounds > 0 {
-            let stats = parked.stats();
-            assert!(report.probes >= 1 && report.probes <= probe_rounds);
-            if report.probes < probe_rounds {
-                assert_eq!(stats.probes, report.probes as u64 + 1);
-                assert_eq!(stats.parks, 0);
-                converged += 1;
-            } else {
-                assert_eq!(stats.probes, probe_rounds as u64);
-            }
+        if served {
+            assert!(parked.stats().parks > 0, "no worker parked in block {}: {} workers, {:?}", vector.number, workers, report);
         }
         if served {
             assert!(source.borrow().progressed > 0);
@@ -494,12 +487,10 @@ fn replays(workers: usize, served: bool, probe_rounds: u32) -> usize {
         let mut db = prestate(vector);
         db.apply(&output.state);
         assert_eq!(post_state_mismatches(vector, &db), 0, "post-state of block {}", vector.number);
-        assert_eq!(report.fallbacks, 0, "speculation discarded in block {}", vector.number);
-        assert_eq!(report.tainted, 0);
+        assert!(report.executions == 0 || workers > 1);
         assert!(report.executions + report.led >= report.transactions);
         index += 1;
     }
-    converged
 }
 
 #[test]
@@ -519,14 +510,8 @@ fn sixteen_workers_replay_mainnet_blocks_to_node_receipts_and_state() {
 
 #[test]
 fn workers_parked_on_lagging_reads_replay_mainnet_blocks_to_node_receipts_and_state() {
-    assert_eq!(replays(4, true, 0), 0);
-    assert_eq!(replays(16, true, 0), 0);
-}
-
-#[test]
-fn probe_rounds_prefetch_without_parking_and_replay_mainnet_blocks_to_node_receipts_and_state() {
-    assert_eq!(replays(8, true, 1), 0);
-    assert!(replays(8, true, 64) > 0);
+    replays(4, true);
+    replays(16, true);
 }
 
 #[test]
@@ -542,7 +527,6 @@ fn stale_speculation_is_refused_at_commit_and_serial_result_stands() {
     let input = block_input(vector, transactions.as_slice());
     let state = shared_state(vector);
     let natives = NoNatives;
-    let lanes = SharedNatives { natives: &natives };
     let l1_info = match types::decode(transactions[0]) {
         Ok(first) => match l1fee::parse_l1_info(first.input()) {
             Ok(info) => Some(info),
@@ -560,29 +544,24 @@ fn stale_speculation_is_refused_at_commit_and_serial_result_stands() {
         Ok(block_executor) => block_executor,
         Err(_) => panic!("unsupported fork"),
     };
-    let (speculations, _) = crate::speculate_all(
-        block_executor.context(),
-        &state,
-        &lanes,
-        &[],
-        &[],
+    let (speculations, _) = crate::speculate_all(block_executor.context().clone(), &state, natives, (&[], &[]),
         transactions.as_slice(),
-        None,
+        &executor::recover_senders(transactions.as_slice()).into_iter().flatten().collect::<Vec<Address>>(),
         4,
     );
-    let prefix = crate::serial_prefix(transactions.as_slice());
+    let prefix = transactions.iter().take_while(|raw| raw[0] == types::DEPOSIT_TX_TYPE).count();
     assert!(prefix >= 1 && prefix < transactions.len());
     let mut position: usize = 0;
     for speculation in speculations {
         if position == prefix {
             assert_eq!(block_executor.execute(transactions[position], None), Ok(()));
             match speculation {
-                Some(speculation) => assert!(!block_executor.commit(speculation)),
+                Some(speculation) => assert!(!block_executor.commit(speculation, executor::Base::Moved)),
                 None => panic!("first signed transaction was not speculated"),
             }
         } else {
             let committed = match speculation {
-                Some(speculation) => block_executor.commit(speculation),
+                Some(speculation) => block_executor.commit(speculation, executor::Base::Moved),
                 None => false,
             };
             if !committed {
@@ -600,307 +579,6 @@ fn stale_speculation_is_refused_at_commit_and_serial_result_stands() {
 }
 
 #[test]
-fn warm_readers_share_parked_cells_without_changing_results_and_stop_when_stale() {
-    let first = &BLOCKS[0];
-    let next = &BLOCKS[1];
-    let first_raws = raw_transactions(first);
-    let next_raws = raw_transactions(next);
-    let first_transactions: Vec<&[u8]> = first_raws.iter().map(|raw| raw.as_slice()).collect();
-    let next_transactions: Vec<&[u8]> = next_raws.iter().map(|raw| raw.as_slice()).collect();
-    let first_input = block_input(first, first_transactions.as_slice());
-    let next_input = block_input(next, next_transactions.as_slice());
-    let replay_input = block_input(first, first_transactions.as_slice());
-    let state = shared_state(first);
-    let natives = NoNatives;
-    let lanes = SharedNatives { natives: &natives };
-    let parked = Parked::new();
-    let head = std::sync::atomic::AtomicU64::new(0);
-    let source =
-        RefCell::new(LaggingSource { state: &state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 });
-    std::thread::scope(|scope| {
-        let parked_ref = &parked;
-        let head_ref = &head;
-        let natives_ref = &natives;
-        let lanes_ref = &lanes;
-        let next_ref = &next_input;
-        let replay_ref = &replay_input;
-        let warmers = [
-            scope.spawn(move || {
-                let warm = crate::Warm::new(parked_ref, head_ref, 1, &[], &[]);
-                let _ = execute_block(&chainspec::BASE_MAINNET, &warm, natives_ref, lanes_ref, replay_ref, 4);
-            }),
-            scope.spawn(move || {
-                let warm = crate::Warm::new(parked_ref, head_ref, 1, &[], &[]);
-                let _ = execute_block(&chainspec::BASE_MAINNET, &warm, natives_ref, lanes_ref, next_ref, 4);
-            }),
-        ];
-        let (output, report) =
-            match execute_block_served(&chainspec::BASE_MAINNET, &parked, &source, &natives, &lanes, &first_input, 4, 0) {
-                Ok(done) => done,
-                Err(error) => panic!("block failed at {}: {:?}", error.transaction_index, error.error),
-            };
-        assert!(header_matches(first, &output));
-        assert!(receipts_match(first, &output));
-        let mut db = prestate(first);
-        db.apply(&output.state);
-        assert_eq!(post_state_mismatches(first, &db), 0);
-        assert_eq!(report.fallbacks, 0);
-        head.store(1, std::sync::atomic::Ordering::Release);
-        parked.wake();
-        for warmer in warmers {
-            assert!(warmer.join().is_ok());
-        }
-        parked.clear();
-        let parks_before = parked.stats().parks;
-        let stranded = scope.spawn(move || {
-            let warm = crate::Warm::new(parked_ref, head_ref, 2, &[], &[]);
-            let _ = execute_block(&chainspec::BASE_MAINNET, &warm, natives_ref, lanes_ref, next_ref, 4);
-        });
-        while parked.stats().parks == parks_before {
-            std::thread::yield_now();
-        }
-        assert!(!stranded.is_finished());
-        head.store(2, std::sync::atomic::Ordering::Release);
-        parked.wake();
-        assert!(stranded.join().is_ok());
-    });
-    assert!(parked.stats().reads > 0);
-}
-
-#[test]
-fn a_warm_run_foresees_every_read_of_a_block_whose_senders_are_behind() {
-    let natives = NoNatives;
-    let lanes = SharedNatives { natives: &natives };
-    for vector in BLOCKS {
-        let raws = raw_transactions(vector);
-        let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
-        let senders: Vec<Address> = executor::recover_senders(transactions.as_slice()).into_iter().map(|sender| sender.unwrap()).collect();
-        let mut input = block_input(vector, transactions.as_slice());
-        input.senders = Senders::Known(senders.as_slice());
-        let state = shared_state(vector);
-        let mut behind = shared_state(vector);
-        for (raw, sender) in transactions.iter().zip(senders.iter()) {
-            if raw[0] != types::DEPOSIT_TX_TYPE {
-                let empty = behind.accounts.get(sender).and_then(|held| *held).map(|held| AccountInfo { balance: U256::ZERO, nonce: 0, ..held });
-                behind.accounts.insert(*sender, empty);
-            }
-        }
-        let read = |state: &VectorState, fronts: &[Address], workers: usize| {
-            let source = RefCell::new(LaggingSource { state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 });
-            let parked = Parked::new();
-            let head = std::sync::atomic::AtomicU64::new(0);
-            std::thread::scope(|scope| {
-                let (parked, head, input) = (&parked, &head, &input);
-                let (natives, lanes) = (&natives, &lanes);
-                scope.spawn(move || {
-                    let warm = crate::Warm::new(parked, head, 1, input.transactions, fronts);
-                    let _ = execute_block(&chainspec::BASE_MAINNET, &warm, natives, lanes, input, workers);
-                    parked.leave();
-                });
-                parked.serve(&source, 1, &mut |_| false);
-            });
-            source.into_inner().landed
-        };
-        let known = read(&state, &[], 1);
-        let foreseen = read(&behind, senders.as_slice(), 4);
-        assert!(known.len() > transactions.len());
-        assert!(known.iter().all(|key| foreseen.contains(key)));
-    }
-}
-
-fn rides_of(parked: &Parked, vector: &BlockVector, slow: bool) -> (Vec<Vec<u8>>, Vec<crate::Ride<Activated>>) {
-    let raws = raw_transactions(vector);
-    let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
-    let senders: Vec<Address> = executor::recover_senders(transactions.as_slice()).into_iter().map(|sender| sender.unwrap()).collect();
-    for raw in transactions.iter().filter(|_| slow) {
-        parked.habits.learn(raw, 1_000_000);
-    }
-    let input = BlockInput { senders: Senders::Known(senders.as_slice()), ..block_input(vector, transactions.as_slice()) };
-    let Ok(plan) = crate::Plan::new(&chainspec::BASE_MAINNET, &[input], &[Activated(false)]) else { panic!("plan of {}", vector.number) };
-    let rides = plan.rides(parked);
-    (raws, rides)
-}
-
-fn ridden(parked: &Parked, state: &VectorState, rides: Vec<crate::Ride<Activated>>, head: u64) -> HashSet<Vec<u8>> {
-    let source = RefCell::new(LaggingSource { state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 });
-    let head = AtomicU64::new(head);
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let mut rides = rides.into_iter();
-            crate::ride_out(parked, &head, || rides.next());
-            parked.leave();
-        });
-        parked.serve(&source, 1, &mut |_| false);
-    });
-    source.into_inner().landed
-}
-
-#[test]
-fn an_outrider_asks_for_what_the_transactions_that_wait_will_read() {
-    let mut whole = 0;
-    let mut missed = 0;
-    for vector in BLOCKS {
-        let state = shared_state(vector);
-        let parked = Parked::new();
-        assert!(rides_of(&parked, vector, false).1.is_empty());
-        let (raws, rides) = rides_of(&parked, vector, true);
-        assert!(rides.len() > raws.len() / 2);
-        let count = rides.len() as u64;
-        let foreseen = ridden(&parked, &state, rides, vector.number - 1);
-        assert_eq!(parked.rides().0, count);
-        assert!(parked.rides().1 > 0);
-        let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
-        let input = block_input(vector, transactions.as_slice());
-        let source = RefCell::new(LaggingSource { state: &state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 });
-        let natives = NoNatives;
-        let lanes = SharedNatives { natives: &natives };
-        let Ok(_) = execute_block_served(&chainspec::BASE_MAINNET, &Parked::new(), &source, &natives, &lanes, &input, 1, 0) else { panic!("block {}", vector.number) };
-        let read = source.into_inner().landed;
-        whole += read.len();
-        missed += read.iter().filter(|key| !foreseen.contains(*key)).count();
-    }
-    assert!(whole > 500 && missed * 7 < whole, "{missed} of {whole}");
-}
-
-#[test]
-fn an_outrider_that_comes_too_late_asks_for_nothing() {
-    let vector = &BLOCKS[0];
-    let parked = Parked::new();
-    let (_, rides) = rides_of(&parked, vector, true);
-    assert!(!rides.is_empty());
-    assert!(ridden(&parked, &shared_state(vector), rides, vector.number).is_empty());
-    assert_eq!(parked.rides(), (0, 0));
-}
-
-#[test]
-fn only_calls_that_wait_for_long_are_ridden_and_a_call_that_stops_waiting_is_let_go() {
-    let parked = Parked::new();
-    let to: Address = [0xaa; 20];
-    let fee = U256::from_u64(1);
-    let call = |to: &Address, data: &[u8]| call_tx(0, fee, to, U256::ZERO, 100_000, data);
-    let slow = call(&to, &[1, 2, 3, 4, 9, 9]);
-    let same = call(&to, &[1, 2, 3, 4, 7]);
-    let other = call(&to, &[1, 2, 3, 5, 9, 9]);
-    let elsewhere = call(&[0xab; 20], &[1, 2, 3, 4, 9, 9]);
-    for _ in 0..4 {
-        StateReader::waited(&parked, &slow, 300_000);
-    }
-    assert!(!parked.habits.waits(&slow));
-    parked.habits.ask();
-    StateReader::waited(&parked, &slow, 300_000);
-    assert!(!parked.habits.waits(&slow));
-    StateReader::waited(&parked, &slow, 300_000);
-    assert!(parked.habits.waits(&slow) && parked.habits.waits(&same));
-    assert!(!parked.habits.waits(&other) && !parked.habits.waits(&elsewhere));
-    for _ in 0..4 {
-        parked.habits.learn(&slow, 0);
-    }
-    assert!(!parked.habits.waits(&slow));
-}
-
-struct DrySource<'a> {
-    inner: LaggingSource<'a>,
-    zeros: bool,
-    asked: HashSet<(Address, [u64; 4])>,
-}
-
-impl<'a> Source for DrySource<'a> {
-    fn account(&mut self, address: &Address) -> Fetch<Option<Option<AccountInfo>>> {
-        self.inner.account(address)
-    }
-
-    fn storage(&mut self, address: &Address, slot: &U256) -> Fetch<Option<U256>> {
-        self.asked.insert((*address, slot.0));
-        if self.zeros { Fetch::Ready(Some(U256::ZERO)) } else { Fetch::Pending(0) }
-    }
-
-    fn code(&mut self, code_hash: &B256) -> Fetch<Option<Vec<u8>>> {
-        self.inner.code(code_hash)
-    }
-
-    fn block_hash(&mut self, number: u64) -> Option<B256> {
-        self.inner.block_hash(number)
-    }
-
-    fn progress(&mut self, wait: bool) -> bool {
-        self.inner.progress(wait)
-    }
-}
-
-#[test]
-fn a_hasty_warm_run_ends_without_storage_and_asks_for_what_a_run_on_zeros_reads() {
-    let natives = NoNatives;
-    let lanes = SharedNatives { natives: &natives };
-    for vector in BLOCKS {
-        let raws = raw_transactions(vector);
-        let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
-        let senders: Vec<Address> = executor::recover_senders(transactions.as_slice()).into_iter().map(|sender| sender.unwrap()).collect();
-        let input = block_input(vector, transactions.as_slice());
-        let state = shared_state(vector);
-        let asked = |hasty: bool| {
-            let inner = LaggingSource { state: &state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 };
-            let source = RefCell::new(DrySource { inner, zeros: !hasty, asked: HashSet::default() });
-            let parked = Parked::new();
-            let head = AtomicU64::new(0);
-            std::thread::scope(|scope| {
-                let (parked, head, input, natives, lanes, senders) = (&parked, &head, &input, &natives, &lanes, senders.as_slice());
-                scope.spawn(move || {
-                    let warm = crate::Warm::new(parked, head, 1, input.transactions, senders).hasty(hasty);
-                    let _ = execute_block(&chainspec::BASE_MAINNET, &warm, natives, lanes, input, 1);
-                    parked.leave();
-                });
-                parked.serve(&source, 1, &mut |_| false);
-            });
-            source.into_inner().asked
-        };
-        let hasty = asked(true);
-        let slow = asked(false);
-        assert!(hasty.len() > 10);
-        assert_eq!(hasty, slow);
-    }
-}
-
-#[test]
-fn a_warm_run_asks_again_for_a_value_cleared_before_it_woke() {
-    let reads = 3000;
-    let mut state = shared_state(&BLOCKS[0]);
-    state.storage.extend((0..reads).map(|slot| (([7; 20], U256::from_u64(slot).0), U256::ONE)));
-    let source = RefCell::new(LaggingSource { state: &state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 });
-    let parked = Parked::new();
-    let head = AtomicU64::new(0);
-    let read = AtomicU64::new(0);
-    std::thread::scope(|scope| {
-        let (parked, head, read) = (&parked, &head, &read);
-        scope.spawn(move || {
-            let warm = crate::Warm::new(parked, head, 1, &[], &[]);
-            for slot in 0..reads {
-                if warm.storage(&[7; 20], &U256::from_u64(slot)).is_some() {
-                    read.fetch_add(1, Ordering::Release);
-                }
-            }
-            head.store(1, Ordering::Release);
-        });
-        scope.spawn(move || {
-            while head.load(Ordering::Acquire) == 0 {
-                parked.leave();
-                std::thread::sleep(std::time::Duration::from_micros(20));
-            }
-            parked.leave();
-        });
-        let began = std::time::Instant::now();
-        while head.load(Ordering::Acquire) == 0 {
-            if began.elapsed().as_secs() > 20 {
-                head.store(1, Ordering::Release);
-                parked.wake();
-            }
-            parked.serve(&source, 1, &mut |_| false);
-            parked.clear();
-        }
-    });
-    assert_eq!(read.load(Ordering::Acquire), reads);
-}
-
-#[test]
 fn published_code_images_carry_across_blocks_and_replay_to_node_results() {
     let vector = &BLOCKS[0];
     let raws = raw_transactions(vector);
@@ -908,16 +586,15 @@ fn published_code_images_carry_across_blocks_and_replay_to_node_results() {
     let input = block_input(vector, transactions.as_slice());
     let state = shared_state(vector);
     let natives = NoNatives;
-    let lanes = SharedNatives { natives: &natives };
-    let parked = Parked::new();
+    let parked = Arc::new(Parked::new());
     let mut round = 0;
     while round < 2 {
         parked.clear();
         let source =
             RefCell::new(LaggingSource { state: &state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 });
         let thaws_before = parked.stats().thaws;
-        let (output, report) =
-            match execute_block_served(&chainspec::BASE_MAINNET, &parked, &source, &natives, &lanes, &input, 4, 0) {
+        let (output, _) =
+            match served(&parked, &source, &natives, &input, 4) {
                 Ok(done) => done,
                 Err(error) => panic!("block failed at {}: {:?}", error.transaction_index, error.error),
             };
@@ -926,7 +603,6 @@ fn published_code_images_carry_across_blocks_and_replay_to_node_results() {
         let mut db = prestate(vector);
         db.apply(&output.state);
         assert_eq!(post_state_mismatches(vector, &db), 0);
-        assert_eq!(report.fallbacks, 0);
         assert!(parked.images() > 0);
         if round == 1 {
             assert!(parked.stats().thaws > thaws_before);
@@ -942,16 +618,15 @@ fn code_images_carry_across_blocks_of_every_fork() {
     let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).filter(|raw| raw[0] != 4).collect();
     let state = shared_state(vector);
     let natives = NoNatives;
-    let lanes = SharedNatives { natives: &natives };
     let chain = &chainspec::BASE_MAINNET;
     for timestamp in [chain.canyon_timestamp - 2, chain.canyon_timestamp + 2, chain.ecotone_timestamp + 2, chain.isthmus_timestamp + 2] {
         let mut input = block_input(vector, transactions.as_slice());
         input.timestamp = timestamp;
-        let parked = Parked::new();
+        let parked = Arc::new(Parked::new());
         let mut run = || {
             parked.clear();
             let source = RefCell::new(LaggingSource { state: &state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 });
-            let done = execute_block_served(chain, &parked, &source, &natives, &lanes, &input, 4, 0);
+            let done = crate::execute_block_crewed(chain, &crate::Crew::new(parked.clone()), &source, &natives, &input, 4);
             let codes = source.borrow().landed.iter().filter(|key| key.len() == code_key(&[0; 32]).len()).count();
             (done.map(|(output, _)| output.gas_used).map_err(|error| error.transaction_index), codes)
         };
@@ -968,15 +643,15 @@ struct SlowSource<'a> {
 }
 
 impl<'a> Source for SlowSource<'a> {
-    fn account(&mut self, address: &Address) -> Fetch<Option<Option<AccountInfo>>> {
+    fn account(&mut self, address: &Address) -> Read<Option<AccountInfo>> {
         self.inner.account(address)
     }
 
-    fn storage(&mut self, address: &Address, slot: &U256) -> Fetch<Option<U256>> {
+    fn storage(&mut self, address: &Address, slot: &U256) -> Read<U256> {
         self.inner.storage(address, slot)
     }
 
-    fn code(&mut self, code_hash: &B256) -> Fetch<Option<Vec<u8>>> {
+    fn code(&mut self, code_hash: &B256) -> Read<Vec<u8>> {
         self.inner.code(code_hash)
     }
 
@@ -992,128 +667,72 @@ impl<'a> Source for SlowSource<'a> {
     }
 }
 
-#[test]
-fn impatient_workers_run_ahead_past_slow_reads_wait_for_them_together_and_never_fall_back() {
-    let mut hastened: u64 = 0;
-    let mut fallbacks: u32 = 0;
-    let mut rounds: u32 = 0;
-    let mut settled: u32 = 0;
-    for vector in BLOCKS.iter() {
+type Threads = Arc<std::sync::Mutex<HashSet<std::thread::ThreadId>>>;
+
+#[derive(Clone)]
+struct Seen {
+    threads: Threads,
+    caller: std::thread::ThreadId,
+    poison: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl evm::NativeSet for Seen {
+    fn contains(&self, _address: &Address) -> bool {
+        let thread = std::thread::current().id();
+        if thread != self.caller {
+            self.threads.lock().unwrap().insert(thread);
+            assert!(!self.poison.swap(false, Ordering::AcqRel), "poisoned worker");
+        }
+        false
+    }
+
+    fn run<D: evm::Database>(&self, _: &mut evm::Journal<D>, _: &evm::Env, _: &evm::Spec, _: &evm::NativeCall, _: &[u8]) -> evm::NativeResult {
+        panic!("no natives here");
+    }
+}
+
+fn seen(threads: &Threads, poisoned: bool) -> Seen {
+    Seen { threads: threads.clone(), caller: std::thread::current().id(), poison: Arc::new(std::sync::atomic::AtomicBool::new(poisoned)) }
+}
+
+fn crewed_replays(crew: &crate::Crew<Seen>, natives: &Seen, repeats: usize) {
+    for vector in BLOCKS.iter().cycle().take(BLOCKS.len() * repeats) {
         let raws = raw_transactions(vector);
         let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
         let input = block_input(vector, transactions.as_slice());
         let state = shared_state(vector);
-        let natives = NoNatives;
-        let lanes = SharedNatives { natives: &natives };
-        let parked = Parked::new();
-        parked.set_patience(1);
-        let source = RefCell::new(SlowSource {
-            inner: LaggingSource { state: &state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 },
-        });
-        let (output, report) =
-            match execute_block_served(&chainspec::BASE_MAINNET, &parked, &source, &natives, &lanes, &input, 4, 0) {
-                Ok(done) => done,
-                Err(error) => panic!("block {} failed at {}: {:?}", vector.number, error.transaction_index, error.error),
-            };
+        crew.base().clear();
+        let source = RefCell::new(LaggingSource { state: &state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 });
+        let (output, _) = match crate::execute_block_crewed(&chainspec::BASE_MAINNET, crew, &source, natives, &input, 4) {
+            Ok(done) => done,
+            Err(error) => panic!("block {} failed at {}: {:?}", vector.number, error.transaction_index, error.error),
+        };
         assert!(header_matches(vector, &output), "header fields of block {}", vector.number);
         assert!(receipts_match(vector, &output), "receipts of block {}", vector.number);
         let mut db = prestate(vector);
         db.apply(&output.state);
         assert_eq!(post_state_mismatches(vector, &db), 0, "post-state of block {}", vector.number);
-        hastened += parked.hastened();
-        fallbacks += report.fallbacks;
-        rounds += report.rounds;
-        settled += report.settled;
-    }
-    assert!(settled > 0);
-    assert!(hastened > 0);
-    assert!(rounds > 0);
-    assert_eq!(fallbacks, 0);
-}
-
-#[derive(Clone)]
-struct ThreadLanes {
-    seen: std::sync::Arc<std::sync::Mutex<HashSet<std::thread::ThreadId>>>,
-    poison: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    callers: std::sync::Arc<std::sync::Mutex<HashSet<std::thread::ThreadId>>>,
-}
-
-impl crate::Lanes for ThreadLanes {
-    type Lane = crate::OwnedNatives<NoNatives>;
-
-    fn open(&self) -> crate::OwnedNatives<NoNatives> {
-        let thread = std::thread::current().id();
-        if !self.callers.lock().unwrap().contains(&thread) && self.poison.swap(false, std::sync::atomic::Ordering::AcqRel) {
-            panic!("poisoned lane");
-        }
-        self.seen.lock().unwrap().insert(thread);
-        crate::OwnedNatives { natives: NoNatives }
-    }
-}
-
-fn crewed_replays(crew: &crate::Crew<Parked, ThreadLanes>, lanes: &ThreadLanes, repeats: usize) {
-    lanes.callers.lock().unwrap().insert(std::thread::current().id());
-    let mut repeat: usize = 0;
-    while repeat < repeats {
-        for vector in BLOCKS.iter() {
-            let raws = raw_transactions(vector);
-            let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
-            let input = block_input(vector, transactions.as_slice());
-            let state = shared_state(vector);
-            crew.base().clear();
-            let source =
-                RefCell::new(LaggingSource { state: &state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 });
-            let (output, _) =
-                match crate::execute_block_crewed(&chainspec::BASE_MAINNET, crew, &source, &NoNatives, lanes, &input, 4, 1) {
-                    Ok(done) => done,
-                    Err(error) => panic!("block {} failed at {}: {:?}", vector.number, error.transaction_index, error.error),
-                };
-            assert!(header_matches(vector, &output), "header fields of block {}", vector.number);
-            assert!(receipts_match(vector, &output), "receipts of block {}", vector.number);
-            let mut db = prestate(vector);
-            db.apply(&output.state);
-            assert_eq!(post_state_mismatches(vector, &db), 0, "post-state of block {}", vector.number);
-        }
-        repeat += 1;
-    }
-}
-
-fn thread_lanes() -> ThreadLanes {
-    ThreadLanes {
-        seen: std::sync::Arc::new(std::sync::Mutex::new(HashSet::default())),
-        poison: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        callers: std::sync::Arc::new(std::sync::Mutex::new(HashSet::default())),
     }
 }
 
 #[test]
 fn crew_threads_persist_across_blocks_and_replay_to_node_results() {
-    let lanes = thread_lanes();
-    let crew: crate::Crew<Parked, ThreadLanes> = crate::Crew::new(std::sync::Arc::new(Parked::new()));
-    crewed_replays(&crew, &lanes, 2);
-    assert_eq!(crew.spawned(), 4);
-    let seen = lanes.seen.lock().unwrap();
-    assert!(seen.contains(&std::thread::current().id()));
-    assert_eq!(seen.difference(&lanes.callers.lock().unwrap()).count(), 4);
+    let threads = Threads::default();
+    let crew = crate::Crew::new(Arc::new(Parked::new()));
+    crewed_replays(&crew, &seen(&threads, false), 2);
+    assert!((1..=4).contains(&threads.lock().unwrap().len()));
 }
 
 #[cfg(not(feature = "rattle"))]
 #[test]
 fn crew_reports_a_panicked_worker_and_replaces_it_for_the_next_block() {
-    let lanes = thread_lanes();
-    let crew: crate::Crew<Parked, ThreadLanes> = crate::Crew::new(std::sync::Arc::new(Parked::new()));
-    crewed_replays(&crew, &lanes, 1);
-    assert_eq!(crew.spawned(), 4);
-    lanes.poison.store(true, std::sync::atomic::Ordering::Release);
-    let crew_ref = &crew;
-    let lanes_ref = &lanes;
-    let failed = std::thread::scope(|scope| scope.spawn(move || crewed_replays(crew_ref, lanes_ref, 1)).join());
+    let threads = Threads::default();
+    let crew = crate::Crew::new(Arc::new(Parked::new()));
+    crewed_replays(&crew, &seen(&threads, false), 1);
+    let failed = std::thread::scope(|scope| scope.spawn(|| crewed_replays(&crew, &seen(&threads, true), 1)).join());
     assert!(failed.is_err());
-    crewed_replays(&crew, &lanes, 1);
-    assert_eq!(crew.spawned(), 5);
-    let callers = lanes.callers.lock().unwrap();
-    assert_eq!(callers.len(), 2);
-    assert_eq!(lanes.seen.lock().unwrap().difference(&callers).count(), 5);
+    crewed_replays(&crew, &seen(&threads, false), 2);
+    assert!((1..=5).contains(&threads.lock().unwrap().len()));
 }
 
 fn transfer_tx(nonce: u64, max_fee: U256, to: &Address, value: U256, gas: u64) -> Vec<u8> {
@@ -1122,19 +741,6 @@ fn transfer_tx(nonce: u64, max_fee: U256, to: &Address, value: U256, gas: u64) -
 
 pub(crate) fn call_tx(nonce: u64, max_fee: U256, to: &Address, value: U256, gas: u64, data: &[u8]) -> Vec<u8> {
     dynamic_fee_tx(nonce, max_fee, to, value, gas, data, &[])
-}
-
-fn listed_call_tx(nonce: u64, max_fee: U256, to: &Address, listed: &Address, slot: &U256) -> Vec<u8> {
-    let mut slots: Vec<u8> = Vec::new();
-    rlp::encode_bytes(&mut slots, &slot.to_be_bytes());
-    let mut entry: Vec<u8> = Vec::new();
-    rlp::encode_bytes(&mut entry, listed);
-    rlp::encode_list_header(&mut entry, slots.len());
-    entry.extend_from_slice(&slots);
-    let mut list: Vec<u8> = Vec::new();
-    rlp::encode_list_header(&mut list, entry.len());
-    list.extend_from_slice(&entry);
-    dynamic_fee_tx(nonce, max_fee, to, U256::ZERO, 400_000, &[], &list)
 }
 
 fn dynamic_fee_tx(nonce: u64, max_fee: U256, to: &Address, value: U256, gas: u64, data: &[u8], list: &[u8]) -> Vec<u8> {
@@ -1244,7 +850,6 @@ fn transfers_to_one_recipient_commute_as_credits_and_match_serial_execution() {
     let mut input = block_input(&BLOCKS[0], transactions.as_slice());
     input.senders = Senders::Known(block.senders.as_slice());
     let natives = NoNatives;
-    let lanes = SharedNatives { natives: &natives };
     let mut serial = credit_executor(&block, &input, &natives);
     let mut position: usize = 0;
     while position < transactions.len() {
@@ -1252,7 +857,7 @@ fn transfers_to_one_recipient_commute_as_credits_and_match_serial_execution() {
         position += 1;
     }
     let (expected, _) = serial.finish();
-    let (parallel, _) = match execute_block(&chainspec::BASE_MAINNET, &block.state, &natives, &lanes, &input, 4) {
+    let (parallel, _) = match execute_block(&chainspec::BASE_MAINNET, &block.state, &natives, &input, 4) {
         Ok(done) => done,
         Err(error) => panic!("parallel block failed at {}: {:?}", error.transaction_index, error.error),
     };
@@ -1278,19 +883,13 @@ fn credits_speculated_against_the_same_base_commit_in_order_unless_the_recipient
     let mut input = block_input(&BLOCKS[0], transactions.as_slice());
     input.senders = Senders::Known(block.senders.as_slice());
     let natives = NoNatives;
-    let lanes = SharedNatives { natives: &natives };
     let mut executor = credit_executor(&block, &input, &natives);
     assert_eq!(executor.execute(transactions[0], Some(&block.senders[0])), Ok(()));
     let mut alone: Vec<Option<executor::Speculation>> = Vec::new();
     for position in 1..10 {
-        let (mut speculations, _) = crate::speculate_all(
-            executor.context(),
-            &block.state,
-            &lanes,
-            &[],
-            &[],
+        let (mut speculations, _) = crate::speculate_all(executor.context().clone(), &block.state, natives, (&[], &[]),
             &transactions[position..position + 1],
-            Some(&block.senders[position..position + 1]),
+            &block.senders[position..position + 1],
             1,
         );
         alone.push(speculations.remove(0));
@@ -1298,7 +897,7 @@ fn credits_speculated_against_the_same_base_commit_in_order_unless_the_recipient
     let mut committed: Vec<bool> = Vec::new();
     for speculation in alone {
         committed.push(match speculation {
-            Some(speculation) => executor.commit(speculation),
+            Some(speculation) => executor.commit(speculation, executor::Base::Moved),
             None => false,
         });
     }
@@ -1330,8 +929,8 @@ fn ledger_store_gas(state: evm::SstoreState, value: U256) -> u64 {
     }
 }
 
-fn ledger_fail(status: evm::PrecompileStatus, balance: U256) -> evm::PrecompileResult {
-    evm::PrecompileResult { status, gas_used: 1000, output: balance.to_be_bytes().to_vec() }
+fn ledger_fail(status: evm::PrecompileStatus, balance: U256) -> evm::NativeResult {
+    evm::NativeResult { status, gas_used: 1000, gas_refund: 0, output: balance.to_be_bytes().to_vec() }
 }
 
 impl evm::NativeSet for Ledger {
@@ -1346,30 +945,26 @@ impl evm::NativeSet for Ledger {
         _spec: &evm::Spec,
         call: &evm::NativeCall,
         input: &[u8],
-    ) -> evm::PrecompileResult {
+    ) -> evm::NativeResult {
         let mut to: Address = [0u8; 20];
         to.copy_from_slice(&input[12..32]);
         let amount = U256::from_be_slice(&input[32..64]);
         let account = journal.load_account(&LEDGER);
         let from_key = ledger_key(&call.caller);
         let to_key = ledger_key(&to);
-        let (from_balance, _, from_tag) = journal.sload_traced(account, from_key);
-        let short = from_balance.lt(amount);
-        journal.trace_test(from_tag, evm::Test::Lt, from_balance, evm::Side::Concrete(amount), short);
-        if short {
-            journal.trace_pin(from_tag);
+        let (from_balance, _) = journal.sload(account, from_key);
+        if from_balance.lt(amount) {
             return ledger_fail(evm::PrecompileStatus::Revert, from_balance);
         }
         let left = from_balance.sub(amount);
-        let mut gas = 1000 + ledger_store_gas(journal.trace_store(account, from_key, left, from_tag), left);
-        let (to_balance, _, to_tag) = journal.sload_traced(account, to_key);
+        let mut gas = 1000 + ledger_store_gas(journal.sstore(account, from_key, left), left);
+        let (to_balance, _) = journal.sload(account, to_key);
         let (sum, overflow) = to_balance.overflowing_add(amount);
-        journal.trace_test(to_tag, evm::Test::Gt, to_balance, evm::Side::Concrete(U256::MAX.sub(amount)), overflow);
         if overflow {
             return ledger_fail(evm::PrecompileStatus::Failure, U256::ZERO);
         }
-        gas += ledger_store_gas(journal.trace_store(account, to_key, sum, to_tag), sum);
-        evm::PrecompileResult { status: evm::PrecompileStatus::Success, gas_used: gas, output: Vec::new() }
+        gas += ledger_store_gas(journal.sstore(account, to_key, sum), sum);
+        evm::NativeResult { status: evm::PrecompileStatus::Success, gas_used: gas, gas_refund: 0, output: Vec::new() }
     }
 }
 
@@ -1451,13 +1046,12 @@ fn ledger_executor<'a>(
 }
 
 #[test]
-fn ledger_transfers_into_one_balance_commute_as_slot_deltas_and_match_serial_execution() {
+fn ledger_transfers_into_one_balance_match_serial_execution() {
     let block = ledger_block();
     let transactions: Vec<&[u8]> = block.raws.iter().map(|raw| raw.as_slice()).collect();
     let mut input = block_input(&BLOCKS[0], transactions.as_slice());
     input.senders = Senders::Known(block.senders.as_slice());
     let natives = Ledger;
-    let lanes = SharedNatives { natives: &natives };
     let mut serial = ledger_executor(&block, &input, &natives);
     let mut position: usize = 0;
     while position < transactions.len() {
@@ -1465,15 +1059,13 @@ fn ledger_transfers_into_one_balance_commute_as_slot_deltas_and_match_serial_exe
         position += 1;
     }
     let (expected, _) = serial.finish();
-    let (parallel, report) = match execute_block(&chainspec::BASE_MAINNET, &block.state, &natives, &lanes, &input, 4) {
+    let (parallel, _) = match execute_block(&chainspec::BASE_MAINNET, &block.state, &natives, &input, 4) {
         Ok(done) => done,
         Err(error) => panic!("parallel block failed at {}: {:?}", error.transaction_index, error.error),
     };
     assert_eq!(parallel.receipts_root, expected.receipts_root);
     assert_eq!(parallel.gas_used, expected.gas_used);
-    assert_eq!(report.fallbacks, 0);
     let pool_key = ledger_key(&block.holders[0]);
-    assert!(report.conflicts.iter().all(|conflict| !(conflict.guard && conflict.slot == Some(pool_key))));
     let mut expected_db = ledger_block().db;
     let mut parallel_db = ledger_block().db;
     expected_db.apply(&expected.state);
@@ -1489,25 +1081,19 @@ fn ledger_transfers_into_one_balance_commute_as_slot_deltas_and_match_serial_exe
 }
 
 #[test]
-fn ledger_speculations_against_one_base_commit_unless_a_guard_on_the_shared_balance_breaks() {
+fn ledger_speculations_against_one_base_commit_unless_the_shared_balance_moved() {
     let block = ledger_block();
     let transactions: Vec<&[u8]> = block.raws.iter().map(|raw| raw.as_slice()).collect();
     let mut input = block_input(&BLOCKS[0], transactions.as_slice());
     input.senders = Senders::Known(block.senders.as_slice());
     let natives = Ledger;
-    let lanes = SharedNatives { natives: &natives };
     let mut executor = ledger_executor(&block, &input, &natives);
     assert_eq!(executor.execute(transactions[0], Some(&block.senders[0])), Ok(()));
     let mut alone: Vec<executor::Speculation> = Vec::new();
     for position in 1..11 {
-        let (mut speculations, _) = crate::speculate_all(
-            executor.context(),
-            &block.state,
-            &lanes,
-            &[],
-            &[],
+        let (mut speculations, _) = crate::speculate_all(executor.context().clone(), &block.state, natives, (&[], &[]),
             &transactions[position..position + 1],
-            Some(&block.senders[position..position + 1]),
+            &block.senders[position..position + 1],
             1,
         );
         match speculations.remove(0) {
@@ -1516,213 +1102,47 @@ fn ledger_speculations_against_one_base_commit_unless_a_guard_on_the_shared_bala
         }
     }
     let pool_key = ledger_key(&block.holders[0]);
-    let first = &alone[0];
-    assert!(first.reads.storage.iter().all(|read| read.slot != pool_key));
-    assert!(first.guards.iter().any(|guard| guard.key == pool_key));
-    assert_eq!(first.deltas.iter().filter(|delta| delta.key == pool_key).count(), 1);
-    assert!(first.writes.iter().all(|write| write.storage.iter().all(|slot| slot.key != pool_key)));
-    assert!(alone[8].deltas.len() == 0 && alone[8].reads.storage.iter().any(|read| read.slot == ledger_key(&block.senders[9])));
+    assert!(alone[0].reads.storage.iter().any(|read| read.slot == pool_key));
+    assert!(alone[8].reads.storage.iter().all(|read| read.slot != pool_key));
     let mut committed: Vec<bool> = Vec::new();
     for speculation in alone {
-        committed.push(executor.commit(speculation));
+        committed.push(executor.commit(speculation, executor::Base::Moved));
     }
-    assert_eq!(committed, vec![true, true, true, true, true, true, true, false, true, false]);
+    assert_eq!(committed, vec![true, false, false, false, false, false, true, false, true, false]);
 }
 
 #[test]
-fn a_contract_exists_whatever_an_aborted_writer_does_to_its_balance() {
-    let mut state = VectorState::default();
-    let coin = AccountInfo { balance: U256::from_u64(9), nonce: 0, code_hash: [7; 32] };
-    let wallet = AccountInfo { code_hash: KECCAK_EMPTY, nonce: 3, ..coin };
-    let stranger = AccountInfo { nonce: 0, ..wallet };
-    for (tag, info, exists) in [(1u8, coin, true), (2, wallet, true), (3, stranger, false)] {
-        let address = [tag; 20];
-        state.accounts.insert(address, Some(info));
-        let memory = crate::shared::Memory::new();
-        let write = executor::AccountWrite { address, balance: Some(U256::ZERO), nonce: None, code: None, cleared: false, storage: Vec::new() };
-        let mut locations: Vec<crate::Location> = Vec::new();
-        let changed = memory.record(1, 0, &[write], &[], &[], &[], &mut locations);
-        let _ = memory.mark(1, &locations);
-        for (fields, floor, blocks) in [(evm::FIELD_LIVE, 0, !exists), (evm::FIELD_LIVE | evm::FIELD_CODE, 0, !exists), (evm::FIELD_LIVE, 1, true), (evm::FIELD_BALANCE, 0, true)] {
-            let read = evm::AccountRead { address, info: Some(info), fields, floor: U256::from_u64(floor), from_base: true };
-            let reads = evm::ReadSet { accounts: vec![read], storage: Vec::new() };
-            assert_eq!(matches!(memory.check(&state, &reads, &[], 2, true), crate::checking::Check::Blocked(1, _)), blocks, "{tag} {fields} {floor}");
-            let mut view = crate::shared::View::new(&memory, &state);
-            view.begin(2);
-            let _ = evm::Database::basic(&mut view, &address);
-            assert_eq!(view.blocker(&reads).is_some(), blocks, "{tag} {fields} {floor}");
-            let ledger = crate::ledger::Ledger::new(2);
-            ledger.finish(1, 0, &memory.reads_of(&reads, &[]), &[], &mut Vec::new());
-            let mut readers = Vec::new();
-            ledger.note(0, &changed, &mut readers);
-            assert_eq!(!readers.is_empty(), blocks, "{tag} {fields} {floor}");
-        }
-    }
-}
-
-#[test]
-fn guarded_readers_read_through_aborted_delta_writers_but_exact_readers_and_absolute_estimates_block() {
-    let pool: Address = [0xe1; 20];
-    let key = U256::from_u64(9);
-    let mut state =
-        VectorState { accounts: HashMap::default(), storage: HashMap::default(), codes: HashMap::default(), hashes: HashMap::default() };
-    state.storage.insert((pool, key.0), U256::from_u64(100));
-    let memory = crate::shared::Memory::new();
-    let mut locations: Vec<crate::Location> = Vec::new();
-    let delta = executor::SlotDelta { address: pool, key, delta: U256::from_u64(5) };
-    let _ = memory.record(2, 0, &[], &[], &[], &[delta], &mut locations);
-    let _ = memory.mark(2, locations.as_slice());
-    let guard = executor::SlotGuard {
-        address: pool,
-        key,
-        predicate: evm::Predicate {
-            symbol: 1,
-            test: evm::Test::Lt,
-            offset: U256::ZERO,
-            operand: U256::from_u64(50),
-            same: false,
-            holds: false,
-        },
-    };
-    let empty = evm::ReadSet { accounts: Vec::new(), storage: Vec::new() };
-    let exact = evm::ReadSet {
-        accounts: Vec::new(),
-        storage: vec![evm::StorageRead { address: pool, slot: key, value: U256::from_u64(105), from_base: false }],
-    };
-    let guards = [guard];
-    assert_eq!(memory.check(&state, &empty, &guards, 4, false), crate::checking::Check::Holds);
-    let mut view = crate::shared::View::new(&memory, &state);
-    view.begin(4);
-    assert_eq!(evm::Database::storage(&mut view, &pool, &key), U256::from_u64(105));
-    assert_eq!(view.blocker(&empty), None);
-    assert_eq!(view.blocker(&exact), Some(2));
-    let blocked_exact = match memory.check(&state, &exact, &[], 4, false) {
-        crate::checking::Check::Blocked(blocker, _) => blocker,
-        _ => 0,
-    };
-    assert_eq!(blocked_exact, 2);
-    let breaking = executor::SlotGuard { predicate: evm::Predicate { operand: U256::from_u64(200), ..guard.predicate }, ..guard };
-    let failed = match memory.check(&state, &empty, &[breaking], 4, false) {
-        crate::checking::Check::Fails(_) => true,
-        _ => false,
-    };
-    assert!(failed);
-    let mut absolute: Vec<crate::Location> = Vec::new();
-    let write = executor::AccountWrite {
-        address: pool,
-        balance: None,
-        nonce: None,
-        code: None,
-        cleared: false,
-        storage: vec![executor::SlotWrite { key, value: U256::from_u64(70), start: None, from_base: false }],
-    };
-    let _ = memory.record(1, 0, &[write], &[], &[], &[], &mut absolute);
-    let _ = memory.mark(1, absolute.as_slice());
-    let blocked_guard = match memory.check(&state, &empty, &guards, 4, false) {
-        crate::checking::Check::Blocked(blocker, _) => blocker,
-        _ => 0,
-    };
-    assert_eq!(blocked_guard, 1);
-    let wiped = crate::shared::Memory::new();
-    let mut cleared: Vec<crate::Location> = Vec::new();
-    let clear = executor::AccountWrite { address: pool, balance: None, nonce: Some(1), code: None, cleared: true, storage: Vec::new() };
-    let _ = wiped.record(1, 0, &[clear], &[], &[], &[delta], &mut cleared);
-    let _ = wiped.mark(1, cleared.as_slice());
-    let blocked_by_clear = match wiped.check(&state, &empty, &guards, 4, false) {
-        crate::checking::Check::Blocked(blocker, _) => blocker,
-        _ => 0,
-    };
-    assert_eq!(blocked_by_clear, 1);
-}
-
-#[test]
-fn a_slot_that_grows_by_the_same_step_from_any_start_is_foretold() {
+fn a_reader_sees_the_latest_earlier_value_with_the_credits_since() {
+    use crate::memory::{Memory, Written};
     let number = U256::from_u64;
-    let read = |runs: &[(u32, u64, u64)], tx: u32| {
-        let mut shard = crate::memory::SlotShard::new();
-        for (round, (tx, start, value)) in runs.iter().enumerate() {
-            let _ = shard.put(*tx, round as u32, &[0x51; 20], &executor::SlotWrite { key: U256::ONE, value: number(*value), start: Some(number(*start)), from_base: false }, &crate::Cast::new(Vec::new()));
-            shard.mark(*tx, &[0x51; 20], &U256::ONE);
-        }
-        let view = shard.slot(&[0x51; 20], &U256::ONE, tx, 0, &crate::Cast::new(Vec::new()), None);
-        (view.value, view.delta, view.blocker)
+    let (address, key) = ([0xe1; 20], number(9));
+    let memory = Memory::new();
+    let put = |version: u32, writes: &[executor::AccountWrite], credits: &[(Address, U256)]| {
+        let mut shown = Vec::new();
+        memory.replace(version, &mut shown, Written { writes, codes: &[], credits });
+        shown
     };
-    let from_one_start = [(1, 10, 15), (2, 10, 15), (3, 10, 17)];
-    let with = |again: (u32, u64, u64)| [from_one_start.as_slice(), &[again]].concat();
-    assert_eq!(read(&from_one_start, 4), (Some(number(17)), U256::ZERO, Some(3)));
-    assert_eq!(read(&with((2, 15, 20)), 4), (None, number(17), None));
-    assert_eq!(read(&with((2, 15, 20)), 2), (None, number(5), None));
-    assert_eq!(read(&with((2, 15, 15)), 4), (Some(number(17)), U256::ZERO, Some(3)));
-    assert_eq!(read(&with((2, 15, 21)), 4), (Some(number(17)), U256::ZERO, Some(3)));
-    let doubted = [with((2, 15, 20)).as_slice(), &[(3, 20, 21)]].concat();
-    assert_eq!(read(&doubted, 4), (Some(number(21)), U256::ZERO, Some(3)));
-}
+    let same = executor::AccountWrite { address, balance: None, nonce: None, code: None, cleared: false, storage: Vec::new() };
+    let set = |value: u64| executor::AccountWrite { storage: vec![executor::SlotWrite { key, value: number(value), start: None, from_base: false }], ..same.clone() };
+    let slot = |version: u32| memory.slot(&address, &key, version, || Some(number(100))).unwrap();
+    let mut first = put(1, &[set(70)], &[]);
+    put(3, &[set(75)], &[]);
+    put(5, &[executor::AccountWrite { cleared: true, ..same.clone() }], &[]);
+    put(6, &[executor::AccountWrite { cleared: true, ..set(1) }], &[]);
+    assert_eq!([1, 2, 4, 6, 7].map(slot), [(number(100), true), (number(70), false), (number(75), false), (U256::ZERO, false), (number(1), false)]);
+    memory.replace(1, &mut first, Written { writes: &[], codes: &[], credits: &[] });
+    assert_eq!([2, 4, 7].map(slot), [(number(100), true), (number(75), false), (number(1), false)]);
+    assert!(memory.slot(&address, &key, 2, || None).is_none());
 
-#[test]
-fn a_slot_known_to_climb_is_foretold_from_the_first_run() {
-    let number = U256::from_u64;
-    let address: Address = [0x52; 20];
-    let empty = VectorState { accounts: HashMap::default(), storage: HashMap::default(), codes: HashMap::default(), hashes: HashMap::default() };
-    let run = |memory: &crate::Memory, tx: u32, round: u32, start: u64, value: u64| {
-        let slot = executor::SlotWrite { key: U256::ONE, value: number(value), start: Some(number(start)), from_base: false };
-        let write = executor::AccountWrite { address, balance: None, nonce: None, code: None, cleared: false, storage: vec![slot] };
-        let mut locations = Vec::new();
-        memory.record(tx, round, &[write], &[], &[], &[], &mut locations)
-    };
-    let read = |memory: &crate::Memory, tx: u32| memory.resolve_slot(&empty, &address, &U256::ONE, tx, &mut crate::state::Wait::patient()).value;
-    let mut climbers = crate::Climbers::new();
-    let first = crate::Memory::new();
-    first.expect(&climbers);
-    let _ = (run(&first, 1, 0, 10, 15), run(&first, 2, 0, 10, 13));
-    assert_eq!((read(&first, 3), first.lessons()), (number(13), 0));
-    let _ = run(&first, 2, 1, 15, 18);
-    assert_eq!((read(&first, 3), first.lessons()), (number(8), 1));
-    first.settle(1);
-    assert_eq!(read(&first, 3), number(18));
-    first.renew(&mut climbers);
-    assert_eq!(climbers.slots().len(), 1);
-
-    let second = crate::Memory::new();
-    second.expect(&climbers);
-    let _ = (run(&second, 1, 0, 20, 25), run(&second, 2, 0, 20, 23));
-    assert_eq!((read(&second, 2), read(&second, 3), second.lessons()), (number(5), number(8), 0));
-    let _ = run(&second, 2, 1, 25, 29);
-    assert_eq!(read(&second, 3), number(29));
-    second.renew(&mut climbers);
-    assert_eq!(climbers.slots().len(), 0);
-}
-
-#[test]
-fn calls_that_have_not_run_yet_are_counted_by_what_their_function_did_before() {
-    let number = U256::from_u64;
-    let address: Address = [0x53; 20];
-    let empty = VectorState { accounts: HashMap::default(), storage: HashMap::default(), codes: HashMap::default(), hashes: HashMap::default() };
-    let run = |memory: &crate::Memory, tx: u32, round: u32, start: u64, value: u64| {
-        let slot = executor::SlotWrite { key: U256::ONE, value: number(value), start: Some(number(start)), from_base: false };
-        let write = executor::AccountWrite { address, balance: None, nonce: None, code: None, cleared: false, storage: vec![slot] };
-        let _ = memory.record(tx, round, &[write], &[], &[], &[], &mut Vec::new());
-        memory.ran(tx);
-    };
-    let read = |memory: &crate::Memory, tx: u32| memory.resolve_slot(&empty, &address, &U256::ONE, tx, &mut crate::state::Wait::patient()).value;
-    let mut climbers = crate::Climbers::new();
-    let first = crate::Memory::with(crate::Cast::new(vec![7, 7, 9]));
-    for (tx, round, start, value) in [(1, 0, 10, 15), (2, 0, 10, 15), (2, 1, 15, 20), (3, 0, 20, 22)] {
-        run(&first, tx, round, start, value);
-    }
-    first.renew(&mut climbers);
-    assert_eq!(climbers.slots()[0].steps, vec![(9, number(2)), (7, number(5))]);
-
-    let second = crate::Memory::with(crate::Cast::new(vec![0, 7, 9, 7, 8, 7]));
-    second.expect(&climbers);
-    assert_eq!((read(&second, 2), read(&second, 3), read(&second, 6)), (number(0), number(5), number(12)));
-    second.ran(2);
-    assert_eq!(read(&second, 6), number(7));
-    run(&second, 3, 0, 0, 3);
-    assert_eq!(read(&second, 6), number(8));
-    second.settle(3);
-    assert_eq!(read(&second, 6), number(8));
-    run(&second, 4, 0, 3, 8);
-    assert_eq!((read(&second, 5), read(&second, 6), read(&second, 7)), (number(8), number(8), number(13)));
+    let payee = [0xe2; 20];
+    let base = AccountInfo { balance: number(9), nonce: 3, code_hash: KECCAK_EMPTY };
+    let account = |version: u32| memory.account(&payee, version, || Some(Some(base))).unwrap().0.map(|info| (info.balance, info.nonce));
+    put(1, &[executor::AccountWrite { address: payee, balance: Some(number(4)), ..same.clone() }], &[]);
+    put(2, &[], &[(payee, number(3)), (payee, number(2))]);
+    put(3, &[executor::AccountWrite { address: payee, nonce: Some(8), ..same.clone() }], &[]);
+    put(4, &[executor::AccountWrite { address: payee, balance: Some(U256::ZERO), nonce: Some(0), cleared: true, ..same }], &[]);
+    assert_eq!([1, 2, 3, 4].map(account), [Some((number(9), 3)), Some((number(4), 3)), Some((number(9), 3)), Some((number(9), 8))]);
+    assert_eq!(account(5), None);
 }
 
 #[test]
@@ -1758,19 +1178,17 @@ fn a_senders_transactions_run_side_by_side() {
     let mut input = block_input(vector, transactions.as_slice());
     input.senders = Senders::Known(senders.as_slice());
     let natives = NoNatives;
-    let lanes = SharedNatives { natives: &natives };
-    let (serial, _) = match execute_block(&chainspec::BASE_MAINNET, &state, &natives, &lanes, &input, 1) {
+    let (serial, _) = match execute_block(&chainspec::BASE_MAINNET, &state, &natives, &input, 1) {
         Ok(done) => done,
         Err(error) => panic!("serial block failed at {}: {:?}", error.transaction_index, error.error),
     };
-    let (parallel, report) = match execute_block(&chainspec::BASE_MAINNET, &state, &natives, &lanes, &input, 4) {
+    let (parallel, _) = match execute_block(&chainspec::BASE_MAINNET, &state, &natives, &input, 4) {
         Ok(done) => done,
         Err(error) => panic!("parallel block failed at {}: {:?}", error.transaction_index, error.error),
     };
     assert_eq!(parallel.receipts_root, serial.receipts_root);
     assert_eq!(parallel.gas_used, serial.gas_used);
     assert_eq!(parallel.receipts.len(), 10);
-    assert_eq!((report.fallbacks, report.aborts, report.suspensions), (0, 0, 0));
     let gap = transfer_tx(9, max_fee, &[0x90; 20], U256::from_u64(1), 30000);
     raws.push(gap);
     senders.push(chained);
@@ -1778,12 +1196,13 @@ fn a_senders_transactions_run_side_by_side() {
     input = block_input(vector, transactions.as_slice());
     input.senders = Senders::Known(senders.as_slice());
     for workers in [1, 4] {
-        let error = execute_block(&chainspec::BASE_MAINNET, &state, &natives, &lanes, &input, workers).err().map(|error| (error.transaction_index, error.error));
+        let error = execute_block(&chainspec::BASE_MAINNET, &state, &natives, &input, workers).err().map(|error| (error.transaction_index, error.error));
         assert_eq!(error, Some((10, executor::TxError::NonceMismatch)));
     }
 }
 
-fn chase(patience: u32, waits: u32, ahead: bool) -> crate::Report {
+#[test]
+fn a_pointer_chase_over_late_answers_executes_each_transaction_once() {
     let vector = &BLOCKS[0];
     let deposit = raw_transactions(vector).remove(0);
     let mut state = shared_state(vector);
@@ -1821,7 +1240,6 @@ fn chase(patience: u32, waits: u32, ahead: bool) -> crate::Report {
     let mut input = block_input(vector, transactions.as_slice());
     input.senders = Senders::Known(senders.as_slice());
     let natives = NoNatives;
-    let lanes = SharedNatives { natives: &natives };
     let mut serial =
         match executor::BlockExecutor::new(&chainspec::BASE_MAINNET, crate::ReaderDb::new(&state), &natives, &input, l1_info) {
             Ok(executor) => executor,
@@ -1833,15 +1251,12 @@ fn chase(patience: u32, waits: u32, ahead: bool) -> crate::Report {
         position += 1;
     }
     let (expected, _) = serial.finish();
-    let parked = Parked::new();
-    parked.set_patience(patience);
-    parked.set_waits(waits);
-    parked.set_ahead(ahead);
+    let parked = Arc::new(Parked::new());
     let source = RefCell::new(SlowSource {
         inner: LaggingSource { state: &state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 },
     });
     let (parallel, report) =
-        match execute_block_served(&chainspec::BASE_MAINNET, &parked, &source, &natives, &lanes, &input, 4, 0) {
+        match served(&parked, &source, &natives, &input, 4) {
             Ok(done) => done,
             Err(error) => panic!("parallel block failed at {}: {:?}", error.transaction_index, error.error),
         };
@@ -1849,76 +1264,7 @@ fn chase(patience: u32, waits: u32, ahead: bool) -> crate::Report {
     assert_eq!(parallel.gas_used, expected.gas_used);
     db.apply(&parallel.state);
     assert_eq!(db.storage_value(&chaser, U256::from_u64(100)), U256::from_u64(6));
-    assert_eq!(report.fallbacks, 0);
-    report
-}
-
-#[test]
-fn a_pointer_chase_deeper_than_the_miss_rounds_blocks_on_the_run_after_them_and_finishes_there() {
-    let used_every_round = (0..50).any(|_| {
-        let report = chase(4, 0, false);
-        assert!(report.rounds <= 4);
-        assert_eq!(report.executions, report.rounds + 1);
-        report.rounds == 4
-    });
-    assert!(used_every_round);
-}
-
-#[test]
-fn a_pointer_chase_within_its_wait_budget_never_runs_ahead() {
-    let report = chase(4, 100, false);
-    assert_eq!(report.rounds, 0);
-    assert_eq!(report.executions, 1);
-    let ran_out = (0..50).any(|_| {
-        let late = chase(4, 3, false);
-        assert!(late.rounds <= 4);
-        late.rounds > 0
-    });
-    assert!(ran_out);
-}
-
-#[test]
-fn the_longest_attempt_reports_the_part_of_its_time_spent_waiting() {
-    let (sender_contract_and_coinbase, codes, chained_slots, written_slots) = (3, 1, 6, 1);
-    let every_read = sender_contract_and_coinbase + codes + chained_slots + written_slots;
-    for ahead in [false, true] {
-        let waited_for_each = (0..50).any(|_| {
-            let report = chase(4, 100, ahead);
-            assert_eq!(report.executions, 1);
-            assert!(report.longest_stops <= every_read);
-            assert!(report.longest_wait_nanos <= report.longest_nanos);
-            report.longest_stops >= chained_slots && report.longest_wait_nanos > 0
-        });
-        assert!(waited_for_each);
-    }
-}
-
-#[test]
-fn a_pointer_chase_with_a_copy_running_ahead_executes_once_and_ignores_patience() {
-    let report = chase(4, 0, true);
-    assert_eq!(report.rounds, 0);
-    assert_eq!(report.executions, 1);
-}
-
-#[test]
-fn reads_nobody_uses_spend_a_block_s_credit_and_used_ones_return_it() {
-    let parked = Parked::new();
-    let address: Address = [0xe5; 20];
-    let post = |from: u64, count: u64| {
-        for slot in from..from + count {
-            assert_eq!(parked.glimpse_storage(&address, &U256::from_u64(slot)), None);
-        }
-        parked.ahead_stats().posted
-    };
-    let credit = HINT_CREDIT as u64;
-    assert_eq!(post(0, credit + 500), credit);
-    for slot in 0..10 {
-        parked.put_slot(&address, &U256::from_u64(slot), U256::ONE);
-        assert_eq!(StateReader::storage(&parked, &address, &U256::from_u64(slot)), Some(U256::ONE));
-    }
-    assert_eq!(post(10_000, 100), credit + 10);
-    parked.clear();
-    assert_eq!(post(20_000, 100), credit + 110);
+    assert_eq!(report.executions + report.led + report.refused, 2);
 }
 
 struct JitterSource<'a> {
@@ -1926,37 +1272,6 @@ struct JitterSource<'a> {
     seed: u64,
     clock: u64,
     due: HashMap<Vec<u8>, u64>,
-    asked: Vec<Vec<u8>>,
-    held: Option<(Vec<u8>, Vec<Vec<u8>>)>,
-    release: Option<Vec<Vec<u8>>>,
-    stuck: HashSet<Vec<u8>>,
-    watched: Option<Streak>,
-}
-
-struct Streak {
-    key: Vec<u8>,
-    first: u64,
-    last: u64,
-    length: u64,
-}
-
-impl Streak {
-    fn new(key: Vec<u8>) -> Streak {
-        Streak { key, first: 0, last: 0, length: 0 }
-    }
-
-    fn poll(&mut self, clock: u64) -> bool {
-        if self.length == 0 {
-            self.first = clock;
-        }
-        if self.length > 0 && clock == self.last + 1 {
-            self.length += 1;
-        } else if self.length == 0 || clock != self.last {
-            self.length = 1;
-        }
-        self.last = clock;
-        self.length >= 40 || clock > self.first + 200_000
-    }
 }
 
 fn account_key(address: &Address) -> Vec<u8> {
@@ -1980,7 +1295,7 @@ fn code_key(code_hash: &B256) -> Vec<u8> {
 
 impl<'a> JitterSource<'a> {
     fn new(state: &'a VectorState, seed: u64) -> JitterSource<'a> {
-        JitterSource { state, seed, clock: 0, due: HashMap::default(), asked: Vec::new(), held: None, release: None, stuck: HashSet::default(), watched: None }
+        JitterSource { state, seed, clock: 0, due: HashMap::default() }
     }
 
     fn roll(&mut self) -> u64 {
@@ -1996,44 +1311,25 @@ impl<'a> JitterSource<'a> {
             None => {
                 let roll = self.roll();
                 let due = if roll % 4 == 0 { 0 } else { self.clock + 1 + roll / 4 % 30 };
-                self.asked.push(key.clone());
-                self.due.insert(key.clone(), due);
+                self.due.insert(key, due);
                 due
             }
         };
-        if let Some((held, awaited)) = &self.held {
-            if *held == key && self.clock < 40_000 {
-                if !awaited.iter().all(|other| self.asked.contains(other)) {
-                    return false;
-                }
-                if self.release.is_none() {
-                    self.release = Some(self.asked.clone());
-                }
-            }
-        }
-        if self.stuck.contains(&key) {
-            return false;
-        }
-        if let Some(watched) = &mut self.watched {
-            if watched.key == key {
-                return watched.poll(self.clock);
-            }
-        }
         due <= self.clock
     }
 }
 
 impl<'a> Source for JitterSource<'a> {
-    fn account(&mut self, address: &Address) -> Fetch<Option<Option<AccountInfo>>> {
-        if self.arrived(account_key(address)) { Fetch::Ready(self.state.account(address)) } else { Fetch::Pending(0) }
+    fn account(&mut self, address: &Address) -> Read<Option<AccountInfo>> {
+        if self.arrived(account_key(address)) { Read::of(self.state.account(address)) } else { Read::Pending(0) }
     }
 
-    fn storage(&mut self, address: &Address, slot: &U256) -> Fetch<Option<U256>> {
-        if self.arrived(slot_key(address, slot)) { Fetch::Ready(self.state.storage(address, slot)) } else { Fetch::Pending(0) }
+    fn storage(&mut self, address: &Address, slot: &U256) -> Read<U256> {
+        if self.arrived(slot_key(address, slot)) { Read::of(self.state.storage(address, slot)) } else { Read::Pending(0) }
     }
 
-    fn code(&mut self, code_hash: &B256) -> Fetch<Option<Vec<u8>>> {
-        if self.arrived(code_key(code_hash)) { Fetch::Ready(self.state.code(code_hash)) } else { Fetch::Pending(0) }
+    fn code(&mut self, code_hash: &B256) -> Read<Vec<u8>> {
+        if self.arrived(code_key(code_hash)) { Read::of(self.state.code(code_hash)) } else { Read::Pending(0) }
     }
 
     fn block_hash(&mut self, number: u64) -> Option<B256> {
@@ -2049,21 +1345,8 @@ impl<'a> Source for JitterSource<'a> {
 }
 
 #[test]
-fn copies_running_ahead_of_jittered_reads_leave_mainnet_blocks_at_node_receipts_and_state() {
-    assert_eq!(run_ahead_on_mainnet_blocks(false), crate::ScoutStats::NONE);
-}
-
-#[test]
-fn scouts_leave_mainnet_blocks_at_node_receipts_and_state() {
-    let scouts = run_ahead_on_mainnet_blocks(true);
-    assert!(scouts.run > 0 && scouts.run <= scouts.posted, "{scouts:?}");
-}
-
-fn run_ahead_on_mainnet_blocks(scouts: bool) -> crate::ScoutStats {
-    let mut sent = crate::ScoutStats::NONE;
-    let parked = Parked::new();
-    parked.set_ahead(true);
-    parked.set_scouts(scouts);
+fn jittered_reads_leave_mainnet_blocks_at_node_receipts_and_state() {
+    let parked = Arc::new(Parked::new());
     let mut seed: u64 = 1;
     while seed <= 3 {
         for vector in BLOCKS.iter() {
@@ -2073,11 +1356,10 @@ fn run_ahead_on_mainnet_blocks(scouts: bool) -> crate::ScoutStats {
                 let input = block_input(vector, transactions.as_slice());
                 let state = shared_state(vector);
                 let natives = NoNatives;
-                let lanes = SharedNatives { natives: &natives };
                 let source = RefCell::new(JitterSource::new(&state, seed * 7919 + workers as u64));
                 parked.clear();
-                let (output, report) =
-                    match execute_block_served(&chainspec::BASE_MAINNET, &parked, &source, &natives, &lanes, &input, workers, 0) {
+                let (output, _) =
+                    match served(&parked, &source, &natives, &input, workers) {
                         Ok(done) => done,
                         Err(error) => panic!("block {} failed at {}: {:?}", vector.number, error.transaction_index, error.error),
                     };
@@ -2086,19 +1368,10 @@ fn run_ahead_on_mainnet_blocks(scouts: bool) -> crate::ScoutStats {
                 let mut db = prestate(vector);
                 db.apply(&output.state);
                 assert_eq!(post_state_mismatches(vector, &db), 0, "post-state of block {}", vector.number);
-                assert_eq!(report.fallbacks, 0);
-                assert_eq!(report.tainted, 0);
-                assert_eq!(report.rounds, 0);
-                sent.posted += report.scouts.posted;
-                sent.run += report.scouts.run;
             }
         }
         seed += 1;
     }
-    let ahead = parked.ahead_stats();
-    assert!(ahead.runs > 100 && ahead.used > 100, "{ahead:?}");
-    assert!(ahead.used <= ahead.posted && ahead.cold_used <= ahead.cold_posted, "{ahead:?}");
-    sent
 }
 
 struct PartialLens {
@@ -2114,25 +1387,25 @@ impl PartialLens {
 }
 
 impl Lens for PartialLens {
-    fn account(&self, _stripe: usize, address: &Address) -> Sight<Option<AccountInfo>> {
+    fn account(&self, _stripe: usize, address: &Address) -> Option<Option<AccountInfo>> {
         if !self.holds(address) {
-            return Sight::Away;
+            return None;
         }
         self.answers.fetch_add(1, Ordering::Relaxed);
         match self.state.account(address) {
-            Some(value) => Sight::Held(value),
-            None => Sight::Away,
+            Some(value) => Some(value),
+            None => None,
         }
     }
 
-    fn storage(&self, _stripe: usize, address: &Address, slot: &U256) -> Sight<U256> {
+    fn storage(&self, _stripe: usize, address: &Address, slot: &U256) -> Option<U256> {
         if !self.holds(&slot.to_be_bytes()) {
-            return Sight::Away;
+            return None;
         }
         self.answers.fetch_add(1, Ordering::Relaxed);
         match self.state.storage(address, slot) {
-            Some(value) => Sight::Held(value),
-            None => Sight::Away,
+            Some(value) => Some(value),
+            None => None,
         }
     }
 }
@@ -2146,15 +1419,15 @@ struct LendingSource<'a> {
 }
 
 impl<'a> Source for LendingSource<'a> {
-    fn account(&mut self, address: &Address) -> Fetch<Option<Option<AccountInfo>>> {
+    fn account(&mut self, address: &Address) -> Read<Option<AccountInfo>> {
         self.inner.account(address)
     }
 
-    fn storage(&mut self, address: &Address, slot: &U256) -> Fetch<Option<U256>> {
+    fn storage(&mut self, address: &Address, slot: &U256) -> Read<U256> {
         self.inner.storage(address, slot)
     }
 
-    fn code(&mut self, code_hash: &B256) -> Fetch<Option<Vec<u8>>> {
+    fn code(&mut self, code_hash: &B256) -> Read<Vec<u8>> {
         self.inner.code(code_hash)
     }
 
@@ -2188,116 +1461,9 @@ impl<'a> Source for LendingSource<'a> {
     }
 }
 
-struct Heeding<S> {
-    inner: S,
-    touches: HashSet<crate::Touch>,
-}
-
-impl<S: Source> Source for Heeding<S> {
-    fn account(&mut self, address: &Address) -> Fetch<Option<Option<AccountInfo>>> {
-        self.inner.account(address)
-    }
-
-    fn storage(&mut self, address: &Address, slot: &U256) -> Fetch<Option<U256>> {
-        self.inner.storage(address, slot)
-    }
-
-    fn code(&mut self, code_hash: &B256) -> Fetch<Option<Vec<u8>>> {
-        self.inner.code(code_hash)
-    }
-
-    fn block_hash(&mut self, number: u64) -> Option<B256> {
-        self.inner.block_hash(number)
-    }
-
-    fn progress(&mut self, wait: bool) -> bool {
-        self.inner.progress(wait)
-    }
-
-    fn lend(&mut self) -> Option<Arc<dyn Lens>> {
-        self.inner.lend()
-    }
-
-    fn starving(&mut self) -> bool {
-        self.inner.starving()
-    }
-
-    fn recall(&mut self) {
-        self.inner.recall();
-    }
-
-    fn heeds_writes(&self) -> bool {
-        true
-    }
-
-    fn written(&mut self, touches: &mut Vec<crate::Touch>) {
-        self.touches.extend(touches.drain(..));
-    }
-}
-
-fn heard<S: Source>(stage: &Stage, source: S, workers: usize) -> (BlockOutput, crate::Report, HashSet<crate::Touch>) {
-    let transactions: Vec<&[u8]> = stage.raws.iter().map(|raw| raw.as_slice()).collect();
-    let mut input = block_input(&BLOCKS[0], transactions.as_slice());
-    input.gas_limit = 1 << 40;
-    input.senders = Senders::Known(stage.senders.as_slice());
-    let source = RefCell::new(Heeding { inner: source, touches: HashSet::default() });
-    let parked = Parked::new();
-    crate::Serve::keep_habit(&mut crate::Server { parked: &parked, source: &source }, crate::Habit { wait: 64, ..crate::Habit::new() });
-    let (output, report) = execute_block_served(&chainspec::BASE_MAINNET, &parked, &source, &NoNatives, &SharedNatives { natives: &NoNatives }, &input, workers, 0).map_err(|error| error.transaction_index).unwrap();
-    (output, report, source.into_inner().touches)
-}
-
-fn silent(output: &BlockOutput, touches: &HashSet<crate::Touch>, address: &Address) -> usize {
-    let account = output.state.accounts.iter().find(|account| account.address == *address).unwrap();
-    let key = keccak::keccak256(address);
-    assert!(account.storage.iter().count() > 0);
-    account.storage.iter().filter(|(slot, _)| !touches.contains(&(key, Some(keccak::keccak256(&slot.to_be_bytes()))))).count()
-}
-
-const COUNT_THEN_WRITE_CALLERS_SLOT: [u8; 16] = [0x61, 0x20, 0x00, 0x5b, 0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x03, 0x57, 0x33, 0x33, 0x55, 0x00];
-const HISTORY: Address = [0x00, 0x00, 0xf9, 0x08, 0x27, 0xf1, 0xc5, 0x3a, 0x10, 0xcb, 0x7a, 0x02, 0x33, 0x5b, 0x17, 0x53, 0x20, 0x00, 0x29, 0x35];
-
-#[test]
-fn a_source_that_heeds_writes_hears_of_what_workers_and_the_block_itself_write() {
-    let target: Address = [0xd1; 20];
-    for workers in [1usize, 4] {
-        let mut stage = stage(&[(target, COUNT_THEN_WRITE_CALLERS_SLOT.to_vec(), Vec::new())], &[]);
-        let max_fee = word(BLOCKS[0].base_fee).add(word(BLOCKS[0].base_fee));
-        for index in 0..60u8 {
-            let sender: Address = [0x20 + index; 20];
-            stage.state.accounts.insert(sender, Some(AccountInfo { balance: U256::from_u64(1_000_000_000_000_000_000), nonce: 0, code_hash: KECCAK_EMPTY }));
-            stage.state.storage.insert((target, U256::from_be_slice(&sender).0), U256::ZERO);
-            stage.raws.push(call_tx(0, max_fee, &target, U256::ZERO, 4_000_000, &[]));
-            stage.senders.push(sender);
-        }
-        let (output, report, touches) = heard(&stage, JitterSource::new(&stage.state, 7), workers);
-        assert_eq!(report.fallbacks, 0);
-        assert_eq!(silent(&output, &touches, &target), 0);
-        assert_eq!(silent(&output, &touches, &HISTORY), 0);
-        assert!(stage.senders[1..].iter().all(|sender| touches.contains(&(keccak::keccak256(sender), None))));
-    }
-}
-
-#[test]
-fn a_source_that_heeds_writes_hears_of_a_transfer_before_a_slower_transaction_ends() {
-    let target: Address = [0xd1; 20];
-    let mut stage = stage(&[(target, COUNT_THEN_WRITE_CALLERS_SLOT.to_vec(), Vec::new())], &[]);
-    let max_fee = word(BLOCKS[0].base_fee).add(word(BLOCKS[0].base_fee));
-    for (from, to, gas) in [([0x21; 20], [0x22; 20], 21_000), ([0x23; 20], target, 4_000_000)] {
-        stage.state.accounts.insert(from, Some(AccountInfo { balance: U256::from_u64(1_000_000_000_000_000_000), nonce: 0, code_hash: KECCAK_EMPTY }));
-        stage.state.accounts.entry(to).or_insert(None);
-        stage.raws.push(call_tx(0, max_fee, &to, U256::ZERO, gas, &[]));
-        stage.senders.push(from);
-    }
-    let source = LaggingSource { state: &stage.state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 };
-    let (_, report, touches) = heard(&stage, source, 2);
-    assert!(report.fallbacks == 0 && report.led > 0);
-    assert!(touches.contains(&(keccak::keccak256(&[0x21; 20]), None)));
-}
-
 #[test]
 fn a_reader_releases_the_lens_between_blocks_and_bypasses_cells_on_hits() {
-    let parked = Parked::new();
+    let parked = Arc::new(Parked::new());
     let mut wait = crate::state::Wait::patient();
     let address = [0; 20];
     let slot = U256::ZERO;
@@ -2311,9 +1477,9 @@ fn a_reader_releases_the_lens_between_blocks_and_bypasses_cells_on_hits() {
         let lens = Arc::new(PartialLens { state: changed, salt: 1, answers: AtomicU64::new(0) });
         let source = RefCell::new(LendingSource { inner: JitterSource::new(&state, nonce), lens, lent: false, loans: 0, hunger: 0 });
         parked.clear();
-        parked.serve(&source, 0, &mut |_| {
-            assert_eq!(parked.account_within(&address, &mut wait), Some(Some(info)));
-            assert_eq!(parked.storage_within(&address, &slot, &mut wait), Some(value));
+        parked.serve(&source, 0, &mut || {
+            assert_eq!(parked.within(&crate::Key::Account(address), &mut wait).and_then(crate::Value::account), Some(Some(info)));
+            assert_eq!(parked.within(&crate::Key::Slot(address, slot.0), &mut wait).and_then(crate::Value::slot), Some(value));
             false
         });
         assert_eq!(parked.stats().reads, 0);
@@ -2325,39 +1491,34 @@ fn a_reader_releases_the_lens_between_blocks_and_bypasses_cells_on_hits() {
 fn workers_reading_through_a_lens_leave_mainnet_blocks_at_node_receipts_and_state() {
     let mut answers = 0u64;
     let mut loans = 0u64;
-    for ahead in [false, true] {
-        let parked = Parked::new();
-        parked.set_ahead(ahead);
-        for (index, vector) in BLOCKS.iter().enumerate() {
-            for (workers, probes) in [(1usize, 0u32), (4, 0), (16, 0), (8, 3)] {
-                let raws = raw_transactions(vector);
-                let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
-                let input = block_input(vector, transactions.as_slice());
-                let state = shared_state(vector);
-                let natives = NoNatives;
-                let lanes = SharedNatives { natives: &natives };
-                let lens = Arc::new(PartialLens { state: shared_state(vector), salt: (index * 16 + workers) as u8, answers: AtomicU64::new(0) });
-                let source = RefCell::new(LendingSource { inner: JitterSource::new(&state, 31 + workers as u64), lens, lent: false, loans: 0, hunger: 0 });
-                parked.clear();
-                let (output, report) =
-                    match execute_block_served(&chainspec::BASE_MAINNET, &parked, &source, &natives, &lanes, &input, workers, probes) {
-                        Ok(done) => done,
-                        Err(error) => panic!("block {} failed at {}: {:?}", vector.number, error.transaction_index, error.error),
-                    };
-                assert!(header_matches(vector, &output), "header fields of block {}", vector.number);
-                assert!(receipts_match(vector, &output), "receipts of block {}", vector.number);
-                let mut db = prestate(vector);
-                db.apply(&output.state);
-                assert_eq!(post_state_mismatches(vector, &db), 0, "post-state of block {}", vector.number);
-                assert_eq!(report.fallbacks, 0);
-                let source = source.into_inner();
-                assert!(!source.lent && Arc::strong_count(&source.lens) == 1);
-                answers += source.lens.answers.load(Ordering::Relaxed);
-                loans += source.loans;
-            }
+    let parked = Arc::new(Parked::new());
+    for (index, vector) in BLOCKS.iter().enumerate() {
+        for workers in [1usize, 4, 8, 16] {
+            let raws = raw_transactions(vector);
+            let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
+            let input = block_input(vector, transactions.as_slice());
+            let state = shared_state(vector);
+            let natives = NoNatives;
+            let lens = Arc::new(PartialLens { state: shared_state(vector), salt: (index * 16 + workers) as u8, answers: AtomicU64::new(0) });
+            let source = RefCell::new(LendingSource { inner: JitterSource::new(&state, 31 + workers as u64), lens, lent: false, loans: 0, hunger: 0 });
+            parked.clear();
+            let (output, _) =
+                match served(&parked, &source, &natives, &input, workers) {
+                    Ok(done) => done,
+                    Err(error) => panic!("block {} failed at {}: {:?}", vector.number, error.transaction_index, error.error),
+                };
+            assert!(header_matches(vector, &output), "header fields of block {}", vector.number);
+            assert!(receipts_match(vector, &output), "receipts of block {}", vector.number);
+            let mut db = prestate(vector);
+            db.apply(&output.state);
+            assert_eq!(post_state_mismatches(vector, &db), 0, "post-state of block {}", vector.number);
+            let source = source.into_inner();
+            assert!(!source.lent && Arc::strong_count(&source.lens) == 1);
+            answers += source.lens.answers.load(Ordering::Relaxed);
+            loans += source.loans;
         }
     }
-    assert!(answers > 1_000 && loans > 50, "answers {answers} loans {loans}");
+    assert!(answers > 500 && loans as usize >= 4 * BLOCKS.len(), "answers {answers} loans {loans}");
 }
 
 struct QueuedSource<'a> {
@@ -2370,23 +1531,23 @@ struct QueuedSource<'a> {
 }
 
 impl<'a> Source for QueuedSource<'a> {
-    fn account(&mut self, address: &Address) -> Fetch<Option<Option<AccountInfo>>> {
+    fn account(&mut self, address: &Address) -> Read<Option<AccountInfo>> {
         self.fetches += 1;
         if self.held.contains(address) {
-            return Fetch::Ready(self.state.account(address));
+            return Read::of(self.state.account(address));
         }
         let next = self.tokens.len() as u64 + 1;
         self.tokens.insert(*address, next);
         self.inflight.push_back(*address);
-        Fetch::Pending(next)
+        Read::Pending(next)
     }
 
-    fn storage(&mut self, _address: &Address, _slot: &U256) -> Fetch<Option<U256>> {
-        Fetch::Ready(None)
+    fn storage(&mut self, _address: &Address, _slot: &U256) -> Read<U256> {
+        Read::Failed
     }
 
-    fn code(&mut self, _code_hash: &B256) -> Fetch<Option<Vec<u8>>> {
-        Fetch::Ready(None)
+    fn code(&mut self, _code_hash: &B256) -> Read<Vec<u8>> {
+        Read::Failed
     }
 
     fn block_hash(&mut self, _number: u64) -> Option<B256> {
@@ -2417,12 +1578,12 @@ fn state_of(vector: &BlockVector, address: &Address) -> Option<Option<AccountInf
 struct BlankLens;
 
 impl Lens for BlankLens {
-    fn account(&self, _stripe: usize, _address: &Address) -> Sight<Option<AccountInfo>> {
-        Sight::Away
+    fn account(&self, _stripe: usize, _address: &Address) -> Option<Option<AccountInfo>> {
+        None
     }
 
-    fn storage(&self, _stripe: usize, _address: &Address, _slot: &U256) -> Sight<U256> {
-        Sight::Away
+    fn storage(&self, _stripe: usize, _address: &Address, _slot: &U256) -> Option<U256> {
+        None
     }
 }
 
@@ -2466,24 +1627,24 @@ impl<'a> OnePageSource<'a> {
 }
 
 impl<'a> Source for OnePageSource<'a> {
-    fn account(&mut self, address: &Address) -> Fetch<Option<Option<AccountInfo>>> {
+    fn account(&mut self, address: &Address) -> Read<Option<AccountInfo>> {
         match self.ask(account_key(address)) {
-            None => Fetch::Ready(self.state.account(address)),
-            Some(token) => Fetch::Pending(token),
+            None => Read::of(self.state.account(address)),
+            Some(token) => Read::Pending(token),
         }
     }
 
-    fn storage(&mut self, address: &Address, slot: &U256) -> Fetch<Option<U256>> {
+    fn storage(&mut self, address: &Address, slot: &U256) -> Read<U256> {
         match self.ask(slot_key(address, slot)) {
-            None => Fetch::Ready(self.state.storage(address, slot)),
-            Some(token) => Fetch::Pending(token),
+            None => Read::of(self.state.storage(address, slot)),
+            Some(token) => Read::Pending(token),
         }
     }
 
-    fn code(&mut self, code_hash: &B256) -> Fetch<Option<Vec<u8>>> {
+    fn code(&mut self, code_hash: &B256) -> Read<Vec<u8>> {
         match self.ask(code_key(code_hash)) {
-            None => Fetch::Ready(self.state.code(code_hash)),
-            Some(token) => Fetch::Pending(token),
+            None => Read::of(self.state.code(code_hash)),
+            Some(token) => Read::Pending(token),
         }
     }
 
@@ -2536,10 +1697,9 @@ fn a_source_with_room_for_one_page_answers_every_read() {
             let input = block_input(vector, transactions.as_slice());
             let state = shared_state(vector);
             let natives = NoNatives;
-            let lanes = SharedNatives { natives: &natives };
-            let parked = Parked::new();
+            let parked = Arc::new(Parked::new());
             let source = RefCell::new(OnePageSource { state: &state, held: None, loading: None, spare: true, lent: false, reads: 0, fetches: 0, polls: 0, landed: Vec::new() });
-            let output = match execute_block_served(&chainspec::BASE_MAINNET, &parked, &source, &natives, &lanes, &input, workers, 0) {
+            let output = match served(&parked, &source, &natives, &input, workers) {
                 Ok((output, _)) => output,
                 Err(error) => panic!("block {} failed at {}: {:?}", vector.number, error.transaction_index, error.error),
             };
@@ -2561,17 +1721,17 @@ fn a_landing_revisits_only_the_reads_it_answers() {
     }
     let count = addresses.len() as u64;
     assert!(count > 40);
-    let parked = Parked::new();
+    let parked = Arc::new(Parked::new());
     let source = RefCell::new(QueuedSource { state: &state, tokens: HashMap::default(), inflight: VecDeque::new(), held: HashSet::default(), landed: Vec::new(), fetches: 0 });
     std::thread::scope(|scope| {
         for address in addresses.iter() {
             let parked = &parked;
             scope.spawn(move || {
-                assert_eq!(StateReader::account(parked, address), state_of(vector, address));
+                assert_eq!(StateReader::account(parked.as_ref(), address), state_of(vector, address));
                 parked.leave();
             });
         }
-        parked.serve(&source, count as u32, &mut |_| false);
+        parked.serve(&source, count as u32, &mut || false);
     });
     let source = source.into_inner();
     assert_eq!(source.held.len() as u64, count);
@@ -2641,286 +1801,16 @@ fn serial_output(stage: &Stage) -> BlockOutput {
     serial.finish().0
 }
 
-fn play_ahead(stage: &Stage, parked: &Parked, source: &RefCell<JitterSource<'_>>, workers: usize) -> BlockOutput {
+fn play(stage: &Stage, parked: &Arc<Parked>, source: &RefCell<JitterSource<'_>>, workers: usize) -> BlockOutput {
     let vector = &BLOCKS[0];
     let transactions: Vec<&[u8]> = stage.raws.iter().map(|raw| raw.as_slice()).collect();
     let mut input = block_input(vector, transactions.as_slice());
     input.senders = Senders::Known(stage.senders.as_slice());
     let natives = NoNatives;
-    let lanes = SharedNatives { natives: &natives };
-    match execute_block_served(&chainspec::BASE_MAINNET, parked, source, &natives, &lanes, &input, workers, 0) {
-        Ok((output, report)) => {
-            assert_eq!(report.fallbacks, 0);
-            assert_eq!(report.tainted, 0);
-            output
-        }
+    match served(parked, source, &natives, &input, workers) {
+        Ok((output, _)) => output,
         Err(error) => panic!("block failed at {}: {:?}", error.transaction_index, error.error),
     }
-}
-
-fn calls_each(target: &Address, words: impl Iterator<Item = u8>) -> Vec<u8> {
-    let mut code: Vec<u8> = Vec::new();
-    for word in words {
-        code.extend_from_slice(&[0x60, word, 0x5f, 0x52, 0x5f, 0x5f, 0x60, 0x20, 0x5f, 0x5f, 0x73]);
-        code.extend_from_slice(target);
-        code.extend_from_slice(&[0x5a, 0xf1, 0x50]);
-    }
-    code.push(0x00);
-    code
-}
-
-fn play_scouted<S: Source>(stage: &Stage, source: S, scouts: bool) -> (S, crate::Report) {
-    let transactions: Vec<&[u8]> = stage.raws.iter().map(|raw| raw.as_slice()).collect();
-    let mut input = block_input(&BLOCKS[0], transactions.as_slice());
-    input.senders = Senders::Known(stage.senders.as_slice());
-    let lanes = SharedNatives { natives: &NoNatives };
-    let parked = Parked::new();
-    parked.set_ahead(true);
-    parked.set_scouts(scouts);
-    let source = RefCell::new(source);
-    let (output, report) = match execute_block_served(&chainspec::BASE_MAINNET, &parked, &source, &NoNatives, &lanes, &input, 8, 0) {
-        Ok(done) => done,
-        Err(error) => panic!("block failed at {}: {:?}", error.transaction_index, error.error),
-    };
-    assert_eq!(output.receipts_root, serial_output(stage).receipts_root);
-    assert_eq!((report.fallbacks, report.tainted, report.rounds), (0, 0, 0));
-    (source.into_inner(), report)
-}
-
-#[test]
-fn idle_workers_run_the_calls_still_to_come_and_the_transaction_waits_for_fewer_reads() {
-    let (batch, chain, idle): (Address, Address, Address) = ([0xe3; 20], [0xe4; 20], [0xe5; 20]);
-    let links = (0..8u64).flat_map(|call| (0..6u64).map(move |link| (call + 20 * link, call + 20 * (link + 1)))).collect();
-    let code = vec![0x5f, 0x35, 0x54, 0x54, 0x54, 0x54, 0x54, 0x54, 0x50, 0x00];
-    let stage = stage(&[(batch, calls_each(&chain, 0..8), Vec::new()), (chain, code, links), (idle, vec![0x00], Vec::new())], &[idle, idle, idle, idle, idle, idle, idle, batch]);
-    let slow = || SlowSource { inner: LaggingSource { state: &stage.state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 } };
-    let helped = (0..60).any(|_| {
-        let (_, alone) = play_scouted(&stage, slow(), false);
-        assert_eq!(alone.scouts, crate::ScoutStats::NONE);
-        let (_, report) = play_scouted(&stage, slow(), true);
-        assert!(report.scouts.posted <= 7);
-        alone.longest_stops >= 16 && report.scouts.run >= 5 && report.longest_stops <= alone.longest_stops * 2 / 3
-    });
-    assert!(helped);
-}
-
-#[test]
-fn a_call_that_fails_alone_is_run_again_after_the_calls_before_it() {
-    let (batch, vault, idle): (Address, Address, Address) = ([0xe3; 20], [0xe4; 20], [0xe5; 20]);
-    let links = (0..6u64).flat_map(|call| (0..6u64).map(move |link| (call + 20 * link, call + 20 * (link + 1)))).collect();
-    let code = vec![
-        0x5f, 0x35, 0x80, 0x60, 0x80, 0x16, 0x60, 0x1d, 0x57, 0x80, 0x60, 0x80, 0x01, 0x54, 0x60, 0x14, 0x57, 0x5f, 0x5f, 0xfd,
-        0x5b, 0x54, 0x54, 0x54, 0x54, 0x54, 0x54, 0x50, 0x00, 0x5b, 0x60, 0x01, 0x90, 0x55, 0x00,
-    ];
-    let allowed_then_spent = (0..6u8).flat_map(|call| [0x80 + call, call]);
-    let stage = stage(&[(batch, calls_each(&vault, allowed_then_spent), Vec::new()), (vault, code, links), (idle, vec![0x00], Vec::new())], &[idle, idle, idle, idle, idle, idle, idle, batch]);
-    let slow = || SlowSource { inner: LaggingSource { state: &stage.state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 } };
-    let helped = (0..60).any(|_| {
-        let (_, alone) = play_scouted(&stage, slow(), false);
-        let (_, report) = play_scouted(&stage, slow(), true);
-        assert!(report.scouts.mended <= report.scouts.again && report.scouts.again <= 2 * report.scouts.posted, "{:?}", report.scouts);
-        alone.longest_stops >= 18 && report.scouts.mended >= 4 && report.longest_stops <= alone.longest_stops * 2 / 3
-    });
-    assert!(helped);
-}
-
-#[test]
-fn a_scout_waiting_for_a_read_that_never_lands_is_called_back_when_its_transaction_ends() {
-    let (batch, gate, idle): (Address, Address, Address) = ([0xe3; 20], [0xe4; 20], [0xe5; 20]);
-    let code = vec![0x5f, 0x35, 0x60, 0x10, 0x57, 0x60, 0x01, 0x54, 0x54, 0x54, 0x50, 0x60, 0x01, 0x5f, 0x55, 0x00, 0x5b, 0x5f, 0x54, 0x60, 0x1a, 0x57, 0x60, 0x63, 0x54, 0x50, 0x5b, 0x00];
-    let stage = stage(&[(batch, calls_each(&gate, 0..2), Vec::new()), (gate, code, vec![(1, 2), (2, 3), (3, 4)]), (idle, vec![0x00], Vec::new())], &[idle, idle, idle, idle, idle, idle, idle, batch]);
-    let lost = slot_key(&gate, &U256::from_u64(99));
-    let called_back = (0..40u64).any(|seed| {
-        let mut source = JitterSource::new(&stage.state, 7 + seed * 31);
-        source.stuck.insert(lost.clone());
-        let began = std::time::Instant::now();
-        let (source, report) = play_scouted(&stage, source, true);
-        report.scouts.run > 0 && source.asked.contains(&lost) && began.elapsed().as_millis() < 500
-    });
-    assert!(called_back);
-}
-
-#[test]
-fn reads_that_do_not_need_the_missing_value_are_posted_before_it_lands() {
-    let reader: Address = [0xe2; 20];
-    let mut code: Vec<u8> = vec![0x5f, 0x54, 0x54, 0x50];
-    for slot in 1..=5u8 {
-        code.extend_from_slice(&[0x60, slot, 0x54, 0x50]);
-    }
-    code.push(0x00);
-    let storage: Vec<(u64, u64)> = vec![(0, 77), (77, 1), (1, 1), (2, 1), (3, 1), (4, 1), (5, 1)];
-    let stage = stage(&[(reader, code, storage)], &[reader]);
-    let parked = Parked::new();
-    parked.set_ahead(true);
-    let source = RefCell::new(JitterSource::new(&stage.state, 99));
-    let slot = |number: u64| slot_key(&reader, &U256::from_u64(number));
-    source.borrow_mut().held = Some((slot(0), (1..=5).map(slot).collect()));
-    let output = play_ahead(&stage, &parked, &source, 2);
-    assert_eq!(output.receipts_root, serial_output(&stage).receipts_root);
-    let source = source.into_inner();
-    let before = match &source.release {
-        Some(before) => before,
-        None => panic!("the held read landed without the others being asked for"),
-    };
-    assert!(before.contains(&slot(0)));
-    assert!(!before.contains(&slot(77)));
-    assert!(source.asked.contains(&slot(77)));
-}
-
-#[test]
-fn the_code_of_a_contract_a_copy_could_not_enter_is_read_before_the_blocked_read_lands() {
-    let caller: Address = [0xe6; 20];
-    let callee: Address = [0xe7; 20];
-    let mut code: Vec<u8> = vec![0x5f, 0x54, 0x50, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x73];
-    code.extend_from_slice(&callee);
-    code.extend_from_slice(&[0x5a, 0xf1, 0x00]);
-    let inner: Vec<u8> = vec![0x60, 1, 0x54, 0x00];
-    let inner_hash = keccak::keccak256(&inner);
-    let stage = stage(&[(caller, code, vec![(0, 9)]), (callee, inner, vec![(1, 4)])], &[caller]);
-    let parked = Parked::new();
-    parked.set_ahead(true);
-    let source = RefCell::new(JitterSource::new(&stage.state, 41));
-    source.borrow_mut().held = Some((slot_key(&caller, &U256::ZERO), vec![account_key(&callee), code_key(&inner_hash)]));
-    let output = play_ahead(&stage, &parked, &source, 2);
-    assert_eq!(output.receipts_root, serial_output(&stage).receipts_root);
-    assert!(source.into_inner().release.is_some());
-}
-
-#[test]
-fn what_the_transactions_name_is_read_while_the_first_one_still_waits_for_its_sender() {
-    let (plain, proxy, target, one, other): (Address, Address, Address, Address, Address) =
-        ([0xd1; 20], [0xd2; 20], [0xd3; 20], [0xd4; 20], [0xd5; 20]);
-    let pointer = |to: &Address| {
-        let mut code = vec![0xef, 0x01, 0x00];
-        code.extend_from_slice(to);
-        code
-    };
-    let (plain_code, target_code) = (vec![0x60, 1, 0x50, 0x00], vec![0x60, 2, 0x50, 0x00]);
-    let contracts = [
-        (plain, plain_code.clone(), vec![]),
-        (proxy, pointer(&target), vec![]),
-        (target, target_code.clone(), vec![(6, 1)]),
-        (one, pointer(&other), vec![]),
-        (other, pointer(&one), vec![]),
-    ];
-    let mut stage = stage(&contracts, &[plain, proxy, one]);
-    let listed = listed_call_tx(1, word(BLOCKS[0].base_fee).add(word(BLOCKS[0].base_fee)), &plain, &target, &U256::from_u64(6));
-    stage.raws.push(listed);
-    stage.senders.push(stage.senders[1]);
-    let mut awaited: Vec<Vec<u8>> = stage.senders[2..4].iter().map(account_key).collect();
-    awaited.extend([plain, proxy, target, one, other].iter().map(account_key));
-    awaited.push(slot_key(&target, &U256::from_u64(6)));
-    let decoded = awaited.clone();
-    let codes = [&plain_code, &pointer(&target), &target_code, &pointer(&other), &pointer(&one)].map(|code| code_key(&keccak::keccak256(code)));
-    awaited.extend(codes.iter().cloned());
-    let serial = serial_output(&stage);
-    for seed in 1..20 {
-        let parked = Parked::new();
-        parked.set_ahead(true);
-        let source = RefCell::new(JitterSource::new(&stage.state, seed));
-        source.borrow_mut().held = Some((account_key(&stage.senders[1]), awaited.clone()));
-        let output = play_ahead(&stage, &parked, &source, 1);
-        assert_eq!(output.receipts_root, serial.receipts_root);
-        assert!(source.into_inner().release.is_some(), "seed {seed}");
-        parked.clear();
-        let source = RefCell::new(JitterSource::new(&stage.state, 100 + seed));
-        source.borrow_mut().held = Some((account_key(&stage.senders[1]), decoded.clone()));
-        let output = play_ahead(&stage, &parked, &source, 1);
-        assert_eq!(output.receipts_root, serial.receipts_root);
-        let source = source.into_inner();
-        assert!(source.release.is_some(), "seed {seed} with every contract decoded");
-        assert!(codes.iter().all(|code| !source.asked.contains(code)));
-    }
-}
-
-#[test]
-fn a_wrong_guess_leaves_no_write_log_or_value_behind() {
-    let judge: Address = [0xe3; 20];
-    let helper: Address = [0xe4; 20];
-    let mut wasted: u64 = 0;
-    for salt in 1..=24u8 {
-        let mut wrong: Vec<u8> = Vec::new();
-        wrong.extend_from_slice(&[0x60, 0xde, 0x60, 10, 0x55]);
-        wrong.extend_from_slice(&[0x60, 0xad, 0x5f, 0x5d]);
-        wrong.extend_from_slice(&[0x60, 0x20, 0x5f, 0xa0]);
-        wrong.extend_from_slice(&[0x5f, 0x5f, 0x5f, 0x5f, 0x60, 9, 0x73]);
-        wrong.extend_from_slice(&helper);
-        wrong.extend_from_slice(&[0x61, 0xff, 0xff, 0xf1, 0x50]);
-        wrong.extend_from_slice(&[0x60, 20, 0x54, 0x60, 0x40, 0x52, 0x00]);
-        let mut code: Vec<u8> = vec![0x60, salt, 0x50, 0x5f, 0x54, 0x60, 0, 0x57];
-        code.extend_from_slice(wrong.as_slice());
-        let target = code.len() as u8;
-        code[6] = target;
-        code.push(0x5b);
-        code.extend_from_slice(&[0x60, 10, 0x54, 0x5f, 0x5c, 0x01, 0x60, 0x40, 0x51, 0x01, 0x47, 0x01, 0x60, 11, 0x55]);
-        code.extend_from_slice(&[0x60, 0x20, 0x60, 0x40, 0xa0]);
-        code.extend_from_slice(&[0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x73]);
-        code.extend_from_slice(&helper);
-        code.extend_from_slice(&[0x5a, 0xf1, 0x60, 12, 0x55, 0x00]);
-        let helped: Vec<u8> = vec![0x60, 30, 0x54, 0x60, 1, 0x01, 0x60, 30, 0x55, 0x00];
-        let storage: Vec<(u64, u64)> = vec![(0, 1), (10, 4), (11, 0), (12, 0), (20, 6)];
-        let stage = stage(&[(judge, code, storage), (helper, helped, vec![(30, 8)])], &[judge, helper, judge]);
-        let parked = Parked::new();
-        parked.set_ahead(true);
-        let source = RefCell::new(JitterSource::new(&stage.state, 1000 + salt as u64));
-        source.borrow_mut().held = Some((slot_key(&judge, &U256::ZERO), vec![slot_key(&judge, &U256::from_u64(20))]));
-        let output = play_ahead(&stage, &parked, &source, 2);
-        let expected = serial_output(&stage);
-        assert_eq!(output.receipts_root, expected.receipts_root);
-        assert_eq!(output.gas_used, expected.gas_used);
-        let mut db = stage.db;
-        db.apply(&output.state);
-        assert_eq!(db.storage_value(&judge, U256::from_u64(10)), U256::from_u64(4));
-        assert_eq!(db.storage_value(&judge, U256::from_u64(12)), U256::ONE);
-        assert_eq!(db.storage_value(&helper, U256::from_u64(30)), U256::from_u64(11));
-        for read in output.receipts.iter() {
-            assert!(read.logs.len() <= 1);
-        }
-        assert!(source.borrow().release.is_some(), "the copy never took the wrong side");
-        wasted += parked.ahead_stats().posted - parked.ahead_stats().used;
-    }
-    assert!(wasted >= 24, "{wasted}");
-}
-
-fn forked(wrong: &[u8], right: &[u8]) -> Vec<u8> {
-    let mut code: Vec<u8> = vec![0x5f, 0x54, 0x61, 0, 0, 0x57];
-    code.extend_from_slice(wrong);
-    code.push(0x00);
-    let target = code.len();
-    code[3] = (target >> 8) as u8;
-    code[4] = target as u8;
-    code.push(0x5b);
-    code.extend_from_slice(right);
-    code.push(0x00);
-    code
-}
-
-#[test]
-fn a_read_a_copy_abandoned_in_one_block_still_lands_in_the_next() {
-    let (done, finished) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let judge: Address = [0xe5; 20];
-        let code = forked(&[0x60, 20, 0x54, 0x60, 21, 0x55], &[]);
-        let parked = Parked::new();
-        parked.set_ahead(true);
-        let slot = |number: u64| slot_key(&judge, &U256::from_u64(number));
-        let first = stage(&[(judge, code.clone(), vec![(0, 1), (20, 6), (21, 0)])], &[judge]);
-        let source = RefCell::new(JitterSource::new(&first.state, 5));
-        source.borrow_mut().held = Some((slot(0), vec![slot(20)]));
-        source.borrow_mut().stuck.insert(slot(20));
-        let output = play_ahead(&first, &parked, &source, 2);
-        assert_eq!(output.receipts_root, serial_output(&first).receipts_root);
-        assert!(source.borrow().release.is_some());
-        parked.clear();
-        let second = stage(&[(judge, code, vec![(0, 0), (20, 6), (21, 0)])], &[judge]);
-        let source = RefCell::new(JitterSource::new(&second.state, 6));
-        let output = play_ahead(&second, &parked, &source, 2);
-        assert_eq!(output.receipts_root, serial_output(&second).receipts_root);
-        let mut db = second.db;
-        db.apply(&output.state);
-        done.send(db.storage_value(&judge, U256::from_u64(21))).unwrap();
-    });
-    assert_eq!(finished.recv_timeout(std::time::Duration::from_secs(60)), Ok(U256::from_u64(6)));
 }
 
 #[test]
@@ -2936,13 +1826,12 @@ fn what_a_block_of_deposits_asked_for_still_lands_in_the_next() {
         let calls = stage(&[(reader, code, Vec::new())], &[reader]);
         let (first, second) = (serial_output(&deposits), serial_output(&calls));
         for seed in 1..20 {
-            let parked = Parked::new();
-            parked.set_ahead(true);
+            let parked = Arc::new(Parked::new());
             let source = RefCell::new(JitterSource::new(&deposits.state, seed));
-            assert_eq!(play_ahead(&deposits, &parked, &source, 1).receipts_root, first.receipts_root);
+            assert_eq!(play(&deposits, &parked, &source, 1).receipts_root, first.receipts_root);
             parked.clear();
             let source = RefCell::new(JitterSource::new(&calls.state, 100 + seed));
-            assert_eq!(play_ahead(&calls, &parked, &source, 1).receipts_root, second.receipts_root);
+            assert_eq!(play(&calls, &parked, &source, 1).receipts_root, second.receipts_root);
             assert_eq!(parked.stats().repeats, 0);
         }
         done.send(()).unwrap();
@@ -2956,17 +1845,17 @@ struct Forgetful<'a> {
 }
 
 impl Source for Forgetful<'_> {
-    fn account(&mut self, address: &Address) -> Fetch<Option<Option<AccountInfo>>> {
+    fn account(&mut self, address: &Address) -> Read<Option<AccountInfo>> {
         self.asked += 1;
-        if self.asked == 1 { Fetch::Pending(7) } else { Fetch::Ready(self.state.account(address)) }
+        if self.asked == 1 { Read::Pending(7) } else { Read::of(self.state.account(address)) }
     }
 
-    fn storage(&mut self, _address: &Address, _slot: &U256) -> Fetch<Option<U256>> {
-        Fetch::Ready(None)
+    fn storage(&mut self, _address: &Address, _slot: &U256) -> Read<U256> {
+        Read::Failed
     }
 
-    fn code(&mut self, _code_hash: &B256) -> Fetch<Option<Vec<u8>>> {
-        Fetch::Ready(None)
+    fn code(&mut self, _code_hash: &B256) -> Read<Vec<u8>> {
+        Read::Failed
     }
 
     fn block_hash(&mut self, _number: u64) -> Option<B256> {
@@ -2982,60 +1871,16 @@ impl Source for Forgetful<'_> {
 fn a_reader_that_gets_no_answer_asks_again() {
     let state = shared_state(&BLOCKS[0]);
     let address = *state.accounts.keys().next().unwrap();
-    let parked = Parked::new();
+    let parked = Arc::new(Parked::new());
     let source = RefCell::new(Forgetful { state: &state, asked: 0 });
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            assert_eq!(StateReader::account(&parked, &address), state.account(&address));
+            assert_eq!(StateReader::account(parked.as_ref(), &address), state.account(&address));
             parked.leave();
         });
-        parked.serve(&source, 1, &mut |_| false);
+        parked.serve(&source, 1, &mut || false);
     });
     assert!(source.borrow().asked >= 2 && parked.stats().repeats >= 1);
-}
-
-fn longest_streak(judge: Address, read: &[u8], right: &[u8], calls: &[Address], watched: Vec<u8>) -> u64 {
-    let mut wrong: Vec<u8> = Vec::new();
-    for number in 100..250u8 {
-        wrong.extend_from_slice(&[0x60, number, 0x54, 0x50]);
-    }
-    wrong.extend_from_slice(read);
-    let code = forked(wrong.as_slice(), right);
-    let stage = stage(&[(judge, code, vec![(0, 1), (1, 9), (2, 0)])], calls);
-    let parked = Parked::new();
-    parked.set_ahead(true);
-    let slot = |number: u64| slot_key(&judge, &U256::from_u64(number));
-    let mut jitter = JitterSource::new(&stage.state, 7);
-    let mut awaited: Vec<Vec<u8>> = (100..250).map(slot).collect();
-    awaited.push(watched.clone());
-    jitter.held = Some((slot(0), awaited));
-    jitter.stuck.extend((100..250).map(slot));
-    jitter.watched = Some(Streak::new(watched));
-    let source = RefCell::new(jitter);
-    let output = play_ahead(&stage, &parked, &source, 1);
-    assert_eq!(output.receipts_root, serial_output(&stage).receipts_root);
-    let source = source.into_inner();
-    assert!((100..250).all(|number| source.asked.contains(&slot(number))));
-    source.watched.unwrap().length
-}
-
-#[test]
-fn a_hinted_slot_is_polled_every_round_once_the_transaction_waits_on_it() {
-    let judge: Address = [0xe6; 20];
-    let watched = slot_key(&judge, &U256::ONE);
-    let length = longest_streak(judge, &[0x60, 1, 0x54, 0x50], &[0x60, 1, 0x54, 0x60, 2, 0x55], &[judge], watched);
-    assert!(length >= 40, "{length}");
-}
-
-#[test]
-fn a_hinted_sender_is_polled_every_round_once_its_transaction_waits_on_it() {
-    let judge: Address = [0xe7; 20];
-    let sender: Address = [0x62; 20];
-    let mut read: Vec<u8> = vec![0x73];
-    read.extend_from_slice(&sender);
-    read.extend_from_slice(&[0x31, 0x50]);
-    let length = longest_streak(judge, read.as_slice(), &[], &[judge, judge], account_key(&sender));
-    assert!(length >= 40, "{length}");
 }
 
 fn stamped_commits(alter: fn(&mut executor::BlockContext)) -> Vec<bool> {
@@ -3068,7 +1913,6 @@ fn stamped_commits(alter: fn(&mut executor::BlockContext)) -> Vec<bool> {
     let mut input = block_input(vector, transactions.as_slice());
     input.senders = Senders::Known(&senders);
     let natives = NoNatives;
-    let lanes = SharedNatives { natives: &natives };
     let l1_info = match types::decode(transactions[0]) {
         Ok(first) => l1fee::parse_l1_info(first.input()).ok(),
         Err(_) => None,
@@ -3083,9 +1927,9 @@ fn stamped_commits(alter: fn(&mut executor::BlockContext)) -> Vec<bool> {
     let mut committed: Vec<bool> = Vec::new();
     for position in 1..3 {
         let (mut speculations, _) =
-            crate::speculate_all(&guessed, &state, &lanes, &[], &[], &transactions[position..position + 1], Some(&senders[position..position + 1]), 1);
+            crate::speculate_all(guessed.clone(), &state, natives, (&[], &[]), &transactions[position..position + 1], &senders[position..position + 1], 1);
         committed.push(match speculations.remove(0) {
-            Some(speculation) => executor.commit(speculation),
+            Some(speculation) => executor.commit(speculation, executor::Base::Moved),
             None => false,
         });
     }
@@ -3116,39 +1960,10 @@ fn commit_credit_block(block: &CreditBlock, input: &BlockInput<'_>, speculations
     speculations
         .into_iter()
         .map(|speculation| match speculation {
-            Some(speculation) => executor.commit(speculation),
+            Some(speculation) => executor.commit(speculation, executor::Base::Moved),
             None => false,
         })
         .collect()
-}
-
-#[test]
-fn known_speculations_stand_in_for_execution_and_later_transactions_read_through_their_credits() {
-    let block = credit_block();
-    let transactions: Vec<&[u8]> = block.raws.iter().map(|raw| raw.as_slice()).collect();
-    let mut input = block_input(&BLOCKS[0], transactions.as_slice());
-    input.senders = Senders::Known(block.senders.as_slice());
-    let natives = NoNatives;
-    let lanes = SharedNatives { natives: &natives };
-    let context = credit_executor(&block, &input, &natives).context().clone();
-    let batch = |known: Vec<Option<executor::Speculation>>| {
-        crate::speculate_served::<_, _, crate::Unserved>(&context, &block.state, &lanes, &[], &[], &transactions[1..], Some(&block.senders[1..]), known, 0, 4, None, None)
-    };
-    let (full, _) = batch(Vec::new());
-    assert_eq!(commit_credit_block(&block, &input, full.clone()), vec![true; 10]);
-
-    let (topped, report) = batch(full[..9].to_vec());
-    assert_eq!(report.executions, 1);
-    assert_eq!(commit_credit_block(&block, &input, topped), vec![true; 10]);
-
-    let (mut alone, _) = crate::speculate_all(&context, &block.state, &lanes, &[], &[], &transactions[10..], Some(&block.senders[10..]), 1);
-    assert_eq!(commit_credit_block(&block, &input, (0..9).map(|_| None).chain(alone.clone()).collect())[9], false);
-    let mut known: Vec<Option<executor::Speculation>> = full[..9].to_vec();
-    known.push(alone.remove(0));
-    let (refreshed, report) = batch(known);
-    assert_eq!(report.executions, 1);
-    assert_eq!(report.aborts, 1);
-    assert_eq!(commit_credit_block(&block, &input, refreshed), vec![true; 10]);
 }
 
 #[test]
@@ -3158,17 +1973,17 @@ fn a_passed_deadline_stops_new_executions_and_returns_only_executed_speculations
     let mut input = block_input(&BLOCKS[0], transactions.as_slice());
     input.senders = Senders::Known(block.senders.as_slice());
     let natives = NoNatives;
-    let lanes = SharedNatives { natives: &natives };
     let context = credit_executor(&block, &input, &natives).context().clone();
-    let batch = |known: Vec<Option<executor::Speculation>>, deadline: u64| {
-        crate::speculate_served::<_, _, crate::Unserved>(&context, &block.state, &lanes, &[], &[], &transactions[1..], Some(&block.senders[1..]), known, deadline, 4, None, None)
+    let crew = crate::Crew::new(Arc::new(Parked::new()));
+    let source = RefCell::new(JitterSource::new(&block.state, 1));
+    let batch = |limit: Option<u64>| {
+        crew.base().limit(limit);
+        crew.speculate(context.clone(), natives, (&[], &[]), &transactions[1..], &block.senders[1..], &source, 4)
     };
-    let (full, _) = batch(Vec::new(), 0);
-    let (halted, report) = batch(full[..5].to_vec(), 1);
+    let (halted, report) = batch(Some(0));
     assert_eq!(report.executions, 0);
-    assert_eq!(halted.iter().map(|speculation| speculation.is_some()).collect::<Vec<bool>>(), vec![true, true, true, true, true, false, false, false, false, false]);
-    let (resumed, report) = batch(halted, 0);
-    assert!(report.executions >= 5 && report.executions < 10);
+    assert!(halted.iter().all(Option::is_none));
+    let (resumed, _) = batch(None);
     assert_eq!(commit_credit_block(&block, &input, resumed), vec![true; 10]);
 }
 
@@ -3206,10 +2021,9 @@ fn a_reader_that_expires_during_the_batch_stops_new_executions() {
     let mut input = block_input(&BLOCKS[0], transactions.as_slice());
     input.senders = Senders::Known(block.senders.as_slice());
     let natives = NoNatives;
-    let lanes = SharedNatives { natives: &natives };
     let context = credit_executor(&block, &input, &natives).context().clone();
     let patient = Patient { state: &block.state, asked: AtomicU64::new(0) };
-    let (speculations, report) = crate::speculate_all(&context, &patient, &lanes, &[], &[], &transactions[1..], Some(&block.senders[1..]), 1);
+    let (speculations, report) = crate::speculate_all(context.clone(), &patient, natives, (&[], &[]), &transactions[1..], &block.senders[1..], 1);
     assert!(report.executions >= 1 && report.executions <= 4);
     assert_eq!(speculations.iter().filter(|speculation| speculation.is_some()).count() as u32, report.executions);
 }
@@ -3219,16 +2033,16 @@ struct Beat {
 }
 
 impl Source for Beat {
-    fn account(&mut self, _address: &Address) -> Fetch<Option<Option<AccountInfo>>> {
-        Fetch::Ready(None)
+    fn account(&mut self, _address: &Address) -> Read<Option<AccountInfo>> {
+        Read::Failed
     }
 
-    fn storage(&mut self, _address: &Address, _slot: &U256) -> Fetch<Option<U256>> {
-        Fetch::Ready(None)
+    fn storage(&mut self, _address: &Address, _slot: &U256) -> Read<U256> {
+        Read::Failed
     }
 
-    fn code(&mut self, _code_hash: &B256) -> Fetch<Option<Vec<u8>>> {
-        Fetch::Ready(None)
+    fn code(&mut self, _code_hash: &B256) -> Read<Vec<u8>> {
+        Read::Failed
     }
 
     fn block_hash(&mut self, _number: u64) -> Option<B256> {
@@ -3243,7 +2057,7 @@ impl Source for Beat {
 
 #[test]
 fn a_nudge_makes_a_sleeping_server_look_again() {
-    let parked = Parked::new();
+    let parked = Arc::new(Parked::new());
     let progressed = Arc::new(AtomicU64::new(0));
     let source = RefCell::new(Beat { progressed: progressed.clone() });
     std::thread::scope(|scope| {
@@ -3260,93 +2074,26 @@ fn a_nudge_makes_a_sleeping_server_look_again() {
             parked.leave();
             assert!(after > before);
         });
-        parked.serve(&source, 1, &mut |_| false);
+        parked.serve(&source, 1, &mut || false);
     });
 }
 
 #[test]
 fn parked_reads_give_up_at_the_cutoff_and_find_the_value_once_it_lands() {
-    let parked = Parked::new();
+    let parked = Arc::new(Parked::new());
     let address: Address = [0x5c; 20];
     let info = AccountInfo { balance: U256::from_u64(7), nonce: 3, code_hash: KECCAK_EMPTY };
-    let began = sys::time::monotonic_nanos();
-    parked.set_cutoff(began + 2_000_000);
-    let (seen, finished) = std::thread::scope(|scope| {
-        let waiting = scope.spawn(|| (parked.account(&address), sys::time::monotonic_nanos()));
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        parked.put_account(&address, Some(info));
-        parked.wake();
-        match waiting.join() {
-            Ok(done) => done,
-            Err(_) => panic!("reader panicked"),
-        }
-    });
-    assert_eq!(seen, None);
-    assert!(finished - began < 250_000_000);
+    assert!(!parked.expired());
+    parked.limit(Some(0));
+    assert!(parked.expired());
+    parked.limit(Some(2_000_000));
+    assert_eq!(parked.account(&address), None);
+    parked.put(&crate::Key::Account(address), crate::Value::Account(Some(info)));
+    parked.wake();
     assert_eq!(parked.account(&address), Some(Some(info)));
-    parked.set_cutoff(0);
+    parked.limit(None);
+    assert!(!parked.expired());
     assert_eq!(parked.account(&address), Some(Some(info)));
-}
-
-#[test]
-fn chunked_credits_answer_ranges_like_a_sorted_ledger() {
-    let mut state: u64 = 0x9e3779b97f4a7c15;
-    let mut next = move |bound: u64| -> u64 {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        state % bound
-    };
-    let mut credits = crate::credits::Credits::new();
-    let mut model: std::collections::BTreeMap<u32, (u32, U256, bool)> = std::collections::BTreeMap::new();
-    let mut promoted_queries = 0u32;
-    let mut operation = 0u32;
-    while operation < 20000 {
-        let tx = next(700) as u32;
-        let round = next(3) as u32;
-        match next(8) {
-            0 => {
-                credits.mark(tx);
-                if let Some(entry) = model.get_mut(&tx) {
-                    entry.2 = true;
-                }
-            }
-            1 => {
-                let stale = model.get(&tx).is_some_and(|entry| entry.0 != round);
-                assert!(credits.sweep(tx, round) == stale);
-                if stale {
-                    model.remove(&tx);
-                }
-            }
-            2 | 3 => {
-                let from = next(720) as u32;
-                let to = from + next(720 - from as u64 + 1) as u32;
-                let found = credits.range(from, to);
-                let mut sum = U256::ZERO;
-                let mut any = false;
-                let mut estimate: Option<u32> = None;
-                for (at, entry) in model.range(from..to) {
-                    sum = sum.add(entry.1);
-                    any = true;
-                    if entry.2 {
-                        estimate = Some(*at);
-                    }
-                }
-                assert!(found.sum == sum && found.any == any && found.estimate == estimate, "operation {}", operation);
-                if model.len() > 32 {
-                    promoted_queries += 1;
-                }
-            }
-            _ => {
-                let value = U256::from_u64(next(1 << 40)).shl_bits(next(200) as u32);
-                let changed = credits.put(tx, round, value);
-                assert!(changed == !model.get(&tx).is_some_and(|entry| entry.1 == value));
-                model.insert(tx, (round, value, false));
-            }
-        }
-        operation += 1;
-    }
-    assert!(promoted_queries > 1000);
 }
 
 fn ordered(state: &evm::StateDiff) -> (Vec<(Address, AccountInfo, Vec<([u64; 4], U256)>, bool)>, Vec<Address>) {
@@ -3400,37 +2147,26 @@ fn an_address_destroyed_and_paid_again_in_one_block_ends_the_same_at_any_worker_
         let holder = accounts.iter().find(|account| account.0 == factory).unwrap();
         assert_eq!(holder.1.balance, U256::from_u64(5000 + 3 * factories + collected));
         for workers in [1usize, 2, 4, 8] {
-            let parked = Parked::new();
+            let parked = Arc::new(Parked::new());
             let source = RefCell::new(JitterSource::new(&stage.state, 77 + workers as u64));
-            let output = play_ahead(&stage, &parked, &source, workers);
+            let output = play(&stage, &parked, &source, workers);
             assert_eq!(output.receipts_root, expected.receipts_root);
             assert_eq!(ordered(&output.state), ordered(&expected.state));
         }
     }
 }
 
-fn played(crew: &crate::Crew<Parked, ThreadLanes>, stage: &Stage, seed: u64, workers: usize) -> Result<(BlockOutput, crate::Report), (usize, executor::TxError)> {
-    played_in(crew, &thread_lanes(), stage, seed, workers)
-}
-
-fn played_in<L: crate::Lanes + Clone + Send + Sync + 'static>(
-    crew: &crate::Crew<Parked, L>,
-    lanes: &L,
-    stage: &Stage,
-    seed: u64,
-    workers: usize,
-) -> Result<(BlockOutput, crate::Report), (usize, executor::TxError)> {
+fn played(crew: &crate::Crew<NoNatives>, stage: &Stage, seed: u64, workers: usize) -> Result<(BlockOutput, crate::Report), (usize, executor::TxError)> {
     crew.base().clear();
     let transactions: Vec<&[u8]> = stage.raws.iter().map(|raw| raw.as_slice()).collect();
     let mut input = block_input(&BLOCKS[0], transactions.as_slice());
     input.senders = Senders::Known(stage.senders.as_slice());
     let source = RefCell::new(JitterSource::new(&stage.state, seed));
-    crate::execute_block_crewed(&chainspec::BASE_MAINNET, crew, &source, &NoNatives, lanes, &input, workers, 0)
-        .map_err(|error| (error.transaction_index, error.error))
+    crate::execute_block_crewed(&chainspec::BASE_MAINNET, crew, &source, &NoNatives, &input, workers).map_err(|error| (error.transaction_index, error.error))
 }
 
 #[test]
-fn a_block_ends_as_in_order_whether_the_forecast_of_a_slot_was_right_or_wrong() {
+fn a_block_whose_calls_all_change_one_slot_ends_as_in_order() {
     let meter: Address = [0xe9; 20];
     let multiply_add_and_mark_the_old_value: Vec<u8> = vec![
         0x5f, 0x54, 0x80, 0x5f, 0x35, 0x02, 0x60, 0x20, 0x35, 0x01, 0x5f, 0x55, 0x60, 0x20, 0x35, 0x90, 0x60, 0xff, 0x16, 0x61, 0x10, 0x00, 0x01, 0x55, 0x00,
@@ -3438,7 +2174,7 @@ fn a_block_ends_as_in_order_whether_the_forecast_of_a_slot_was_right_or_wrong() 
     let max_fee = word(BLOCKS[0].base_fee).add(word(BLOCKS[0].base_fee));
     let mut slots: Vec<(u64, u64)> = (0..256).map(|slot| (0x1000 + slot, 0)).collect();
     slots.push((0, 5));
-    let crew: crate::Crew<Parked, ThreadLanes> = crate::Crew::new(std::sync::Arc::new(Parked::new()));
+    let crew: crate::Crew<NoNatives> = crate::Crew::new(std::sync::Arc::new(Parked::new()));
     let mut dice: u64 = 0x2545f4914f6cdd1d;
     let mut roll = move |bound: u64| {
         dice ^= dice << 13;
@@ -3446,7 +2182,7 @@ fn a_block_ends_as_in_order_whether_the_forecast_of_a_slot_was_right_or_wrong() 
         dice ^= dice << 17;
         dice % bound
     };
-    let (mut foretold, mut refuted) = (0u32, 0u32);
+    let mut refused: u32 = 0;
     for block in 0..100u64 {
         let one_odd_call_in = [0, 0, 0, 16, 4][block as usize % 5];
         let mut stage = stage(&[(meter, multiply_add_and_mark_the_old_value.clone(), slots.clone())], &[meter; 32]);
@@ -3461,13 +2197,9 @@ fn a_block_ends_as_in_order_whether_the_forecast_of_a_slot_was_right_or_wrong() 
         let (output, report) = played(&crew, &stage, block, 4).unwrap();
         assert_eq!(output.receipts_root, expected.receipts_root, "block {}", block);
         assert_eq!(ordered(&output.state), ordered(&expected.state), "block {}", block);
-        if one_odd_call_in == 0 {
-            foretold += (report.executions == 32 && report.aborts == 0) as u32;
-        } else {
-            refuted += report.aborts;
-        }
+        refused += report.refused;
     }
-    assert!(foretold > 10 && refuted > 0, "{} {}", foretold, refuted);
+    assert!(refused < 3_200 / 4, "{refused} of 3200 calls run again in order");
 }
 
 #[test]
@@ -3497,14 +2229,12 @@ fn transfers_run_in_line_and_calls_after_them_see_what_they_moved() {
     }
     transfer(45, payer, holder, U256::from_u64(2), 90_000);
     let expected = serial_output(&stage);
-    let crew: crate::Crew<Parked, ThreadLanes> = crate::Crew::new(std::sync::Arc::new(Parked::new()));
+    let crew: crate::Crew<NoNatives> = crate::Crew::new(std::sync::Arc::new(Parked::new()));
     for workers in [1usize, 2, 4, 8] {
         for seed in 0..12u64 {
-            let (output, report) = played(&crew, &stage, seed, workers).unwrap();
+            let (output, _) = played(&crew, &stage, seed, workers).unwrap();
             assert_eq!(output.receipts_root, expected.receipts_root);
             assert_eq!(ordered(&output.state), ordered(&expected.state));
-            assert_eq!((report.fallbacks, report.tainted), (0, 0));
-            assert!(report.settled as usize >= stage.raws.len() - 2);
         }
     }
     stage.raws.push(transfer_tx(99, max_fee, &poor, U256::from_u64(1), 21_000));
@@ -3523,7 +2253,7 @@ fn transfers_run_in_line_and_calls_after_them_see_what_they_moved() {
 fn a_call_that_cannot_run_before_a_transfer_kept_for_the_caller_fails_the_block() {
     let counter: Address = [0xe6; 20];
     let max_fee = word(BLOCKS[0].base_fee).add(word(BLOCKS[0].base_fee));
-    let crew: crate::Crew<Parked, ThreadLanes> = crate::Crew::new(std::sync::Arc::new(Parked::new()));
+    let crew: crate::Crew<NoNatives> = crate::Crew::new(std::sync::Arc::new(Parked::new()));
     for gas in [400_000u64, 4_000_000] {
         let mut stage = stage(&[(counter, vec![0x5f, 0x54, 0x60, 0x01, 0x01, 0x5f, 0x55, 0x00], Vec::new())], &[counter; 4]);
         stage.raws[2] = call_tx(9, max_fee, &counter, U256::ZERO, gas, &[]);
@@ -3542,7 +2272,7 @@ fn a_transfer_whose_accounts_the_store_cannot_read_does_not_hold_the_block() {
     let counter: Address = [0xe6; 20];
     let coded: Address = [0xe9; 20];
     let max_fee = word(BLOCKS[0].base_fee).add(word(BLOCKS[0].base_fee));
-    let crew: crate::Crew<Parked, ThreadLanes> = crate::Crew::new(std::sync::Arc::new(Parked::new()));
+    let crew: crate::Crew<NoNatives> = crate::Crew::new(std::sync::Arc::new(Parked::new()));
     for to in [[0x20; 20], coded] {
         let mut stage = stage(&[(counter, vec![0x5f, 0x54, 0x60, 0x01, 0x01, 0x5f, 0x55, 0x00], Vec::new())], &[counter; 6]);
         stage.raws[2] = transfer_tx(0, max_fee, &to, U256::from_u64(1), 21_000);
@@ -3550,59 +2280,8 @@ fn a_transfer_whose_accounts_the_store_cannot_read_does_not_hold_the_block() {
         for workers in [1usize, 2, 4] {
             for seed in 0..8u64 {
                 let (_, report) = played(&crew, &stage, seed, workers).unwrap();
-                assert!(report.settled <= 2 || report.led > 0);
+                assert!(report.led > 0);
             }
-        }
-    }
-}
-
-#[derive(Clone)]
-struct SmudgedLanes;
-
-struct SmudgedLane;
-
-impl evm::NativeSet for SmudgedLane {
-    fn contains(&self, _address: &Address) -> bool {
-        false
-    }
-
-    fn run<D: evm::Database>(&self, _journal: &mut evm::Journal<D>, _env: &evm::Env, _spec: &evm::Spec, _call: &evm::NativeCall, _input: &[u8]) -> evm::PrecompileResult {
-        panic!("no natives here");
-    }
-}
-
-impl crate::Lane for SmudgedLane {
-    fn begin(&self) {}
-
-    fn tainted(&self) -> bool {
-        true
-    }
-}
-
-impl crate::Lanes for SmudgedLanes {
-    type Lane = SmudgedLane;
-
-    fn open(&self) -> SmudgedLane {
-        SmudgedLane
-    }
-}
-
-#[test]
-fn calls_no_worker_can_vouch_for_run_in_order_before_transfers_kept_for_the_caller() {
-    let counter: Address = [0xe6; 20];
-    let max_fee = word(BLOCKS[0].base_fee).add(word(BLOCKS[0].base_fee));
-    let mut stage = stage(&[(counter, vec![0x5f, 0x54, 0x60, 0x01, 0x01, 0x5f, 0x55, 0x00], Vec::new())], &[counter; 7]);
-    stage.state.accounts.insert([0x20; 20], None);
-    for (tx, gas) in [(1usize, 4_000_000u64), (4, 4_000_000), (5, 21_000), (7, 4_000_000)] {
-        stage.raws[tx] = call_tx(0, max_fee, if gas == 21_000 { &[0x20; 20] } else { &counter }, U256::from_u64(1), gas, &[]);
-    }
-    let expected = serial_output(&stage);
-    let crew: crate::Crew<Parked, SmudgedLanes> = crate::Crew::new(std::sync::Arc::new(Parked::new()));
-    for workers in [1usize, 2, 4] {
-        for seed in 0..12u64 {
-            let (output, _) = played_in(&crew, &SmudgedLanes, &stage, seed, workers).unwrap();
-            assert_eq!(output.receipts_root, expected.receipts_root);
-            assert_eq!(ordered(&output.state), ordered(&expected.state));
         }
     }
 }
@@ -3615,39 +2294,17 @@ fn a_chain_of_conflicting_calls_ends_as_in_order_and_the_caller_takes_part() {
     let expected = serial_output(&stage);
     let counted = ordered(&expected.state).0.into_iter().find(|account| account.0 == counter).unwrap();
     assert_eq!(counted.2, vec![(U256::ZERO.0, U256::from_u64(67))]);
-    let crew: crate::Crew<Parked, ThreadLanes> = crate::Crew::new(std::sync::Arc::new(Parked::new()));
+    let crew: crate::Crew<NoNatives> = crate::Crew::new(std::sync::Arc::new(Parked::new()));
     let mut led: u32 = 0;
     for workers in [1usize, 2, 4, 8] {
         for seed in 0..12u64 {
             let (output, report) = played(&crew, &stage, seed, workers).unwrap();
             assert_eq!(output.receipts_root, expected.receipts_root);
             assert_eq!(ordered(&output.state), ordered(&expected.state));
-            assert_eq!(report.fallbacks, 0);
             led += report.led;
         }
     }
     assert!(led > 0);
-}
-
-#[test]
-fn workers_rest_while_the_caller_is_quicker_alone_and_the_block_ends_as_in_order() {
-    let mover: Address = [0xe6; 20];
-    let stage = hand_over_hand();
-    let expected = serial_output(&stage);
-    let moved = ordered(&expected.state).0.into_iter().find(|account| account.0 == mover).unwrap();
-    assert_eq!(moved.2.len(), 601);
-    let crew: crate::Crew<Parked, ThreadLanes> = crate::Crew::new(std::sync::Arc::new(Parked::new()));
-    let mut rests: u32 = 0;
-    for workers in [1usize, 4, 8] {
-        for seed in 0..4u64 {
-            let (output, report) = played(&crew, &stage, seed, workers).unwrap();
-            assert_eq!(output.receipts_root, expected.receipts_root);
-            assert_eq!(ordered(&output.state), ordered(&expected.state));
-            assert_eq!(report.fallbacks, 0);
-            rests += report.rests;
-        }
-    }
-    assert!(rests > 0);
 }
 
 struct Busy<S> {
@@ -3655,15 +2312,15 @@ struct Busy<S> {
 }
 
 impl<S: Source> Source for Busy<S> {
-    fn account(&mut self, address: &Address) -> Fetch<Option<Option<AccountInfo>>> {
+    fn account(&mut self, address: &Address) -> Read<Option<AccountInfo>> {
         self.inner.account(address)
     }
 
-    fn storage(&mut self, address: &Address, slot: &U256) -> Fetch<Option<U256>> {
+    fn storage(&mut self, address: &Address, slot: &U256) -> Read<U256> {
         self.inner.storage(address, slot)
     }
 
-    fn code(&mut self, code_hash: &B256) -> Fetch<Option<Vec<u8>>> {
+    fn code(&mut self, code_hash: &B256) -> Read<Vec<u8>> {
         self.inner.code(code_hash)
     }
 
@@ -3699,24 +2356,21 @@ fn a_caller_that_always_has_reads_to_watch_still_takes_its_part() {
     let transactions: Vec<&[u8]> = stage.raws.iter().map(|raw| raw.as_slice()).collect();
     let mut input = block_input(&BLOCKS[0], transactions.as_slice());
     input.senders = Senders::Known(stage.senders.as_slice());
-    let crew: crate::Crew<Parked, ThreadLanes> = crate::Crew::new(std::sync::Arc::new(Parked::new()));
-    let mut rests: u32 = 0;
+    let crew: crate::Crew<NoNatives> = crate::Crew::new(std::sync::Arc::new(Parked::new()));
     for workers in [1usize, 4, 8] {
         for seed in 0..4u64 {
             crew.base().clear();
             let source = RefCell::new(Busy { inner: JitterSource::new(&stage.state, seed) });
-            let result = crate::execute_block_crewed(&chainspec::BASE_MAINNET, &crew, &source, &NoNatives, &thread_lanes(), &input, workers, 0);
-            let Ok((output, report)) = result else { panic!("{workers} workers, seed {seed}") };
+            let result = crate::execute_block_crewed(&chainspec::BASE_MAINNET, &crew, &source, &NoNatives, &input, workers);
+            let Ok((output, _)) = result else { panic!("{workers} workers, seed {seed}") };
             assert_eq!(output.receipts_root, expected.receipts_root);
             assert_eq!(ordered(&output.state), ordered(&expected.state));
-            rests += report.rests;
         }
     }
-    assert!(rests > 0);
 }
 
 #[test]
-fn the_workers_of_a_stride_go_on_where_a_block_would_let_them_rest() {
+fn a_stride_of_one_block_ends_as_in_order() {
     let stage = hand_over_hand();
     let expected = serial_output(&stage);
     let transactions: Vec<&[u8]> = stage.raws.iter().map(|raw| raw.as_slice()).collect();
@@ -3730,108 +2384,16 @@ fn the_workers_of_a_stride_go_on_where_a_block_would_let_them_rest() {
             crew.base().clear();
             let source = RefCell::new(Busy { inner: JitterSource::new(&stage.state, seed) });
             let below = Layered { base: crew.base().settled(&source), over: VectorState::default(), wiped: HashSet::default() };
-            let Ok(plan) = crate::Plan::new(&chainspec::BASE_MAINNET, &blocks, &natives) else { panic!("plan") };
+            let Ok(plan) = crate::plan_stride(&chainspec::BASE_MAINNET, &blocks, &natives) else { panic!("plan") };
             let mut sealed = Vec::new();
             let result = crate::execute_stride(&chainspec::BASE_MAINNET, &crew, &source, &blocks, &natives, plan, workers, below, |_, _, diff, receipts| sealed.push((diff, receipts)));
-            let Ok(stride) = result else { panic!("{workers} workers, seed {seed}") };
-            assert_eq!(stride.report.rests, 0);
+            let Ok(_) = result else { panic!("{workers} workers, seed {seed}") };
             let (diff, pending) = sealed.pop().unwrap();
             let output = pending.finish(diff);
             assert_eq!(output.receipts_root, expected.receipts_root);
             assert_eq!(ordered(&output.state), ordered(&expected.state));
         }
     }
-}
-
-#[test]
-fn a_resting_scheduler_hands_out_nothing_and_resumes_where_it_stood() {
-    use crate::Task;
-    let mut scheduler = crate::Scheduler::new(3);
-    assert_eq!(scheduler.next_task(), Task::Execute { tx: 0, incarnation: 0 });
-    assert_eq!(scheduler.next_task(), Task::Execute { tx: 1, incarnation: 0 });
-    scheduler.rest();
-    assert_eq!(scheduler.next_task(), Task::Wait);
-    assert_eq!(scheduler.finish_execution(1, 0, false, &[]), Task::Wait);
-    assert_eq!(scheduler.claim(0, true), Some(1));
-    scheduler.land(0, &[1]);
-    scheduler.withdraw();
-    assert_eq!(scheduler.next_task(), Task::Wait);
-    scheduler.resume_after(None);
-    assert_eq!(scheduler.next_task(), Task::Validate { tx: 1, incarnation: 0 });
-    scheduler.rest();
-    assert!(scheduler.try_validation_abort(1, 0));
-    assert_eq!(scheduler.finish_validation(1, true), Task::Wait);
-    assert_eq!(scheduler.next_task(), Task::Wait);
-    scheduler.resume_after(None);
-    assert_eq!(scheduler.next_task(), Task::Execute { tx: 1, incarnation: 1 });
-    assert_eq!(scheduler.next_task(), Task::Execute { tx: 2, incarnation: 0 });
-    assert_eq!(scheduler.finish_execution(2, 0, false, &[]), Task::Wait);
-    scheduler.rest();
-    assert_eq!(scheduler.next_task(), Task::Wait);
-    scheduler.resume_after(Some(1));
-    assert_eq!(scheduler.next_task(), Task::Validate { tx: 2, incarnation: 0 });
-    assert_eq!(scheduler.finish_validation(2, false), Task::Wait);
-    assert_eq!(scheduler.finish_execution(1, 1, false, &[]), Task::Wait);
-    assert_eq!(scheduler.next_task(), Task::Done);
-}
-
-#[test]
-fn a_run_beyond_a_resumed_one_is_checked_when_the_rest_ends() {
-    use crate::Task;
-    let mut scheduler = crate::Scheduler::new(3);
-    for tx in 0..3 {
-        assert_eq!(scheduler.next_task(), Task::Execute { tx, incarnation: 0 });
-    }
-    assert!(scheduler.add_dependency(1, 0, 0));
-    assert_eq!(scheduler.finish_execution(2, 0, false, &[]), Task::Wait);
-    scheduler.rest();
-    assert_eq!(scheduler.claim(0, true), Some(1));
-    scheduler.withdraw();
-    scheduler.land(0, &[]);
-    scheduler.resume_after(Some(0));
-    assert!(scheduler.doubted(2));
-    assert_eq!(scheduler.next_task(), Task::Execute { tx: 1, incarnation: 1 });
-    assert_eq!(scheduler.next_task(), Task::Validate { tx: 2, incarnation: 0 });
-}
-
-#[test]
-fn a_run_stays_in_doubt_until_its_check_has_ended() {
-    use crate::Task;
-    let mut scheduler = crate::Scheduler::new(1);
-    assert_eq!(scheduler.next_task(), Task::Execute { tx: 0, incarnation: 0 });
-    assert_eq!(scheduler.finish_execution(0, 0, false, &[]), Task::Wait);
-    assert!(!scheduler.doubted(0));
-    scheduler.doubt(0);
-    assert_eq!(scheduler.next_task(), Task::Validate { tx: 0, incarnation: 0 });
-    scheduler.doubt(0);
-    assert_eq!(scheduler.next_task(), Task::Validate { tx: 0, incarnation: 0 });
-    assert_eq!(scheduler.finish_validation(0, false), Task::Wait);
-    assert!(scheduler.doubted(0));
-    assert_eq!(scheduler.finish_validation(0, false), Task::Wait);
-    assert!(!scheduler.doubted(0));
-}
-
-#[test]
-fn a_run_is_checked_again_only_when_something_it_read_has_changed() {
-    use crate::Task;
-    let mut scheduler = crate::Scheduler::new(4);
-    for tx in 0..4 {
-        assert_eq!(scheduler.next_task(), Task::Execute { tx, incarnation: 0 });
-    }
-    assert_eq!(scheduler.finish_execution(3, 0, false, &[]), Task::Wait);
-    assert_eq!(scheduler.finish_execution(1, 0, true, &[]), Task::Validate { tx: 1, incarnation: 0 });
-    assert_eq!(scheduler.finish_validation(1, false), Task::Wait);
-    assert_eq!(scheduler.finish_execution(0, 0, false, &[2, 3]), Task::Wait);
-    assert_eq!(scheduler.next_task(), Task::Validate { tx: 3, incarnation: 0 });
-    scheduler.doubt(3);
-    assert_eq!(scheduler.finish_validation(3, false), Task::Wait);
-    assert_eq!(scheduler.next_task(), Task::Validate { tx: 3, incarnation: 0 });
-    assert!(scheduler.try_validation_abort(3, 0));
-    assert_eq!(scheduler.finish_validation(3, true), Task::Execute { tx: 3, incarnation: 1 });
-    assert_eq!(scheduler.finish_execution(2, 0, false, &[]), Task::Validate { tx: 2, incarnation: 0 });
-    assert_eq!(scheduler.finish_validation(2, false), Task::Wait);
-    assert_eq!(scheduler.finish_execution(3, 1, false, &[]), Task::Wait);
-    assert_eq!(scheduler.next_task(), Task::Done);
 }
 
 #[test]
@@ -3851,16 +2413,15 @@ fn a_block_that_ends_in_transfers_reads_their_accounts_ahead_and_ends_as_in_orde
             stage.senders.push(from);
         }
         let expected = serial_output(&stage);
-        let crew: crate::Crew<Parked, ThreadLanes> = crate::Crew::new(std::sync::Arc::new(Parked::new()));
+        let crew: crate::Crew<NoNatives> = crate::Crew::new(std::sync::Arc::new(Parked::new()));
         let transactions: Vec<&[u8]> = stage.raws.iter().map(|raw| raw.as_slice()).collect();
         let mut input = block_input(&BLOCKS[0], transactions.as_slice());
         input.senders = Senders::Known(stage.senders.as_slice());
         let source = RefCell::new(LaggingSource { state: &stage.state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 });
-        let (output, report) = crate::execute_block_crewed(&chainspec::BASE_MAINNET, &crew, &source, &NoNatives, &thread_lanes(), &input, 4, 0).map_err(|error| error.transaction_index).unwrap();
+        let (output, report) = crate::execute_block_crewed(&chainspec::BASE_MAINNET, &crew, &source, &NoNatives, &input, 4).map_err(|error| error.transaction_index).unwrap();
         assert_eq!(output.receipts_root, expected.receipts_root);
         assert_eq!(ordered(&output.state), ordered(&expected.state));
-        assert_eq!((report.fallbacks, report.transactions as usize), (0, calls));
-        assert!(report.led >= 600);
+        assert_eq!(report.transactions as usize, 1 + calls);
         assert!(source.borrow().progressed < 100, "{}", source.borrow().progressed);
     }
 }
@@ -3880,8 +2441,8 @@ impl evm::NativeSet for Activated {
         _spec: &evm::Spec,
         _call: &evm::NativeCall,
         _input: &[u8],
-    ) -> evm::PrecompileResult {
-        evm::PrecompileResult { status: evm::PrecompileStatus::Success, gas_used: 1324, output: Vec::new() }
+    ) -> evm::NativeResult {
+        evm::NativeResult { status: evm::PrecompileStatus::Success, gas_used: 1324, gas_refund: 0, output: Vec::new() }
     }
 }
 
@@ -3958,17 +2519,11 @@ fn strides_across_isthmus_match_both_single_block_executors() {
         stage.state.hashes.insert(blocks[0].number - 1, blocks[0].parent_hash);
         let workers = [1, 2, 4, 8][run % 4];
         crew.base().clear();
-        crew.base().set_ahead(run % 3 != 0);
         let (done, report) = {
             let source = RefCell::new(JitterSource::new(&stage.state, 1 + next(1024) as u64));
             let mut sealed = Vec::new();
             let below = Layered { base: crew.base().settled(&source), over: VectorState::default(), wiped: HashSet::default() };
-            let Ok(mut plan) = crate::Plan::new(&chain, &blocks, &natives) else { panic!("plan {run}") };
-            if run % 2 == 1 {
-                let before = crew.base().ahead_stats().posted;
-                plan.foresee(crew.base(), &blocks);
-                assert_eq!(crew.base().ahead_stats().posted > before, run % 3 != 0);
-            }
+            let Ok(plan) = crate::plan_stride(&chain, &blocks, &natives) else { panic!("plan {run}") };
             let result = crate::execute_stride(&chain, &crew, &source, &blocks, &natives, plan, workers, below, |db, index, diff, receipts| {
                 assert_eq!(index, sealed.len());
                 db.over.put(&diff);
@@ -3984,13 +2539,13 @@ fn strides_across_isthmus_match_both_single_block_executors() {
             (sealed, stride.report)
         };
         assert_eq!(done.len(), blocks.len());
-        made += report.settled as usize;
-        rerun += report.fallbacks as usize;
+        made += report.transactions as usize;
+        rerun += report.refused as usize;
         for ((i, block), (diff, pending)) in blocks.iter().enumerate().zip(done) {
             let db = crate::ReaderDb::new(&stage.state);
             let (expected, _) =
                 executor::execute_block(&chain, db, &natives[i], block).unwrap_or_else(|e| panic!("serial {i} {} {:?}", e.transaction_index, e.error));
-            let (single, _) = crate::execute_block(&chain, &stage.state, &natives[i], &SharedNatives { natives: &natives[i] }, block, workers)
+            let (single, _) = crate::execute_block(&chain, &stage.state, &natives[i], block, workers)
                 .unwrap_or_else(|e| panic!("single {i} {} {:?}", e.transaction_index, e.error));
             let many = pending.finish(diff);
             for result in [&many, &single] {
@@ -4020,82 +2575,30 @@ fn strides_across_isthmus_match_both_single_block_executors() {
 }
 
 #[test]
-fn unserved_hints_do_not_leave_a_waiting_cell_for_the_next_stride() {
+fn hints_nobody_served_leave_no_waiting_cell_and_more_than_the_queue_holds_still_read_right() {
     let parked = Parked::new();
-    parked.set_ahead(true);
-    let state = shared_state(&BLOCKS[0]);
-    let sender = [0x31; 20];
-    let transaction = transfer_tx(0, U256::ONE, &[0xa1; 20], U256::ONE, 21000);
-    for seed in [7, 11] {
+    let holder: Address = [0xe5; 20];
+    let mut state = shared_state(&BLOCKS[0]);
+    let slots: Vec<U256> = (0..3000).map(U256::from_u64).collect();
+    for slot in slots.iter() {
+        state.storage.insert((holder, slot.0), slot.add(U256::ONE));
+    }
+    for _ in 0..2 {
         parked.clear();
-        let mut source = JitterSource::new(&state, seed);
-        source.stuck.insert(account_key(&sender));
-        let source = RefCell::new(source);
-        parked.expect(&source, &[transaction.as_slice()], Senders::Known(&[sender]));
-        assert!(source.borrow().asked.contains(&account_key(&sender)));
+        let source = RefCell::new(LaggingSource { state: &state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 });
+        parked.ask_for(&source, slots.iter().map(|slot| crate::Key::Slot(holder, slot.0)));
+        assert_eq!(source.borrow().landed.len(), slots.len());
     }
-}
-
-struct Compiling(std::sync::atomic::AtomicUsize);
-
-impl evm::NativeSet for Compiling {
-    const COMPILES: bool = true;
-
-    fn ready(&self, _script: &evm::Script, _cell: u32) -> u32 {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        0
-    }
-
-    fn board<D: evm::Database>(&self, _script: &evm::Script, _gate: &mut evm::Gate) -> bool {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        false
-    }
-
-    fn contains(&self, _address: &Address) -> bool {
-        false
-    }
-
-    fn run<D: evm::Database>(
-        &self,
-        journal: &mut evm::Journal<D>,
-        env: &evm::Env,
-        spec: &evm::Spec,
-        call: &evm::NativeCall,
-        input: &[u8],
-    ) -> evm::PrecompileResult {
-        evm::NoNatives.run(journal, env, spec, call, input)
-    }
-}
-
-#[test]
-fn every_lane_reaches_the_compiler_behind_it() {
-    let (caller, target) = ([0x11u8; 20], [0x22u8; 20]);
-    let env = evm::Env {
-        chain_id: 1,
-        block: evm::BlockEnv {
-            number: 1,
-            coinbase: [0; 20],
-            timestamp: 1,
-            gas_limit: 30_000_000,
-            basefee: U256::ZERO,
-            prevrandao: [0; 32],
-            blob_basefee: U256::ZERO,
-            slot_number: 0,
-        },
-        tx: evm::TxEnv { origin: caller, gas_price: U256::ZERO, blob_hashes: Vec::new() },
-    };
-    let run = |natives: &dyn Fn(&mut evm::Journal<evm::InMemoryDb>, &evm::Message)| {
-        let mut db = evm::InMemoryDb::new();
-        db.set_code(&target, &[0x5b, 0x5f, 0x50, 0x00]);
-        let message = evm::Message { caller, to: Some(target), value: U256::ZERO, input: &[], gas_limit: 100_000 };
-        natives(&mut evm::Journal::new(db), &message);
-    };
-    let spec = evm::Spec::osaka();
-    let shared = Compiling(Default::default());
-    let lane = crate::Lanes::open(&crate::SharedNatives { natives: &shared });
-    run(&|journal, message| drop(evm::transact_call(journal, &env, &spec, &evm::NoPrecompiles, &lane, message)));
-    assert!(shared.0.load(std::sync::atomic::Ordering::Relaxed) > 0);
-    let owned = crate::OwnedNatives { natives: Compiling(Default::default()) };
-    run(&|journal, message| drop(evm::transact_call(journal, &env, &spec, &evm::NoPrecompiles, &owned, message)));
-    assert!(owned.natives.0.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    parked.clear();
+    let source = RefCell::new(JitterSource::new(&state, 7));
+    parked.ask_for(&source, slots.iter().map(|slot| crate::Key::Slot(holder, slot.0)));
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for slot in slots.iter().rev() {
+                assert_eq!(StateReader::storage(&parked, &holder, slot), Some(slot.add(U256::ONE)));
+            }
+            parked.leave();
+        });
+        parked.serve(&source, 1, &mut || false);
+    });
 }

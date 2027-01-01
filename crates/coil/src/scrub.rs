@@ -1,17 +1,21 @@
-use crate::codec::{compare, decode_account, decode_word, inline_blob, EMPTY_STORAGE_ROOT, LOCATOR_EXTENT, LOCATOR_INLINE, LOCATOR_NONE, LOCATOR_SMALL, PAGE_SIZE};
+use crate::codec::{AccountValue, EMPTY_STORAGE_ROOT, LOCATOR_EXTENT, LOCATOR_NONE, LOCATOR_SMALL, Locator, PAGE_SIZE, decode_account};
 use crate::io::Error;
 use crate::page;
 use crate::pool::Pool;
-use crate::segment::{self, Layout, Segment};
+use crate::segment::{self, Segment};
 use crate::store::ZERO_KEY;
-use crate::store::{blob_entry, unpack};
+use crate::view::{Cursor, Held, Miss, StoreRead};
 use u256::U256;
 
 pub const CORRUPT_SCRUB: u32 = 0x5c;
-pub const PART_WHOLE: u8 = 0;
-pub const PART_MORE: u8 = 1;
-pub const PART_LAST: u8 = 2;
-pub const PART_ABORT: u8 = 3;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Part {
+    Whole,
+    More,
+    Last,
+    Abort,
+}
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct ScrubStep {
@@ -32,7 +36,6 @@ pub struct BigScan {
     pub dirty: bool,
     extent: Segment,
     next_bucket: u64,
-    bytes: u64,
 }
 
 pub struct ScrubCursor {
@@ -69,10 +72,6 @@ impl ScrubCursor {
     }
 }
 
-fn head(key: &[u8; 32]) -> u64 {
-    u64::from_be_bytes([key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7]])
-}
-
 fn successor(key: &[u8; 32]) -> Option<[u8; 32]> {
     let mut out = *key;
     for byte in out.iter_mut().rev() {
@@ -89,176 +88,74 @@ fn successor(key: &[u8; 32]) -> Option<[u8; 32]> {
 struct Reader<'a> {
     pool: &'a mut Pool,
     scratch: &'a mut [u8],
+    held: Held,
+    accounts: Segment,
+    small: Segment,
     pages: u64,
 }
 
-impl<'a> Reader<'a> {
-    fn run(&mut self, first: u64, count: usize) -> Result<(), Error> {
-        self.pages += count as u64;
-        let room = self.scratch.get_mut(0..count * PAGE_SIZE).ok_or(Error::Corrupt(CORRUPT_SCRUB))?;
-        if !self.pool.read_run(first, count, room)? {
-            return Err(Error::Corrupt(CORRUPT_SCRUB));
-        }
-        Ok(())
+fn sound<T>(found: Result<T, Miss>) -> Result<T, Error> {
+    found.map_err(|_| Error::Corrupt(CORRUPT_SCRUB))
+}
+
+impl Reader<'_> {
+    fn read(&self) -> StoreRead<'_, Held> {
+        StoreRead::new(&self.held, self.accounts, self.small)
     }
 
-    fn chained(&mut self, id: u64) -> Result<usize, Error> {
-        self.pages += 1;
-        let last = self.scratch.len().checked_sub(PAGE_SIZE).ok_or(Error::Corrupt(CORRUPT_SCRUB))?;
-        let room = self.scratch.get_mut(last..).ok_or(Error::Corrupt(CORRUPT_SCRUB))?;
-        if !self.pool.read_run(id, 1, room)? {
-            return Err(Error::Corrupt(CORRUPT_SCRUB));
-        }
-        Ok(last)
-    }
-
-    fn room(&self) -> usize {
-        (self.scratch.len() / PAGE_SIZE).saturating_sub(1)
-    }
-
-    fn entries<F: FnMut(&[u8; 32], &[u8]) -> Result<(), Error>>(
-        &mut self,
-        segment: &Layout,
-        first_bucket: u64,
-        last_bucket: u64,
-        take: &mut F,
-    ) -> Result<(), Error> {
-        let mut bucket = first_bucket;
-        while bucket <= last_bucket {
-            let left = last_bucket - bucket + 1;
-            let count = if left < self.room() as u64 { left as usize } else { self.room() };
-            self.run(segment.base + bucket, count)?;
-            let mut index = 0usize;
-            while index < count {
-                let mut next = {
-                    let bytes = self.scratch.get(index * PAGE_SIZE..(index + 1) * PAGE_SIZE).ok_or(Error::Corrupt(CORRUPT_SCRUB))?;
-                    visit_page(segment, bucket + index as u64, bytes, take)?
-                };
-                while next != 0 {
-                    let at = self.chained(next)?;
-                    let bytes = self.scratch.get(at..at + PAGE_SIZE).ok_or(Error::Corrupt(CORRUPT_SCRUB))?;
-                    next = visit_page(segment, bucket + index as u64, bytes, take)?;
-                }
-                index += 1;
+    fn bring(&mut self, segment: &Segment, start: &[u8; 32], end: Option<&[u8; 32]>) -> Result<(), Error> {
+        loop {
+            let mut gaps = Vec::new();
+            sound(self.read().segment_gaps(segment, start, end, u64::MAX, &mut gaps))?;
+            if gaps.is_empty() {
+                return Ok(());
             }
-            bucket += count as u64;
-        }
-        Ok(())
-    }
-
-    fn gather<F: FnMut(&[u8; 32], &[u8]) -> Result<(), Error>>(&mut self, segment: &Segment, start: &[u8; 32], end: Option<&[u8; 32]>, mut take: F) -> Result<(), Error> {
-        let halves = segment.halves(start, end);
-        for half in [halves.old, halves.new] {
-            if let Some((layout, from, to)) = half {
-                let (first, last) = (layout.bucket(&from), layout.last_bucket(to.as_ref()));
-                if last < first {
-                    continue;
+            let most = self.scratch.len() / PAGE_SIZE;
+            for run in gaps.chunk_by(|page, next| page + 1 == *next).flat_map(|run| run.chunks(most)) {
+                let room = self.scratch.get_mut(0..run.len() * PAGE_SIZE).ok_or(Error::TooLarge)?;
+                let first = run.first().ok_or(Error::Corrupt(CORRUPT_SCRUB))?;
+                if !self.pool.read_run(*first, run.len(), room)? {
+                    return Err(Error::Corrupt(CORRUPT_SCRUB));
                 }
-                self.entries(&layout, first, last, &mut |key: &[u8; 32], bytes: &[u8]| {
-                    if compare(key.as_slice(), from.as_slice()) >= 0 && to.as_ref().map_or(true, |to| compare(key.as_slice(), to.as_slice()) < 0) {
-                        take(key, bytes)?;
-                    }
-                    Ok(())
-                })?;
+                self.pages += run.len() as u64;
+                for (id, bytes) in run.iter().zip(room.as_chunks::<PAGE_SIZE>().0) {
+                    self.held.0.insert(*id, Box::new(*bytes));
+                }
             }
         }
-        Ok(())
     }
 }
 
-fn visit_page<F: FnMut(&[u8; 32], &[u8]) -> Result<(), Error>>(segment: &Layout, bucket: u64, bytes: &[u8], take: &mut F) -> Result<u64, Error> {
-    if page::kind(bytes) != segment.kind || page::skip(bytes) != segment.skip() {
-        return Err(Error::Corrupt(CORRUPT_SCRUB));
-    }
-    let count = page::count(bytes);
-    let mut entry = 0usize;
-    while entry < count {
-        let key = segment::full_key(segment.size, bucket, page::key_at(bytes, entry)).ok_or(Error::Corrupt(CORRUPT_SCRUB))?;
-        take(&key, page::value_at(bytes, entry))?;
-        entry += 1;
-    }
-    Ok(page::next(bytes))
-}
-
-fn extent_slots(reader: &mut Reader, extent: &Segment, first: u64, stop: u64, out: &mut Vec<([u8; 32], U256)>) -> Result<(), Error> {
-    out.clear();
-    let start = if first == 0 { ZERO_KEY } else { segment::head_key(segment::first_head(extent.size, first).ok_or(Error::Corrupt(CORRUPT_SCRUB))?) };
-    let end = if stop >= extent.buckets() { None } else { Some(segment::head_key(segment::first_head(extent.size, stop).ok_or(Error::Corrupt(CORRUPT_SCRUB))?)) };
-    reader.gather(extent, &start, end.as_ref(), |key, bytes| match decode_word(bytes) {
-        Some(value) => {
-            out.push((*key, value));
-            Ok(())
-        }
-        None => Err(Error::Corrupt(CORRUPT_SCRUB)),
-    })
-}
-
-fn big_step<V: FnMut(&[u8; 32], &[u8; 32], &[([u8; 32], U256)], u8, u64, bool)>(
-    reader: &mut Reader,
-    cursor: &mut ScrubCursor,
-    max_pages: u64,
-    result: &mut ScrubStep,
-    visit: &mut V,
-) -> Result<(), Error> {
-    let mut big = match cursor.big.take() {
-        Some(big) => big,
-        None => return Ok(()),
-    };
+fn big_step<V: FnMut(&[u8; 32], &[u8; 32], &[([u8; 32], U256)], Part)>(reader: &mut Reader<'_>, cursor: &mut ScrubCursor, mut big: BigScan, max_pages: u64, result: &mut ScrubStep, visit: &mut V) -> Result<(), Error> {
     if big.dirty {
-        visit(&big.key, &big.root, &[], PART_ABORT, big.bytes, false);
+        visit(&big.key, &big.root, &[], Part::Abort);
         result.unstable += 1;
         result.wrapped = cursor.past(&big.key);
         return Ok(());
     }
-    let first = big.next_bucket == 0;
-    let buckets = big.extent.buckets();
-    let room = if max_pages == 0 { 1 } else { max_pages };
-    let stop = if buckets - big.next_bucket < room { buckets } else { big.next_bucket + room };
+    let key_of = |bucket: u64| segment::first_head(big.extent.size, bucket).map(segment::head_key).ok_or(Error::Corrupt(CORRUPT_SCRUB));
+    let stop = big.next_bucket.saturating_add(max_pages.max(1));
+    let start = if big.next_bucket == 0 { ZERO_KEY } else { key_of(big.next_bucket)? };
+    let end = if stop >= big.extent.buckets() { None } else { Some(key_of(stop)?) };
     let mut slots = Vec::new();
-    extent_slots(reader, &big.extent, big.next_bucket, stop, &mut slots)?;
-    big.next_bucket = stop;
+    reader.bring(&big.extent, &start, end.as_ref())?;
+    sound(reader.read().scan_slots(&big.extent, &mut Cursor::new(&start), end.as_ref(), |key, value| {
+        slots.push((*key, value));
+        true
+    }))?;
     result.slots += slots.len() as u64;
-    if stop == buckets {
-        visit(&big.key, &big.root, slots.as_slice(), PART_LAST, big.bytes, first);
+    visit(&big.key, &big.root, slots.as_slice(), if end.is_some() { Part::More } else { Part::Last });
+    if end.is_some() {
+        big.next_bucket = stop;
+        cursor.big = Some(big);
+    } else {
         result.big_done += 1;
         result.wrapped = cursor.past(&big.key);
-    } else {
-        visit(&big.key, &big.root, slots.as_slice(), PART_MORE, big.bytes, first);
-        cursor.big = Some(big);
     }
     Ok(())
 }
 
-fn blob_slots(coded: &[u8], out: &mut Vec<([u8; 32], U256)>) -> Result<(), Error> {
-    out.clear();
-    let mut plain = Vec::new();
-    if unpack(coded, &mut plain).is_none() {
-        return Err(Error::Corrupt(CORRUPT_SCRUB));
-    }
-    let blob = plain.as_slice();
-    let mut at = 0usize;
-    while at < blob.len() {
-        let (key, value, next) = match blob_entry(blob, at) {
-            Some(entry) => entry,
-            None => return Err(Error::Corrupt(CORRUPT_SCRUB)),
-        };
-        let word = match decode_word(value) {
-            Some(word) => word,
-            None => return Err(Error::Corrupt(CORRUPT_SCRUB)),
-        };
-        let Some(slot) = key.first_chunk::<32>().copied() else {
-            return Err(Error::Corrupt(CORRUPT_SCRUB));
-        };
-        if out.last().is_some_and(|last| last.0 >= slot) {
-            return Err(Error::Corrupt(CORRUPT_SCRUB));
-        }
-        out.push((slot, word));
-        at = next;
-    }
-    Ok(())
-}
-
-pub(crate) fn step<A: FnMut(&[u8; 32]), V: FnMut(&[u8; 32], &[u8; 32], &[([u8; 32], U256)], u8, u64, bool)>(
+pub(crate) fn step<V: FnMut(&[u8; 32], &[u8; 32], &[([u8; 32], U256)], Part)>(
     pool: &mut Pool,
     scratch: &mut [u8],
     accounts: Segment,
@@ -266,107 +163,69 @@ pub(crate) fn step<A: FnMut(&[u8; 32]), V: FnMut(&[u8; 32], &[u8; 32], &[([u8; 3
     cursor: &mut ScrubCursor,
     max_pages: u64,
     extent_cap: u64,
-    mut account: A,
     mut visit: V,
 ) -> Result<ScrubStep, Error> {
     let mut result = ScrubStep::default();
-    if cursor.big.is_some() {
-        let mut reader = Reader { pool, scratch, pages: 0 };
-        big_step(&mut reader, cursor, max_pages, &mut result, &mut visit)?;
+    let mut reader = Reader { pool, scratch, held: Held::default(), accounts, small, pages: 0 };
+    if let Some(big) = cursor.big.take() {
+        big_step(&mut reader, cursor, big, max_pages, &mut result, &mut visit)?;
         result.pages = reader.pages;
         return Ok(result);
     }
-    let finer = if accounts.buckets() > small.buckets() { accounts.buckets() } else { small.buckets() };
-    let span: u128 = (1u128 << 64) / finer as u128;
-    let units = if max_pages > 4 { (max_pages / 4) as u128 } else { 1 };
+    let span = (1u128 << 64) / accounts.buckets().max(small.buckets()) as u128;
     let low = cursor.next;
-    let start: u128 = (head(&low) as u128 / span) * span;
-    let stop: u128 = if start + units * span > 1u128 << 64 { 1u128 << 64 } else { start + units * span };
-    let end = if stop == 1u128 << 64 { None } else { Some(segment::head_key(stop as u64)) };
-    let mut found: Vec<([u8; 32], Vec<u8>)> = Vec::new();
-    let mut blobs: Vec<([u8; 32], Vec<u8>)> = Vec::new();
-    let mut reader = Reader { pool, scratch, pages: 0 };
-    reader.gather(&accounts, &low, end.as_ref(), |key, bytes| {
-        account(key);
-        found.push((*key, bytes.to_vec()));
-        Ok(())
-    })?;
-    reader.gather(&small, &low, end.as_ref(), |key, bytes| {
-        blobs.push((*key, bytes.to_vec()));
-        Ok(())
-    })?;
-    let mut slots: Vec<([u8; 32], U256)> = Vec::new();
-    let mut blob_at = 0usize;
+    let start = segment::head(&low) as u128 / span * span;
+    let stop = u64::try_from(start + (max_pages / 4).max(1) as u128 * span).ok().map(segment::head_key);
+    let (mut found, mut blobs): (Vec<([u8; 32], AccountValue, Locator)>, Vec<[u8; 32]>) = (Vec::new(), Vec::new());
+    reader.bring(&accounts, &low, stop.as_ref())?;
+    reader.bring(&small, &low, stop.as_ref())?;
+    sound(reader.read().scan_segment(&accounts, &mut Cursor::new(&low), stop.as_ref(), |key, bytes, index| {
+        let (value, locator) = decode_account(page::value_at(bytes, index)).ok_or(Miss::Corrupt)?;
+        found.push((*key, value, locator));
+        Ok(true)
+    }))?;
+    sound(reader.read().scan_segment(&small, &mut Cursor::new(&low), stop.as_ref(), |key, _, _| {
+        blobs.push(*key);
+        Ok(true)
+    }))?;
     let mut resume: Option<[u8; 32]> = None;
-    for (index, (key, bytes)) in found.iter().enumerate() {
+    for (index, (key, value, locator)) in found.iter().enumerate() {
         result.accounts += 1;
-        let (value, locator) = match decode_account(bytes.as_slice()) {
-            Some(pair) => pair,
-            None => return Err(Error::Corrupt(CORRUPT_SCRUB)),
-        };
-        while blobs.get(blob_at).is_some_and(|entry| compare(entry.0.as_slice(), key.as_slice()) < 0) {
-            result.orphans += 1;
-            blob_at += 1;
-        }
-        let blob = match blobs.get(blob_at) {
-            Some(entry) if entry.0 == *key => {
-                blob_at += 1;
-                Some(entry.1.as_slice())
-            }
-            _ => None,
-        };
-        if locator.kind != LOCATOR_SMALL && blob.is_some() {
-            result.orphans += 1;
-        }
         if value.storage_root == EMPTY_STORAGE_ROOT && locator.kind == LOCATOR_NONE {
             continue;
         }
         result.storage_accounts += 1;
-        if locator.kind == LOCATOR_SMALL {
-            match blob {
-                Some(blob) => blob_slots(blob, &mut slots)?,
-                None => return Err(Error::Corrupt(CORRUPT_SCRUB)),
-            }
-        } else if locator.kind == LOCATOR_INLINE {
-            match inline_blob(bytes.as_slice()) {
-                Some(blob) => blob_slots(blob, &mut slots)?,
-                None => return Err(Error::Corrupt(CORRUPT_SCRUB)),
-            }
-        } else if locator.kind == LOCATOR_EXTENT {
+        if locator.kind == LOCATOR_EXTENT {
             let extent = locator.segment();
             if extent.buckets() > extent_cap {
-                cursor.big = Some(BigScan { key: *key, root: value.storage_root, dirty: false, extent, next_bucket: 0, bytes: locator.bytes });
+                cursor.big = Some(BigScan { key: *key, root: value.storage_root, dirty: false, extent, next_bucket: 0 });
                 result.big_started += 1;
                 resume = Some(*key);
                 break;
             }
-            extent_slots(&mut reader, &extent, 0, extent.buckets(), &mut slots)?;
-        } else if locator.kind == LOCATOR_NONE {
-            slots.clear();
-        } else {
-            return Err(Error::Corrupt(CORRUPT_SCRUB));
+            reader.bring(&extent, &ZERO_KEY, None)?;
         }
+        let mut slots = Vec::new();
+        sound(reader.read().scan_storage(key, &mut Cursor::new(&ZERO_KEY), None, |key, value| {
+            slots.push((*key, value));
+            true
+        }))?;
         result.slots += slots.len() as u64;
-        visit(key, &value.storage_root, slots.as_slice(), PART_WHOLE, locator.bytes, true);
+        visit(key, &value.storage_root, slots.as_slice(), Part::Whole);
         if reader.pages >= max_pages && index + 1 < found.len() {
             resume = successor(key);
             break;
         }
     }
-    if resume.is_none() {
-        result.orphans += (blobs.len() - blob_at) as u64;
-    }
+    let housed = |key: &[u8; 32]| found.binary_search_by_key(key, |(key, _, _)| *key).ok().and_then(|at| found.get(at)).is_some_and(|(_, _, locator)| locator.kind == LOCATOR_SMALL);
+    result.orphans = blobs.iter().filter(|key| resume.is_none_or(|next| **key < next) && !housed(key)).count() as u64;
     result.pages = reader.pages;
-    match resume {
+    match resume.or(stop) {
         Some(next) => cursor.next = next,
         None => {
-            if stop == 1u128 << 64 {
-                cursor.next = [0u8; 32];
-                cursor.passes += 1;
-                result.wrapped = true;
-            } else {
-                cursor.next = segment::head_key(stop as u64);
-            }
+            cursor.next = [0u8; 32];
+            cursor.passes += 1;
+            result.wrapped = true;
         }
     }
     Ok(result)

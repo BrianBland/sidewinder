@@ -1,6 +1,6 @@
 from Rattle.core.specs.Numbers.Bits use of_little_endian
 from Rattle.payload.types use
-    Ssz, V1, V2, V3, V4, error-Error as Error, payload-Limits as Limits, payload-Payload as Payload, payload-Version as Version
+    Ssz, V1, V2, V3, V4, error-Error as Error, payload-Payload as Payload, payload-Version as Version
 from Rattle.ssz.specs use Table, offset_at
 pub from Rattle.ssz.specs use item
 from Rattle.ssz.types use decode-Error as SszError
@@ -58,38 +58,29 @@ carried (Err e) = Err (Ssz e)
 abbrev pub between : List ℕ → (start end : ℕ) → List ℕ
 between raw start end = drop start (take end raw)
 
-abbrev pub BASE : Limits
-BASE = record { max_extra_data_bytes = 32; max_transactions = 1048576; max_withdrawals = 0 }
-
--- The lists stand behind the fixed part in the order of the fields, each from its offset to the next one.
-pub record Laid (v : Version) (raw : List ℕ) (limits : Limits) (it : Payload) : Type 0 where
+-- The lists stand behind the fixed part in the order of the fields, each from its offset to the next one. The chain has
+-- no withdrawals: their list is there from V2 on, and empty.
+pub record Laid (v : Version) (raw : List ℕ) (it : Payload) : Type 0 where
   pub version : it.version ≡ v
   pub bytes : it.raw.now ≡ raw
   pub fixed : fixed_len v ≤ length raw
   pub first : offset_at raw 436 ≡ fixed_len v
   pub extra : it.extra_data.now ≡ between raw (offset_at raw 436) (offset_at raw 504)
-  pub extra_few : length it.extra_data.now ≤ limits.max_extra_data_bytes
-  pub transactions :
-    it.transactions.input.now ≡ between raw (offset_at raw 504) (cond (has_withdrawals v) (offset_at raw 508) (length raw))
-  pub transactions_few : it.transactions.count ≤ limits.max_transactions
-  pub withdrawals : it.withdrawals.now ≡ between raw (cond (has_withdrawals v) (offset_at raw 508) (length raw)) (length raw)
-  pub withdrawals_few : (n : ℕ) × (n * 44 ≡ length it.withdrawals.now) × (n ≤ limits.max_withdrawals)
+  pub extra_few : length it.extra_data.now ≤ 32
+  pub transactions : it.transactions.input.now ≡ between raw (offset_at raw 504) (length raw)
+  pub transactions_few : it.transactions.count ≤ 1048576
+  pub no_withdrawals : has_withdrawals v ≡ true → offset_at raw 508 ≡ length raw
 
-abbrev pub withdrawals_at : Version → List ℕ → ℕ
-withdrawals_at v raw = cond (has_withdrawals v) (offset_at raw 508) (length raw)
-
--- What makes bytes a payload, with `many` transactions and `few` withdrawals: all else is refused, and nothing of this.
-pub record Shaped (v : Version) (raw : List ℕ) (limits : Limits) (many few : ℕ) : Type 0 where
+-- What makes bytes a payload, with `many` transactions: all else is refused, and nothing of this.
+pub record Shaped (v : Version) (raw : List ℕ) (many : ℕ) : Type 0 where
   pub fixed : fixed_len v ≤ length raw
   pub first : offset_at raw 436 ≡ fixed_len v
   pub second : offset_at raw 436 ≤ offset_at raw 504
-  pub third : offset_at raw 504 ≤ withdrawals_at v raw
-  pub last : withdrawals_at v raw ≤ length raw
-  pub extra_few : offset_at raw 504 ≤ offset_at raw 436 + limits.max_extra_data_bytes
-  pub transactions : Table (between raw (offset_at raw 504) (withdrawals_at v raw)) many
-  pub transactions_few : many ≤ limits.max_transactions
-  pub withdrawals : withdrawals_at v raw + few * 44 ≡ length raw
-  pub withdrawals_few : few ≤ limits.max_withdrawals
+  pub third : offset_at raw 504 ≤ length raw
+  pub extra_few : offset_at raw 504 ≤ offset_at raw 436 + 32
+  pub transactions : Table (between raw (offset_at raw 504) (length raw)) many
+  pub transactions_few : many ≤ 1048576
+  pub no_withdrawals : has_withdrawals v ≡ true → offset_at raw 508 ≡ length raw
 
 abbrev pub NO_OMMERS : List ℕ
 NO_OMMERS =
@@ -127,7 +118,7 @@ pub record Carried (it : Payload) (beacon : Option (List ℕ)) (transactions : L
   pub mix_hash : h.mix_hash ≡ field it.raw.now 372 32
   pub nonce : h.nonce ≡ [ 0, 0, 0, 0, 0, 0, 0, 0 ]
   pub base_fee : h.base_fee ≡ Some (uint it.raw.now 440 32)
-  pub withdrawals_root : it.withdrawals.now ≡ [] → h.withdrawals_root
+  pub withdrawals_root : h.withdrawals_root
       ≡ cond (has_withdrawals_root it.version) (Some (field it.raw.now 528 32)) (given (has_withdrawals it.version) NO_WITHDRAWALS)
   pub blob_gas_used : h.blob_gas_used ≡ given (has_blob_gas it.version) (uint it.raw.now 512 8)
   pub excess_blob_gas : h.excess_blob_gas ≡ given (has_blob_gas it.version) (uint it.raw.now 520 8)

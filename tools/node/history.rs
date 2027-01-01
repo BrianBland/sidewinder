@@ -9,39 +9,28 @@ use evm::B256;
 use json::Writer;
 use ledger::{Depth, Ledger, Place};
 
+use rpc::{Answer, BlockRequest, BlockTag, Refusal, INVALID_PARAMS, LIMIT_EXCEEDED, NOT_FOUND, PRUNED, SERVER_ERROR};
+
 use crate::fees::render_fee_history;
 use crate::network::Network;
 
-pub const SERVER_ERROR: i32 = -32000;
-pub const LIMIT_EXCEEDED: i32 = -32005;
-pub const NOT_FOUND: i32 = -32001;
-pub const PRUNED: i32 = 4444;
+pub const MOST_LOG_BLOCKS: u64 = 10_000;
+pub const MOST_LOGS: usize = 10_000;
 const MAX_FEE_BLOCKS: u64 = 1024;
 const LOG_WORK: u64 = 256 << 20;
 const MOST_LOOKS: usize = 4;
 const MOST_COMPLAINTS: u64 = 20;
 
+use crate::recent::Deposit;
 pub use ledger::Receipt;
 
-pub fn receipt_from_summary(summary: node::ReceiptSummary) -> Receipt {
-    Receipt {
-        type_byte: summary.type_byte,
-        success: summary.success,
-        gas_used: summary.gas_used,
-        cumulative_gas_used: summary.cumulative_gas_used,
-        logs: summary.logs,
-        deposit_nonce: summary.deposit_nonce,
-        deposit_receipt_version: summary.deposit_receipt_version,
-    }
-}
-
-pub fn receipt_from_executed(receipt: &executor::ExecutedReceipt) -> Receipt {
+pub fn receipt_from_executed(receipt: executor::ExecutedReceipt) -> Receipt {
     Receipt {
         type_byte: receipt.type_byte,
         success: receipt.success,
         gas_used: receipt.gas_used,
         cumulative_gas_used: receipt.cumulative_gas_used,
-        logs: receipt.logs.clone(),
+        logs: receipt.logs,
         deposit_nonce: receipt.deposit_nonce,
         deposit_receipt_version: receipt.deposit_receipt_version,
     }
@@ -74,6 +63,7 @@ pub struct Entry {
 pub struct Beyond {
     pub withdrawals: Vec<u8>,
     pub access_list: Vec<u8>,
+    pub deposits: Vec<Deposit>,
 }
 
 const NO_HEADER: types::Header<'static> = types::Header {
@@ -105,6 +95,10 @@ const ENTRY_OVERHEAD: usize = 512;
 const TRANSACTION_OVERHEAD: usize = 256;
 const LOG_OVERHEAD: usize = 184;
 
+fn blob_price(network: &Network, header: &types::Header) -> Option<u256::U256> {
+    if network.is_ethereum() { network.blob_fees(header).map(|fees| fees.price) } else { None }
+}
+
 impl Entry {
     fn from_disk(block: ledger::Block) -> Result<Entry, ledger::Error> {
         types::decode_header(block.header.as_slice()).map_err(|_| ledger::Error::Damaged)?;
@@ -120,12 +114,8 @@ impl Entry {
             bodied: true,
             whole: true,
             timestamp_millis: block.timestamp_millis,
-            beyond: Beyond { withdrawals: block.withdrawals, access_list: Vec::new() },
+            beyond: Beyond { withdrawals: block.withdrawals, ..Beyond::default() },
         })
-    }
-
-    fn log(&self, tx_index: usize, log_in_tx: usize) -> Option<&evm::Log> {
-        self.receipts.get(tx_index).and_then(|receipt| receipt.logs.get(log_in_tx))
     }
 
     fn tx_hash(&self, index: usize) -> &B256 {
@@ -171,10 +161,6 @@ impl Entry {
         &self.beyond.withdrawals
     }
 
-    pub fn raw_access_list(&self) -> &[u8] {
-        &self.beyond.access_list
-    }
-
     pub fn hash(&self) -> B256 {
         self.hash
     }
@@ -197,67 +183,13 @@ impl Entry {
         probe.may_match(&header.logs_bloom)
     }
 
-    pub fn total_logs(&self) -> usize {
-        self.receipts.iter().map(|receipt| receipt.logs.len()).sum()
-    }
-
-    pub fn log_locations(&self) -> Vec<(u32, u32)> {
-        let mut out = Vec::with_capacity(self.total_logs());
-        for (tx_index, receipt) in self.receipts.iter().enumerate() {
-            for log_in_tx in 0..receipt.logs.len() {
-                out.push((tx_index as u32, log_in_tx as u32));
-            }
-        }
-        out
-    }
-
-    pub fn log_matches_at(&self, tx_index: usize, log_in_tx: usize, filter: &rpc::LogFilter) -> bool {
-        self.log(tx_index, log_in_tx).is_some_and(|log| rpc::log_matches_filter(log, filter))
-    }
-
-    pub fn render_log_at(&self, tx_index: usize, log_in_tx: usize, log_index: u64, removed: bool) -> Vec<u8> {
-        let header = self.header();
-        let placement = self.placement(&header, tx_index);
+    pub fn next_log(&self, filter: &rpc::LogFilter, from: LogSpot, removed: bool) -> Option<(LogSpot, Vec<u8>)> {
+        let first = |receipt: usize| if receipt == from.receipt { from.log } else { 0 };
+        let logs = self.receipts.iter().enumerate().skip(from.receipt).flat_map(|(at, receipt)| receipt.logs.iter().enumerate().skip(first(at)).map(move |(log, held)| (at, log, held)));
+        let (index, (receipt, log, held)) = (from.index..).zip(logs).find(|(_, (_, _, held))| rpc::log_matches_filter(held, filter))?;
         let mut out = Writer::new();
-        match self.log(tx_index, log_in_tx) {
-            Some(log) => rpc::write_log_with_removed(&mut out, log, &placement, self.tx_hash(tx_index), log_index, removed),
-            None => out.null(),
-        }
-        out.into_bytes()
-    }
-
-    pub fn write_matching_logs(
-        &self,
-        filter: &rpc::LogFilter,
-        probe: &rpc::BloomProbe,
-        removed: bool,
-        emitted: &mut usize,
-        most_logs: usize,
-        most_bytes: usize,
-        out: &mut Writer,
-    ) -> Result<(), Refusal> {
-        let header = self.header();
-        if !probe.may_match(&header.logs_bloom) {
-            return Ok(());
-        }
-        let mut log_index: u64 = 0;
-        for (index, receipt) in self.receipts.iter().enumerate() {
-            let placement = self.placement(&header, index);
-            for log in receipt.logs.iter() {
-                if rpc::log_matches_filter(log, filter) {
-                    *emitted += 1;
-                    if *emitted > most_logs {
-                        return refuse(LIMIT_EXCEEDED, format!("query returned more than {} results", most_logs));
-                    }
-                    rpc::write_log_with_removed(out, log, &placement, self.tx_hash(index), log_index, removed);
-                    if out.as_slice().len() > most_bytes {
-                        return refuse(LIMIT_EXCEEDED, format!("query returned more than {} bytes", most_bytes));
-                    }
-                }
-                log_index += 1;
-            }
-        }
-        Ok(())
+        rpc::write_log(&mut out, held, &self.placement(&self.header(), receipt), self.tx_hash(receipt), index, removed);
+        Some((LogSpot { receipt, log: log + 1, index: index + 1 }, out.into_bytes()))
     }
 
     fn weight(&self) -> usize {
@@ -291,7 +223,11 @@ impl Entry {
 
     fn write_transaction(&self, header: &types::Header, index: usize, out: &mut Writer) {
         let placement = self.placement(header, index);
-        let facts = self.receipts.get(index).and_then(|receipt| receipt.deposit_nonce.map(|nonce| rpc::DepositFacts { nonce, receipt_version: receipt.deposit_receipt_version }));
+        let known = match self.receipts.get(index) {
+            Some(receipt) => receipt.deposit_nonce.map(|nonce| (nonce, receipt.deposit_receipt_version)),
+            None => self.beyond.deposits.get(index).copied(),
+        };
+        let facts = known.map(|(nonce, receipt_version)| rpc::DepositFacts { nonce, receipt_version });
         rpc::write_transaction_named(out, self.transactions.raw(index), self.tx_hash(index), self.sender(index), Some(&placement), facts.as_ref());
     }
 
@@ -354,7 +290,7 @@ impl Entry {
             blob_gas_price: blob_price.filter(|_| blob_gas_used.is_some()),
             from: sender,
             to: tx.to,
-            contract_address: if tx.is_create() { Some(rpc::create_address(&sender, nonce)) } else { None },
+            contract_address: if tx.is_create() { Some(evm::create_address(&sender, nonce)) } else { None },
             transaction_hash: *self.tx_hash(index),
             op,
         };
@@ -362,21 +298,17 @@ impl Entry {
         true
     }
 
-    fn blob_price(&self, network: &Network, header: &types::Header) -> Option<u256::U256> {
-        if network.is_ethereum() { network.blob_fees(header).map(|fees| fees.price) } else { None }
-    }
-
     fn render_receipt(&self, network: &Network, index: usize, out: &mut Writer) -> bool {
         let first_log_index = self.receipts.iter().take(index).map(|earlier| earlier.logs.len()).sum();
         let header = self.header();
         let info = if network.is_ethereum() { None } else { self.l1_info() };
-        self.write_receipt(network, self.blob_price(network, &header), &header, info.as_ref(), index, first_log_index, out)
+        self.write_receipt(network, blob_price(network, &header), &header, info.as_ref(), index, first_log_index, out)
     }
 
     fn render_receipts(&self, network: &Network, out: &mut Writer) -> bool {
         let header = self.header();
         let info = if network.is_ethereum() { None } else { self.l1_info() };
-        let blob_price = self.blob_price(network, &header);
+        let blob_price = blob_price(network, &header);
         out.begin_array();
         let mut first_log_index: usize = 0;
         for (index, receipt) in self.receipts.iter().enumerate() {
@@ -476,6 +408,59 @@ impl Entry {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct LogSpot {
+    receipt: usize,
+    log: usize,
+    index: u64,
+}
+
+pub struct FoundLogs<'a> {
+    filter: &'a rpc::LogFilter,
+    probe: rpc::BloomProbe,
+    count: usize,
+    most_bytes: usize,
+    out: Writer,
+}
+
+impl<'a> FoundLogs<'a> {
+    pub fn new(filter: &'a rpc::LogFilter, most_bytes: usize) -> FoundLogs<'a> {
+        let mut out = Writer::new();
+        out.begin_array();
+        FoundLogs { filter, probe: rpc::BloomProbe::new(filter), count: 0, most_bytes, out }
+    }
+
+    pub fn of_block(&mut self, entry: &Entry, removed: bool) -> Result<(), Refusal> {
+        let header = entry.header();
+        if !self.probe.may_match(&header.logs_bloom) {
+            return Ok(());
+        }
+        let mut log_index: u64 = 0;
+        for (index, receipt) in entry.receipts.iter().enumerate() {
+            let placement = entry.placement(&header, index);
+            for log in receipt.logs.iter() {
+                if rpc::log_matches_filter(log, self.filter) {
+                    self.count += 1;
+                    if self.count > MOST_LOGS {
+                        return refuse(LIMIT_EXCEEDED, &format!("query returned more than {} results", MOST_LOGS));
+                    }
+                    rpc::write_log(&mut self.out, log, &placement, entry.tx_hash(index), log_index, removed);
+                    if self.out.as_slice().len() > self.most_bytes {
+                        return refuse(LIMIT_EXCEEDED, &format!("query returned more than {} bytes", self.most_bytes));
+                    }
+                }
+                log_index += 1;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Answer {
+        self.out.end_array();
+        Answer::Json(self.out.into_bytes())
+    }
+}
+
 struct Kept {
     ticket: u64,
     entry: Arc<Entry>,
@@ -500,14 +485,8 @@ pub struct Inserted {
     pub ticket: u64,
 }
 
-#[derive(Debug)]
-pub struct Refusal {
-    pub code: i32,
-    pub message: String,
-}
-
-fn refuse<T>(code: i32, message: String) -> Result<T, Refusal> {
-    Err(Refusal { code, message })
+fn refuse<T>(code: i32, message: &str) -> Result<T, Refusal> {
+    Err(Refusal::new(code, message))
 }
 
 impl History {
@@ -536,7 +515,7 @@ impl History {
         self.tickets
     }
 
-    pub fn insert(&mut self, number: u64, hash: B256, header: Vec<u8>, transactions: types::Bundle, tx_hashes: Vec<B256>, receipts: Vec<Receipt>, senders: Option<Vec<Address>>, beyond: Beyond) -> Inserted {
+    pub fn insert(&mut self, number: u64, hash: B256, header: Vec<u8>, transactions: types::Bundle, tx_hashes: Vec<B256>, receipts: Option<Vec<Receipt>>, senders: Option<Vec<Address>>, beyond: Beyond) -> Inserted {
         let removed = self.truncate_from(number);
         self.tickets += 1;
         let ticket = self.tickets;
@@ -544,13 +523,15 @@ impl History {
         if let Some(senders) = senders.filter(|senders| senders.len() == transactions.len()) {
             let _ = known.set(senders);
         }
-        let mut entry = Entry { hash, header, transactions, receipts, tx_hashes, senders: known, bodied: false, whole: false, timestamp_millis: None, beyond };
+        let mut entry = Entry { hash, header, transactions, whole: receipts.is_some(), receipts: receipts.unwrap_or_default(), tx_hashes, senders: known, bodied: false, timestamp_millis: None, beyond };
         let (rootless, timestamp) = match types::decode_header(entry.header.as_slice()) {
             Ok(fields) => (fields.transactions_root == coil::EMPTY_STORAGE_ROOT, fields.timestamp),
             Err(_) => return Inserted { removed, added: None, ticket },
         };
-        entry.bodied = entry.transactions.len() == entry.tx_hashes.len() && rootless == entry.transactions.is_empty();
-        entry.whole = entry.bodied && entry.transactions.len() == entry.receipts.len();
+        let listed = entry.transactions.len() == entry.tx_hashes.len() && rootless == entry.transactions.is_empty();
+        let deposits = entry.transactions.iter().take_while(|raw| raw.first() == Some(&types::DEPOSIT_TX_TYPE)).count();
+        entry.whole &= listed && entry.transactions.len() == entry.receipts.len();
+        entry.bodied = entry.whole || listed && !rootless && deposits == entry.beyond.deposits.len();
         entry.timestamp_millis = rpc::timestamp_millis(timestamp, &entry.transactions.iter().take(2).collect::<Vec<&[u8]>>());
         for (index, tx_hash) in entry.tx_hashes.iter().enumerate() {
             self.located.insert(*tx_hash, (number, index as u32));
@@ -656,19 +637,19 @@ impl Held {
 }
 
 pub fn pruned<T>() -> Result<T, Refusal> {
-    refuse(PRUNED, String::from("pruned history unavailable"))
+    Err(Refusal::of(PRUNED))
 }
 
 fn unreadable(number: Option<u64>, error: ledger::Error) -> Refusal {
     static SAID: AtomicU64 = AtomicU64::new(0);
     if error == ledger::Error::Gone {
-        return Refusal { code: PRUNED, message: String::from("pruned history unavailable") };
+        return Refusal::of(PRUNED);
     }
     if SAID.fetch_add(1, Ordering::Relaxed) < MOST_COMPLAINTS {
         let place = number.map_or_else(|| String::from("a block"), |number| format!("block {}", number));
-        eprintln!("E\trpc_history\t{} cannot be read back from the disk: {:?}", place, error);
+        crate::say::alarm(&format!("E\trpc_history\t{} cannot be read back from the disk: {:?}", place, error));
     }
-    Refusal { code: SERVER_ERROR, message: String::from("stored block cannot be read") }
+    Refusal::new(SERVER_ERROR, "stored block cannot be read")
 }
 
 pub struct Chronicle<'a> {
@@ -723,26 +704,16 @@ impl<'a> Chronicle<'a> {
         }))
     }
 
+    fn header_entry(&self, number: u64) -> Result<Option<Arc<Entry>>, Refusal> {
+        self.at(number)?.map(|held| self.fetch(&held, Depth::Header)).transpose()
+    }
+
     pub fn header_of(&self, number: u64) -> Result<Option<(B256, node::ExecHeader)>, Refusal> {
-        let (hash, header) = match (self.at(number)?, self.disk) {
-            (Some(Held::Memory(entry)), _) => (entry.hash, node::parse_header(entry.header.as_slice())),
-            (Some(Held::Disk(place)), Some(disk)) => {
-                let block = disk.read(&place, Depth::Header).map_err(|error| unreadable(Some(number), error))?;
-                (place.hash, node::parse_header(block.header.as_slice()))
-            }
-            _ => return Ok(None),
-        };
-        Ok(header.map(|header| (hash, header)))
+        Ok(self.header_entry(number)?.and_then(|entry| Some((entry.hash, node::parse_header(entry.header.as_slice())?))))
     }
 
     pub fn with_header<T>(&self, number: u64, look: impl Fn(&types::Header) -> T) -> Result<Option<T>, Refusal> {
-        let held = self.at(number)?;
-        let raw = match (&held, self.disk) {
-            (Some(Held::Memory(entry)), _) => return Ok(Some(look(&entry.header()))),
-            (Some(Held::Disk(place)), Some(disk)) => disk.read(place, Depth::Header).map_err(|error| unreadable(Some(number), error))?.header,
-            _ => return Ok(None),
-        };
-        Ok(types::decode_header(raw.as_slice()).ok().map(|header| look(&header)))
+        Ok(self.header_entry(number)?.map(|entry| look(&entry.header())))
     }
 
     fn latest(&self) -> Option<u64> {
@@ -757,19 +728,19 @@ impl<'a> Chronicle<'a> {
         self.disk.and_then(|disk| disk.oldest()).filter(|oldest| *oldest <= ceiling).or(near)
     }
 
-    pub fn number(&self, tag: rpc::BlockTag) -> Result<Option<u64>, Refusal> {
+    pub fn number(&self, tag: BlockTag) -> Result<Option<u64>, Refusal> {
         Ok(match tag {
-            rpc::BlockTag::Number(number) => Some(number),
-            rpc::BlockTag::Latest | rpc::BlockTag::Pending => self.latest(),
-            rpc::BlockTag::Earliest => self.earliest(),
-            rpc::BlockTag::Safe => self.marks.safe,
-            rpc::BlockTag::Finalized => self.marks.finalized,
-            rpc::BlockTag::Hash(hash) => self.named(&hash)?.map(|held| held.number()),
+            BlockTag::Number(number) => Some(number),
+            BlockTag::Latest | BlockTag::Pending => self.latest(),
+            BlockTag::Earliest => self.earliest(),
+            BlockTag::Safe => self.marks.safe,
+            BlockTag::Finalized => self.marks.finalized,
+            BlockTag::Hash(hash) => self.named(&hash)?.map(|held| held.number()),
         })
     }
 
-    fn find(&self, tag: rpc::BlockTag) -> Result<Option<Held>, Refusal> {
-        if let rpc::BlockTag::Hash(hash) = tag {
+    fn find(&self, tag: BlockTag) -> Result<Option<Held>, Refusal> {
+        if let BlockTag::Hash(hash) = tag {
             return self.named(&hash);
         }
         let Some(number) = self.number(tag)? else { return Ok(None) };
@@ -780,29 +751,29 @@ impl<'a> Chronicle<'a> {
         }
     }
 
-    fn find_body(&self, tag: rpc::BlockTag) -> Result<Option<Held>, Refusal> {
+    fn find_body(&self, tag: BlockTag) -> Result<Option<Held>, Refusal> {
         match self.find(tag)? {
             Some(held) if !held.has_body() => pruned(),
             found => Ok(found),
         }
     }
 
-    fn find_whole(&self, tag: rpc::BlockTag) -> Result<Option<Held>, Refusal> {
+    pub fn find_whole(&self, tag: BlockTag) -> Result<Option<Held>, Refusal> {
         match self.find(tag)? {
             Some(held) if !held.is_whole() => pruned(),
             found => Ok(found),
         }
     }
 
-    fn range(&self, from: u64, to: u64, most: u64, groups: &[Vec<u64>], keep: impl Fn(&[u8; 256]) -> bool) -> Result<Vec<Held>, Refusal> {
+    fn range(&self, from: u64, to: u64, most: u64, groups: &[Vec<u64>]) -> Result<Vec<Held>, Refusal> {
         if from > to {
-            return refuse(jsonrpc::INVALID_PARAMS, String::from("fromBlock is greater than toBlock"));
+            return refuse(INVALID_PARAMS, "fromBlock is greater than toBlock");
         }
         if to > self.latest().unwrap_or(0).max(self.marks.head) {
-            return refuse(jsonrpc::INVALID_PARAMS, String::from("block range extends beyond current head block"));
+            return refuse(INVALID_PARAMS, "block range extends beyond current head block");
         }
         if groups.is_empty() && to - from >= most {
-            return refuse(LIMIT_EXCEEDED, format!("block range exceeds limit of {} blocks", most));
+            return refuse(LIMIT_EXCEEDED, &format!("block range exceeds limit of {} blocks", most));
         }
         let mut work = ledger::Work::new(LOG_WORK);
         for _ in 0..MOST_LOOKS {
@@ -819,9 +790,9 @@ impl<'a> Chronicle<'a> {
             if let Some(disk) = self.disk.filter(|_| present <= to - from && from <= ceiling) {
                 let last = to.min(ceiling);
                 let surveyed = if groups.is_empty() {
-                    disk.survey(from, last, &keep).map_err(ledger::SearchError::Storage)
+                    disk.survey(from, last).map_err(ledger::SearchError::Storage)
                 } else {
-                    disk.survey_logs(from, last, groups, &mut work, &keep)
+                    disk.survey_logs(from, last, groups, &mut work)
                 };
                 match surveyed {
                     Ok((count, places)) => {
@@ -830,7 +801,7 @@ impl<'a> Chronicle<'a> {
                     }
                     Err(ledger::SearchError::Storage(ledger::Error::Gone)) => {}
                     Err(ledger::SearchError::Storage(error)) => return Err(unreadable(None, error)),
-                    Err(ledger::SearchError::Limit) => return refuse(LIMIT_EXCEEDED, String::from("log search exceeds work limit")),
+                    Err(ledger::SearchError::Limit) => return refuse(LIMIT_EXCEEDED, "log search exceeds work limit"),
                 }
             }
             let unchanged = self.memory().cuts == cuts;
@@ -838,7 +809,7 @@ impl<'a> Chronicle<'a> {
                 if !groups.is_empty() {
                     for entry in &near {
                         if work.spend(entry.bytes_weight() as u64).is_err() {
-                            return refuse(LIMIT_EXCEEDED, String::from("log search exceeds work limit"));
+                            return refuse(LIMIT_EXCEEDED, "log search exceeds work limit");
                         }
                     }
                 }
@@ -852,90 +823,27 @@ impl<'a> Chronicle<'a> {
         pruned()
     }
 
-    fn placed(&self, tag: rpc::BlockTag, index: u64) -> Result<Gathered, Refusal> {
-        Ok(match self.find_body(tag)? {
-            Some(held) if index < held.transactions() as u64 => Gathered::Transaction(held, index as usize),
-            _ => Gathered::Nothing,
-        })
-    }
-
-    fn count(&self, tag: rpc::BlockTag) -> Result<Gathered, Refusal> {
-        Ok(self.find_body(tag)?.map_or(Gathered::Nothing, |held| Gathered::Count(held.transactions() as u64)))
-    }
-
-    pub fn gather(&self, request: &rpc::Request, most_blocks: u64) -> Option<Result<Gathered, Refusal>> {
-        let block = |tag: rpc::BlockTag| Ok(self.find(tag)?.map_or(Gathered::Nothing, Gathered::Block));
-        let body = |tag: rpc::BlockTag| Ok(self.find_body(tag)?.map_or(Gathered::Nothing, Gathered::Block));
-        let whole = |tag: rpc::BlockTag| Ok(self.find_whole(tag)?.map_or(Gathered::Nothing, Gathered::Block));
-        Some(match request {
-            rpc::Request::BlockByNumber { tag, .. } | rpc::Request::RawBlock(tag) => body(*tag),
-            rpc::Request::BlockByHash { hash, .. } => body(rpc::BlockTag::Hash(*hash)),
-            rpc::Request::BlockTransactionCountByNumber(tag) => self.count(*tag),
-            rpc::Request::BlockTransactionCountByHash(hash) => self.count(rpc::BlockTag::Hash(*hash)),
-            rpc::Request::TransactionByBlockNumberAndIndex { tag, index } => self.placed(*tag, *index),
-            rpc::Request::TransactionByBlockHashAndIndex { hash, index } => self.placed(rpc::BlockTag::Hash(*hash), *index),
-            rpc::Request::TransactionReceipt(hash) => match self.located(hash) {
-                Ok(Some((held, _))) if !held.is_whole() => pruned(),
-                found => found.map(|found| found.map_or(Gathered::Nothing, |(held, index)| Gathered::Transaction(held, index))),
-            },
-            rpc::Request::GetLogs(filter) => self.logs(filter, most_blocks),
-            rpc::Request::FeeHistory(asked) => self.fees(asked),
-            rpc::Request::HeaderByNumber(tag) | rpc::Request::RawHeader(tag) => block(*tag),
-            rpc::Request::HeaderByHash(hash) => block(rpc::BlockTag::Hash(*hash)),
-            rpc::Request::UncleCount(tag) => self.find(*tag).map(|found| found.map_or(Gathered::Nothing, |_| Gathered::Count(0))),
-            rpc::Request::BaseFee | rpc::Request::BlobBaseFee => block(rpc::BlockTag::Latest),
-            rpc::Request::BlockAccessList(rpc::BlockTag::Pending) => Ok(Gathered::Nothing),
-            rpc::Request::BlockReceipts(tag) | rpc::Request::RawReceipts(tag) | rpc::Request::BlockAccessList(tag) | rpc::Request::RawBlockAccessList(tag) => whole(*tag),
-            rpc::Request::TransactionByHash(hash) | rpc::Request::RawTransaction(hash) => {
-                self.located(hash).map(|found| found.map_or(Gathered::Nothing, |(held, index)| Gathered::Transaction(held, index)))
-            }
-            _ => return None,
-        })
-    }
-
-    pub fn bodies(&self, start: u64, count: u64) -> Result<Vec<Option<Held>>, Refusal> {
-        let last = start.saturating_add(count.saturating_sub(1)).min(self.latest().unwrap_or(0));
-        (start..=last).map(|number| Ok(self.at(number)?.filter(|held| held.is_whole()))).collect()
-    }
-
     pub fn number_by_hash(&self, hash: &B256) -> Option<u64> {
-        match self.named(hash).ok()?? {
-            Held::Memory(entry) => Some(entry.header().number),
-            Held::Disk(place) => Some(place.number),
-        }
+        Some(self.named(hash).ok()??.number())
     }
 
     pub fn entry_at(&self, number: u64, depth: Depth) -> Option<Arc<Entry>> {
-        match (self.at(number).ok()??, self.disk) {
-            (Held::Memory(entry), _) => Some(entry),
-            (Held::Disk(place), Some(disk)) => Some(Arc::new(disk.read(&place, depth).and_then(Entry::from_disk).ok()?)),
-            _ => None,
-        }
+        self.fetch(&self.at(number).ok()??, depth).ok()
     }
 
     pub fn header_bytes(&self, number: u64, hash: &B256) -> Option<Vec<u8>> {
-        let raw = match (self.at(number).ok()??, self.disk) {
-            (Held::Memory(entry), _) => entry.header.clone(),
-            (Held::Disk(place), Some(disk)) => disk.read(&place, Depth::Header).ok()?.header.to_vec(),
-            _ => return None,
-        };
-        Some(raw).filter(|raw| keccak::keccak256(raw) == *hash)
+        self.entry_at(number, Depth::Header).map(|entry| entry.header.clone()).filter(|raw| keccak::keccak256(raw) == *hash)
     }
 
-    pub fn body_of(&self, hash: &B256) -> Result<Option<Held>, Refusal> {
-        Ok(self.named(hash)?.filter(|held| held.is_whole()))
-    }
-
-    fn logs(&self, filter: &rpc::LogFilter, most_blocks: u64) -> Result<Gathered, Refusal> {
-        let probe = rpc::BloomProbe::new(filter);
+    pub fn logs(&self, filter: &rpc::LogFilter) -> Result<Vec<Held>, Refusal> {
         if let Some(hash) = filter.block_hash {
-            return match self.find_whole(rpc::BlockTag::Hash(hash))? {
-                Some(held) => Ok(Gathered::Range(vec![held])),
-                None => refuse(NOT_FOUND, String::from("block not found")),
+            return match self.find_whole(BlockTag::Hash(hash))? {
+                Some(held) => Ok(vec![held]),
+                None => refuse(NOT_FOUND, "block not found"),
             };
         }
-        let from = self.number(filter.from_block.unwrap_or(rpc::BlockTag::Latest))?;
-        let to = self.number(filter.to_block.unwrap_or(rpc::BlockTag::Latest))?;
+        let from = self.number(filter.from_block.unwrap_or(BlockTag::Latest))?;
+        let to = self.number(filter.to_block.unwrap_or(BlockTag::Latest))?;
         let mut groups: Vec<Vec<u64>> = Vec::new();
         if !filter.addresses.is_empty() {
             groups.push(filter.addresses.iter().map(ledger::address_tag).collect());
@@ -951,19 +859,43 @@ impl<'a> Chronicle<'a> {
             group.dedup();
         }
         match (from, to) {
-            (Some(from), Some(to)) => self.range(from, to, most_blocks, groups.as_slice(), |bloom| probe.may_match(bloom)).map(Gathered::Range),
-            _ => refuse(NOT_FOUND, String::from("block not found")),
+            (Some(from), Some(to)) => self.range(from, to, MOST_LOG_BLOCKS, groups.as_slice()),
+            _ => refuse(NOT_FOUND, "block not found"),
         }
     }
 
-    fn fees(&self, asked: &rpc::FeeHistoryRequest) -> Result<Gathered, Refusal> {
+    pub fn whole_transaction(&self, hash: &B256) -> Result<Option<(Held, usize)>, Refusal> {
+        match self.located(hash)? {
+            Some((held, _)) if !held.is_whole() => pruned(),
+            found => Ok(found),
+        }
+    }
+
+    pub fn access_list(&self, held: &Held) -> Result<Option<Vec<u8>>, Refusal> {
+        match (held, self.disk) {
+            (Held::Memory(entry), _) => Ok(Some(entry.beyond.access_list.clone()).filter(|list| !list.is_empty())),
+            (Held::Disk(place), Some(disk)) => disk.access_list(place).map_err(|error| unreadable(Some(place.number), error)),
+            (Held::Disk(_), None) => pruned(),
+        }
+    }
+
+    pub fn fetch(&self, held: &Held, depth: Depth) -> Result<Arc<Entry>, Refusal> {
+        match (held, self.disk) {
+            (Held::Memory(entry), _) if depth != Depth::Header && !entry.bodied => pruned(),
+            (Held::Memory(entry), _) => Ok(Arc::clone(entry)),
+            (Held::Disk(place), Some(disk)) => disk.read(place, depth).and_then(Entry::from_disk).map(Arc::new).map_err(|error| unreadable(Some(place.number), error)),
+            (Held::Disk(_), None) => pruned(),
+        }
+    }
+
+    fn fees(&self, asked: &rpc::FeeHistoryRequest) -> Result<Vec<Held>, Refusal> {
         match self.number(asked.newest_block)? {
-            Some(_) if asked.block_count == 0 => Ok(Gathered::Range(Vec::new())),
+            Some(_) if asked.block_count == 0 => Ok(Vec::new()),
             Some(newest) => {
                 let count = asked.block_count.min(MAX_FEE_BLOCKS);
-                self.range(newest.saturating_sub(count - 1), newest, MAX_FEE_BLOCKS, &[], |_| true).map(Gathered::Range)
+                self.range(newest.saturating_sub(count - 1), newest, MAX_FEE_BLOCKS, &[])
             }
-            None => refuse(NOT_FOUND, String::from("block not found")),
+            None => refuse(NOT_FOUND, "block not found"),
         }
     }
 }
@@ -974,143 +906,149 @@ pub struct Marks {
     pub finalized: Option<u64>,
 }
 
-pub enum Gathered {
-    Nothing,
-    Count(u64),
-    Block(Held),
-    Transaction(Held, usize),
-    Range(Vec<Held>),
-}
-
-pub enum Found {
-    Nothing,
-    Count(u64),
-    Json(Vec<u8>),
-}
-
-pub struct Pages<'a> {
-    pub disk: Option<&'a Ledger>,
+pub struct Reader<'a> {
+    pub blocks: Chronicle<'a>,
+    pub network: &'a Network,
+    pub most_bytes: usize,
     pub rest: &'a mut dyn FnMut(),
 }
 
-impl<'a> Pages<'a> {
-    pub fn access_list(&mut self, held: &Held) -> Result<Option<Vec<u8>>, Refusal> {
-        let place = match held {
-            Held::Memory(entry) => return Ok(Some(entry.beyond.access_list.clone()).filter(|list| !list.is_empty())),
-            Held::Disk(place) => place,
-        };
-        (self.rest)();
-        let Some(disk) = self.disk else { return pruned() };
-        disk.access_list(place).map_err(|error| unreadable(Some(place.number), error))
-    }
+fn unknown<T>() -> Result<T, Refusal> {
+    refuse(NOT_FOUND, "Resource not found")
+}
 
+impl Reader<'_> {
     pub fn fetch(&mut self, held: &Held, depth: Depth) -> Result<Arc<Entry>, Refusal> {
-        let place = match held {
-            Held::Memory(entry) => return Ok(Arc::clone(entry)),
-            Held::Disk(place) => place,
-        };
-        (self.rest)();
-        let Some(disk) = self.disk else { return pruned() };
-        disk.read(place, depth).and_then(Entry::from_disk).map(Arc::new).map_err(|error| unreadable(Some(place.number), error))
+        if matches!(held, Held::Disk(_)) {
+            (self.rest)();
+        }
+        self.blocks.fetch(held, depth)
     }
-}
 
-pub fn render(network: &Network, request: &rpc::Request, gathered: Gathered, most_logs: usize, most_bytes: usize, pages: &mut Pages) -> Result<Found, Refusal> {
-    let mut out = Writer::new();
-    let complete = match (gathered, request) {
-        (Gathered::Nothing, rpc::Request::RawBlockAccessList(_)) => return refuse(NOT_FOUND, String::from("Resource not found")),
-        (Gathered::Nothing, _) => return Ok(Found::Nothing),
-        (Gathered::Count(count), _) => return Ok(Found::Count(count)),
-        (Gathered::Block(held), rpc::Request::BlockReceipts(_)) => pages.fetch(&held, Depth::Whole)?.render_receipts(network, &mut out),
-        (Gathered::Block(held), rpc::Request::BlockByNumber { full, .. } | rpc::Request::BlockByHash { full, .. }) => {
-            pages.fetch(&held, Depth::Whole)?.render_block(*full, &mut out);
+    fn shown(&mut self, held: Option<Held>, depth: Depth, write: impl FnOnce(&Entry, &mut Writer) -> bool) -> Result<Answer, Refusal> {
+        let Some(held) = held else { return Ok(Answer::Null) };
+        let entry = self.fetch(&held, depth)?;
+        let mut out = Writer::new();
+        if write(&entry, &mut out) { Ok(Answer::Json(out.into_bytes())) } else { refuse(SERVER_ERROR, "stored block cannot be read") }
+    }
+
+    fn transaction(&mut self, found: Option<(Held, usize)>, write: impl FnOnce(&Entry, usize, &mut Writer) -> bool) -> Result<Answer, Refusal> {
+        let (held, index) = found.map_or((None, 0), |(held, index)| (Some(held), index));
+        self.shown(held, Depth::Whole, |entry, out| write(entry, index, out))
+    }
+
+    fn price(&mut self, next: impl Fn(&Network, &types::Header) -> u256::U256) -> Result<Answer, Refusal> {
+        let network = self.network;
+        self.shown(self.blocks.find(BlockTag::Latest)?, Depth::Header, |entry, out| {
+            out.quantity_word(&next(network, &entry.header()).to_be_bytes());
             true
+        })
+    }
+
+    fn access_list(&mut self, held: &Held) -> Result<Vec<u8>, Refusal> {
+        if !self.network.has_access_lists(self.fetch(held, Depth::Header)?.header().timestamp) {
+            return unknown();
         }
-        (Gathered::Block(held), rpc::Request::HeaderByNumber(_) | rpc::Request::HeaderByHash(_)) => {
-            pages.fetch(&held, Depth::Header)?.render_header(&mut out);
-            true
-        }
-        (Gathered::Block(held), rpc::Request::BaseFee | rpc::Request::BlobBaseFee) => {
-            let entry = pages.fetch(&held, Depth::Header)?;
-            let price = if matches!(request, rpc::Request::BaseFee) { network.next_base_fee(&entry.header()) } else { network.next_blob_price(&entry.header()) };
-            rpc::write_quantity_word(&mut out, &price.to_be_bytes());
-            true
-        }
-        (Gathered::Block(held), rpc::Request::RawHeader(_)) => {
-            out.hex_bytes(pages.fetch(&held, Depth::Header)?.header.as_slice());
-            true
-        }
-        (Gathered::Block(held), rpc::Request::RawBlock(_)) => {
-            pages.fetch(&held, Depth::Whole)?.render_raw_block(&mut out);
-            true
-        }
-        (Gathered::Block(held), rpc::Request::RawReceipts(_)) => {
-            pages.fetch(&held, Depth::Whole)?.render_raw_receipts(&mut out);
-            true
-        }
-        (Gathered::Block(held), rpc::Request::BlockAccessList(_) | rpc::Request::RawBlockAccessList(_)) => {
-            if !network.has_access_lists(pages.fetch(&held, Depth::Header)?.header().timestamp) {
-                return refuse(NOT_FOUND, String::from("Resource not found"));
-            }
-            let Some(list) = pages.access_list(&held)? else { return pruned() };
-            if matches!(request, rpc::Request::RawBlockAccessList(_)) {
-                out.hex_bytes(list.as_slice());
+        self.blocks.access_list(held)?.map_or_else(pruned, Ok)
+    }
+
+    pub fn answer(&mut self, request: &BlockRequest) -> Result<Answer, Refusal> {
+        let network = self.network;
+        match request {
+            BlockRequest::Block { tag, full } => self.shown(self.blocks.find_body(*tag)?, Depth::Whole, |entry, out| {
+                entry.render_block(*full, out);
                 true
-            } else {
-                rpc::write_block_access_list(&mut out, list.as_slice())
+            }),
+            BlockRequest::BlockTransactionCount(tag) => Ok(self.blocks.find_body(*tag)?.map_or(Answer::Null, |held| Answer::Quantity(held.transactions() as u64))),
+            BlockRequest::TransactionByIndex { tag, index } => {
+                let held = self.blocks.find_body(*tag)?.filter(|held| *index < held.transactions() as u64);
+                self.transaction(held.map(|held| (held, *index as usize)), |entry, index, out| {
+                    entry.render_transaction(index, out);
+                    true
+                })
+            }
+            BlockRequest::TransactionByHash(hash) => self.transaction(self.blocks.located(hash)?, |entry, index, out| {
+                entry.render_transaction(index, out);
+                true
+            }),
+            BlockRequest::RawTransaction(hash) => self.transaction(self.blocks.located(hash)?, |entry, index, out| {
+                out.hex_bytes(entry.transactions.raw(index));
+                true
+            }),
+            BlockRequest::TransactionReceipt(hash) => self.transaction(self.blocks.whole_transaction(hash)?, |entry, index, out| entry.render_receipt(network, index, out)),
+            BlockRequest::BlockReceipts(tag) => self.shown(self.blocks.find_whole(*tag)?, Depth::Whole, |entry, out| entry.render_receipts(network, out)),
+            BlockRequest::Header(tag) => self.shown(self.blocks.find(*tag)?, Depth::Header, |entry, out| {
+                entry.render_header(out);
+                true
+            }),
+            BlockRequest::UncleCount(tag) => Ok(self.blocks.find(*tag)?.map_or(Answer::Null, |_| Answer::Quantity(0))),
+            BlockRequest::BaseFee => self.price(Network::next_base_fee),
+            BlockRequest::BlobBaseFee => self.price(Network::next_blob_price),
+            BlockRequest::RawHeader(tag) => self.shown(self.blocks.find(*tag)?, Depth::Header, |entry, out| {
+                out.hex_bytes(entry.header.as_slice());
+                true
+            }),
+            BlockRequest::RawBlock(tag) => self.shown(self.blocks.find_body(*tag)?, Depth::Whole, |entry, out| {
+                entry.render_raw_block(out);
+                true
+            }),
+            BlockRequest::RawReceipts(tag) => self.shown(self.blocks.find_whole(*tag)?, Depth::Whole, |entry, out| {
+                entry.render_raw_receipts(out);
+                true
+            }),
+            BlockRequest::BlockAccessList(BlockTag::Pending) => Ok(Answer::Null),
+            BlockRequest::BlockAccessList(tag) => {
+                let Some(held) = self.blocks.find_whole(*tag)? else { return Ok(Answer::Null) };
+                let list = self.access_list(&held)?;
+                self.shown(Some(held), Depth::Header, |_, out| rpc::write_block_access_list(out, list.as_slice()))
+            }
+            BlockRequest::RawBlockAccessList(tag) => match self.blocks.find_whole(*tag)? {
+                Some(held) => self.access_list(&held).map(Answer::Data),
+                None => unknown(),
+            },
+            BlockRequest::GetLogs(filter) => self.logs(filter),
+            BlockRequest::FeeHistory(asked) => {
+                let blocks = self.blocks.fees(asked)?;
+                render_fee_history(blocks.as_slice(), asked, self).map(Answer::Json)
+            }
+            BlockRequest::PayloadBodiesByHash { hashes: None, .. } => Err(Refusal::of(rpc::TOO_LARGE_REQUEST)),
+            BlockRequest::PayloadBodiesByRange { count, .. } if *count > rpc::engine::MOST_BODIES as u64 => Err(Refusal::of(rpc::TOO_LARGE_REQUEST)),
+            BlockRequest::PayloadBodiesByHash { hashes: Some(hashes), lists } => {
+                let found = hashes.iter().map(|hash| self.blocks.named(hash)).collect::<Result<Vec<_>, Refusal>>()?;
+                self.bodies(found, *lists)
+            }
+            BlockRequest::PayloadBodiesByRange { start, count, lists } => {
+                let last = start.saturating_add(count.saturating_sub(1)).min(self.blocks.latest().unwrap_or(0));
+                let found = (*start..=last).map(|number| self.blocks.at(number)).collect::<Result<Vec<_>, Refusal>>()?;
+                self.bodies(found, *lists)
             }
         }
-        (Gathered::Transaction(held, index), rpc::Request::RawTransaction(_)) => {
-            out.hex_bytes(pages.fetch(&held, Depth::Whole)?.transactions.raw(index));
-            true
-        }
-        (Gathered::Transaction(held, index), rpc::Request::TransactionReceipt(_)) => pages.fetch(&held, Depth::Whole)?.render_receipt(network, index, &mut out),
-        (Gathered::Transaction(held, index), _) => {
-            pages.fetch(&held, Depth::Whole)?.render_transaction(index, &mut out);
-            true
-        }
-        (Gathered::Range(blocks), rpc::Request::GetLogs(filter)) => {
-            render_logs(blocks.as_slice(), filter, most_logs, most_bytes, pages, &mut out)?;
-            true
-        }
-        (Gathered::Range(blocks), rpc::Request::FeeHistory(asked)) => {
-            render_fee_history(network, blocks.as_slice(), asked, pages, &mut out)?;
-            true
-        }
-        _ => false,
-    };
-    if !complete {
-        return refuse(SERVER_ERROR, String::from("stored block cannot be read"));
     }
-    Ok(Found::Json(out.into_bytes()))
-}
 
-pub fn render_bodies(found: &[Option<Held>], lists: bool, most_bytes: usize, pages: &mut Pages) -> Result<Vec<u8>, Refusal> {
-    let mut out = Writer::new();
-    out.begin_array();
-    for held in found {
-        let Some(held) = held else {
-            out.null();
-            continue;
-        };
-        let access_list = if lists { Some(pages.access_list(held)?) } else { None };
-        let entry = pages.fetch(held, Depth::Whole)?;
-        entry.render_body(access_list.as_ref().map(|list| list.as_deref()), &mut out);
-        if out.as_slice().len() > most_bytes {
-            return refuse(LIMIT_EXCEEDED, String::from("response too large"));
+    fn bodies(&mut self, found: Vec<Option<Held>>, lists: bool) -> Result<Answer, Refusal> {
+        let mut out = Writer::new();
+        out.begin_array();
+        for held in found {
+            let Some(held) = held.filter(|held| held.is_whole()) else {
+                out.null();
+                continue;
+            };
+            let access_list = if lists { Some(self.blocks.access_list(&held)?) } else { None };
+            self.fetch(&held, Depth::Whole)?.render_body(access_list.as_ref().map(|list| list.as_deref()), &mut out);
+            if out.as_slice().len() > self.most_bytes {
+                return refuse(LIMIT_EXCEEDED, "response too large");
+            }
         }
+        out.end_array();
+        Ok(Answer::Json(out.into_bytes()))
     }
-    out.end_array();
-    Ok(out.into_bytes())
-}
 
-fn render_logs(blocks: &[Held], filter: &rpc::LogFilter, most_logs: usize, most_bytes: usize, pages: &mut Pages, out: &mut Writer) -> Result<(), Refusal> {
-    let probe = rpc::BloomProbe::new(filter);
-    let mut emitted: usize = 0;
-    out.begin_array();
-    for held in blocks {
-        pages.fetch(held, Depth::Logs)?.write_matching_logs(filter, &probe, false, &mut emitted, most_logs, most_bytes, out)?;
+    pub fn logs(&mut self, filter: &rpc::LogFilter) -> Result<Answer, Refusal> {
+        let blocks = self.blocks.logs(filter)?;
+        let mut found = FoundLogs::new(filter, self.most_bytes);
+        for held in blocks.iter() {
+            found.of_block(&*self.fetch(held, Depth::Logs)?, false)?;
+        }
+        Ok(found.finish())
     }
-    out.end_array();
-    Ok(())
 }

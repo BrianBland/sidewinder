@@ -1,22 +1,28 @@
 #![dialect(Rust)]
 #![never_panics]
 
+mod crowd;
 mod id;
 pub mod op_stack;
+pub mod protobuf;
 mod router;
 mod rpc;
+#[cfg(test)]
+mod protobuf_tests;
+#[cfg(test)]
+mod protobuf_vectors;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod vectors;
 
-pub use router::{Config, Event, Outbound, PeerKey, PeerKind, PenaltyReason, PublishError, Router, Validation};
-pub use rpc::{
-    decode_rpc, IHaveView, MessageId, MessageView, PruneView, RpcBuilder, RpcError, RpcView, SubscriptionView, MAX_CONTROL_ENTRIES_PER_RPC,
-    MAX_CONTROL_IDS_PER_RPC, MAX_MESSAGES_PER_RPC, MAX_MESSAGE_ID_BYTES, MAX_SUBSCRIPTIONS_PER_RPC,
-};
+pub use crowd::{Config, Offence, Opener, Outbound, PeerKey, Penalty, Refusals};
+pub use id::MessageId;
+pub use router::{Heard, PublishError, Router, Validation};
+pub use rpc::{Message, Rpc, RpcBuilder, Subscription};
 
 pub const PROTOCOL_V1_2: &[u8] = b"/meshsub/1.2.0";
 pub const PROTOCOL_V1_1: &[u8] = b"/meshsub/1.1.0";
 pub const PROTOCOL_V1_0: &[u8] = b"/meshsub/1.0.0";
-pub const PROTOCOL_FLOODSUB: &[u8] = b"/floodsub/1.0.0";
+pub const PLAIN: [&[u8]; 2] = [PROTOCOL_V1_1, PROTOCOL_V1_0];
+pub const REFUSING: [&[u8]; 3] = [PROTOCOL_V1_2, PROTOCOL_V1_1, PROTOCOL_V1_0];

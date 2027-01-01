@@ -16,18 +16,21 @@ pub trait ChangeSink {
     fn code(&mut self, hash: &B256, code: &Bytecode);
 }
 
-#[derive(Clone, Copy)]
-enum Undo {
-    Created { at: usize },
-    Info { at: usize, info: AccountInfo },
-    Added { at: usize },
-    Value { at: usize, position: usize, value: U256 },
+struct Before {
+    info: AccountInfo,
+    slots: usize,
+    values: Vec<(usize, U256)>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Dropped {
-    Account(Address),
-    Slot(Address, U256),
+struct Touched {
+    at: usize,
+    before: Option<Before>,
+}
+
+pub struct Dropped {
+    pub address: Address,
+    pub whole: bool,
+    pub slots: Vec<U256>,
 }
 
 pub struct Cumulative {
@@ -36,14 +39,13 @@ pub struct Cumulative {
     accounts: HashMap<Address, usize>,
     slots: Vec<HashMap<[u64; 4], usize>>,
     codes: HashSet<B256>,
-    recent: Vec<usize>,
+    recent: Vec<Touched>,
     recent_codes: Vec<usize>,
     writes: Vec<AccountWrite>,
     keys: Vec<B256>,
     bucket_depth: usize,
     bucketed: usize,
     buckets: HashMap<usize, Vec<usize>>,
-    log: Vec<Undo>,
 }
 
 impl Cumulative {
@@ -61,7 +63,6 @@ impl Cumulative {
             bucket_depth: 0,
             bucketed: 0,
             buckets: HashMap::default(),
-            log: Vec::new(),
         }
     }
 
@@ -82,6 +83,10 @@ impl Cumulative {
         &self.diff
     }
 
+    pub fn into_diff(self) -> StateDiff {
+        self.diff
+    }
+
     pub fn writes(&self) -> &[AccountWrite] {
         self.writes.as_slice()
     }
@@ -92,31 +97,28 @@ impl Cumulative {
         }
         self.recent.clear();
         self.recent_codes.clear();
-        self.log.clear();
         let StateDiff { accounts, destroyed: _, code } = delta;
         for account in accounts {
-            let at = match self.accounts.get(&account.address).copied() {
+            let touched = match self.accounts.get(&account.address).copied() {
                 Some(at) => {
-                    self.log.push(Undo::Info { at, info: self.diff.accounts[at].info });
-                    self.diff.accounts[at].info = account.info;
+                    let known = &mut self.diff.accounts[at];
+                    let mut before = Before { info: std::mem::replace(&mut known.info, account.info), slots: known.storage.len(), values: Vec::new() };
                     self.writes[at].balance = Some(account.info.balance);
                     self.writes[at].nonce = Some(account.info.nonce);
                     for (slot, value) in account.storage {
                         match self.slots[at].get(&slot.0).copied() {
                             Some(position) => {
-                                self.log.push(Undo::Value { at, position, value: self.diff.accounts[at].storage[position].1 });
-                                self.diff.accounts[at].storage[position].1 = value;
+                                before.values.push((position, std::mem::replace(&mut self.diff.accounts[at].storage[position].1, value)));
                                 self.writes[at].storage[position].value = value;
                             }
                             None => {
-                                self.log.push(Undo::Added { at });
                                 self.slots[at].insert(slot.0, self.diff.accounts[at].storage.len());
                                 self.diff.accounts[at].storage.push((slot, value));
                                 self.writes[at].storage.push(SlotWrite { key: slot, value, start: None, from_base: false });
                             }
                         }
                     }
-                    at
+                    Touched { at, before: Some(before) }
                 }
                 None => {
                     let at = self.diff.accounts.len();
@@ -124,7 +126,6 @@ impl Cumulative {
                     for (position, (slot, _)) in account.storage.iter().enumerate() {
                         index.insert(slot.0, position);
                     }
-                    self.log.push(Undo::Created { at });
                     self.writes.push(AccountWrite {
                         address: account.address,
                         balance: Some(account.info.balance),
@@ -137,10 +138,10 @@ impl Cumulative {
                     self.slots.push(index);
                     self.keys.push(keccak::keccak256(&account.address));
                     self.diff.accounts.push(account);
-                    at
+                    Touched { at, before: None }
                 }
             };
-            self.recent.push(at);
+            self.recent.push(touched);
         }
         for (hash, bytecode) in code {
             if self.codes.insert(hash) {
@@ -182,8 +183,8 @@ impl Cumulative {
 
     fn touched<S: ChangeSink>(&self, depth: usize, sink: &S) -> HashSet<usize> {
         let mut touched: HashSet<usize> = HashSet::with_capacity_and_hasher(self.recent.len(), keyed::Keyed::default());
-        for at in self.recent.iter() {
-            touched.insert(sink.bucket(&self.keys[*at], depth));
+        for account in self.recent.iter() {
+            touched.insert(sink.bucket(&self.keys[account.at], depth));
         }
         touched
     }
@@ -197,60 +198,48 @@ impl Cumulative {
         }
         self.write_buckets(&touched, sink);
     }
-
-    fn forget<S: ChangeSink>(&mut self, at: usize, sink: &S) -> Option<Dropped> {
+    fn drop_newest<S: ChangeSink>(&mut self, sink: &S) -> Option<Dropped> {
         let account = self.diff.accounts.pop()?;
-        self.writes.pop();
-        self.slots.pop();
+        let at = self.diff.accounts.len();
+        self.writes.truncate(at);
+        self.slots.truncate(at);
         self.accounts.remove(&account.address);
         let key = self.keys.pop()?;
-        if self.bucketed > at {
-            self.bucketed = at;
-            if let Some(members) = self.buckets.get_mut(&sink.bucket(&key, self.bucket_depth)) {
-                members.pop();
-            }
+        self.bucketed = at;
+        self.buckets.get_mut(&sink.bucket(&key, self.bucket_depth))?.pop();
+        Some(Dropped { address: account.address, whole: true, slots: account.storage.into_iter().map(|(slot, _)| slot).collect() })
+    }
+
+    fn restore(&mut self, at: usize, before: Before) -> Dropped {
+        let (account, write) = (&mut self.diff.accounts[at], &mut self.writes[at]);
+        account.info = before.info;
+        (write.balance, write.nonce) = (Some(before.info.balance), Some(before.info.nonce));
+        for (position, value) in before.values {
+            account.storage[position].1 = value;
+            write.storage[position].value = value;
         }
-        Some(Dropped::Account(account.address))
+        write.storage.truncate(before.slots);
+        let slots: Vec<U256> = account.storage.drain(before.slots..).map(|(slot, _)| slot).collect();
+        for slot in &slots {
+            self.slots[at].remove(&slot.0);
+        }
+        Dropped { address: account.address, whole: false, slots }
     }
 
     pub fn undo_recent<S: ChangeSink>(&mut self, depth: usize, sink: &mut S) -> Vec<Dropped> {
         self.index_buckets(depth, sink);
         let touched = self.touched(depth, sink);
-        let mut dropped: Vec<Dropped> = Vec::new();
-        while let Some(undo) = self.log.pop() {
-            match undo {
-                Undo::Created { at } => {
-                    for (slot, _) in self.diff.accounts[at].storage.iter() {
-                        dropped.push(Dropped::Slot(self.diff.accounts[at].address, *slot));
-                    }
-                    if let Some(account) = self.forget(at, sink) {
-                        dropped.push(account);
-                    }
-                }
-                Undo::Info { at, info } => {
-                    self.diff.accounts[at].info = info;
-                    self.writes[at].balance = Some(info.balance);
-                    self.writes[at].nonce = Some(info.nonce);
-                }
-                Undo::Added { at } => {
-                    self.writes[at].storage.pop();
-                    if let Some((slot, _)) = self.diff.accounts[at].storage.pop() {
-                        self.slots[at].remove(&slot.0);
-                        dropped.push(Dropped::Slot(self.diff.accounts[at].address, slot));
-                    }
-                }
-                Undo::Value { at, position, value } => {
-                    self.diff.accounts[at].storage[position].1 = value;
-                    self.writes[at].storage[position].value = value;
-                }
-            }
+        let mut dropped = Vec::with_capacity(self.recent.len());
+        while let Some(Touched { at, before }) = self.recent.pop() {
+            dropped.extend(match before {
+                Some(before) => Some(self.restore(at, before)),
+                None => self.drop_newest(sink),
+            });
         }
-        while self.recent_codes.pop().is_some() {
-            if let Some((hash, _)) = self.diff.code.pop() {
-                self.codes.remove(&hash);
-            }
+        for (hash, _) in self.diff.code.drain(self.diff.code.len() - self.recent_codes.len()..) {
+            self.codes.remove(&hash);
         }
-        self.recent.clear();
+        self.recent_codes.clear();
         self.write_buckets(&touched, sink);
         dropped
     }

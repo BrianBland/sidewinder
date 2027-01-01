@@ -7,12 +7,13 @@ use evm::Journal;
 use evm::Machine;
 use evm::Message;
 use evm::NativeSet;
+use evm::Opening;
 use evm::PrecompileSet;
 use evm::Watch;
 
-use crate::watching::Watched;
+use crate::transaction::SignatureRecoverer;
 
-pub(crate) trait Engine<D: Database, P, N> {
+pub trait Engine<D: Database, P, N> {
     ghost does: { specs.Spec → specs.Run } = { λ _ _ _ _ _ _ _. ⊤ };
     ghost obeys: { Self → specs.Spec → Type 0 } = { λ _ _. ⊥ };
 
@@ -47,6 +48,11 @@ impl<D: Database, P: PrecompileSet, N: NativeSet> Engine<D, P, N> for Machine {
     }
 }
 
+pub struct Watched<'a, W> {
+    pub machine: &'a mut Machine,
+    pub watch: &'a mut W,
+}
+
 impl<'a, D: Database, P: PrecompileSet, N: NativeSet, W: Watch> Engine<D, P, N> for Watched<'a, W> {
     fn run(
         &mut self,
@@ -57,5 +63,61 @@ impl<'a, D: Database, P: PrecompileSet, N: NativeSet, W: Watch> Engine<D, P, N> 
         message: &Message,
     ) -> FrameResult {
         self.machine.transact_watched(journal, env, precompiles, natives, message, self.watch)
+    }
+}
+
+pub trait Driver<D: Database, P, N>: Engine<D, P, N> {
+    fn open(
+        &mut self,
+        journal: &mut Journal<D>,
+        env: &Env,
+        precompiles: &P,
+        natives: &N,
+        message: &Message,
+        opening: &Opening,
+    ) -> FrameResult;
+
+    #[inline(always)]
+    #[never_panics]
+    fn granted(&mut self, _refund: i64) {}
+}
+
+impl<D: Database, P: PrecompileSet, N: NativeSet> Driver<D, P, N> for Machine {
+    #[inline(always)]
+    fn open(
+        &mut self,
+        journal: &mut Journal<D>,
+        env: &Env,
+        precompiles: &P,
+        natives: &N,
+        message: &Message,
+        opening: &Opening,
+    ) -> FrameResult
+        panics_only_if { bounds-panic ⊎ specs.Unmarked }
+    {
+        Machine::open(self, journal, env, precompiles, natives, message, opening, &SignatureRecoverer)
+    }
+}
+
+impl<D: Database, P: PrecompileSet, N: NativeSet, W: Watch> Driver<D, P, N> for Watched<'_, W> {
+    fn open(
+        &mut self,
+        journal: &mut Journal<D>,
+        env: &Env,
+        precompiles: &P,
+        natives: &N,
+        message: &Message,
+        opening: &Opening,
+    ) -> FrameResult
+        panics_only_if { bounds-panic ⊎ specs.Unmarked }
+    {
+        let result = self.machine.open_watched(journal, env, precompiles, natives, message, opening, &SignatureRecoverer, self.watch);
+        self.watch.settled(result.gas_left.saturating_add(result.state_gas_left), result.gas_refund);
+        result
+    }
+
+    #[never_panics]
+    fn granted(&mut self, refund: i64) {
+        self.watch.granted(refund);
     }
 }

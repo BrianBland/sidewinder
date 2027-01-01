@@ -11,9 +11,9 @@ import time
 
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, here)
-import run
+import build
 
-SHOWN = ("CHECK", "SPEED", "TX", "VERIFIED", "WRONG", "SYNC", "GREEDY")
+SHOWN = ("CHECK", "TX", "VERIFIED", "WRONG", "SYNC")
 
 
 def step(name, command, sign):
@@ -45,7 +45,7 @@ def wait(what, seconds):
 
 
 def two_nodes(driver, home, fillers, megabits, kill_after):
-    heads, port = os.path.join(home, "heads"), str(random.randrange(30000, 50000))
+    heads, port = os.path.join(home, "heads"), str(random.randrange(20000, 30000))
     first, second = os.path.join(home, "first"), os.path.join(home, "second")
     os.makedirs(first)
     os.makedirs(second)
@@ -55,8 +55,10 @@ def two_nodes(driver, home, fillers, megabits, kill_after):
 
     server = serve(os.path.join(home, "first.log"))
     if not wait(lambda: count(heads) >= 290 or server.poll() is not None, 600) or server.poll() is not None:
+        ended = server.poll()
         server.kill()
-        print("two nodes: FAILED, the first node made no chain", flush=True)
+        last = open(os.path.join(home, "first.log"), "rb").read().decode("utf-8", "replace").splitlines()[-3:]
+        print("two nodes: FAILED, the first node stood at %d blocks, exit %s: %s" % (count(heads), ended, " | ".join(last)[:600]), flush=True)
         return False
     log = os.path.join(home, "second.log")
     client = subprocess.Popen([driver, "sync_check", "sync", second, heads, port], stdout=open(log, "wb"), stderr=subprocess.STDOUT)
@@ -95,7 +97,7 @@ def main():
     parser.add_argument("--only", default="")
     parser.add_argument("--keep", action="store_true")
     args = parser.parse_args()
-    driver = args.driver or run.build(args.work, extra=["--cfg", "engine_fixtures"])
+    driver = args.driver or build.build(args.work, extra=["--cfg", "engine_fixtures"])
     os.makedirs(args.work, exist_ok=True)
     home = tempfile.mkdtemp(prefix="peers-", dir=args.work)
     good = True

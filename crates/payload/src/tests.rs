@@ -6,7 +6,6 @@ use crate::vectors::REFERENCE_ENVELOPES;
 use crate::vectors::REFERENCE_SIGNING_HASH;
 use crate::Envelope;
 use crate::Error;
-use crate::Limits;
 use crate::Payload;
 use crate::Version;
 
@@ -159,40 +158,13 @@ fn headers_reencode_to_generator_bytes() {
 }
 
 #[test]
-fn hash_tree_roots_match_reference_merkleizer() {
-    for case in BLOCKS {
-        let raw = unhex_ascii(case.ssz);
-        let payload = Payload::decode(version_of(case.version), raw.as_slice()).unwrap();
-        assert_eq!(crate::hash_tree_root(&payload), Some(array::<32>(case.hash_tree_root)));
+fn withdrawals_are_refused() {
+    for case in BLOCKS.iter().filter(|case| case.version > 1) {
+        let mut raw = unhex_ascii(case.ssz);
+        raw.resize(raw.len() + 44, 0);
+        let refused = Payload::decode(version_of(case.version), raw.as_slice()).err();
+        assert_eq!(refused, Some(Error::Ssz(ssz::Error::TooManyItems)));
     }
-}
-
-#[test]
-fn ethereum_payload_matches_beacon_proven_root_and_execution_roots() {
-    let raw = unhex(crate::vectors::L1_PAYLOAD_SSZ);
-    assert_eq!(
-        Payload::decode(Version::V3, raw.as_slice()).err(),
-        Some(Error::Ssz(ssz::Error::TooManyItems))
-    );
-    let limits = Limits { max_extra_data_bytes: 32, max_transactions: 1 << 20, max_withdrawals: 16 };
-    let payload = Payload::decode_with_limits(Version::V3, raw.as_slice(), &limits).unwrap();
-    assert_eq!(
-        crate::hash_tree_root(&payload),
-        Some(array::<32>(crate::vectors::L1_PAYLOAD_HASH_TREE_ROOT))
-    );
-    assert_eq!(payload.transactions_root(), array::<32>(crate::vectors::L1_TRANSACTIONS_TRIE_ROOT));
-    assert_eq!(
-        payload.withdrawals_trie_root(),
-        Some(array::<32>(crate::vectors::L1_WITHDRAWALS_TRIE_ROOT))
-    );
-    assert_eq!(payload.withdrawal_count(), crate::vectors::L1_WITHDRAWAL_COUNT);
-    let first = payload.withdrawal(0).unwrap();
-    let expected = crate::vectors::L1_FIRST_WITHDRAWAL;
-    assert_eq!(first.index, expected.0);
-    assert_eq!(first.validator_index, expected.1);
-    assert_eq!(first.address, array::<20>(expected.2));
-    assert_eq!(first.amount, expected.3);
-    assert_eq!(payload.withdrawal(crate::vectors::L1_WITHDRAWAL_COUNT), None);
 }
 
 #[test]
@@ -352,13 +324,8 @@ fn mutated_payloads_get_expected_verdicts() {
 }
 
 #[test]
-fn topics_round_trip_and_reject_other_chains() {
+fn a_topic_names_the_chain_and_the_version() {
     let mut name: Vec<u8> = Vec::new();
     crate::topic(Version::V4, crate::BASE_MAINNET_CHAIN_ID, &mut name);
     assert_eq!(name.as_slice(), "/optimism/8453/3/blocks".as_bytes());
-    assert_eq!(crate::topic_version(name.as_slice(), 8453), Some(Version::V4));
-    assert_eq!(crate::topic_version(name.as_slice(), 84532), None);
-    assert_eq!(crate::topic_version("/optimism/8453/0/blocks".as_bytes(), 8453), Some(Version::V1));
-    assert_eq!(crate::topic_version("/optimism/8453/4/blocks".as_bytes(), 8453), None);
-    assert_eq!(crate::topic_version("/optimism/8453/3/blocks/".as_bytes(), 8453), None);
 }

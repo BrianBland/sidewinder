@@ -1,9 +1,5 @@
 #![dialect(Rust)]
 
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
-
 use bal::Bal;
 use chainspec::ChainConfig;
 use ethereum::open_state;
@@ -28,15 +24,13 @@ use executor::TxError;
 use sched::StateReader;
 
 use crate::flat::Location;
-use crate::flat::Wanted;
 use crate::lens::Pulse;
 use crate::options::Tracer;
 use crate::run::Bench;
 use crate::run::Ran;
+use crate::run::Task;
 use crate::run::Trouble;
 use crate::run::Unit;
-use crate::seen::Seeing;
-use crate::seen::Seen;
 use crate::versions::Past;
 use crate::versions::Versions;
 
@@ -57,20 +51,13 @@ pub struct Ledger {
     pub versions: Versions,
     pub first_logs: Vec<u64>,
     pub done: usize,
-    pub seen: Seen,
 }
 
-pub trait Readers {
-    type Reader: StateReader;
-    fn reader(&self) -> Option<Self::Reader>;
-}
-
-pub struct Job<'j, F, N, P> {
-    pub readers: &'j F,
+pub struct Job<'j, R, N, P> {
+    pub reader: &'j R,
     pub natives: &'j N,
     pub pulse: &'j P,
     pub most_bytes: usize,
-    pub workers: usize,
 }
 
 impl<'a> Plan<'a> {
@@ -117,7 +104,7 @@ impl<'a> Plan<'a> {
 
 impl Ledger {
     pub fn of_list(list: &Bal, first_logs: Vec<u64>, units: usize) -> Ledger {
-        Ledger { versions: Versions::of_list(list), first_logs, done: units, seen: Seen::default() }
+        Ledger { versions: Versions::of_list(list), first_logs, done: units }
     }
 
     pub fn first_log(&self, at: usize) -> u64 {
@@ -125,7 +112,7 @@ impl Ledger {
     }
 
     pub fn size(&self) -> usize {
-        self.versions.size().saturating_add(self.seen.size()).saturating_add(self.first_logs.len().saturating_mul(8))
+        self.versions.size().saturating_add(self.first_logs.len().saturating_mul(8))
     }
 
     pub fn covers(&self, before: usize) -> bool {
@@ -133,214 +120,59 @@ impl Ledger {
     }
 }
 
-fn run_through<F, N, P, W>(plan: &Plan, job: &Job<F, N, P>, until: usize, mut work: W) -> Result<Ledger, Trouble>
-where
-    F: Readers,
-    N: NativeSet,
-    P: Pulse,
-    W: FnMut(&mut Bench<N, P>, &Past<Seeing<F::Reader>>, usize, u64) -> Result<Ran, Trouble>,
-panics_only_if { bounds-panic ⊎ specs.Unmarked }
-{
-    let nothing = Seen::default();
-    let base = Seeing::keeping(&nothing, job.readers.reader().ok_or(Trouble::Missing)?);
-    let mut ledger = Ledger::default();
-    let (writes, codes) = plan.open(&base, job.natives)?;
-    ledger.versions.record(0, writes.as_slice(), codes.as_slice());
-    let mut bench = Bench::new(&plan.context, job.natives, job.pulse, job.most_bytes);
-    let mut logs = 0u64;
-    ledger.first_logs.push(logs);
-    for at in 0..until {
-        let past = ledger.versions.at((at as u32).wrapping_add(1), &base);
-        let ran = work(&mut bench, &past, at, logs)?;
-        ledger.versions.record((at as u32).wrapping_add(1), ran.writes.as_slice(), ran.codes.as_slice());
-        logs = logs.saturating_add(ran.logs.len() as u64);
+impl<R: StateReader, N: NativeSet, P: Pulse> Job<'_, R, N, P> {
+    fn run_through<W>(&self, plan: &Plan, until: usize, mut work: W) -> Result<Ledger, Trouble>
+    where
+        W: FnMut(&mut Bench<N, P>, &Past<R>, usize, u64) -> Result<Ran, Trouble>,
+    panics_only_if { bounds-panic ⊎ specs.Unmarked }
+    {
+        let mut ledger = Ledger::default();
+        let (writes, codes) = plan.open(self.reader, self.natives)?;
+        ledger.versions.record(0, writes.as_slice(), codes.as_slice());
+        let mut bench = Bench::new(&plan.context, self.natives, self.pulse, self.most_bytes);
+        let mut logs = 0u64;
         ledger.first_logs.push(logs);
-        ledger.done = at.saturating_add(1);
+        for at in 0..until {
+            let past = ledger.versions.at((at as u32).wrapping_add(1), self.reader);
+            let ran = work(&mut bench, &past, at, logs)?;
+            ledger.versions.record((at as u32).wrapping_add(1), ran.writes.as_slice(), ran.codes.as_slice());
+            logs = logs.saturating_add(ran.logs.len() as u64);
+            ledger.first_logs.push(logs);
+            ledger.done = at.saturating_add(1);
+        }
+        Ok(ledger)
     }
-    ledger.seen = base.into_fresh();
-    Ok(ledger)
-}
 
-pub fn build<F, N, P>(plan: &Plan, job: &Job<F, N, P>, until: usize) -> Result<Ledger, Trouble>
-where
-    F: Readers,
-    N: NativeSet,
-    P: Pulse,
-panics_only_if { bounds-panic ⊎ specs.Unmarked }
-{
-    if until > plan.units.len() {
-        return Err(Trouble::Missing);
+    pub fn build(&self, plan: &Plan, until: usize) -> Result<Ledger, Trouble>
+    panics_only_if { bounds-panic ⊎ specs.Unmarked }
+    {
+        self.run_through(plan, until, |bench, past, at, _| panics_only_if { specs.Unmarked } {
+            bench.advance(past, plan.units.get(at).ok_or(Trouble::Missing)?)
+        })
     }
-    run_through(plan, job, until, |bench, past, at, _| panics_only_if { specs.Unmarked } {
+
+    pub fn trace_one(&self, plan: &Plan, ledger: &Ledger, at: usize, tracer: &Tracer) -> Result<Vec<u8>, Trouble>
+    panics_only_if { bounds-panic ⊎ specs.Unmarked }
+    {
         let unit = plan.units.get(at).ok_or(Trouble::Missing)?;
-        bench.advance(past, unit)
-    })
-}
-
-pub fn trace_one<F, N, P>(plan: &Plan, job: &Job<F, N, P>, ledger: &Ledger, at: usize, tracer: &Tracer, location: &Location) -> Result<Vec<u8>, Trouble>
-where
-    F: Readers,
-    N: NativeSet,
-    P: Pulse,
-panics_only_if { bounds-panic ⊎ specs.Unmarked }
-{
-    let unit = plan.units.get(at).ok_or(Trouble::Missing)?;
-    let base = Seeing::through(&ledger.seen, job.readers.reader().ok_or(Trouble::Missing)?);
-    let past = ledger.versions.at((at as u32).wrapping_add(1), &base);
-    let mut bench = Bench::new(&plan.context, job.natives, job.pulse, job.most_bytes);
-    let (_, text) = bench.trace(&past, unit, tracer, ledger.first_log(at), location)?;
-    Ok(text)
-}
-
-#[derive(Default)]
-pub struct Piece {
-    pub text: Vec<u8>,
-    pub ends: Vec<usize>,
-}
-
-struct Shared {
-    next: AtomicUsize,
-    size: AtomicUsize,
-    stopped: AtomicBool,
-}
-
-fn each<F, N, P, W>(plan: &Plan, job: &Job<F, N, P>, ledger: &Ledger, work: &W) -> Result<Vec<Piece>, Trouble>
-where
-    F: Readers + Sync,
-    N: NativeSet + Sync,
-    P: Pulse + Sync,
-    W: Fn(&mut Bench<N, P>, &Past<Seeing<F::Reader>>, usize) -> Result<Piece, Trouble> + Sync,
-panics_only_if { bounds-panic ⊎ specs.Unmarked ⊎ specs.Threaded }
-{
-    let count = plan.units.len();
-    let shared = Shared { next: AtomicUsize::new(0), size: AtomicUsize::new(0), stopped: AtomicBool::new(false) };
-    let labour = || panics_only_if { specs.Unmarked } {
-        let mut done: Vec<(usize, Piece)> = Vec::new();
-        let base = Seeing::through(&ledger.seen, job.readers.reader().ok_or(Trouble::Missing)?);
-        let mut bench = Bench::new(&plan.context, job.natives, job.pulse, job.most_bytes);
-        while !shared.stopped.load(Ordering::Relaxed) {
-            let at = shared.next.fetch_add(1, Ordering::Relaxed);
-            if at >= count {
-                break;
-            }
-            let past = ledger.versions.at((at as u32).wrapping_add(1), &base);
-            let piece = match work(&mut bench, &past, at) {
-                Ok(piece) => piece,
-                Err(trouble) => {
-                    shared.stopped.store(true, Ordering::Relaxed);
-                    return Err(trouble);
-                }
-            };
-            if shared.size.fetch_add(piece.text.len(), Ordering::Relaxed).saturating_add(piece.text.len()) > job.most_bytes {
-                shared.stopped.store(true, Ordering::Relaxed);
-                return Err(Trouble::TooLarge);
-            }
-            done.push((at, piece));
-        }
-        Ok(done)
-    };
-    let helpers = job.workers.min(count).saturating_sub(1);
-    let mut parts = Vec::with_capacity(helpers.saturating_add(1));
-    std::thread::scope(|scope| panics_only_if { specs.Unmarked ⊎ specs.Threaded } {
-        let mut running = Vec::with_capacity(helpers);
-        for _ in 0..helpers {
-            running.push(scope.spawn(&labour));
-        }
-        parts.push(labour());
-        for one in running {
-            parts.push(one.join().unwrap_or(Err(Trouble::Missing)));
-        }
-    });
-    let mut pieces: Vec<Piece> = Vec::new();
-    pieces.resize_with(count, Piece::default);
-    for part in parts {
-        for (at, piece) in part? {
-            if let Some(slot) = pieces.get_mut(at) {
-                *slot = piece;
-            }
-        }
+        let past = ledger.versions.at((at as u32).wrapping_add(1), self.reader);
+        let mut bench = Bench::new(&plan.context, self.natives, self.pulse, self.most_bytes);
+        bench.show(&past, &Task::Unit(unit), tracer, ledger.first_log(at), &plan.location(at)).map(|(_, text)| text)
     }
-    Ok(pieces)
-}
 
-fn gather<F, N, P, W>(plan: &Plan, job: &Job<F, N, P>, held: Option<&Ledger>, quick: bool, work: &W) -> Result<(Vec<Piece>, Option<Ledger>), Trouble>
-where
-    F: Readers + Sync,
-    N: NativeSet + Sync,
-    P: Pulse + Sync,
-    W: Fn(&mut Bench<N, P>, &Past<Seeing<F::Reader>>, usize, u64) -> Result<(Ran, Piece), Trouble> + Sync,
-panics_only_if { bounds-panic ⊎ specs.Unmarked ⊎ specs.Threaded }
-{
-    let count = plan.units.len();
-    if held.is_none() && quick {
-        let mut pieces: Vec<Piece> = Vec::with_capacity(count);
+    pub fn trace_all(&self, plan: &Plan, tracer: &Tracer) -> Result<(Vec<Vec<u8>>, Ledger), Trouble>
+    panics_only_if { bounds-panic ⊎ specs.Unmarked }
+    {
+        let count = plan.units.len();
+        let mut texts: Vec<Vec<u8>> = Vec::with_capacity(count);
         let mut size: usize = 0;
-        let ledger = run_through(plan, job, count, |bench, past, at, logs| panics_only_if { specs.Unmarked } {
-            let (ran, piece) = work(bench, past, at, logs)?;
-            size = size.saturating_add(piece.text.len());
-            pieces.push(piece);
-            if size > job.most_bytes { Err(Trouble::TooLarge) } else { Ok(ran) }
+        let ledger = self.run_through(plan, count, |bench, past, at, logs| panics_only_if { specs.Unmarked } {
+            let unit = plan.units.get(at).ok_or(Trouble::Missing)?;
+            let (ran, text) = bench.show(past, &Task::Unit(unit), tracer, logs, &plan.location(at))?;
+            size = size.saturating_add(text.len());
+            texts.push(text);
+            if size > self.most_bytes { Err(Trouble::TooLarge) } else { Ok(ran) }
         })?;
-        return Ok((pieces, Some(ledger)));
+        Ok((texts, ledger))
     }
-    let built = match held {
-        Some(_) => None,
-        None => Some(build(plan, job, count.saturating_sub(1))?),
-    };
-    let ledger = match (held, &built) {
-        (Some(ledger), _) | (None, Some(ledger)) => ledger,
-        (None, None) => return Err(Trouble::Missing),
-    };
-    let pieces = each(plan, job, ledger, &|bench: &mut Bench<N, P>, past: &Past<Seeing<F::Reader>>, at: usize| panics_only_if { specs.Unmarked } {
-        work(bench, past, at, ledger.first_log(at)).map(|(_, piece)| piece)
-    })?;
-    Ok((pieces, built))
-}
-
-pub fn trace_all<F, N, P>(plan: &Plan, job: &Job<F, N, P>, held: Option<&Ledger>, tracer: &Tracer) -> Result<(Vec<Piece>, Option<Ledger>), Trouble>
-where
-    F: Readers + Sync,
-    N: NativeSet + Sync,
-    P: Pulse + Sync,
-panics_only_if { bounds-panic ⊎ specs.Unmarked ⊎ specs.Threaded }
-{
-    let replays = matches!(tracer, Tracer::Parity(_));
-    gather(plan, job, held, !tracer.steps(), &|bench: &mut Bench<N, P>, past: &Past<Seeing<F::Reader>>, at: usize, logs: u64| panics_only_if { specs.Unmarked } {
-        let mut location = plan.location(at);
-        if replays {
-            location.block = None;
-        }
-        let unit = plan.units.get(at).ok_or(Trouble::Missing)?;
-        bench.trace(past, unit, tracer, logs, &location).map(|(ran, text)| (ran, Piece { text, ends: Vec::new() }))
-    })
-}
-
-pub fn frames_of_all<F, N, P>(plan: &Plan, job: &Job<F, N, P>, held: Option<&Ledger>, from: &[Address], to: &[Address], both: bool) -> Result<(Vec<Piece>, Option<Ledger>), Trouble>
-where
-    F: Readers + Sync,
-    N: NativeSet + Sync,
-    P: Pulse + Sync,
-panics_only_if { bounds-panic ⊎ specs.Unmarked ⊎ specs.Threaded }
-{
-    gather(plan, job, held, true, &|bench: &mut Bench<N, P>, past: &Past<Seeing<F::Reader>>, at: usize, _: u64| panics_only_if { specs.Unmarked } {
-        let unit = plan.units.get(at).ok_or(Trouble::Missing)?;
-        let wanted = Wanted { from, to, both, ..Wanted::all() };
-        let mut ends = Vec::new();
-        bench.frames(past, unit, &wanted, &plan.location(at), &mut ends).map(|(ran, text)| (ran, Piece { text, ends }))
-    })
-}
-
-pub fn frames_of_one<F, N, P>(plan: &Plan, job: &Job<F, N, P>, ledger: &Ledger, at: usize, path: Option<&[u64]>) -> Result<Vec<u8>, Trouble>
-where
-    F: Readers,
-    N: NativeSet,
-    P: Pulse,
-panics_only_if { bounds-panic ⊎ specs.Unmarked }
-{
-    let unit = plan.units.get(at).ok_or(Trouble::Missing)?;
-    let base = Seeing::through(&ledger.seen, job.readers.reader().ok_or(Trouble::Missing)?);
-    let past = ledger.versions.at((at as u32).wrapping_add(1), &base);
-    let mut bench = Bench::new(&plan.context, job.natives, job.pulse, job.most_bytes);
-    let wanted = Wanted { path, ..Wanted::all() };
-    bench.frames(&past, unit, &wanted, &plan.location(at), &mut Vec::new()).map(|(_, text)| text)
 }

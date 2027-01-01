@@ -4,7 +4,7 @@ import os
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OUTPUT = os.path.join(HERE, "..", "src", "ethereum_vectors.rs")
+OUTPUT = os.path.join(HERE, "..", "src", "tests", "ethereum_vectors.rs")
 SOURCE = "ethereum/execution-apis tests/ (chain.rlp and the .io files), ethereum/execution-specs blockchain_tests release tests-v21.0.3"
 LIST_FILES = [
     "for_amsterdam/amsterdam/eip7928_block_level_access_lists/block_access_lists_eip4895/bal_withdrawal_largest_amount.json",

@@ -1,6 +1,7 @@
 use keyed::lawful::HashMap;
 use record::account::AccountValue;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 use trie::NodeRef;
 use u256::U256;
 
@@ -99,12 +100,23 @@ impl<V: LeafValue> Leaf<V> {
     }
 }
 
-pub type MemoKey = (u32, u32, u8, u64);
+pub type MemoKey = [u8; 32];
 
 #[inline]
-pub fn range_id(key: &MemoKey) -> u64 {
-    let (trie, generation, depth, prefix) = *key;
-    (trie as u64 | (generation as u64) << 32).wrapping_mul(0xd6e8_feb8_6659_fd93) ^ prefix ^ (depth as u64) << 56
+pub fn cell_key(trie: u32, generation: u32, depth: usize, prefix: usize) -> MemoKey {
+    let mut key = [0u8; 32];
+    key[0..4].copy_from_slice(&trie.to_le_bytes());
+    key[4..8].copy_from_slice(&generation.to_le_bytes());
+    key[8..16].copy_from_slice(&(prefix as u64).to_le_bytes());
+    key[16] = depth as u8;
+    key
+}
+
+#[inline]
+pub fn memo_id(key: &MemoKey) -> u64 {
+    let trie = u64::from_le_bytes([key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7]]);
+    let prefix = u64::from_le_bytes([key[8], key[9], key[10], key[11], key[12], key[13], key[14], key[15]]);
+    trie.wrapping_mul(0xd6e8_feb8_6659_fd93) ^ prefix ^ (key[16] as u64) << 56
 }
 
 const EACH: usize = 64;
@@ -116,44 +128,35 @@ fn weight<V: LeafValue>(leaves: &Vec<Leaf<V>>) -> usize {
 }
 
 pub struct Memo<V: LeafValue> {
-    entries: HashMap<MemoKey, (Vec<Leaf<V>>, u64)>,
+    entries: HashMap<MemoKey, (Arc<Vec<Leaf<V>>>, u64)>,
     bytes: usize,
     budget: usize,
     clock: u64,
-    pub hits: u64,
-    pub misses: u64,
-    pub evictions: u64,
 }
 
 impl<V: LeafValue> Memo<V> {
     pub fn new(budget: usize) -> Memo<V> {
-        Memo { entries: HashMap::default(), bytes: 0, budget, clock: 0, hits: 0, misses: 0, evictions: 0 }
+        Memo { entries: HashMap::default(), bytes: 0, budget, clock: 0 }
     }
 
     #[inline]
-    pub fn take(&mut self, key: &MemoKey) -> Option<Vec<Leaf<V>>> {
-        match self.entries.remove(key) {
-            Some((leaves, _)) => {
-                self.bytes = self.bytes.saturating_sub(weight(&leaves));
-                self.hits = self.hits.saturating_add(1);
-                Some(leaves)
-            }
-            None => {
-                self.misses = self.misses.saturating_add(1);
-                None
-            }
-        }
+    pub fn get(&mut self, key: &MemoKey) -> Option<Arc<Vec<Leaf<V>>>> {
+        self.clock = self.clock.wrapping_add(1);
+        let entry = self.entries.get_mut(key)?;
+        entry.1 = self.clock;
+        Some(Arc::clone(&entry.0))
     }
 
     #[inline]
     pub fn put(&mut self, key: MemoKey, leaves: Vec<Leaf<V>>) {
         let bytes = weight(&leaves);
         if self.budget == 0 || bytes > self.budget / 4 {
+            self.remove(&key);
             return;
         }
         self.clock = self.clock.wrapping_add(1);
         self.bytes = self.bytes.saturating_add(bytes);
-        if let Some((old, _)) = self.entries.insert(key, (leaves, self.clock)) {
+        if let Some((old, _)) = self.entries.insert(key, (Arc::new(leaves), self.clock)) {
             self.bytes = self.bytes.saturating_sub(weight(&old));
         }
         while self.bytes > self.budget && !self.entries.is_empty() {
@@ -183,11 +186,9 @@ impl<V: LeafValue> Memo<V> {
         self.entries.retain(|_, entry| entry.1 > cutoff);
         if self.entries.len() == before {
             self.entries.clear();
-            self.evictions = self.evictions.saturating_add(before as u64);
             self.bytes = 0;
             return;
         }
-        self.evictions = self.evictions.saturating_add(before.saturating_sub(self.entries.len()) as u64);
         let mut total = 0usize;
         for entry in self.entries.values() {
             total = total.saturating_add(weight(&entry.0));
@@ -203,118 +204,8 @@ impl<V: LeafValue> Memo<V> {
     }
 
     #[inline]
-    pub fn held(&self, key: &MemoKey) -> Option<usize> {
-        self.entries.get(key).map(|entry| entry.0.len())
-    }
-
-    #[inline]
-    pub fn clear(&mut self) {
-        self.entries.clear();
-        self.bytes = 0;
-    }
-
-    #[inline]
-    pub fn bytes(&self) -> usize {
-        self.bytes
-    }
-}
-
-pub struct SmallMemo<V: LeafValue> {
-    entries: HashMap<[u8; 32], (Vec<Leaf<V>>, u64)>,
-    bytes: usize,
-    budget: usize,
-    clock: u64,
-    pub hits: u64,
-    pub misses: u64,
-    pub evictions: u64,
-}
-
-impl<V: LeafValue> SmallMemo<V> {
-    pub fn new(budget: usize) -> SmallMemo<V> {
-        SmallMemo { entries: HashMap::default(), bytes: 0, budget, clock: 0, hits: 0, misses: 0, evictions: 0 }
-    }
-
-    #[inline]
-    pub fn take(&mut self, key: &[u8; 32]) -> Option<Vec<Leaf<V>>> {
-        match self.entries.remove(key) {
-            Some((leaves, _)) => {
-                self.bytes = self.bytes.saturating_sub(weight(&leaves));
-                self.hits = self.hits.saturating_add(1);
-                Some(leaves)
-            }
-            None => {
-                self.misses = self.misses.saturating_add(1);
-                None
-            }
-        }
-    }
-
-    #[inline]
-    pub fn put(&mut self, key: [u8; 32], leaves: Vec<Leaf<V>>) {
-        let bytes = weight(&leaves);
-        if self.budget == 0 || bytes > self.budget / 4 {
-            return;
-        }
-        self.clock = self.clock.wrapping_add(1);
-        self.bytes = self.bytes.saturating_add(bytes);
-        if let Some((old, _)) = self.entries.insert(key, (leaves, self.clock)) {
-            self.bytes = self.bytes.saturating_sub(weight(&old));
-        }
-        while self.bytes > self.budget && !self.entries.is_empty() {
-            self.evict();
-        }
-    }
-
-    #[inline]
-    pub fn trim(&mut self) {
-        if self.bytes > self.budget.saturating_sub(self.budget / HEADROOM) && !self.entries.is_empty() {
-            self.evict();
-        }
-    }
-
-    fn evict(&mut self) {
-        let mut stamps: Vec<u64> = Vec::with_capacity(self.entries.len());
-        for entry in self.entries.values() {
-            stamps.push(entry.1);
-        }
-        if stamps.is_empty() {
-            self.bytes = 0;
-            return;
-        }
-        stamps.sort_unstable();
-        let cutoff = stamps[stamps.len() / 2];
-        let before = self.entries.len();
-        self.entries.retain(|_, entry| entry.1 > cutoff);
-        if self.entries.len() == before {
-            self.entries.clear();
-            self.evictions = self.evictions.saturating_add(before as u64);
-            self.bytes = 0;
-            return;
-        }
-        self.evictions = self.evictions.saturating_add(before.saturating_sub(self.entries.len()) as u64);
-        let mut total = 0usize;
-        for entry in self.entries.values() {
-            total = total.saturating_add(weight(&entry.0));
-        }
-        self.bytes = total;
-    }
-
-    #[inline]
-    pub fn remove(&mut self, key: &[u8; 32]) {
-        if let Some((old, _)) = self.entries.remove(key) {
-            self.bytes = self.bytes.saturating_sub(weight(&old));
-        }
-    }
-
-    #[inline]
-    pub fn held(&self, key: &[u8; 32]) -> Option<usize> {
-        self.entries.get(key).map(|entry| entry.0.len())
-    }
-
-    #[inline]
-    pub fn clear(&mut self) {
-        self.entries.clear();
-        self.bytes = 0;
+    pub fn holds(&self, key: &MemoKey) -> bool {
+        self.entries.contains_key(key)
     }
 
     #[inline]

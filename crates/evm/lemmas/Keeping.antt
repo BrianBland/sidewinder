@@ -4,7 +4,7 @@ from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, same_or_not
 from Rattle.evm.specs use
     Account, Acts, Files, Files_op, Floored, Grows, HasAccount, Kept, Looked, Op, Stronger, Told, World, act, adjust, call, done, fresh_account, leave, marked, record_in, record_of, revert, is_some, account_at, floor_in, open_contract, slot_at_place, with_slot, HasSlot, Slot, gained, paid, run, same, selfdestruct, sstore, step, then, transfer, unless_held, value, zero_word
 from Rattle.evm.specs.Op use
-    create, destroy, emit, load_account, load_code, load_slot, load_transient, set_balance, set_code, set_nonce, set_tag, store, store_transient, touch, warm_account, warm_slot
+    create, destroy, emit, load_account, load_code, load_slot, load_transient, set_balance, set_code, set_nonce, store, store_transient, touch, warm_account, warm_slot
 from Rattle.evm.specs.Lemmas.Composites use opened, placed, slot_exists
 from Rattle.evm.specs.Lemmas.Grown use adjust_length, at_adjust
 from Rattle.evm.specs.Lemmas.Recording use
@@ -210,9 +210,9 @@ same_all {r} {s} {w} {v} reads world = ends reads world (kept_self r w)
 pub one_op : (op : Op) {r : ReadSet} {w v : World} → v ≡ step op w → Files_op r op w → Placed op w → Kept r w r v
 one_op op {r} {w} {v} is filed there = kept_run (act op done) r w v is (filed, tt) (there, tt)
 
-pub kept_store : (i j : ℕ) (v : U256) (tag : ℕ) (idle : Bool) {r : ReadSet} {w u : World} → u ≡ run (sstore i j v tag idle) w → Kept r w r u
-kept_store i j v tag true {r} {w} {u} is = kept_run (sstore i j v tag true) r w u is (tt, (tt, tt)) (tt, (tt, tt))
-kept_store i j v tag false {r} {w} {u} is = kept_run (sstore i j v tag false) r w u is (tt, (tt, (tt, tt))) (tt, (tt, (tt, tt)))
+pub kept_store : (i j : ℕ) (v : U256) (idle : Bool) {r : ReadSet} {w u : World} → u ≡ run (sstore i j v idle) w → Kept r w r u
+kept_store i j v true {r} {w} {u} is = kept_run (sstore i j v true) r w u is (tt, (tt, tt)) (tt, (tt, tt))
+kept_store i j v false {r} {w} {u} is = kept_run (sstore i j v false) r w u is (tt, (tt, (tt, tt))) (tt, (tt, (tt, tt)))
 
 pub kept_ferried : (i j : ℕ) (left balance : U256) {r : ReadSet} {w v : World}
     → v ≡ account_at j (gained balance) (account_at i (paid left) w) → Kept r w r v
@@ -300,15 +300,6 @@ marked_missing fields r o a is missing =
     sym (ap (λ k. cond (is_some k) (record r { accounts = adjust a.read_index (marking fields) r.accounts }) r) missing)
       ∙ sym (ap (λ q. marked fields q r) is)
 
-pub tagged : (i j tag : ℕ) (w : World) (s : Slot) → HasSlot i j w → slot_at_place i j (step (set_tag i j tag) w) ≡ Some s → s.tag ≡ tag
-tagged i j tag w s has there =
-    let old = slot_exists i j w has in
-    let at = opened i j w old.0 old.1 in
-    let f : Slot → Slot = λ t. record t { tag = tag } in
-    ap (λ t. t.tag) (some-injective _ _ (sym there
-      ∙ placed i j (step (set_tag i j tag) w) (with_slot j f at.0) (f old.0) (at_adjust i (with_slot j f) w.accounts at.0 at.1)
-          (at_adjust j f at.0.slots old.0 at.2)))
-
 pub contract_there : (i : ℕ) (w : World) → HasAccount i (run (open_contract i) w) → HasAccount i (step (touch i) w)
 contract_there i w there =
     omega (there, adjust_length i touching w.accounts, adjust_length i creating (step (touch i) w).accounts,
@@ -325,11 +316,3 @@ pub item_there : {A : Type 0} (l : List A) (i : ℕ) → i < length l → (x : A
 item_there [] _ bad = absurd (omega bad)
 item_there (x ∷ _) zero _ = (x, refl)
 item_there (_ ∷ rest) (suc i) there = item_there rest i (omega there)
-
-pub retagged : (i j tag : ℕ) (w : World) (s : Slot) → slot_at_place i j w ≡ Some s
-    → slot_at_place i j (step (set_tag i j tag) w) ≡ Some (record s { tag = tag })
-retagged i j tag w s there =
-    let at = opened i j w s there in
-    let f : Slot → Slot = λ t. record t { tag = tag } in
-    placed i j (step (set_tag i j tag) w) (with_slot j f at.0) (f s) (at_adjust i (with_slot j f) w.accounts at.0 at.1)
-      (at_adjust j f at.0.slots s at.2)

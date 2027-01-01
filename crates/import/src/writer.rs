@@ -17,8 +17,12 @@ pub struct RangeWriter {
     last: [u8; 32],
     pub entries: u64,
     pub written_pages: u64,
-    pub overflow_pages: u64,
     pub entry_bytes: u64,
+}
+
+fn page_in(scratch: &mut [u8], slot: usize) -> Result<&mut [u8], Error> {
+    let start = slot.checked_mul(PAGE_SIZE).ok_or(Error::State)?;
+    scratch.get_mut(start..).and_then(|rest| rest.get_mut(..PAGE_SIZE)).ok_or(Error::State)
 }
 
 impl RangeWriter {
@@ -35,7 +39,6 @@ impl RangeWriter {
             last: [0u8; 32],
             entries: 0,
             written_pages: 0,
-            overflow_pages: 0,
             entry_bytes: 0,
         }
     }
@@ -44,9 +47,16 @@ impl RangeWriter {
         self.segment
     }
 
+    fn start<'a>(&self, scratch: &'a mut [u8], slot: usize, id: u64) -> Result<&'a mut [u8], Error> {
+        let bytes = page_in(scratch, slot)?;
+        page::init(bytes, self.segment.kind, self.segment.skip(), id);
+        page::set_lsn(bytes, self.lsn);
+        Ok(bytes)
+    }
+
     fn close_overflow(&mut self, pages: &Pages, scratch: &mut [u8]) -> Result<(), Error> {
         if self.overflow_id != 0 {
-            let bytes = scratch.get_mut(0..PAGE_SIZE).ok_or(Error::State)?;
+            let bytes = page_in(scratch, 0)?;
             page::seal(bytes);
             pages.write(self.overflow_id, bytes)?;
             self.written_pages += 1;
@@ -56,21 +66,17 @@ impl RangeWriter {
     }
 
     fn flush_window(&mut self, pages: &Pages, scratch: &mut [u8]) -> Result<(), Error> {
-        let count = (self.opened - self.window_first) as usize;
+        let count = self.opened - self.window_first;
         if count == 0 {
             return Ok(());
         }
-        let mut index = 0usize;
-        while index < count {
-            let start = (index + 1).checked_mul(PAGE_SIZE).ok_or(Error::State)?;
-            let end = start.checked_add(PAGE_SIZE).ok_or(Error::State)?;
-            page::seal(scratch.get_mut(start..end).ok_or(Error::State)?);
-            index += 1;
+        let len = (count as usize).checked_mul(PAGE_SIZE).ok_or(Error::State)?;
+        let body = scratch.get_mut(PAGE_SIZE..).and_then(|rest| rest.get_mut(..len)).ok_or(Error::State)?;
+        for bytes in body.chunks_exact_mut(PAGE_SIZE) {
+            page::seal(bytes);
         }
-        let end = (count + 1).checked_mul(PAGE_SIZE).ok_or(Error::State)?;
-        let body = scratch.get(PAGE_SIZE..end).ok_or(Error::State)?;
         pages.write(self.segment.base + self.window_first, body)?;
-        self.written_pages += count as u64;
+        self.written_pages += count;
         self.window_first = self.opened;
         Ok(())
     }
@@ -80,12 +86,7 @@ impl RangeWriter {
         if self.opened - self.window_first == self.window_pages {
             self.flush_window(pages, scratch)?;
         }
-        let slot = (self.opened - self.window_first) as usize + 1;
-        let start = slot.checked_mul(PAGE_SIZE).ok_or(Error::State)?;
-        let end = start.checked_add(PAGE_SIZE).ok_or(Error::State)?;
-        let bytes = scratch.get_mut(start..end).ok_or(Error::State)?;
-        page::init(bytes, self.segment.kind, self.segment.skip(), self.segment.base + self.opened);
-        page::set_lsn(bytes, self.lsn);
+        self.start(scratch, (self.opened - self.window_first) as usize + 1, self.segment.base + self.opened)?;
         self.opened += 1;
         Ok(())
     }
@@ -117,24 +118,15 @@ impl RangeWriter {
         self.entries += 1;
         self.entry_bytes += (suffix.len() + 4 + value.len()) as u64;
         let slot = if self.overflow_id != 0 { 0 } else { (self.opened - self.window_first) as usize };
-        {
-            let start = slot.checked_mul(PAGE_SIZE).ok_or(Error::State)?;
-            let end = start.checked_add(PAGE_SIZE).ok_or(Error::State)?;
-            let bytes = scratch.get_mut(start..end).ok_or(Error::State)?;
-            let position = page::count(bytes);
-            if page::insert(bytes, position, suffix, value) {
-                return Ok(());
-            }
-            let fresh = chunk.take(arena, 1);
-            page::set_next(bytes, fresh);
-            self.close_overflow(pages, scratch)?;
-            self.overflow_id = fresh;
-            self.overflow_pages += 1;
+        let bytes = page_in(scratch, slot)?;
+        if page::insert(bytes, page::count(bytes), suffix, value) {
+            return Ok(());
         }
-        let bytes = scratch.get_mut(0..PAGE_SIZE).ok_or(Error::State)?;
-        page::init(bytes, self.segment.kind, self.segment.skip(), self.overflow_id);
-        page::set_lsn(bytes, self.lsn);
-        if !page::insert(bytes, 0, suffix, value) {
+        let fresh = chunk.take(arena, 1);
+        page::set_next(bytes, fresh);
+        self.close_overflow(pages, scratch)?;
+        self.overflow_id = fresh;
+        if !page::insert(self.start(scratch, 0, fresh)?, 0, suffix, value) {
             return Err(Error::Coil(coil::Error::TooLarge));
         }
         Ok(())

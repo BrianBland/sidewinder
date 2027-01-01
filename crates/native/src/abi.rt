@@ -2,382 +2,215 @@
 use evm::Address;
 use u256::U256;
 
+use crate::ctx::{Fail, Res};
+
 pub type Word = [u8; 32];
 
 #[derive(Clone, Copy)]
 pub struct Decoder<'a> {
-    buf: &'a [u8],
-    offset: usize,
-}
-
-#[never_panics]
-fn zeroes(data: &[u8]) -> bool {
-    let mut index: usize = 0;
-    while index < data.len() {
-        if data[index] != 0 {
-            return false;
-        }
-        index += 1;
-    }
-    true
-}
-
-#[never_panics]
-pub fn word_as_offset(word: &Word) -> Option<usize> {
-    if !zeroes(&word[0..24]) {
-        return None;
-    }
-    let mut value: u64 = 0;
-    let mut index: usize = 24;
-    while index < 32 {
-        value = (value << 8) | (word[index] as u64);
-        index += 1;
-    }
-    Some(value as usize)
+    pub selector: u32,
+    whole: &'a [u8],
+    rest: &'a [u8],
 }
 
 impl<'a> Decoder<'a> {
-    #[never_panics]
-    pub fn new(buf: &'a [u8]) -> Decoder<'a> {
-        Decoder { buf, offset: 0 }
+    pub fn open(calldata: &'a [u8]) -> Res<Decoder<'a>> {
+        match calldata.split_first_chunk::<4>() {
+            Some((selector, args)) => Ok(Decoder { selector: u32::from_be_bytes(*selector), whole: args, rest: args }),
+            None => Err(Fail::Selector(0)),
+        }
     }
 
-    #[never_panics]
-    fn peek_len(&self, len: usize) -> Option<&'a [u8]>
-        ensures { (found : _) → result ≡ Some found → (length found.now ≡ len) × (self.now.offset + len ≤ length self.now.buf.now) }
-    {
-        let end = match self.offset.checked_add(len) {
-            Some(end) => end,
-            None => return None,
+    pub fn within(&self, data: &'a [u8]) -> Decoder<'a> {
+        Decoder { selector: self.selector, whole: data, rest: data }
+    }
+
+    pub fn refusal(&self) -> Fail {
+        Fail::Selector(self.selector)
+    }
+
+    pub fn word(&mut self) -> Res<Word> {
+        let Some((word, rest)) = self.rest.split_first_chunk::<32>() else {
+            return Err(self.refusal());
         };
-        if end > self.buf.len() || self.offset > self.buf.len() {
-            return None;
-        }
-        Some(&self.buf[self.offset..end])
+        self.rest = rest;
+        Ok(*word)
     }
 
-    #[never_panics]
-    pub fn word(&mut self) -> Option<Word> {
-        let slice = self.peek_len(32)?;
-        let mut out = [0u8; 32];
-        let mut index: usize = 0;
-        while index < 32 {
-            out[index] = slice[index];
-            index += 1;
-        }
-        self.offset += 32;
-        Some(out)
+    pub fn uint256(&mut self) -> Res<U256> {
+        Ok(U256::from_be_bytes(&self.word()?))
     }
 
-    #[never_panics]
-    fn take_offset(&mut self) -> Option<usize> {
+    fn at_most(&mut self, max: u64) -> Res<u64> {
+        let value = self.uint256()?;
+        if !value.fits_u64() || value.low_u64() > max {
+            return Err(self.refusal());
+        }
+        Ok(value.low_u64())
+    }
+
+    pub fn uint64(&mut self) -> Res<u64> {
+        self.at_most(u64::MAX)
+    }
+
+    pub fn uint8(&mut self) -> Res<u8> {
+        Ok(self.at_most(255)? as u8)
+    }
+
+    pub fn boolean(&mut self) -> Res<bool> {
+        Ok(self.at_most(1)? == 1)
+    }
+
+    pub fn address(&mut self) -> Res<Address> {
         let word = self.word()?;
-        word_as_offset(&word)
-    }
-
-    #[never_panics]
-    fn child(&self, offset: usize) -> Option<Decoder<'a>> {
-        if offset > self.buf.len() {
-            return None;
+        let address = word_to_address(&word);
+        if address_word(&address) != word {
+            return Err(self.refusal());
         }
-        Some(Decoder { buf: &self.buf[offset..], offset: 0 })
+        Ok(address)
     }
 
-    #[never_panics]
-    fn indirection(&mut self) -> Option<Decoder<'a>> {
-        let offset = self.take_offset()?;
-        self.child(offset)
+    pub fn bytes4(&mut self) -> Res<[u8; 4]> {
+        let word = self.word()?;
+        if word[4..].iter().any(|byte| *byte != 0) {
+            return Err(self.refusal());
+        }
+        Ok([word[0], word[1], word[2], word[3]])
     }
 
-    #[never_panics]
-    pub fn nested(&mut self) -> Option<Decoder<'a>> {
-        self.indirection()
+    pub fn nested(&mut self) -> Res<Decoder<'a>> {
+        let offset = self.uint64()? as usize;
+        match self.whole.get(offset..) {
+            Some(data) => Ok(self.within(data)),
+            None => Err(self.refusal()),
+        }
     }
 
-    #[never_panics]
-    pub fn bytes(&mut self) -> Option<&'a [u8]> {
-        let mut child = self.indirection()?;
-        let len = child.take_offset()?;
-        child.peek_len(len)
+    pub fn bytes(&mut self) -> Res<&'a [u8]> {
+        let mut inner = self.nested()?;
+        let len = inner.uint64()? as usize;
+        inner.rest.get(..len).ok_or(self.refusal())
     }
 
-    #[never_panics]
-    pub fn string(&mut self) -> Option<&'a [u8]> {
+    pub fn string(&mut self) -> Res<&'a [u8]> {
         let data = self.bytes()?;
-        if !is_utf8(data) {
-            return None;
+        if core::str::from_utf8(data).is_err() {
+            return Err(self.refusal());
         }
-        Some(data)
+        Ok(data)
     }
 
-    #[never_panics]
-    pub fn word_array(&mut self) -> Option<&'a [u8]> {
-        let mut child = self.indirection()?;
-        let len = child.take_offset()?;
-        let body = child.child(child.offset)?;
-        let byte_len = len.checked_mul(32)?;
-        body.peek_len(byte_len)
+    fn list(&mut self) -> Res<Decoder<'a>> {
+        let mut inner = self.nested()?;
+        let count = inner.uint64()? as usize;
+        match count.checked_mul(32).and_then(|len| inner.rest.get(..len)) {
+            Some(data) => Ok(self.within(data)),
+            None => Err(self.refusal()),
+        }
     }
 
-    #[never_panics]
-    pub fn bytes_array(&mut self) -> Option<Vec<&'a [u8]>> {
-        let mut child = self.indirection()?;
-        let len = child.take_offset()?;
-        let mut body = child.child(child.offset)?;
+    pub fn addresses(&mut self) -> Res<Vec<Address>> {
+        let mut items = self.list()?;
+        let mut out: Vec<Address> = Vec::new();
+        while !items.rest.is_empty() {
+            out.push(items.address()?);
+        }
+        Ok(out)
+    }
+
+    pub fn amounts(&mut self) -> Res<Vec<U256>> {
+        let mut items = self.list()?;
+        let mut out: Vec<U256> = Vec::new();
+        while !items.rest.is_empty() {
+            out.push(items.uint256()?);
+        }
+        Ok(out)
+    }
+
+    pub fn numbers(&mut self) -> Res<Vec<u64>> {
+        let mut items = self.list()?;
+        let mut out: Vec<u64> = Vec::new();
+        while !items.rest.is_empty() {
+            out.push(items.uint64()?);
+        }
+        Ok(out)
+    }
+
+    pub fn bytes_array(&mut self) -> Res<Vec<&'a [u8]>> {
+        let mut inner = self.nested()?;
+        let count = inner.uint64()?;
+        let mut items = self.within(inner.rest);
         let mut out: Vec<&'a [u8]> = Vec::new();
-        let mut index: usize = 0;
-        while index < len {
-            let item = body.bytes()?;
-            out.push(item);
-            index += 1;
+        for _ in 0..count {
+            out.push(items.bytes()?);
         }
-        Some(out)
-    }
-
-    #[never_panics]
-    pub fn address(&mut self) -> Option<Address> {
-        let word = self.word()?;
-        word_to_address(&word)
-    }
-
-    #[never_panics]
-    pub fn boolean(&mut self) -> Option<bool> {
-        let word = self.word()?;
-        if !zeroes(&word[0..31]) || word[31] > 1 {
-            return None;
-        }
-        Some(word[31] == 1)
-    }
-
-    #[never_panics]
-    pub fn uint8(&mut self) -> Option<u8> {
-        let word = self.word()?;
-        if !zeroes(&word[0..31]) {
-            return None;
-        }
-        Some(word[31])
-    }
-
-    #[never_panics]
-    pub fn enumeration(&mut self, count: u8) -> Option<u8> {
-        let value = self.uint8()?;
-        if value >= count {
-            return None;
-        }
-        Some(value)
-    }
-
-    #[never_panics]
-    pub fn uint64(&mut self) -> Option<u64> {
-        let word = self.word()?;
-        word_to_u64(&word)
-    }
-
-    #[never_panics]
-    pub fn uint256(&mut self) -> Option<U256> {
-        let word = self.word()?;
-        Some(U256::from_be_bytes(&word))
-    }
-
-    #[never_panics]
-    pub fn bytes4(&mut self) -> Option<[u8; 4]> {
-        let word = self.word()?;
-        if !zeroes(&word[4..32]) {
-            return None;
-        }
-        Some([word[0], word[1], word[2], word[3]])
+        Ok(out)
     }
 }
 
-#[never_panics]
-pub fn word_to_address(word: &Word) -> Option<Address> {
-    if !zeroes(&word[0..12]) {
-        return None;
-    }
+pub fn word_to_address(word: &Word) -> Address {
     let mut out = [0u8; 20];
-    let mut index: usize = 0;
-    while index < 20 {
-        out[index] = word[12 + index];
-        index += 1;
-    }
-    Some(out)
-}
-
-#[never_panics]
-pub fn word_to_u64(word: &Word) -> Option<u64> {
-    if !zeroes(&word[0..24]) {
-        return None;
-    }
-    let mut value: u64 = 0;
-    let mut index: usize = 24;
-    while index < 32 {
-        value = (value << 8) | (word[index] as u64);
-        index += 1;
-    }
-    Some(value)
-}
-
-#[never_panics]
-pub fn word_at(data: &[u8], index: usize) -> Word
-    requires { 32 * index + 32 ≤ length data.now }
-{
-    let mut out = [0u8; 32];
-    let mut at: usize = 0;
-    while at < 32 {
-        out[at] = data[index * 32 + at];
-        at += 1;
-    }
+    out.copy_from_slice(&word[12..32]);
     out
 }
 
-#[never_panics]
-pub fn is_utf8(data: &[u8]) -> bool {
-    let len = data.len();
-    let mut index: usize = 0;
-    while index < len {
-        let first = data[index];
-        if first < 0x80 {
-            index += 1;
-            continue;
-        }
-        let width: usize = if first >= 0xc2 && first <= 0xdf {
-            2
-        } else if first >= 0xe0 && first <= 0xef {
-            3
-        } else if first >= 0xf0 && first <= 0xf4 {
-            4
-        } else {
-            return false;
-        };
-        if index + width > len {
-            return false;
-        }
-        let second = data[index + 1];
-        let second_ok = if first == 0xe0 {
-            second >= 0xa0 && second <= 0xbf
-        } else if first == 0xed {
-            second >= 0x80 && second <= 0x9f
-        } else if first == 0xf0 {
-            second >= 0x90 && second <= 0xbf
-        } else if first == 0xf4 {
-            second >= 0x80 && second <= 0x8f
-        } else {
-            second >= 0x80 && second <= 0xbf
-        };
-        if !second_ok {
-            return false;
-        }
-        let mut at: usize = 2;
-        while at < width {
-            let next = data[index + at];
-            if next < 0x80 || next > 0xbf {
-                return false;
-            }
-            at += 1;
-        }
-        index += width;
-    }
-    true
-}
-
-#[never_panics]
 pub fn address_word(address: &Address) -> Word {
     let mut out = [0u8; 32];
-    let mut index: usize = 0;
-    while index < 20 {
-        out[12 + index] = address[index];
-        index += 1;
-    }
+    out[12..32].copy_from_slice(address);
     out
 }
 
-#[never_panics]
+pub fn padded(bytes: &[u8]) -> Word {
+    let mut word = [0u8; 32];
+    for (to, from) in word.iter_mut().zip(bytes) {
+        *to = *from;
+    }
+    word
+}
+
 pub fn u64_word(value: u64) -> Word {
     U256::from_u64(value).to_be_bytes()
 }
 
-#[never_panics]
 pub fn bool_word(value: bool) -> Word {
-    let mut out = [0u8; 32];
-    if value {
-        out[31] = 1;
-    }
-    out
+    u64_word(value as u64)
 }
 
-#[never_panics]
-pub fn word_vec(word: &Word) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::with_capacity(32);
-    out.extend_from_slice(word);
-    out
-}
-
-#[never_panics]
-pub fn push_word(out: &mut Vec<u8>, word: &Word) {
-    out.extend_from_slice(word);
-}
-
-#[never_panics]
-pub fn push_u64(out: &mut Vec<u8>, value: u64) {
-    out.extend_from_slice(&u64_word(value));
-}
-
-#[never_panics]
-pub fn padded_len(len: usize) -> usize
-    requires { len + 31 < 2 ^ usize_bits }
-    ensures { (len ≤ result) × (result ≤ len + 31) }
-{
-    ((len + 31) / 32) * 32
-}
-
-#[never_panics]
-pub fn push_bytes_tail(out: &mut Vec<u8>, data: &[u8]) {
-    push_u64(out, data.len() as u64);
-    out.extend_from_slice(data);
-    let padding = padded_len(data.len()) - data.len();
-    let mut index: usize = 0;
-    while index < padding {
-        out.push(0u8);
-        index += 1;
-    }
-}
-
-#[never_panics]
-pub fn bytes_tail_len(data: &[u8]) -> usize {
-    32 + padded_len(data.len())
-}
-
-#[never_panics]
-pub fn encode_bytes(data: &[u8]) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::with_capacity(64 + padded_len(data.len()));
-    push_u64(&mut out, 32);
-    push_bytes_tail(&mut out, data);
-    out
-}
-
-#[never_panics]
-pub fn encode_strings(strings: &[&[u8]]) -> Option<Vec<u8>> {
+pub fn words(list: &[Word]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
-    let mut offset = strings.len().checked_mul(32)?;
-    let mut index: usize = 0;
-    while index < strings.len() {
-        push_u64(&mut out, offset as u64);
-        offset = offset.checked_add(bytes_tail_len(strings[index]))?;
-        index += 1;
+    for word in list {
+        out.extend_from_slice(word);
     }
-    index = 0;
-    while index < strings.len() {
-        push_bytes_tail(&mut out, strings[index]);
-        index += 1;
-    }
-    Some(out)
+    out
 }
 
-#[never_panics]
-pub fn encode_word_array(words: &[u8]) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::with_capacity(64 + words.len());
-    push_u64(&mut out, 32);
-    push_u64(&mut out, (words.len() / 32) as u64);
-    out.extend_from_slice(words);
+pub enum Field<'a> {
+    Word(Word),
+    Bytes(&'a [u8]),
+    List(&'a [Word]),
+}
+
+pub fn encode(fields: &[Field]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut tail: Vec<u8> = Vec::new();
+    let heads = U256::from_u64(fields.len() as u64).shl_bits(5);
+    for field in fields {
+        match field {
+            Field::Word(word) => out.extend_from_slice(word),
+            Field::Bytes(data) => {
+                out.extend_from_slice(&heads.add(U256::from_u64(tail.len() as u64)).to_be_bytes());
+                tail.extend_from_slice(&u64_word(data.len() as u64));
+                for chunk in data.chunks(32) {
+                    tail.extend_from_slice(&padded(chunk));
+                }
+            }
+            Field::List(list) => {
+                out.extend_from_slice(&heads.add(U256::from_u64(tail.len() as u64)).to_be_bytes());
+                tail.extend_from_slice(&u64_word(list.len() as u64));
+                tail.extend_from_slice(&words(list));
+            }
+        }
+    }
+    out.extend_from_slice(&tail);
     out
 }

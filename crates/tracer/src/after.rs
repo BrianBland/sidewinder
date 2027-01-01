@@ -26,14 +26,6 @@ struct After<'a, R> {
     places: HashMap<Address, usize>,
 }
 
-fn info_after(before: &AccountInfo, write: &AccountWrite) -> AccountInfo {
-    AccountInfo {
-        balance: write.balance.unwrap_or(before.balance),
-        nonce: write.nonce.unwrap_or(before.nonce),
-        code_hash: write.code.unwrap_or(before.code_hash),
-    }
-}
-
 impl<'a, R: StateReader> After<'a, R> {
     fn new(reader: &'a R, outcome: &'a Outcome<'a>) -> After<'a, R> {
         let mut places = HashMap::default();
@@ -71,13 +63,9 @@ impl<'a, R: StateReader> After<'a, R> {
         for key in keys.iter() {
             slots.push((*key, self.reader.storage(address, key).ok_or(Missing)?));
         }
-        sort_slots(&mut slots);
+        slots.sort_unstable_by(|left, right| left.0.to_be_bytes().cmp(&right.0.to_be_bytes()));
         Ok(slots)
     }
-}
-
-fn sort_slots<T>(slots: &mut [(U256, T)]) {
-    slots.sort_unstable_by(|left, right| left.0.to_be_bytes().cmp(&right.0.to_be_bytes()));
 }
 
 fn slot_after(write: Option<&AccountWrite>, key: &U256, before: U256) -> U256 {
@@ -139,10 +127,12 @@ fn write_account(writer: &mut Writer, address: &Address, info: &AccountInfo, cod
     writer.end_object();
 }
 
-fn by_address(lookups: &Lookups) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..lookups.accounts.len()).collect();
-    order.sort_unstable_by(|left, right| lookups.accounts.get(*left).map(|a| &a.0).cmp(&lookups.accounts.get(*right).map(|a| &a.0)));
-    order
+type Looked = (Address, Vec<U256>);
+
+fn by_address(lookups: &Lookups) -> Vec<&Looked> {
+    let mut accounts: Vec<&Looked> = lookups.accounts.iter().collect();
+    accounts.sort_unstable_by_key(|account| account.0);
+    accounts
 }
 
 struct Change {
@@ -154,17 +144,14 @@ struct Change {
     post: Vec<(U256, U256)>,
 }
 
-fn change_of<R: StateReader>(after: &After<R>, lookups: &Lookups, place: usize, options: &Prestate) -> Result<Option<Change>, Missing> {
-    let Some((address, keys)) = lookups.accounts.get(place) else {
-        return Ok(None);
-    };
+fn change_of<R: StateReader>(after: &After<R>, lookups: &Lookups, (address, keys): &Looked, options: &Prestate) -> Result<Option<Change>, Missing> {
     let before = after.before(address)?;
     let slots = if options.disable_storage { Vec::new() } else { after.slots(address, keys.as_slice())? };
     if lookups.deleted.contains(address) {
         return Ok(Some(Change { address: *address, before, after: before, deleted: true, pre: slots, post: Vec::new() }));
     }
     let write = after.write(address);
-    let now = write.map_or(before, |write| info_after(&before, write));
+    let now = write.map_or(before, |write| write.over(before));
     let mut pre = Vec::new();
     let mut post = Vec::new();
     let mut modified = now != before || now.is_empty();
@@ -193,10 +180,7 @@ fn shown_code<R: StateReader>(after: &After<R>, info: &AccountInfo, options: &Pr
 
 fn prestate<R: StateReader>(writer: &mut Writer, after: &After<R>, lookups: &Lookups, options: &Prestate, most: usize) -> Result<(), Missing> {
     writer.begin_object();
-    for place in by_address(lookups) {
-        let Some((address, keys)) = lookups.accounts.get(place) else {
-            continue;
-        };
+    for (address, keys) in by_address(lookups) {
         let info = after.before(address)?;
         if info.is_empty() && !options.include_empty {
             continue;
@@ -243,8 +227,8 @@ fn write_post<R: StateReader>(writer: &mut Writer, after: &After<R>, change: &Ch
 
 fn difference<R: StateReader>(writer: &mut Writer, after: &After<R>, lookups: &Lookups, options: &Prestate, most: usize) -> Result<(), Missing> {
     let mut changes = Vec::new();
-    for place in by_address(lookups) {
-        if let Some(change) = change_of(after, lookups, place, options)? {
+    for looked in by_address(lookups) {
+        if let Some(change) = change_of(after, lookups, looked, options)? {
             changes.push(change);
         }
     }
@@ -281,86 +265,4 @@ pub fn write_prestate<R: StateReader>(writer: &mut Writer, reader: &R, outcome: 
     let after = After::new(reader, outcome);
     let done = if options.diff { difference(writer, &after, lookups, options, most) } else { prestate(writer, &after, lookups, options, most) };
     done.is_ok()
-}
-
-fn write_mark<F: Fn(&mut Writer, bool)>(writer: &mut Writer, was: bool, is: bool, equal: bool, put: F) {
-    if was && is && equal {
-        writer.string(b"=");
-        return;
-    }
-    writer.begin_object();
-    if !was {
-        writer.key(b"+");
-        put(writer, true);
-    } else if !is {
-        writer.key(b"-");
-        put(writer, false);
-    } else {
-        writer.key(b"*");
-        writer.begin_object();
-        writer.key(b"from");
-        put(writer, false);
-        writer.key(b"to");
-        put(writer, true);
-        writer.end_object();
-    }
-    writer.end_object();
-}
-
-fn state_diff<R: StateReader>(writer: &mut Writer, after: &After<R>, most: usize) -> Result<(), Missing> {
-    let mut order: Vec<usize> = (0..after.outcome.writes.len()).collect();
-    order.sort_unstable_by(|left, right| after.outcome.writes.get(*left).map(|w| &w.address).cmp(&after.outcome.writes.get(*right).map(|w| &w.address)));
-    writer.begin_object();
-    for at in order {
-        let Some(write) = after.outcome.writes.get(at) else {
-            continue;
-        };
-        let old = after.before(&write.address)?;
-        let new = info_after(&old, write);
-        let (was, is) = (!old.is_empty(), !new.is_empty());
-        if !was && !is {
-            continue;
-        }
-        let mut slots: Vec<(U256, (U256, U256))> = Vec::new();
-        if is {
-            for slot in write.storage.iter() {
-                let value = after.reader.storage(&write.address, &slot.key).ok_or(Missing)?;
-                if value != slot.value {
-                    slots.push((slot.key, (value, slot.value)));
-                }
-            }
-        }
-        if old == new && slots.is_empty() {
-            continue;
-        }
-        sort_slots(&mut slots);
-        put_address_key(writer, &write.address);
-        writer.begin_object();
-        writer.key(b"balance");
-        write_mark(writer, was, is, old.balance == new.balance, |writer, now| quantity(writer, if now { &new.balance } else { &old.balance }));
-        let same = old.code_hash == new.code_hash;
-        let was_code = if was && !(same && is) { after.code(&old.code_hash)? } else { Vec::new() };
-        let is_code = if is && !(same && was) { after.code(&new.code_hash)? } else { Vec::new() };
-        writer.key(b"code");
-        write_mark(writer, was, is, same, |writer, now| writer.hex_bytes(if now { is_code.as_slice() } else { was_code.as_slice() }));
-        writer.key(b"nonce");
-        write_mark(writer, was, is, old.nonce == new.nonce, |writer, now| writer.quantity_u64(if now { new.nonce } else { old.nonce }));
-        writer.key(b"storage");
-        writer.begin_object();
-        for (key, (from, to)) in slots.iter() {
-            put_key(writer, key);
-            write_mark(writer, was, is, false, |writer, now| crate::words::word(writer, if now { to } else { from }));
-        }
-        writer.end_object();
-        writer.end_object();
-        if writer.buf.len() > most {
-            break;
-        }
-    }
-    writer.end_object();
-    Ok(())
-}
-
-pub fn write_state_diff<R: StateReader>(writer: &mut Writer, reader: &R, outcome: &Outcome, most: usize) -> bool {
-    state_diff(writer, &After::new(reader, outcome), most).is_ok()
 }

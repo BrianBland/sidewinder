@@ -1,7 +1,7 @@
 use crate::env::{Env, Snapshot};
 use crate::format::{
-    Error, Leaf, PAGE_BRANCH, PAGE_DUPFIX, PAGE_LARGE, PAGE_LEAF, PAGE_META, Tree, item_key, le16, le32, le64, lower_bound,
-    node_at, parse_items, upper_bound,
+    Error, Leaf, PAGE_BRANCH, PAGE_DUPFIX, PAGE_LARGE, PAGE_LEAF, PAGE_META, Tree, item_key, le16, le32, le64, first_where,
+    node_at, parse_items,
 };
 
 pub const RUN_PAGES: usize = 32;
@@ -63,10 +63,6 @@ impl Walker {
         while self.branches.len() + 1 < self.height {
             self.branches.push(Vec::new());
         }
-    }
-
-    pub fn is_positioned(&self) -> bool {
-        self.positioned
     }
 
     fn page(&self, level: usize, page_size: usize) -> &[u8] {
@@ -195,13 +191,13 @@ impl Walker {
         let mut level = 0;
         while level + 1 < self.height {
             self.load(env, snapshot, level, page, false)?;
-            let after = upper_bound(self.page(level, page_size), &self.items[level], 1, key)?;
+            let after = first_where(self.page(level, page_size), &self.items[level], 1, |candidate| candidate > key)?;
             self.index[level] = after - 1;
             page = self.child(level, page_size)?;
             level += 1;
         }
         self.load(env, snapshot, level, page, false)?;
-        let at = lower_bound(self.page(level, page_size), &self.items[level], 0, key)?;
+        let at = first_where(self.page(level, page_size), &self.items[level], 0, |candidate| candidate >= key)?;
         self.index[level] = at;
         if at == self.items[level].count {
             return self.next_leaf(env, snapshot);

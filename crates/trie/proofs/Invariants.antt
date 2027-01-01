@@ -7,7 +7,7 @@ from Rattle.trie.crate.given use
     hash_builder-impl-HashBuilder-flush-given, hash_builder-impl-HashBuilder-retain-given,
     hash_builder-impl-HashBuilder-set_proof_targets-given, proof-impl-ProofNodes-insert-given,
     proof-impl-ProofNodes-proof_for-given,
-    nibbles-common_prefix_len-given, nibbles-hex_prefix_decode-given, nibbles-hex_prefix_encode-given, nibbles-impl-Nibbles-extend-given,
+    nibbles-common_prefix_len-given, nibbles-hex_prefix_decode-given, nibbles-hex_prefix_encode-given,
     nibbles-impl-Nibbles-from_key-given, nibbles-impl-Nibbles-from_nibbles-given,
     ordered-ordered_trie_root_with-given, node-decode_child-given, node-decode_node-given, proof-verify_proof-given,
     wire-same_hash-given
@@ -63,14 +63,6 @@ nibbles-impl-Nibbles-from_nibbles = record {
   loop-i = λ now. (now.i ≤ length now.path.now) × (length now.fields_of-out.nibbles ≡ 64)
     × (take now.i now.fields_of-out.nibbles ≡ take now.i now.path.now)
     × (is_nibbles (take now.i now.path.now) ≡ true);
-  loop-i-measure = λ now. length now.path - now.i;
-}
-
-abbrev pub nibbles-impl-Nibbles-extend {𝓁} : nibbles-impl-Nibbles-extend-given {𝓁, _}
-nibbles-impl-Nibbles-extend = record {
-  loop-i = λ now. (now.i ≤ length now.path.now) × (length now.fields_of-self.nibbles ≡ 64)
-    × (now.fields_of-self.len ≡ now.len)
-    × (take (now.len + now.i) now.fields_of-self.nibbles ≡ now.args.self.old ++ low (take now.i now.path.now));
   loop-i-measure = λ now. length now.path - now.i;
 }
 

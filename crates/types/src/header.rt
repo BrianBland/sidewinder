@@ -33,137 +33,25 @@ pub struct Header<'a> {
 
 impl<'a> Header<'a> {
     #[total]
-    pub fn optional_field_count(&self) -> usize
-        ensures { result ≡ length (specs.later_fields (specs.header_of self.now)) }
-    {
-        if self.base_fee.is_none() {
-            return 0;
-        }
-        if self.withdrawals_root.is_none() {
-            return 1;
-        }
-        if self.blob_gas_used.is_none() {
-            return 2;
-        }
-        if self.excess_blob_gas.is_none() {
-            return 3;
-        }
-        if self.parent_beacon_block_root.is_none() {
-            return 4;
-        }
-        if self.requests_hash.is_none() {
-            return 5;
-        }
-        if self.block_access_list_hash.is_none() {
-            return 6;
-        }
-        if self.slot_number.is_none() {
-            return 7;
-        }
-        8
-    }
-
-    #[total]
-    pub fn optional_fields_form_prefix(&self) -> bool
-        ensures yes { result ≡ true → specs.InOrder (specs.header_of self.now) }
-        ensures no { result ≡ false → specs.InOrder (specs.header_of self.now) → ⊥ }
-    {
-        let mut present: usize = 0;
-        if self.base_fee.is_some() {
-            present += 1;
-        }
-        if self.withdrawals_root.is_some() {
-            present += 1;
-        }
-        if self.blob_gas_used.is_some() {
-            present += 1;
-        }
-        if self.excess_blob_gas.is_some() {
-            present += 1;
-        }
-        if self.parent_beacon_block_root.is_some() {
-            present += 1;
-        }
-        if self.requests_hash.is_some() {
-            present += 1;
-        }
-        if self.block_access_list_hash.is_some() {
-            present += 1;
-        }
-        if self.slot_number.is_some() {
-            present += 1;
-        }
-        present == self.optional_field_count()
-    }
-
-    #[total]
     fn encode_optional_fields(&self, payload: &mut Vec<u8>)
         ensures { payload.new ≡ payload.old ++ specs.joined (specs.all (specs.later_fields (specs.header_of self.now))) }
     {
-        match self.base_fee {
-            None => {
-                return;
-            }
-            Some(base_fee) => {
-                deps::put_word(payload, base_fee);
-            }
-        }
-        match self.withdrawals_root {
-            None => {
-                return;
-            }
-            Some(root) => {
-                deps::put_bytes(payload, root.as_slice());
-            }
-        }
-        match self.blob_gas_used {
-            None => {
-                return;
-            }
-            Some(used) => {
-                deps::put_u64(payload, used);
-            }
-        }
-        match self.excess_blob_gas {
-            None => {
-                return;
-            }
-            Some(excess) => {
-                deps::put_u64(payload, excess);
-            }
-        }
-        match self.parent_beacon_block_root {
-            None => {
-                return;
-            }
-            Some(root) => {
-                deps::put_bytes(payload, root.as_slice());
-            }
-        }
-        match self.requests_hash {
-            None => {
-                return;
-            }
-            Some(hash) => {
-                deps::put_bytes(payload, hash.as_slice());
-            }
-        }
-        match self.block_access_list_hash {
-            None => {
-                return;
-            }
-            Some(hash) => {
-                deps::put_bytes(payload, hash.as_slice());
-            }
-        }
-        match self.slot_number {
-            None => {
-                return;
-            }
-            Some(slot) => {
-                deps::put_u64(payload, slot);
-            }
-        }
+        let Some(base_fee) = self.base_fee else { return };
+        deps::put_word(payload, base_fee);
+        let Some(root) = self.withdrawals_root else { return };
+        deps::put_bytes(payload, root.as_slice());
+        let Some(used) = self.blob_gas_used else { return };
+        deps::put_u64(payload, used);
+        let Some(excess) = self.excess_blob_gas else { return };
+        deps::put_u64(payload, excess);
+        let Some(root) = self.parent_beacon_block_root else { return };
+        deps::put_bytes(payload, root.as_slice());
+        let Some(hash) = self.requests_hash else { return };
+        deps::put_bytes(payload, hash.as_slice());
+        let Some(hash) = self.block_access_list_hash else { return };
+        deps::put_bytes(payload, hash.as_slice());
+        let Some(slot) = self.slot_number else { return };
+        deps::put_u64(payload, slot);
     }
 
     #[total]

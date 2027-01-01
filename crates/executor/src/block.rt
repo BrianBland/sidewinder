@@ -25,6 +25,9 @@ use types::OrderedRoot;
 use u256::U256;
 
 use crate::applying::fits;
+use crate::attempt::Fees;
+use crate::engine::Driver;
+use crate::listing::seat;
 use crate::lane::Lane;
 use crate::deployer::CREATE2_DEPLOYER_ADDRESS;
 use crate::deployer::CREATE2_DEPLOYER_CODE;
@@ -35,7 +38,6 @@ use crate::transaction::evm_spec_for;
 use crate::ending::pay_later;
 use crate::posting::commit_run;
 use crate::posting::Left;
-use crate::holding::guards_hold;
 use crate::capturing::capture_writes;
 use crate::holding::reads_hold_checked;
 use crate::speculative::trail_changes;
@@ -58,7 +60,6 @@ use crate::transaction::recover_sender;
 use crate::transaction::recover_senders;
 use crate::transaction::BlockContext;
 use crate::transaction::SignatureRecoverer;
-use crate::watching::Driver;
 use crate::transaction::TxError;
 
 pub const SYSTEM_ADDRESS: Address = [
@@ -113,15 +114,7 @@ pub fn system_call<M: Driver<D, BasePrecompiles, N>, D: Database, N: NativeSet>(
     target: &Address,
     data: &[u8],
 ) -> Result<Vec<u8>, TxError> {
-    let target_account = match journal.held_account(target) {
-        Some(account) => account,
-        None => {
-            if journal.account_count() >= u32::MAX as usize {
-                return Err(TxError::ImpossibleState);
-            }
-            journal.fetch_account(target)
-        }
-    };
+    let target_account = seat(journal, target)?;
     journal.note_account(target_account);
     if journal.code(target_account).is_empty() {
         return Err(TxError::SystemCallWithoutCode);
@@ -149,7 +142,7 @@ pub fn system_call<M: Driver<D, BasePrecompiles, N>, D: Database, N: NativeSet>(
         }
         result
     } else {
-        machine.transact(journal, &env, &context.precompiles, natives, &message)
+        machine.run(journal, &env, &context.precompiles, natives, &message)
     };
     let _ = journal.take_logs();
     journal.end_tx();
@@ -193,6 +186,19 @@ pub(crate) fn begin_block<D: Database, N: NativeSet>(
     if let (true, Some(root)) = (context.fork.has(Feature::BeaconRoots), &block.parent_beacon_block_root) {
         let _ = system_call(machine, journal, context, natives, &BEACON_ROOTS_ADDRESS, root.as_slice());
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Base {
+    Same,
+    Moved,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Verdict {
+    Holds,
+    Stale,
+    Refused(TxError),
 }
 
 pub struct BlockExecutor<'a, D, N> {
@@ -240,13 +246,17 @@ pub struct Progress {
     pub logs_bloom: [u8; 256],
 }
 
+impl Progress {
+    #[never_panics]
+    pub fn new() -> Progress {
+        Progress { receipts: Vec::new(), receipts_trie: OrderedRoot::new(), gas_used: 0, da_footprint_used: 0, logs_bloom: [0u8; 256] }
+    }
+}
+
 #[never_panics]
 pub fn block_context(config: &ChainConfig, block: &BlockInput, l1_info: Option<L1BlockInfo>) -> Result<BlockContext, TxError> {
     let fork = config.fork_at(block.timestamp);
-    let spec = match evm_spec_for(fork) {
-        Some(spec) => spec,
-        None => return Err(TxError::UnsupportedFork),
-    };
+    let spec = evm_spec_for(fork).ok_or(TxError::UnsupportedFork)?;
     Ok(BlockContext {
         chain_id: config.chain_id,
         fork,
@@ -268,35 +278,6 @@ pub fn block_context(config: &ChainConfig, block: &BlockInput, l1_info: Option<L
 }
 
 impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
-    pub fn resume(
-        config: &ChainConfig,
-        db: D,
-        natives: &'a N,
-        block: &BlockInput,
-        l1_info: Option<L1BlockInfo>,
-        progress: Progress,
-    ) -> Result<BlockExecutor<'a, D, N>, TxError> {
-        let context = block_context(config, block, l1_info)?;
-        let spec = context.spec;
-        let room = Room::whole(&context);
-        Ok(BlockExecutor {
-            context,
-            natives,
-            machine: Machine::new(spec),
-            journal: Journal::new(db),
-            receipts: progress.receipts,
-            receipts_trie: progress.receipts_trie,
-            encoded: Vec::new(),
-            deferred: None,
-            used: Used { gas: progress.gas_used, footprint: progress.da_footprint_used },
-            spent: GasUse::plain(progress.gas_used),
-            room,
-            blob_gas: 0,
-            logs_bloom: progress.logs_bloom,
-            lane: Lane::new(),
-        })
-    }
-
     pub fn finish_delta(mut self) -> (StateDiff, Progress, D) {
         self.settle();
         let state = self.journal.finalize();
@@ -320,41 +301,35 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         panics_only_if { bounds-panic ⊎ specs.Unmarked }
     {
         let context = block_context(config, block, l1_info)?;
-        let spec = context.spec;
-        let mut executor = BlockExecutor {
-            room: Room::whole(&context),
-            context,
-            natives,
-            machine: Machine::new(spec),
-            journal: Journal::new(db),
-            receipts: Vec::new(),
-            receipts_trie: OrderedRoot::new(),
-            encoded: Vec::new(),
-            deferred: None,
-            used: Used { gas: 0, footprint: 0 },
-            spent: GasUse::default(),
-            blob_gas: 0,
-            logs_bloom: [0u8; 256],
-            lane: Lane::new(),
-        };
-        begin_block(&mut executor.machine, &mut executor.journal, &executor.context, natives, config, block);
-        Ok(executor)
+        Ok(BlockExecutor::begin(context, db, natives, config, block))
     }
 
-    pub fn open(context: BlockContext, db: D, natives: &'a N, blob_gas_limit: u64) -> BlockExecutor<'a, D, N> {
+    pub fn begin(context: BlockContext, db: D, natives: &'a N, config: &ChainConfig, block: &BlockInput) -> BlockExecutor<'a, D, N>
+        panics_only_if { bounds-panic ⊎ specs.Unmarked }
+    {
+        let mut executor = BlockExecutor::open(context, db, natives, u64::MAX, Progress::new());
+        begin_block(&mut executor.machine, &mut executor.journal, &executor.context, natives, config, block);
+        executor
+    }
+
+    pub fn open(context: BlockContext, db: D, natives: &'a N, blob_gas_limit: u64, progress: Progress) -> BlockExecutor<'a, D, N>
+        ensures fresh { length result.journal.world.accounts ≡ 0 }
+        ensures idle { result.lane.trips ≡ 0 }
+        ensures sealed { result.deferred ≡ None }
+    {
         BlockExecutor {
             natives,
             machine: Machine::new(context.spec),
             journal: Journal::new(db),
-            receipts: Vec::new(),
-            receipts_trie: OrderedRoot::new(),
+            receipts: progress.receipts,
+            receipts_trie: progress.receipts_trie,
             encoded: Vec::new(),
             deferred: None,
-            used: Used { gas: 0, footprint: 0 },
-            spent: GasUse::default(),
+            used: Used { gas: progress.gas_used, footprint: progress.da_footprint_used },
+            spent: GasUse::plain(progress.gas_used),
             room: Room { blobs: blob_gas_limit, ..Room::whole(&context) },
             blob_gas: 0,
-            logs_bloom: [0u8; 256],
+            logs_bloom: progress.logs_bloom,
             lane: Lane::new(),
             context,
         }
@@ -409,12 +384,6 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
     #[never_panics]
     pub fn receipts(&self) -> &[ExecutedReceipt] {
         self.receipts.as_slice()
-    }
-
-    pub fn set_l1_info(&mut self, l1_info: Option<L1BlockInfo>) {
-        self.settle();
-        self.lane = Lane::new();
-        self.context.l1_info = l1_info;
     }
 
     pub fn execute(&mut self, raw: &[u8], known_sender: Option<&Address>) -> Result<(), TxError>
@@ -504,8 +473,8 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         if self.blob_gas.checked_add(blob_gas).is_none() {
             return Err(TxError::BlobGasAboveBlockRemainder);
         }
-        let room = self.room.less(self.spent, self.blob_gas);
-        let (outcome, gas, _) = execute_ethereum(&mut self.machine, &mut self.journal, &self.context, self.natives, &tx, &sender, &room, true)?;
+        let room = self.room_left();
+        let (outcome, gas, _) = execute_ethereum(&mut self.machine, &mut self.journal, &self.context, self.natives, &tx, &sender, &room, Fees::Paid)?;
         if let Some(changes) = changes {
             *changes = trail_changes(&self.journal);
         }
@@ -583,99 +552,45 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         &self.journal.db
     }
 
-    #[never_panics]
-    pub fn base_mut(&mut self) -> &mut D {
-        &mut self.journal.db
-    }
-
     pub fn overlay(&mut self, codes: &mut Vec<(B256, Vec<u8>)>) -> Vec<AccountWrite> {
         self.settle();
         capture_writes(&self.journal, codes, None)
     }
 
-    pub fn holds(&mut self, speculation: &Speculation) -> bool {
-        self.holds_checked(speculation, false)
-    }
-
-    pub fn refused(&mut self, speculation: &Speculation) -> Option<TxError> {
+    pub fn verdict(&mut self, speculation: &Speculation, base: Base) -> Verdict {
         self.settle();
+        let full = speculation.result.as_ref().is_ok_and(|outcome| !self.has_room(speculation, outcome.da_footprint));
+        if full || !(speculation.stamp.admits(&self.context) && reads_hold_checked(&mut self.journal, &speculation.reads, base == Base::Same)) {
+            return Verdict::Stale;
+        }
         match &speculation.result {
-            Err(error) if speculation.stamp.admits(&self.context) => Some(*error),
-            _ => None,
+            Ok(_) => Verdict::Holds,
+            Err(error) => Verdict::Refused(*error),
         }
-    }
-
-    pub fn holds_same_base(&mut self, speculation: &Speculation) -> bool {
-        self.holds_checked(speculation, true)
-    }
-
-    fn holds_checked(&mut self, speculation: &Speculation, same_base: bool) -> bool {
-        self.settle();
-        if !speculation.stamp.admits(&self.context) {
-            return false;
-        }
-        let outcome = match &speculation.result {
-            Ok(outcome) => outcome,
-            Err(_) => return false,
-        };
-        if self.context.ethereum && self.room.less(self.spent, self.blob_gas).admits(&self.context.spec, speculation.gas_limit, speculation.blob_gas).is_err() {
-            return false;
-        }
-        let block_gas = self.context.block.gas_limit;
-        if !self.context.ethereum && !fits(speculation.gas_limit, block_gas, self.used.gas) {
-            return false;
-        }
-        if self.context.fork.has(Feature::DaFootprint)
-            && !fits(outcome.da_footprint, block_gas, self.used.footprint)
-        {
-            return false;
-        }
-        reads_hold_checked(&mut self.journal, &speculation.reads, same_base) && guards_hold(&mut self.journal, speculation.guards.as_slice())
-    }
-
-    pub fn commit(&mut self, speculation: Speculation) -> bool {
-        self.holds(&speculation) && self.apply(speculation)
-    }
-
-    pub fn apply(&mut self, speculation: Speculation) -> bool {
-        self.apply_checked(speculation, false)
-    }
-
-    pub fn apply_copy(&mut self, speculation: &Speculation) -> bool {
-        let Ok(outcome) = &speculation.result else { return false };
-        self.settle();
-        let outcome = outcome.clone();
-        let footprint = if self.context.fork.has(Feature::DaFootprint) { outcome.da_footprint } else { 0 };
-        if self.used.gas.checked_add(outcome.gas_used).is_none()
-            || self.used.footprint.checked_add(footprint).is_none()
-            || self.blob_gas.checked_add(speculation.blob_gas).is_none()
-        {
-            return false;
-        }
-        let left = Left { writes: speculation.writes.as_slice(), deltas: speculation.deltas.as_slice(), credits: speculation.credits.as_slice(), fees: speculation.fees.as_ref() };
-        if !commit_run(&mut self.journal, left, &self.context.block.coinbase, speculation.reads.accounts.as_slice(), speculation.codes.as_slice(), false) {
-            return false;
-        }
-        let unsealed = Unsealed { type_byte: speculation.type_byte, outcome, bloom: speculation.bloom.clone(), encoded_logs: speculation.encoded_logs.clone() };
-        self.record(unsealed, speculation.gas, speculation.blob_gas);
-        true
     }
 
     #[never_panics]
-    pub fn room_left(&self) -> Room {
+    fn has_room(&self, speculation: &Speculation, da_footprint: u64) -> bool {
+        if self.context.ethereum {
+            return self.room_left().admits(&self.context.spec, speculation.gas_limit, speculation.blob_gas).is_ok();
+        }
+        let block_gas = self.context.block.gas_limit;
+        fits(speculation.gas_limit, block_gas, self.used.gas)
+            && (!self.context.fork.has(Feature::DaFootprint) || fits(da_footprint, block_gas, self.used.footprint))
+    }
+
+    pub fn commit(&mut self, speculation: Speculation, base: Base) -> bool {
+        self.verdict(&speculation, base) == Verdict::Holds && self.apply(speculation, base)
+    }
+
+    #[never_panics]
+    fn room_left(&self) -> Room {
         self.room.less(self.spent, self.blob_gas)
     }
 
-    pub fn apply_same_base(&mut self, speculation: Speculation) -> bool {
-        self.apply_checked(speculation, true)
-    }
-
-    fn apply_checked(&mut self, speculation: Speculation, same_base: bool) -> bool {
-        let Speculation { result, fees, type_byte, reads, writes, credits, deltas, codes, bloom, encoded_logs, gas, blob_gas, .. } = speculation;
-        let outcome = match result {
-            Ok(outcome) => outcome,
-            Err(_) => return false,
-        };
+    pub fn apply(&mut self, speculation: Speculation, base: Base) -> bool {
+        let Speculation { result, fees, type_byte, reads, writes, credits, codes, bloom, encoded_logs, gas, blob_gas, .. } = speculation;
+        let Ok(outcome) = result else { return false };
         self.settle();
         let footprint = if self.context.fork.has(Feature::DaFootprint) { outcome.da_footprint } else { 0 };
         if self.used.gas.checked_add(outcome.gas_used).is_none()
@@ -684,8 +599,8 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
         {
             return false;
         }
-        let left = Left { writes: writes.as_slice(), deltas: deltas.as_slice(), credits: credits.as_slice(), fees: fees.as_ref() };
-        if !commit_run(&mut self.journal, left, &self.context.block.coinbase, reads.accounts.as_slice(), codes.as_slice(), same_base) {
+        let left = Left { writes: writes.as_slice(), credits: credits.as_slice(), fees: fees.as_ref() };
+        if !commit_run(&mut self.journal, left, &self.context.block.coinbase, reads.accounts.as_slice(), codes.as_slice(), base == Base::Same) {
             return false;
         }
         self.record(Unsealed { type_byte, outcome, bloom, encoded_logs }, gas, blob_gas);
@@ -693,7 +608,7 @@ impl<'a, D: Database, N: NativeSet> BlockExecutor<'a, D, N> {
     }
 
     #[never_panics]
-    fn blob_gas_used(&self) -> Option<u64> {
+    pub fn blob_gas_used(&self) -> Option<u64> {
         if self.context.ethereum {
             return if matches!(self.context.spec.fork, evm::Fork::Merge | evm::Fork::Shanghai) { None } else { Some(self.blob_gas) };
         }
@@ -734,6 +649,15 @@ pub struct PendingReceipts {
 }
 
 impl PendingReceipts {
+    #[never_panics]
+    pub fn bytes(&self) -> usize {
+        let mut bytes: usize = 0;
+        for unsealed in self.outcomes.iter() {
+            bytes = bytes.saturating_add(unsealed.bytes());
+        }
+        bytes
+    }
+
     pub fn seal(&mut self) {
         self.sealed_root();
     }
@@ -771,21 +695,13 @@ pub fn execute_block<D: Database, N: NativeSet>(
     panics_only_if { bounds-panic ⊎ specs.Unmarked }
 {
     let l1_info = l1_info_from_first_transaction(block.transactions);
-    let mut executor = match BlockExecutor::new(config, db, natives, block, l1_info) {
-        Ok(executor) => executor,
-        Err(error) => return Err(BlockError { transaction_index: 0, error }),
-    };
+    let mut executor = BlockExecutor::new(config, db, natives, block, l1_info).map_err(|error| BlockError { transaction_index: 0, error })?;
     let matched = block.senders.covers(block.transactions.len());
     let recovered = if matched { Vec::new() } else { recover_senders(block.transactions) };
-    let mut index: usize = 0;
-    while index < block.transactions.len() {
+    for (index, raw) in block.transactions.iter().enumerate() {
         let known_sender = if matched { block.senders.get(index) } else { recovered.get(index).copied().flatten() };
         let prepared = if matched { block.senders.prepared(index) } else { None };
-        match executor.execute_prepared(block.transactions[index], known_sender.as_ref(), prepared) {
-            Ok(()) => {}
-            Err(error) => return Err(BlockError { transaction_index: index, error }),
-        }
-        index += 1;
+        executor.execute_prepared(raw, known_sender.as_ref(), prepared).map_err(|error| BlockError { transaction_index: index, error })?;
     }
     Ok(executor.finish())
 }

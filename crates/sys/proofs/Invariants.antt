@@ -15,5 +15,5 @@ file-path_call = record {
 abbrev pub net-poll {𝓁} : net-poll-given {𝓁, _}
 net-poll = record {
   loop-entry = λ now. AreUnanswered now.buffer;
-  loop-i = λ _. ⊤;
+  loop-entry-2 = λ _. ⊤;
 }

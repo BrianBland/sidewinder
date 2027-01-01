@@ -1,12 +1,10 @@
-use crate::bytes::sum;
-use crate::error::Error;
-use crate::record::Receipt;
+use seglog::bytes::sum;
+use seglog::{Error, Key, Log, Segment, Tag, MARK};
 
-pub const PER_PAGE: u64 = 511;
-pub const GROUP: u64 = 16;
-const ROW_BITS: u32 = 20;
-const ROW_MASK: u64 = 1_048_575;
-const TAG_MASK: u64 = 8_796_093_022_207;
+use crate::ledger::BlockRow;
+use crate::record::Receipt;
+use crate::table::print_of;
+
 const ADDRESS: u64 = 0xbc31_a2dd_6f46_bfb5;
 const TOPIC: u64 = 0x9320_87f4_cad3_52f1;
 
@@ -38,11 +36,11 @@ impl Work {
 }
 
 pub fn address_tag(address: &[u8; 20]) -> u64 {
-    sum(ADDRESS, address.as_slice()) & TAG_MASK
+    sum(ADDRESS, address.as_slice())
 }
 
 pub fn topic_tag(position: usize, topic: &[u8; 32]) -> u64 {
-    sum(TOPIC ^ position as u64, topic.as_slice()) & TAG_MASK
+    sum(TOPIC ^ position as u64, topic.as_slice())
 }
 
 pub fn tags_of(receipts: &[Receipt]) -> Vec<u64> {
@@ -51,10 +49,8 @@ pub fn tags_of(receipts: &[Receipt]) -> Vec<u64> {
         for log in receipt.logs.iter() {
             tags.push(address_tag(&log.address));
             let topics = log.topics.get(..log.topic_count).unwrap_or(log.topics.as_slice());
-            let mut position = 0usize;
-            for topic in topics {
+            for (position, topic) in topics.iter().enumerate() {
                 tags.push(topic_tag(position, topic));
-                position = position.saturating_add(1);
             }
         }
     }
@@ -63,38 +59,37 @@ pub fn tags_of(receipts: &[Receipt]) -> Vec<u64> {
     tags
 }
 
-pub fn post(tag: u64, group: u64) -> u64 {
-    (tag & TAG_MASK) << ROW_BITS | (group & ROW_MASK)
-}
-
-pub fn group(post: u64) -> u64 {
-    post & ROW_MASK
-}
-
-pub fn pages(entries: u64) -> u64 {
-    let mut left = entries;
-    let mut total: u64 = 0;
-    while left > 0 {
-        let count = left.div_ceil(PER_PAGE);
-        total = total.saturating_add(count);
-        if count <= 1 {
-            break;
-        }
-        left = count;
+fn rows_of(log: &Log<BlockRow>, segment: &Segment<BlockRow>, tag: u64, first: u32, last: u32) -> Result<Vec<u32>, Error> {
+    if let Some(dense) = &segment.dense {
+        return dense.index.posts.rows(&log.dense_file(segment.seq)?, dense.seed, print_of(tag));
     }
-    total
+    let tag = Tag { high: tag, low: 0 };
+    let keys = log.keys_between(segment, Key { tag, row: first, place: 0 }, &Key { tag, row: last, place: MARK })?;
+    Ok(keys.iter().filter(|key| key.place == MARK).map(|key| key.row).collect())
 }
 
-pub fn contains(tags: &[u64], wanted: u64) -> bool {
-    let mut low = 0usize;
-    let mut high = tags.len();
-    while low < high {
-        let mid = low + (high - low) / 2;
-        match tags.get(mid) {
-            Some(tag) if *tag < wanted => low = mid.saturating_add(1),
-            Some(tag) if *tag == wanted => return true,
-            _ => high = mid,
+pub fn candidates(log: &Log<BlockRow>, segment: &Segment<BlockRow>, from: u64, to: u64, groups: &[Vec<u64>]) -> Result<Vec<u64>, Error> {
+    let first = from.saturating_sub(segment.first);
+    let last = to.min(segment.end.saturating_sub(1)).saturating_sub(segment.first);
+    let mut marks = Vec::new();
+    marks.resize(last.saturating_sub(first).saturating_add(1) as usize, 0u8);
+    let mut required = 0u8;
+    for tags in groups {
+        let mut matched = false;
+        for tag in tags.iter() {
+            for row in rows_of(log, segment, *tag, first as u32, last as u32)? {
+                let mark = (row as u64).checked_sub(first).and_then(|at| marks.get_mut(at as usize));
+                if let Some(mark) = mark.filter(|mark| **mark == required) {
+                    *mark = mark.saturating_add(1);
+                    matched = true;
+                }
+            }
         }
+        if !matched {
+            return Ok(Vec::new());
+        }
+        required = required.saturating_add(1);
     }
-    false
+    let some = marks.iter().enumerate().filter(|(_, mark)| **mark == required);
+    Ok(some.map(|(at, _)| segment.first.saturating_add(first).saturating_add(at as u64)).collect())
 }

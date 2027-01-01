@@ -1,20 +1,74 @@
 use ethwire::message;
 
 pub const KINDS: usize = 12;
-pub const HEADERS: usize = 0;
-pub const BODIES: usize = 1;
-pub const RECEIPTS: usize = 2;
-pub const ACCESS_LISTS: usize = 3;
-pub const POOLED: usize = 4;
-pub const CELLS: usize = 5;
-pub const ACCOUNT_RANGE: usize = 6;
-pub const STORAGE_RANGES: usize = 7;
-pub const BYTE_CODES: usize = 8;
-pub const TRIE_NODES: usize = 9;
-pub const SNAP_ACCESS_LISTS: usize = 10;
-pub const GOSSIP: usize = 11;
 
-pub const KIND_NAMES: [&str; KINDS] = ["headers", "bodies", "receipts", "access_lists", "pooled", "cells", "account_range", "storage_ranges", "byte_codes", "trie_nodes", "snap_access_lists", "gossip"];
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Headers,
+    Bodies,
+    Receipts,
+    AccessLists,
+    Pooled,
+    AccountRange,
+    StorageRanges,
+    ByteCodes,
+    TrieNodes,
+    SnapAccessLists,
+    Announcement,
+    Broadcast,
+}
+
+impl Kind {
+    pub const ALL: [Kind; KINDS] = [
+        Kind::Headers,
+        Kind::Bodies,
+        Kind::Receipts,
+        Kind::AccessLists,
+        Kind::Pooled,
+        Kind::AccountRange,
+        Kind::StorageRanges,
+        Kind::ByteCodes,
+        Kind::TrieNodes,
+        Kind::SnapAccessLists,
+        Kind::Announcement,
+        Kind::Broadcast,
+    ];
+
+    pub fn named(self) -> (&'static str, bool, u64) {
+        match self {
+            Kind::Headers => ("headers", false, message::GET_BLOCK_HEADERS),
+            Kind::Bodies => ("bodies", false, message::GET_BLOCK_BODIES),
+            Kind::Receipts => ("receipts", false, message::GET_RECEIPTS),
+            Kind::AccessLists => ("access_lists", false, message::GET_BLOCK_ACCESS_LISTS),
+            Kind::Pooled => ("pooled", false, message::GET_POOLED_TRANSACTIONS),
+            Kind::AccountRange => ("account_range", true, snap::message::GET_ACCOUNT_RANGE),
+            Kind::StorageRanges => ("storage_ranges", true, snap::message::GET_STORAGE_RANGES),
+            Kind::ByteCodes => ("byte_codes", true, snap::message::GET_BYTE_CODES),
+            Kind::TrieNodes => ("trie_nodes", true, snap::message::GET_TRIE_NODES),
+            Kind::SnapAccessLists => ("snap_access_lists", true, snap::message::GET_BLOCK_ACCESS_LISTS),
+            Kind::Announcement => ("announcement", false, message::NEW_POOLED_TRANSACTION_HASHES),
+            Kind::Broadcast => ("broadcast", false, message::TRANSACTIONS),
+        }
+    }
+
+    pub fn of(snap: bool, code: u64) -> Option<Kind> {
+        for kind in Kind::ALL.iter() {
+            let (_, on_snap, asked) = kind.named();
+            if on_snap == snap && asked == code {
+                return Some(*kind);
+            }
+        }
+        None
+    }
+
+    pub fn is_snap(self) -> bool {
+        self.named().1
+    }
+
+    pub fn answer_code(self) -> u64 {
+        self.named().2.saturating_add(1)
+    }
+}
 
 const LITERAL_CHUNK: usize = 65536;
 const REFUSAL_WINDOW_MS: u64 = 10_000;
@@ -25,8 +79,7 @@ pub const MOST_MEMORY: usize = MOST_BACKLOG + MOST_HELD;
 pub struct Ask {
     pub peer: u64,
     pub ticket: u64,
-    pub snap: bool,
-    pub code: u64,
+    pub kind: Kind,
     pub version: u64,
     pub data: Vec<u8>,
 }
@@ -149,7 +202,7 @@ impl Meter {
 }
 
 pub struct Seat {
-    pub open: Vec<(u64, usize)>,
+    pub open: Vec<(u64, Kind)>,
     pub held: Vec<Ask>,
     pub held_bytes: usize,
     pub bytes: Meter,
@@ -238,11 +291,11 @@ impl Desk {
         Verdict::Refuse
     }
 
-    pub(crate) fn note_asked(&mut self, kind: usize) {
+    pub(crate) fn note_asked(&mut self, kind: Kind) {
         count(&mut self.served.asked, kind);
     }
 
-    pub(crate) fn note_answered(&mut self, kind: usize) {
+    pub(crate) fn note_answered(&mut self, kind: Kind) {
         count(&mut self.served.answered, kind);
     }
 
@@ -264,7 +317,7 @@ impl Desk {
         room && memory && all && (own || alone)
     }
 
-    fn take(&mut self, seat: &mut Seat, kind: usize) -> u64 {
+    fn take(&mut self, seat: &mut Seat, kind: Kind) -> u64 {
         let ticket = self.next_ticket;
         self.next_ticket = self.next_ticket.wrapping_add(1);
         seat.open.push((ticket, kind));
@@ -273,7 +326,7 @@ impl Desk {
         ticket
     }
 
-    pub fn admit(&mut self, seat: &mut Seat, kind: usize, size: usize, backlog: Backlog, alone: bool, now: u64) -> Verdict {
+    pub fn admit(&mut self, seat: &mut Seat, kind: Kind, size: usize, backlog: Backlog, alone: bool, now: u64) -> Verdict {
         count(&mut self.served.asked, kind);
         if size > self.limits.request_bytes {
             return self.refuse(seat, now);
@@ -300,27 +353,23 @@ impl Desk {
         let mut ask = seat.held.remove(0);
         seat.held_bytes = seat.held_bytes.saturating_sub(ask.data.len());
         self.served.held = self.served.held.saturating_sub(1);
-        let kind = match kind_of(ask.snap, ask.code) {
-            Some(kind) => kind,
-            None => return None,
-        };
-        ask.ticket = self.take(seat, kind);
+        ask.ticket = self.take(seat, ask.kind);
         Some(ask)
     }
 
-    pub fn hears(&mut self, seat: &mut Seat, bytes: usize, now: u64) -> bool {
-        self.served.asked[GOSSIP] = self.served.asked[GOSSIP].saturating_add(1);
+    pub fn hears(&mut self, seat: &mut Seat, kind: Kind, bytes: usize, now: u64) -> bool {
+        count(&mut self.served.asked, kind);
         seat.gossip.fill(now);
         if !seat.gossip.open() || self.waiting >= self.limits.queued {
             self.served.refused = self.served.refused.saturating_add(1);
             return false;
         }
         seat.gossip.spend(bytes as u64);
-        self.served.answered[GOSSIP] = self.served.answered[GOSSIP].saturating_add(1);
+        count(&mut self.served.answered, kind);
         true
     }
 
-    pub fn settle(&mut self, seat: &mut Seat, ticket: u64, bytes: usize, cost: Cost) -> bool {
+    pub fn settle(&mut self, seat: &mut Seat, ticket: u64, bytes: usize, cost: Cost) -> Option<Kind> {
         let mut at: usize = 0;
         while at < seat.open.len() {
             if seat.open[at].0 == ticket {
@@ -336,12 +385,12 @@ impl Desk {
                 seat.bytes.spend(bytes as u64);
                 seat.reads.spend(cost.reads);
                 seat.micros.spend(cost.micros);
-                return true;
+                return Some(kind);
             }
             at += 1;
         }
         self.served.lost = self.served.lost.saturating_add(1);
-        false
+        None
     }
 
     pub fn leave(&mut self, seat: &Seat) {
@@ -357,8 +406,8 @@ impl Desk {
     }
 }
 
-fn count(slots: &mut [u64; KINDS], kind: usize) {
-    match slots.get_mut(kind) {
+fn count(slots: &mut [u64; KINDS], kind: Kind) {
+    match slots.get_mut(kind as usize) {
         Some(slot) => *slot = slot.saturating_add(1),
         None => {}
     }
@@ -387,80 +436,22 @@ pub fn pack_literal(data: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-pub fn kind_of(snap: bool, code: u64) -> Option<usize> {
-    if snap {
-        if code == snap::message::GET_ACCOUNT_RANGE {
-            Some(ACCOUNT_RANGE)
-        } else if code == snap::message::GET_STORAGE_RANGES {
-            Some(STORAGE_RANGES)
-        } else if code == snap::message::GET_BYTE_CODES {
-            Some(BYTE_CODES)
-        } else if code == snap::message::GET_TRIE_NODES {
-            Some(TRIE_NODES)
-        } else if code == snap::message::GET_BLOCK_ACCESS_LISTS {
-            Some(SNAP_ACCESS_LISTS)
-        } else {
-            None
-        }
-    } else if code == ethwire::message::GET_BLOCK_HEADERS {
-        Some(HEADERS)
-    } else if code == ethwire::message::GET_BLOCK_BODIES {
-        Some(BODIES)
-    } else if code == ethwire::message::GET_RECEIPTS {
-        Some(RECEIPTS)
-    } else if code == ethwire::message::GET_BLOCK_ACCESS_LISTS {
-        Some(ACCESS_LISTS)
-    } else if code == ethwire::message::GET_POOLED_TRANSACTIONS {
-        Some(POOLED)
-    } else if code == ethwire::message::GET_CELLS {
-        Some(CELLS)
-    } else {
-        None
+pub fn request_id(kind: Kind, version: u64, data: &[u8]) -> Option<u64> {
+    match kind {
+        Kind::Headers => Some(message::decode_get_block_headers(data).ok()?.request_id),
+        Kind::Receipts if version >= message::ETH70 => Some(message::decode_get_receipts70(data).ok()?.request_id),
+        Kind::Bodies | Kind::Receipts | Kind::AccessLists | Kind::Pooled => Some(message::decode_hash_request(data).ok()?.request_id),
+        Kind::AccountRange | Kind::StorageRanges | Kind::ByteCodes | Kind::TrieNodes | Kind::SnapAccessLists => snap::message::request_id_of(data).ok(),
+        Kind::Announcement | Kind::Broadcast => None,
     }
 }
 
-pub fn request_id(snap: bool, code: u64, version: u64, data: &[u8]) -> Option<u64> {
-    if snap {
-        return match snap::message::request_id_of(data) {
-            Ok(id) => Some(id),
-            Err(_) => None,
-        };
-    }
-    if code == message::GET_BLOCK_HEADERS {
-        match message::decode_get_block_headers(data) {
-            Ok(request) => Some(request.request_id),
-            Err(_) => None,
-        }
-    } else if code == message::GET_RECEIPTS && version >= message::ETH70 {
-        match message::decode_get_receipts70(data) {
-            Ok(request) => Some(request.request_id),
-            Err(_) => None,
-        }
-    } else if code == message::GET_CELLS {
-        match message::decode_get_cells(data) {
-            Ok(request) => Some(request.request_id),
-            Err(_) => None,
-        }
-    } else {
-        match message::decode_hash_request(data) {
-            Ok(request) => Some(request.request_id),
-            Err(_) => None,
-        }
-    }
-}
-
-pub fn empty_reply(snap: bool, code: u64, version: u64, id: u64, out: &mut Vec<u8>) -> u64 {
-    if snap {
-        snap::message::encode_empty_reply(code.saturating_add(1), id, out);
-    } else if code == message::GET_RECEIPTS && version >= message::ETH70 {
+pub fn empty_reply(kind: Kind, version: u64, id: u64, out: &mut Vec<u8>) {
+    if kind.is_snap() {
+        snap::message::encode_empty_reply(kind.answer_code(), id, out);
+    } else if kind == Kind::Receipts && version >= message::ETH70 {
         message::encode_receipts70(id, false, &[], out);
-    } else if code == message::GET_CELLS {
-        match message::encode_cells(id, &[], &[], 0, out) {
-            Ok(()) => {}
-            Err(_) => {}
-        }
     } else {
         message::encode_response(id, &[], out);
     }
-    code.saturating_add(1)
 }

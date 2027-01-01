@@ -6,7 +6,7 @@ use kzg::cells::BYTES_PER_CELL;
 use kzg::Committer;
 
 use crate::blocks::field_of;
-use crate::config::Fork;
+use crate::config::blob_limit;
 use crate::config::Network;
 use crate::hash::array32;
 use crate::hash::branch_root;
@@ -16,7 +16,6 @@ use crate::light::nodes;
 use crate::light::number;
 use crate::schema::Span;
 use crate::types::Types;
-use crate::types::BID_BLOCK_HASH;
 use crate::types::BID_COMMITMENTS;
 use crate::types::BODY_BID;
 use crate::types::BODY_COMMITMENTS;
@@ -99,7 +98,7 @@ pub fn read(network: &Network, types: &Types, bytes: &[u8]) -> Result<Column, Co
         Some(spans) => spans,
         None => return Err(ColumnFault::Undecodable),
     };
-    let gloas = types.fork.at_least(Fork::Gloas);
+    let gloas = types.fork.is_gloas();
     let parts = match (spans.get(0), spans.get(1), spans.get(2), spans.get(3), spans.get(4)) {
         (Some(first), Some(second), Some(third), Some(fourth), Some(fifth)) => [*first, *second, *third, *fourth, *fifth],
         _ => return Err(ColumnFault::Undecodable),
@@ -151,27 +150,23 @@ pub fn read(network: &Network, types: &Types, bytes: &[u8]) -> Result<Column, Co
         block_root = header.root;
         commitments = copy(given);
     }
-    if count as u64 > network.blob_limit_at(network.epoch_of(slot)).blobs {
+    if count as u64 > blob_limit(network.blob_schedule.as_slice(), network.epoch_of(slot)).blobs {
         return Err(ColumnFault::TooMany);
     }
     Ok(Column { index: index as usize, slot: slot, block_root: block_root, cells: copy(cells), proofs: copy(proofs), commitments: commitments })
 }
 
-fn offered(types: &Types, body: &[u8], field: usize) -> Option<Span> {
+fn offered_commitments(types: &Types, body: &[u8]) -> Option<Span> {
     let whole = field_of(types, body, BODY_BID)?;
     let signed = whole.of(body);
-    let offer = *types.schema.fields(types.signed_bid?, signed)?.first()?;
-    let found = *types.schema.fields(types.bid?, offer.of(signed))?.get(field)?;
+    let offer = *types.schema.fields(types.bids?.signed_bid, signed)?.first()?;
+    let found = *types.schema.fields(types.bids?.bid, offer.of(signed))?.get(BID_COMMITMENTS)?;
     let start = whole.start.checked_add(offer.start)?;
     Some(Span { start: start.checked_add(found.start)?, end: start.checked_add(found.end)? })
 }
 
-pub fn offered_hash(types: &Types, body: &[u8]) -> Option<[u8; 32]> {
-    if types.fork.at_least(Fork::Gloas) { Some(array32(offered(types, body, BID_BLOCK_HASH)?.of(body))) } else { None }
-}
-
 pub fn commitments_of(types: &Types, body: &[u8]) -> Option<Vec<u8>> {
-    let place = if types.fork.at_least(Fork::Gloas) { offered(types, body, BID_COMMITMENTS)? } else { field_of(types, body, BODY_COMMITMENTS)? };
+    let place = if types.fork.is_gloas() { offered_commitments(types, body)? } else { field_of(types, body, BODY_COMMITMENTS)? };
     let inner = place.of(body);
     if inner.len() % COMMITMENT_BYTES == 0 { Some(copy(inner)) } else { None }
 }

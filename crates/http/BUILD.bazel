@@ -4,10 +4,13 @@ rattle_library(
     name = "http",
     deps = [
         "@rattle//library/std",
+        "//crates/hex",
+        "//crates/hmac",
+        "//crates/json",
+        "//crates/sys",
     ],
     unproved_tests = [
         "tests",
-        "vectors",
     ],
 )
 

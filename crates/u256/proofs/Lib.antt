@@ -35,10 +35,10 @@ from Rattle.u256.crate.needs use
     bits-impl-U256-and-returns-goal, bits-impl-U256-bit-returns-goal,
     bits-impl-U256-bit-returns-then-index-ge256-goal, bits-impl-U256-byte-returns-goal,
     convert-impl-U256-from_be_bytes-returns-goal, convert-impl-U256-low_u128-returns-goal, bits-impl-U256-leading_zeros-returns-then-self-ne0-goal,
-    bits-impl-U256-lt-returns-then-self-other-goal, bits-impl-U256-gt_u64-returns-goal, bits-impl-U256-lt_u64-returns-goal,
+    bits-impl-U256-lt-returns-then-self-other-goal,
     bits-impl-U256-or-returns-goal, bits-impl-U256-xor-returns-goal,
     convert-impl-U256-fits_u64-returns-goal, convert-impl-U256-fits_u128-returns-goal,
-    convert-impl-U512-fits_u256-returns-goal, convert-impl-U512-high_u256-returns-goal,
+    convert-impl-U512-fits_u256-returns-goal,
     shift-impl-U256-sar-returns-goal, shift-impl-U256-sar_bits-returns-goal,
     shift-impl-U256-sar_bits-returns-then-bits-ge256-goal, shift-impl-U256-shl-returns-goal,
     shift-impl-U256-shl_bits-loop-index-init-goal, shift-impl-U256-shl_bits-loop-index-preserved-goal,
@@ -196,11 +196,6 @@ convert-impl-U512-fits_u256-returns known =
     let s = limbs8 known.args.self.field-0 known.ranges.self-field-0-length known.ranges.self-field-0-items in
     grind (s.8, s.9, s.10, s.11, s.12, s.13, s.14, s.15, s.16, or_is_zero)
 
-pub convert-impl-U512-high_u256-returns {𝓁} : convert-impl-U512-high_u256-returns-goal {𝓁}
-convert-impl-U512-high_u256-returns known =
-    let s = limbs8 known.args.self.field-0 known.ranges.self-field-0-length known.ranges.self-field-0-items in
-    grind (s.8, s.9, s.10, s.11, s.12, s.13, s.14, s.15, s.16)
-
 pub bits-impl-U256-and-returns {𝓁} : bits-impl-U256-and-returns-goal {𝓁}
 bits-impl-U256-and-returns known =
     let s = limbs4 known.args.self.field-0 known.ranges.self-field-0-length known.ranges.self-field-0-items in
@@ -218,16 +213,6 @@ bits-impl-U256-xor-returns known =
     let s = limbs4 known.args.self.field-0 known.ranges.self-field-0-length known.ranges.self-field-0-items in
     let o = limbs4 known.args.other.field-0 known.ranges.other-field-0-length known.ranges.other-field-0-items in
     grind (s.4, o.4, xor_words s.0 s.1 s.2 s.3 o.0 o.1 o.2 o.3 s.5 s.6 s.7 s.8 o.5 o.6 o.7 o.8)
-
-pub bits-impl-U256-lt_u64-returns {𝓁} : bits-impl-U256-lt_u64-returns-goal {𝓁}
-bits-impl-U256-lt_u64-returns known =
-    let s = limbs4 known.args.self.field-0 known.ranges.self-field-0-length known.ranges.self-field-0-items in
-    grind (s.4, s.5, s.6, s.7, s.8, or_is_zero)
-
-pub bits-impl-U256-gt_u64-returns {𝓁} : bits-impl-U256-gt_u64-returns-goal {𝓁}
-bits-impl-U256-gt_u64-returns known =
-    let s = limbs4 known.args.self.field-0 known.ranges.self-field-0-length known.ranges.self-field-0-items in
-    grind (s.4, s.5, s.6, s.7, s.8, or_is_zero)
 
 pub bits-impl-U256-lt-returns-then-self-other {𝓁} : bits-impl-U256-lt-returns-then-self-other-goal {𝓁}
 bits-impl-U256-lt-returns-then-self-other known =

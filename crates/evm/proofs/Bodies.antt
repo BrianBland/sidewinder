@@ -265,11 +265,11 @@ raw-dispatch-plain-turn-returns generics known is64 size rules table rest settin
               | inr b ↦ omega (b.if-add-gt1024.is, b.if-sp-takes.is, room, takes-is, adds-is)
               ])
           | inr go ↦
-              let stack-is : a.stack.new ≡ go.borrow-run-else-add-gt1024.new = w.end-stack ∙ m.stack-is ∙ go.stack-is in
+              let stack-is : a.stack.new ≡ go.borrow-run.new = w.end-stack ∙ m.stack-is ∙ go.stack-is in
               let ran : go.run-ran.result ≡ Some turn = sym (m.ran-is ∙ go.ran-is) ∙ w.in-Some-ran.is in
-              let filled-is : a.memory.new ≡ go.borrow-run-else-add-gt1024-2.new = w.end-memory ∙ m.memory-is ∙ go.memory-is in
-              let done : did a.memory.new a.stack.new (Some turn) = subst (λ s. did a.memory.new s (Some turn)) (sym stack-is) (subst (λ m. did m go.borrow-run-else-add-gt1024.new (Some turn)) (sym filled-is)
-                    (subst (did go.borrow-run-else-add-gt1024-2.new go.borrow-run-else-add-gt1024.new) ran (go.run-ran.ensures.value is64))) in
+              let filled-is : a.memory.new ≡ go.borrow-run-else-add-gt1024.new = w.end-memory ∙ m.memory-is ∙ go.memory-is in
+              let done : did a.memory.new a.stack.new (Some turn) = subst (λ s. did a.memory.new s (Some turn)) (sym stack-is) (subst (λ m. did m go.borrow-run.new (Some turn)) (sym filled-is)
+                    (subst (did go.borrow-run-else-add-gt1024.new go.borrow-run.new) ran (go.run-ran.ensures.value is64))) in
               let settled_ = w.settle.ensures.value in
               let first : (some : 1 ≤ a.sp) → top 0 (items slots a.sp) ≡ value (get_or slots (a.sp - 1) no_word) = λ some. items-top slots 0 (a.sp - 1) a.sp (omega some) in
               let there_ : (k : ℕ) → a.sp - (k + 1) < length slots = λ k. omega (high, known.ranges.stack-length) in
@@ -322,7 +322,7 @@ raw-dispatch-plain-turn-returns generics known is64 size rules table rest settin
             inl m ↦ elim m.after-if-div-len.branch [
                 inl bad ↦ (m.stack-is ∙ bad.stack-is, m.memory-is ∙ bad.memory-is)
               | inr go ↦
-                  let (stack_, memory_) = subst (did go.borrow-run-else-add-gt1024-2.new go.borrow-run-else-add-gt1024.new) (sym (m.ran-is ∙ go.ran-is) ∙ w.in-None-ran.is) (go.run-ran.ensures.value is64) in
+                  let (stack_, memory_) = subst (did go.borrow-run-else-add-gt1024.new go.borrow-run.new) (sym (m.ran-is ∙ go.ran-is) ∙ w.in-None-ran.is) (go.run-ran.ensures.value is64) in
                   (m.stack-is ∙ go.stack-is ∙ stack_, m.memory-is ∙ go.memory-is ∙ memory_)
               ]
           | inr n ↦ (n.stack-is, n.memory-is)

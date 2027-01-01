@@ -99,14 +99,8 @@ impl FrameCodec {
     pub fn finish_frame(&mut self, out: &mut Vec<u8>, start: usize) -> Result<(), Error>
         ensures keeps { start ≤ length out.old → start ≤ length out.new }
     {
-        let written = match out.len().checked_sub(start) {
-            Some(written) => written,
-            None => return Err(Error::InvalidFrameHeader),
-        };
-        let payload_len = match written.checked_sub(HEADER_BYTES) {
-            Some(payload_len) => payload_len,
-            None => return Err(Error::InvalidFrameHeader),
-        };
+        let written = out.len().checked_sub(start).ok_or(Error::InvalidFrameHeader)?;
+        let payload_len = written.checked_sub(HEADER_BYTES).ok_or(Error::InvalidFrameHeader)?;
         if payload_len > MAX_FRAME_BYTES {
             out.truncate(start);
             return Err(Error::FrameTooLarge);
@@ -157,10 +151,7 @@ impl FrameCodec {
 
     pub fn read_body(&mut self, body: &mut [u8], payload_len: usize) -> Result<(), Error> {
         let padded = padded_len(payload_len);
-        let wire = match padded.checked_add(MAC_BYTES) {
-            Some(wire) => wire,
-            None => return Err(Error::FrameTooLarge),
-        };
+        let wire = padded.checked_add(MAC_BYTES).ok_or(Error::FrameTooLarge)?;
         if body.len() != wire {
             return Err(Error::NeedMore(wire));
         }

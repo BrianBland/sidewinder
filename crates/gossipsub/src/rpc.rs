@@ -1,224 +1,161 @@
-pub use crate::id::{MessageId, MAX_MESSAGE_ID_BYTES};
-use protobuf::{put_bool_field, put_bytes_field, put_message_header, put_uint_field, put_varint, Reader, Span, WIRE_BYTES, WIRE_VARINT};
+use crate::id::MessageId;
+use crate::protobuf::{bytes_field_len, put_bytes_field, put_message_header, put_uint_field, put_varint, Body, Malformed, Reader};
 
-pub const MAX_SUBSCRIPTIONS_PER_RPC: usize = 1024;
-pub const MAX_MESSAGES_PER_RPC: usize = 1024;
-pub const MAX_CONTROL_IDS_PER_RPC: usize = 5000;
-pub const MAX_CONTROL_ENTRIES_PER_RPC: usize = 256;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RpcError {
-    Malformed,
-}
+const MAX_SUBSCRIPTIONS_PER_RPC: usize = 1024;
+const MAX_MESSAGES_PER_RPC: usize = 1024;
+const MAX_CONTROL_IDS_PER_RPC: usize = 5000;
+const MAX_CONTROL_ENTRIES_PER_RPC: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SubscriptionView {
-    pub subscribe: bool,
-    pub topic: Span,
+pub enum Subscription<'a> {
+    Join(&'a [u8]),
+    Leave(&'a [u8]),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MessageView {
-    pub topic: Option<Span>,
-    pub data: Span,
-    pub has_author_fields: bool,
+pub struct Message<'a> {
+    pub topic: Option<&'a [u8]>,
+    pub data: &'a [u8],
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IHaveView {
-    pub topic: Span,
-    pub first_id: usize,
-    pub id_count: usize,
+#[derive(Debug, PartialEq, Eq)]
+pub struct Rpc<'a> {
+    pub subscriptions: Vec<Subscription<'a>>,
+    pub messages: Vec<Message<'a>>,
+    pub ihave: Vec<(&'a [u8], Vec<&'a [u8]>)>,
+    pub iwant: Vec<&'a [u8]>,
+    pub graft: Vec<&'a [u8]>,
+    pub prune: Vec<(&'a [u8], Option<u64>)>,
+    pub idontwant: Vec<&'a [u8]>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PruneView {
-    pub topic: Span,
-    pub backoff_seconds: Option<u64>,
-    pub exchanged_peers: usize,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RpcView {
-    pub subscriptions: Vec<SubscriptionView>,
-    pub messages: Vec<MessageView>,
-    pub ihave: Vec<IHaveView>,
-    pub ihave_ids: Vec<Span>,
-    pub iwant_ids: Vec<Span>,
-    pub graft: Vec<Span>,
-    pub prune: Vec<PruneView>,
-    pub idontwant_ids: usize,
-    pub idontwant: Vec<Span>,
-}
-
-fn next_field(reader: &mut Reader<'_>) -> Result<Option<protobuf::Field>, RpcError> {
-    match reader.next() {
-        Ok(field) => Ok(field),
-        Err(_) => Err(RpcError::Malformed),
+fn keep<T>(list: &mut Vec<T>, item: T, most: usize) {
+    if list.len() < most {
+        list.push(item);
     }
 }
 
-fn decode_subscription(input: &[u8], span: Span, view: &mut RpcView) -> Result<(), RpcError> {
-    let mut reader = Reader::within(input, span);
-    let mut subscribe = false;
-    let mut topic: Option<Span> = None;
-    while let Some(field) = next_field(&mut reader)? {
-        if field.number == 1 && field.wire_type == WIRE_VARINT {
-            subscribe = field.value != 0;
-        } else if field.number == 2 && field.wire_type == WIRE_BYTES {
-            topic = Some(field.span);
-        }
-    }
-    if let Some(topic) = topic {
-        if view.subscriptions.len() < MAX_SUBSCRIPTIONS_PER_RPC {
-            view.subscriptions.push(SubscriptionView { subscribe, topic });
+fn read_ids<'a>(input: &'a [u8], ids: &mut Vec<&'a [u8]>, most: usize) -> Result<(), Malformed> {
+    let mut reader = Reader::new(input);
+    while let Some(field) = reader.next()? {
+        if let (1, Body::Bytes(id)) = field {
+            keep(ids, id, most);
         }
     }
     Ok(())
 }
 
-fn decode_message(input: &[u8], span: Span, view: &mut RpcView) -> Result<(), RpcError> {
-    let mut reader = Reader::within(input, span);
-    let mut message = MessageView { topic: None, data: Span { start: span.start, end: span.start }, has_author_fields: false };
-    while let Some(field) = next_field(&mut reader)? {
-        if field.wire_type != WIRE_BYTES {
-            continue;
-        }
-        if field.number == 2 {
-            message.data = field.span;
-        } else if field.number == 4 {
-            message.topic = Some(field.span);
-        } else if field.number == 1 || field.number == 3 || field.number == 5 || field.number == 6 {
-            message.has_author_fields = true;
-        }
-    }
-    if view.messages.len() < MAX_MESSAGES_PER_RPC {
-        view.messages.push(message);
-    }
-    Ok(())
-}
-
-fn decode_ihave(input: &[u8], span: Span, view: &mut RpcView) -> Result<(), RpcError> {
-    let mut reader = Reader::within(input, span);
-    let first_id = view.ihave_ids.len();
-    let mut topic: Option<Span> = None;
-    while let Some(field) = next_field(&mut reader)? {
-        if field.wire_type != WIRE_BYTES {
-            continue;
-        }
-        if field.number == 1 {
-            topic = Some(field.span);
-        } else if field.number == 2 && view.ihave_ids.len() < MAX_CONTROL_IDS_PER_RPC {
-            view.ihave_ids.push(field.span);
-        }
-    }
-    let mut kept = false;
-    if let Some(topic) = topic {
-        if view.ihave.len() < MAX_CONTROL_ENTRIES_PER_RPC {
-            view.ihave.push(IHaveView { topic, first_id, id_count: view.ihave_ids.len() - first_id });
-            kept = true;
-        }
-    }
-    if !kept {
-        view.ihave_ids.truncate(first_id);
-    }
-    Ok(())
-}
-
-fn decode_id_list(input: &[u8], span: Span, ids: &mut Vec<Span>) -> Result<usize, RpcError> {
-    let mut reader = Reader::within(input, span);
-    let mut count: usize = 0;
-    while let Some(field) = next_field(&mut reader)? {
-        if field.number == 1 && field.wire_type == WIRE_BYTES {
-            count = count.saturating_add(1);
-            if ids.len() < MAX_CONTROL_IDS_PER_RPC {
-                ids.push(field.span);
+impl<'a> Rpc<'a> {
+    pub fn decode(input: &'a [u8]) -> Result<Rpc<'a>, Malformed> {
+        let mut rpc = Rpc {
+            subscriptions: Vec::new(),
+            messages: Vec::new(),
+            ihave: Vec::new(),
+            iwant: Vec::new(),
+            graft: Vec::new(),
+            prune: Vec::new(),
+            idontwant: Vec::new(),
+        };
+        let mut ihave_room = MAX_CONTROL_IDS_PER_RPC;
+        let mut reader = Reader::new(input);
+        while let Some(field) = reader.next()? {
+            match field {
+                (1, Body::Bytes(body)) => rpc.read_subscription(body)?,
+                (2, Body::Bytes(body)) => rpc.read_message(body)?,
+                (3, Body::Bytes(body)) => rpc.read_control(body, &mut ihave_room)?,
+                _ => {}
             }
         }
+        Ok(rpc)
     }
-    Ok(count)
+
+    fn read_subscription(&mut self, input: &'a [u8]) -> Result<(), Malformed> {
+        let mut reader = Reader::new(input);
+        let (mut joins, mut topic) = (0, None);
+        while let Some(field) = reader.next()? {
+            match field {
+                (1, Body::Varint(value)) => joins = value,
+                (2, Body::Bytes(name)) => topic = Some(name),
+                _ => {}
+            }
+        }
+        if let Some(name) = topic {
+            let subscription = if joins == 0 { Subscription::Leave(name) } else { Subscription::Join(name) };
+            keep(&mut self.subscriptions, subscription, MAX_SUBSCRIPTIONS_PER_RPC);
+        }
+        Ok(())
+    }
+
+    fn read_message(&mut self, input: &'a [u8]) -> Result<(), Malformed> {
+        let mut reader = Reader::new(input);
+        let (mut topic, mut data, mut signed): (Option<&'a [u8]>, &'a [u8], bool) = (None, &[], false);
+        while let Some(field) = reader.next()? {
+            match field {
+                (2, Body::Bytes(body)) => data = body,
+                (4, Body::Bytes(name)) => topic = Some(name),
+                (1 | 3 | 5 | 6, Body::Bytes(_)) => signed = true,
+                _ => {}
+            }
+        }
+        keep(&mut self.messages, Message { topic: topic.filter(|_| !signed), data }, MAX_MESSAGES_PER_RPC);
+        Ok(())
+    }
+
+    fn read_ihave(&mut self, input: &'a [u8], room: &mut usize) -> Result<(), Malformed> {
+        let mut reader = Reader::new(input);
+        let (mut topic, mut ids) = (None, Vec::new());
+        while let Some(field) = reader.next()? {
+            match field {
+                (1, Body::Bytes(name)) => topic = Some(name),
+                (2, Body::Bytes(id)) => keep(&mut ids, id, *room),
+                _ => {}
+            }
+        }
+        if let Some(name) = topic {
+            *room = room.saturating_sub(ids.len());
+            keep(&mut self.ihave, (name, ids), MAX_CONTROL_ENTRIES_PER_RPC);
+        }
+        Ok(())
+    }
+
+    fn read_prune(&mut self, input: &'a [u8]) -> Result<(), Malformed> {
+        let mut reader = Reader::new(input);
+        let (mut topic, mut backoff_seconds) = (None, None);
+        while let Some(field) = reader.next()? {
+            match field {
+                (1, Body::Bytes(name)) => topic = Some(name),
+                (3, Body::Varint(seconds)) => backoff_seconds = Some(seconds),
+                _ => {}
+            }
+        }
+        if let Some(name) = topic {
+            keep(&mut self.prune, (name, backoff_seconds), MAX_CONTROL_ENTRIES_PER_RPC);
+        }
+        Ok(())
+    }
+
+    fn read_control(&mut self, input: &'a [u8], room: &mut usize) -> Result<(), Malformed> {
+        let mut reader = Reader::new(input);
+        while let Some(field) = reader.next()? {
+            match field {
+                (1, Body::Bytes(body)) => self.read_ihave(body, room)?,
+                (2, Body::Bytes(body)) => read_ids(body, &mut self.iwant, MAX_CONTROL_IDS_PER_RPC)?,
+                (3, Body::Bytes(body)) => read_ids(body, &mut self.graft, MAX_CONTROL_ENTRIES_PER_RPC)?,
+                (4, Body::Bytes(body)) => self.read_prune(body)?,
+                (5, Body::Bytes(body)) => read_ids(body, &mut self.idontwant, MAX_CONTROL_IDS_PER_RPC)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
 }
 
-fn decode_graft(input: &[u8], span: Span, view: &mut RpcView) -> Result<(), RpcError> {
-    let mut reader = Reader::within(input, span);
-    while let Some(field) = next_field(&mut reader)? {
-        if field.number == 1 && field.wire_type == WIRE_BYTES && view.graft.len() < MAX_CONTROL_ENTRIES_PER_RPC {
-            view.graft.push(field.span);
-        }
-    }
-    Ok(())
+pub fn message_len(topic: &[u8], data: &[u8]) -> usize {
+    bytes_field_len(2, inner_len(topic, data))
 }
 
-fn decode_prune(input: &[u8], span: Span, view: &mut RpcView) -> Result<(), RpcError> {
-    let mut reader = Reader::within(input, span);
-    let mut topic: Option<Span> = None;
-    let mut backoff_seconds: Option<u64> = None;
-    let mut exchanged_peers: usize = 0;
-    while let Some(field) = next_field(&mut reader)? {
-        if field.number == 1 && field.wire_type == WIRE_BYTES {
-            topic = Some(field.span);
-        } else if field.number == 2 && field.wire_type == WIRE_BYTES {
-            exchanged_peers = exchanged_peers.saturating_add(1);
-        } else if field.number == 3 && field.wire_type == WIRE_VARINT {
-            backoff_seconds = Some(field.value);
-        }
-    }
-    if let Some(topic) = topic {
-        if view.prune.len() < MAX_CONTROL_ENTRIES_PER_RPC {
-            view.prune.push(PruneView { topic, backoff_seconds, exchanged_peers });
-        }
-    }
-    Ok(())
-}
-
-fn decode_control(input: &[u8], span: Span, view: &mut RpcView) -> Result<(), RpcError> {
-    let mut reader = Reader::within(input, span);
-    while let Some(field) = next_field(&mut reader)? {
-        if field.wire_type != WIRE_BYTES {
-            continue;
-        }
-        if field.number == 1 {
-            decode_ihave(input, field.span, view)?;
-        } else if field.number == 2 {
-            decode_id_list(input, field.span, &mut view.iwant_ids)?;
-        } else if field.number == 3 {
-            decode_graft(input, field.span, view)?;
-        } else if field.number == 4 {
-            decode_prune(input, field.span, view)?;
-        } else if field.number == 5 {
-            let listed = decode_id_list(input, field.span, &mut view.idontwant)?;
-            view.idontwant_ids = view.idontwant_ids.saturating_add(listed);
-        }
-    }
-    Ok(())
-}
-
-pub fn decode_rpc(input: &[u8]) -> Result<RpcView, RpcError> {
-    let mut view = RpcView {
-        subscriptions: Vec::new(),
-        messages: Vec::new(),
-        ihave: Vec::new(),
-        ihave_ids: Vec::new(),
-        iwant_ids: Vec::new(),
-        graft: Vec::new(),
-        prune: Vec::new(),
-        idontwant_ids: 0,
-        idontwant: Vec::new(),
-    };
-    let mut reader = Reader::new(input);
-    while let Some(field) = next_field(&mut reader)? {
-        if field.wire_type != WIRE_BYTES {
-            continue;
-        }
-        if field.number == 1 {
-            decode_subscription(input, field.span, &mut view)?;
-        } else if field.number == 2 {
-            decode_message(input, field.span, &mut view)?;
-        } else if field.number == 3 {
-            decode_control(input, field.span, &mut view)?;
-        }
-    }
-    Ok(view)
+fn inner_len(topic: &[u8], data: &[u8]) -> usize {
+    bytes_field_len(2, data.len()).saturating_add(bytes_field_len(4, topic.len()))
 }
 
 pub struct RpcBuilder {
@@ -231,89 +168,84 @@ impl RpcBuilder {
         RpcBuilder { head: Vec::new(), control: Vec::new() }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.head.is_empty() && self.control.is_empty()
+    fn body_len(&self) -> usize {
+        let control = if self.control.is_empty() { 0 } else { bytes_field_len(3, self.control.len()) };
+        self.head.len().saturating_add(control)
     }
 
-    pub fn body_len(&self) -> usize {
-        if self.control.is_empty() {
-            self.head.len()
-        } else {
-            self.head.len().saturating_add(protobuf::bytes_field_len(3, self.control.len()))
-        }
+    pub fn has_room_for(&self, size: usize, most: usize) -> bool {
+        let held = self.body_len();
+        held == 0 || held.saturating_add(size) <= most
     }
 
-    pub fn message_len(topic: &[u8], data: &[u8]) -> usize {
-        let inner = protobuf::bytes_field_len(2, data.len()).saturating_add(protobuf::bytes_field_len(4, topic.len()));
-        protobuf::bytes_field_len(2, inner)
+    pub fn subscription(&mut self, subscription: Subscription<'_>) {
+        let (joins, topic) = match subscription {
+            Subscription::Join(topic) => (1, topic),
+            Subscription::Leave(topic) => (0, topic),
+        };
+        let mut body = Vec::new();
+        put_uint_field(&mut body, 1, joins);
+        put_bytes_field(&mut body, 2, topic);
+        put_bytes_field(&mut self.head, 1, &body);
     }
 
-    pub fn add_subscription(&mut self, subscribe: bool, topic: &[u8]) {
-        put_message_header(&mut self.head, 1, protobuf::bytes_field_len(2, topic.len()).saturating_add(2));
-        put_bool_field(&mut self.head, 1, subscribe);
-        put_bytes_field(&mut self.head, 2, topic);
-    }
-
-    pub fn add_message(&mut self, topic: &[u8], data: &[u8]) {
-        let inner = protobuf::bytes_field_len(2, data.len()).saturating_add(protobuf::bytes_field_len(4, topic.len()));
-        put_message_header(&mut self.head, 2, inner);
+    pub fn message(&mut self, topic: &[u8], data: &[u8]) {
+        put_message_header(&mut self.head, 2, inner_len(topic, data));
         put_bytes_field(&mut self.head, 2, data);
         put_bytes_field(&mut self.head, 4, topic);
     }
 
-    pub fn add_ihave(&mut self, topic: &[u8], ids: &[MessageId]) {
-        let mut inner = protobuf::bytes_field_len(1, topic.len());
-        for index in 0..ids.len() {
-            inner = inner.saturating_add(protobuf::bytes_field_len(2, ids[index].as_bytes().len()));
+    pub fn ihave(&mut self, topic: &[u8], ids: &[MessageId]) {
+        let mut body = Vec::new();
+        put_bytes_field(&mut body, 1, topic);
+        for id in ids {
+            put_bytes_field(&mut body, 2, id.as_bytes());
         }
-        put_message_header(&mut self.control, 1, inner);
-        put_bytes_field(&mut self.control, 1, topic);
-        for index in 0..ids.len() {
-            put_bytes_field(&mut self.control, 2, ids[index].as_bytes());
-        }
+        put_bytes_field(&mut self.control, 1, &body);
     }
 
-    pub fn add_iwant(&mut self, ids: &[MessageId]) {
-        let mut inner: usize = 0;
-        for index in 0..ids.len() {
-            inner = inner.saturating_add(protobuf::bytes_field_len(1, ids[index].as_bytes().len()));
+    fn ids(&mut self, number: u32, ids: &[MessageId]) {
+        let mut body = Vec::new();
+        for id in ids {
+            put_bytes_field(&mut body, 1, id.as_bytes());
         }
-        put_message_header(&mut self.control, 2, inner);
-        for index in 0..ids.len() {
-            put_bytes_field(&mut self.control, 1, ids[index].as_bytes());
-        }
+        put_bytes_field(&mut self.control, number, &body);
     }
 
-    pub fn add_idontwant(&mut self, ids: &[MessageId]) {
-        let mut inner: usize = 0;
-        for index in 0..ids.len() {
-            inner = inner.saturating_add(protobuf::bytes_field_len(1, ids[index].as_bytes().len()));
+    pub fn iwant(&mut self, ids: &[MessageId]) {
+        self.ids(2, ids);
+    }
+
+    pub fn idontwant(&mut self, ids: &[MessageId]) {
+        self.ids(5, ids);
+    }
+
+    pub fn graft(&mut self, topic: &[u8]) {
+        let mut body = Vec::new();
+        put_bytes_field(&mut body, 1, topic);
+        put_bytes_field(&mut self.control, 3, &body);
+    }
+
+    pub fn prune(&mut self, topic: &[u8], backoff_seconds: u64) {
+        let mut body = Vec::new();
+        put_bytes_field(&mut body, 1, topic);
+        put_uint_field(&mut body, 3, backoff_seconds);
+        put_bytes_field(&mut self.control, 4, &body);
+    }
+
+    pub fn take_frame(&mut self) -> Option<Vec<u8>> {
+        let length = self.body_len();
+        if length == 0 {
+            return None;
         }
-        put_message_header(&mut self.control, 5, inner);
-        for index in 0..ids.len() {
-            put_bytes_field(&mut self.control, 1, ids[index].as_bytes());
-        }
-    }
-
-    pub fn add_graft(&mut self, topic: &[u8]) {
-        put_message_header(&mut self.control, 3, protobuf::bytes_field_len(1, topic.len()));
-        put_bytes_field(&mut self.control, 1, topic);
-    }
-
-    pub fn add_prune(&mut self, topic: &[u8], backoff_seconds: u64) {
-        let inner = protobuf::bytes_field_len(1, topic.len()).saturating_add(1 + protobuf::varint_len(backoff_seconds));
-        put_message_header(&mut self.control, 4, inner);
-        put_bytes_field(&mut self.control, 1, topic);
-        put_uint_field(&mut self.control, 3, backoff_seconds);
-    }
-
-    pub fn finish_frame(&mut self, out: &mut Vec<u8>) {
-        put_varint(out, self.body_len() as u64);
-        out.extend_from_slice(&self.head);
+        let mut frame = Vec::with_capacity(length.saturating_add(10));
+        put_varint(&mut frame, length as u64);
+        frame.extend_from_slice(&self.head);
         if !self.control.is_empty() {
-            put_bytes_field(out, 3, &self.control);
+            put_bytes_field(&mut frame, 3, &self.control);
         }
         self.head.clear();
         self.control.clear();
+        Some(frame)
     }
 }

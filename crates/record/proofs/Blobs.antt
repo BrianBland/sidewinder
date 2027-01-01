@@ -8,17 +8,12 @@ from Rattle.page.specs use less, span
 from Rattle.page.specs.Lemmas.Order use less-itself
 from Rattle.record.crate.needs use
     blob-blob_entry-returns-clause-some-goal, blob-blob_entry-returns-then-len-add-2-clause-none-goal,
-    blob-blob_push-returns-goal, blob-blob_search-loop-at-preserved-goal, blob-blob_search-returns-goal,
-    blob-blob_search-returns-in_err-key-goal, blob-blob_search-returns-then-order-eq0-goal,
-    blob-blob_search-returns-then-order-gt0-goal, blob-impl-SlotIter-a-next-returns-clause-none-goal,
+    blob-blob_push-returns-goal, blob-impl-SlotIter-a-next-returns-clause-none-goal,
     blob-impl-SlotIter-a-next-returns-clause-some-goal
 from Rattle.record.crate.proofs.Extents use between, length-span
-from Rattle.record.crate.proofs.Loops use Searching
-from Rattle.record.crate.proofs.Merging use Above, Rising, ascending, held-above, held-here, held-other, higher, rising
-from Rattle.record.crate.proofs.Pieces use cover
-from Rattle.record.crate.proofs.Runs use behind, change-ahead, first_left, no-short, none_left, room, short-ahead, slot-ahead
+from Rattle.record.crate.proofs.Runs use behind, change-ahead, no-short, room, short-ahead, slot-ahead
 from Rattle.record.crate.proofs.Slots use slot-only
-from Rattle.record.specs use Change, Entry, IsBlob, IsChange, IsSlot, Reading, change_bytes, each, held, joined, slot_bytes
+from Rattle.record.specs use Entry, IsChange, IsSlot, Reading, change_bytes, joined, slot_bytes
 from RattleGenerated.Prelude use pos, ℤ, ◌-ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
 from native.List use drop, drop_of_length-le, get_elem?, length, length-append, length-drop, take
 from std.Bool use Bool, false, true
@@ -95,62 +90,11 @@ blob-blob_entry-returns-then-len-add-2-clause-none known _ it rest is there =
 apart : (a b : List ℕ) → less a b ≡ true → a ≡ b → ⊥
 apart a b below same = let no : ⊥ = grind only (sym below ∙ ap (less a) (sym same) ∙ less-itself a) in no
 
--- Where the search stands on a slot: the slot, and what is behind it.
-opened : (b : List ℕ) (slots : List Entry) (key : List ℕ) (at : ℕ) → at < length b → Searching b slots key at
-    → (it : Entry) × (more : List Entry) × (drop at b ≡ slot_bytes it ++ joined slot_bytes more) × IsSlot it × each IsSlot more
-        × Rising (it ∷ more) × (held slots key ≡ held (it ∷ more) key)
-opened b slots key at under (rest, there, all, sorted, same) =
-    let first = first_left b at rest under there all in
-    (first.0, first.1, first.3, first.4, first.5, subst Rising first.2 (rising rest sorted), same ∙ ap (λ l. held l key) first.2)
-
-pub blob-blob_search-returns-in_err-key {𝓁} : blob-blob_search-returns-in_err-key-goal {𝓁}
-blob-blob_search-returns-in_err-key known slots is =
-    let b = known.args.blob.now in
-    let state = opened b slots known.args.slot_key.now known.loop-at.at (omega (known.loop-at-test.is, known.len.ensures.value)) (known.loop-at.invariant slots is) in
-    absurd (known.blob_entry-key.ensures.none known.in_err-key.is state.0 _ state.3 state.2)
-
 -- The slot that was read is the one that stands there.
 one-slot : (b : List ℕ) (at next : ℕ) (k v : List ℕ) (it : Entry) (more : List Entry) → drop at b ≡ slot_bytes it ++ joined slot_bytes more → IsSlot it
     → IsSlot (k, v) → drop at b ≡ slot_bytes (k, v) ++ drop next b → (it ≡ (k, v)) × (drop next b ≡ joined slot_bytes more)
 one-slot b at next k v it more there is read_is read =
     let both = slot-only it (k, v) (joined slot_bytes more) (drop next b) is read_is (sym there ∙ read) in (both.0, sym both.1)
-
-pub blob-blob_search-returns-then-order-eq0 {𝓁} : blob-blob_search-returns-then-order-eq0-goal {𝓁}
-blob-blob_search-returns-then-order-eq0 known slots is =
-    let b = known.args.blob.now in let key = known.args.slot_key.now in let read = known.in_ok-key.field-0 in
-    let state = opened b slots key known.loop-at.at (omega (known.loop-at-test.is, known.len.ensures.value)) (known.loop-at.invariant slots is) in
-    let entry = known.blob_entry-key.ensures.some read.0 read.1 read.2 known.in_ok-key.is in
-    let same = one-slot b known.loop-at.at read.2 read.0.now read.1.now state.0 state.1 state.2 state.3 entry.0 entry.2 in
-    let equal : read.0.now ≡ key = order-same _ _ _ known.compare-order.ensures.value known.if-order-eq0.is ∙ known.as_slice.ensures.value in
-    (_, refl, sym (state.6 ∙ ap (λ it. held (it ∷ state.1) key) same.0 ∙ held-here (read.0.now, read.1.now) state.1 key equal))
-
-pub blob-blob_search-returns-then-order-gt0 {𝓁} : blob-blob_search-returns-then-order-gt0-goal {𝓁}
-blob-blob_search-returns-then-order-gt0 known slots is =
-    let b = known.args.blob.now in let key = known.args.slot_key.now in let read = known.in_ok-key.field-0 in
-    let state = opened b slots key known.loop-at.at (omega (known.loop-at-test.is, known.len.ensures.value)) (known.loop-at.invariant slots is) in
-    let entry = known.blob_entry-key.ensures.some read.0 read.1 read.2 known.in_ok-key.is in
-    let same = one-slot b known.loop-at.at read.2 read.0.now read.1.now state.0 state.1 state.2 state.3 entry.0 entry.2 in
-    let below : less key state.0.0 ≡ true =
-          ap (λ k. less k state.0.0) (sym known.as_slice.ensures.value) ∙ ap (λ it. less known.as_slice.result.now it.0) same.0
-            ∙ order-more _ _ _ known.compare-order.ensures.value known.if-order-gt0.is in
-    (_, refl, sym (state.6 ∙ held-above (state.0 ∷ state.1) key (below, higher key state.0.0 state.1 below state.5.0)))
-
-pub blob-blob_search-returns {𝓁} : blob-blob_search-returns-goal {𝓁}
-blob-blob_search-returns known slots is =
-    let state = known.loop-at.invariant slots is in
-    let end = none_left known.args.blob.now known.loop-at.at state.0 (omega (known.loop-at-test.is, known.len.ensures.value)) state.1 in
-    (_, refl, sym (state.4 ∙ ap (λ l. held l known.args.slot_key.now) end))
-
-pub blob-blob_search-loop-at-preserved {𝓁} : blob-blob_search-loop-at-preserved-goal {𝓁}
-blob-blob_search-loop-at-preserved known slots is =
-    let b = known.args.blob.now in let key = known.args.slot_key.now in let read = known.in_ok-key.field-0 in
-    let state = opened b slots key known.loop-at.at (omega (known.loop-at-test.is, known.len.ensures.value)) (known.loop-at.invariant slots is) in
-    let entry = known.blob_entry-key.ensures.some read.0 read.1 read.2 known.in_ok-key.is in
-    let same = one-slot b known.loop-at.at read.2 read.0.now read.1.now state.0 state.1 state.2 state.3 entry.0 entry.2 in
-    let below : less read.0.now key ≡ true =
-          ap (less read.0.now) (sym known.as_slice.ensures.value) ∙ order-less _ _ _ known.compare-order.ensures.value known.if-order-eq0.is known.if-order-gt0.is in
-    let differs : state.0.0 ≢ key = λ equal. apart read.0.now key below (sym (ap (λ it. it.0) same.0) ∙ equal) in
-    (state.1, same.1, state.4, ascending state.1 state.5.1, state.6 ∙ held-other state.0 state.1 key differs)
 
 reading-is : (it : Reading) (b : List ℕ) (at : ℕ) → it.bytes ≡ b → it.at ≡ at → it ≡ record { bytes = b; at = at }
 reading-is it b at one two = grind only (one, two)

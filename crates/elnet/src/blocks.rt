@@ -1,0 +1,1027 @@
+use std::collections::VecDeque;
+
+use ethwire::message as wire;
+use keyed::lawful::HashSet;
+
+use crate::chain;
+use crate::chain::BodyRoots;
+use crate::chain::Fault;
+use crate::chain::HeaderInfo;
+use crate::chain::Roots;
+
+pub const HEADERS_AT_ONCE: u64 = 1024;
+pub const WINDOW: usize = 8192;
+pub const MOST_LISTED: u64 = 131_072;
+pub const MOST_PIECE_BYTES: usize = 67_108_864;
+pub const MOST_PIECES: u32 = 128;
+pub const TIMEOUT_MS: u64 = 8_000;
+const HEADERS_AT_FIRST: u64 = 16;
+const BLOCKS_WHEN_FULL: usize = 32;
+const LEAST_PATIENCE_MS: u64 = 200;
+const PACE_AT_FIRST_MS: u64 = 500;
+const REST_MS: u64 = 1_000;
+const MOST_LET_GO: usize = 8;
+const MOST_STRIKES: u32 = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Want {
+    Bodies,
+    Receipts,
+    AccessLists,
+}
+
+pub enum Floor {
+    Count(u64),
+    Known { hashes: HashSet<[u8; 32]>, lowest: u64 },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fate {
+    Going,
+    Done,
+    TooFar,
+    Apart([u8; 32]),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Target {
+    pub hash: [u8; 32],
+    pub number: Option<u64>,
+}
+
+pub enum Extra {
+    Nothing,
+    Receipts(Vec<u8>),
+    AccessList(Vec<u8>),
+}
+
+pub struct Block {
+    pub number: u64,
+    pub hash: [u8; 32],
+    pub parent: [u8; 32],
+    pub header: Vec<u8>,
+    pub body: Vec<u8>,
+    pub extra: Extra,
+    pub transaction_count: usize,
+    pub supplier: u64,
+}
+
+pub enum Order {
+    Send { peer: u64, code: u64, payload: Vec<u8> },
+    Drop { peer: u64, fault: Option<Fault> },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FetchStats {
+    pub requests: u64,
+    pub items: u64,
+    pub timeouts: u64,
+    pub empty: u64,
+    pub second: u64,
+}
+
+enum Part {
+    Unneeded,
+    Missing,
+    Asked(u64),
+    Here(Vec<u8>),
+}
+
+impl Part {
+    fn is_missing(&self) -> bool {
+        match self {
+            Part::Missing => true,
+            Part::Unneeded | Part::Asked(_) | Part::Here(_) => false,
+        }
+    }
+
+    fn is_settled(&self) -> bool {
+        match self {
+            Part::Unneeded | Part::Here(_) => true,
+            Part::Missing | Part::Asked(_) => false,
+        }
+    }
+
+    fn let_go(&mut self, id: u64) {
+        match self {
+            Part::Asked(asked) if *asked == id => *self = Part::Missing,
+            Part::Unneeded | Part::Missing | Part::Asked(_) | Part::Here(_) => {}
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Body,
+    Extra,
+}
+
+struct Slot {
+    info: HeaderInfo,
+    header: Vec<u8>,
+    supplier: u64,
+    transaction_count: usize,
+    body: Part,
+    extra: Part,
+}
+
+impl Slot {
+    fn side(&mut self, side: Side) -> &mut Part {
+        match side {
+            Side::Body => &mut self.body,
+            Side::Extra => &mut self.extra,
+        }
+    }
+}
+
+struct Strand {
+    number: u64,
+    hash: [u8; 32],
+    lowest: u64,
+    asked: Option<u64>,
+}
+
+struct Walk {
+    cursor: [u8; 32],
+    above: Option<u64>,
+    floor: Floor,
+    count: u64,
+    marks: Vec<(u64, [u8; 32])>,
+    kept: Vec<Slot>,
+    asked: Option<u64>,
+}
+
+enum Step {
+    On,
+    Landed,
+    Over(Fate),
+}
+
+enum Cargo {
+    Headers([u8; 32]),
+    Blocks(Side, Vec<u64>),
+    Pieces(Pieces),
+}
+
+struct Pieces {
+    number: u64,
+    count: u64,
+    rounds: u32,
+    bytes: Vec<u8>,
+}
+
+struct Flight {
+    id: u64,
+    peer: u64,
+    since: u64,
+    asked_at: u64,
+    let_go: bool,
+    cargo: Cargo,
+}
+
+struct Peer {
+    id: u64,
+    version: u64,
+    earliest: u64,
+    latest: u64,
+    strikes: u32,
+    rest_until: u64,
+}
+
+enum Read {
+    Body(BodyRoots, Vec<u8>),
+    Receipts([u8; 32], Vec<u8>),
+}
+
+struct Scan {
+    body: usize,
+    extra: usize,
+}
+
+pub struct BlockFetch {
+    want: Want,
+    most_held: usize,
+    next: u64,
+    top: Option<(u64, [u8; 32])>,
+    later: Option<(u64, [u8; 32])>,
+    walk: Option<Walk>,
+    strands: Vec<Strand>,
+    slots: VecDeque<Option<Slot>>,
+    flights: Vec<Flight>,
+    peers: Vec<Peer>,
+    next_id: u64,
+    turn: usize,
+    held: usize,
+    pace_ms: u64,
+    broken: Option<Fate>,
+    orders: Vec<Order>,
+    stats: FetchStats,
+}
+
+fn walk_to(target: Target, floor: Floor) -> Walk {
+    let above = match target.number {
+        Some(number) => Some(number.saturating_add(1)),
+        None => None,
+    };
+    Walk { cursor: target.hash, above: above, floor: floor, count: 0, marks: Vec::new(), kept: Vec::new(), asked: None }
+}
+
+impl Walk {
+    fn limit(&self) -> u64 {
+        let left = match (&self.floor, self.above) {
+            (Floor::Count(count), _) => count.saturating_sub(self.count),
+            (Floor::Known { lowest, .. }, Some(above)) => above.saturating_sub(*lowest),
+            (Floor::Known { .. }, None) => HEADERS_AT_FIRST,
+        };
+        left.max(1).min(HEADERS_AT_ONCE)
+    }
+
+    fn step(&mut self, slot: Slot, want: Want) -> Step {
+        let (number, hash, parent) = (slot.info.number, slot.info.hash, slot.info.parent);
+        match self.above {
+            Some(above) if above != number.saturating_add(1) => return Step::Over(Fate::Apart(hash)),
+            Some(_) | None => {}
+        }
+        if self.count % HEADERS_AT_ONCE == 0 {
+            self.marks.push((number, hash));
+        }
+        self.count = self.count.saturating_add(1);
+        if self.count <= WINDOW as u64 {
+            self.kept.push(slot);
+        } else {
+            self.kept = Vec::new();
+        }
+        self.cursor = parent;
+        self.above = Some(number);
+        let (landed, below) = match &self.floor {
+            Floor::Count(count) => (self.count >= *count || number == 0, false),
+            Floor::Known { hashes, lowest } => (hashes.contains(&parent), number <= *lowest || number == 0),
+        };
+        if landed {
+            return Step::Landed;
+        }
+        if below {
+            return Step::Over(Fate::Apart(parent));
+        }
+        if want == Want::AccessLists && self.count >= MOST_LISTED { Step::Over(Fate::TooFar) } else { Step::On }
+    }
+}
+
+fn highest_of(cargo: &Cargo) -> Option<u64> {
+    match cargo {
+        Cargo::Headers(_) => None,
+        Cargo::Blocks(_, numbers) => numbers.last().copied(),
+        Cargo::Pieces(pieces) => Some(pieces.number),
+    }
+}
+
+impl BlockFetch {
+    pub fn new(want: Want, most_held: usize, target: Target, floor: Floor, first_id: u64) -> BlockFetch {
+        BlockFetch {
+            want: want,
+            most_held: most_held,
+            next: 0,
+            top: None,
+            later: None,
+            walk: Some(walk_to(target, floor)),
+            strands: Vec::new(),
+            slots: VecDeque::new(),
+            flights: Vec::new(),
+            peers: Vec::new(),
+            next_id: first_id,
+            turn: (first_id % 1024) as usize,
+            held: 0,
+            pace_ms: PACE_AT_FIRST_MS,
+            broken: None,
+            orders: Vec::new(),
+            stats: FetchStats { requests: 0, items: 0, timeouts: 0, empty: 0, second: 0 },
+        }
+    }
+
+    pub fn next_id(&self) -> u64 {
+        self.next_id
+    }
+
+    pub fn stats(&self) -> FetchStats {
+        self.stats
+    }
+
+    pub fn held(&self) -> usize {
+        self.held
+    }
+
+    pub fn next_number(&self) -> Option<u64> {
+        match (self.top, &self.walk) {
+            (Some(_), _) => Some(self.next),
+            (None, Some(Walk { floor: Floor::Known { lowest, .. }, .. })) => Some(*lowest),
+            (None, _) => None,
+        }
+    }
+
+    pub fn top(&self) -> Option<(u64, [u8; 32])> {
+        match self.later {
+            Some(later) => Some(later),
+            None => self.top,
+        }
+    }
+
+    pub fn fate(&self) -> Fate {
+        if let Some(fate) = self.broken {
+            return fate;
+        }
+        if self.walk.is_none() && self.later.is_none() && self.strands.is_empty() && self.slots.is_empty() { Fate::Done } else { Fate::Going }
+    }
+
+    pub fn reach(&mut self, number: u64, hash: [u8; 32]) {
+        let newer = match self.top() {
+            Some((top, _)) => number > top,
+            None => true,
+        };
+        if newer {
+            self.later = Some((number, hash));
+        }
+    }
+
+    pub fn add_peer(&mut self, id: u64, version: u64, earliest: u64, latest: u64) {
+        for peer in self.peers.iter() {
+            if peer.id == id {
+                return;
+            }
+        }
+        self.peers.push(Peer { id: id, version: version, earliest: earliest, latest: latest, strikes: 0, rest_until: 0 });
+    }
+
+    pub fn update_range(&mut self, id: u64, earliest: u64, latest: u64) {
+        if let Some(peer) = self.peer_mut(id) {
+            peer.earliest = earliest;
+            peer.latest = latest;
+        }
+    }
+
+    pub fn remove_peer(&mut self, id: u64) {
+        let mut at: usize = 0;
+        while at < self.peers.len() {
+            if self.peers[at].id == id {
+                self.peers.remove(at);
+            } else {
+                at += 1;
+            }
+        }
+        at = 0;
+        while at < self.flights.len() {
+            if self.flights[at].peer == id {
+                let flight = self.flights.remove(at);
+                self.release(&flight);
+            } else {
+                at += 1;
+            }
+        }
+    }
+
+    pub fn take_orders(&mut self) -> Vec<Order> {
+        core::mem::replace(&mut self.orders, Vec::new())
+    }
+
+    pub fn take_blocks(&mut self, ceiling: u64) -> Vec<Block> {
+        let mut out: Vec<Block> = Vec::new();
+        while self.next <= ceiling {
+            let whole = match self.slots.front() {
+                Some(Some(slot)) => slot.body.is_settled() && slot.extra.is_settled(),
+                Some(None) | None => false,
+            };
+            if !whole {
+                break;
+            }
+            let Some(Some(slot)) = self.slots.pop_front() else { break };
+            let body = match slot.body {
+                Part::Here(body) => body,
+                Part::Unneeded | Part::Missing | Part::Asked(_) => break,
+            };
+            let mut freed = body.len();
+            let extra = match (slot.extra, self.want) {
+                (Part::Here(bytes), Want::Receipts) => {
+                    freed = freed.saturating_add(bytes.len());
+                    Extra::Receipts(bytes)
+                }
+                (Part::Here(bytes), Want::AccessLists) => {
+                    freed = freed.saturating_add(bytes.len());
+                    Extra::AccessList(bytes)
+                }
+                (Part::Here(_), Want::Bodies) | (Part::Unneeded, _) | (Part::Missing, _) | (Part::Asked(_), _) => Extra::Nothing,
+            };
+            self.held = self.held.saturating_sub(freed);
+            self.next = self.next.saturating_add(1);
+            out.push(Block {
+                number: slot.info.number,
+                hash: slot.info.hash,
+                parent: slot.info.parent,
+                header: slot.header,
+                body: body,
+                extra: extra,
+                transaction_count: slot.transaction_count,
+                supplier: slot.supplier,
+            });
+        }
+        out
+    }
+
+    fn peer_mut(&mut self, id: u64) -> Option<&mut Peer> {
+        for peer in self.peers.iter_mut() {
+            if peer.id == id {
+                return Some(peer);
+            }
+        }
+        None
+    }
+
+    fn slot_mut(&mut self, number: u64) -> Option<&mut Slot> {
+        let at = number.checked_sub(self.next)?;
+        match self.slots.get_mut(at as usize) {
+            Some(Some(slot)) => Some(slot),
+            Some(None) | None => None,
+        }
+    }
+
+    fn release(&mut self, flight: &Flight) {
+        let id = flight.id;
+        match &flight.cargo {
+            Cargo::Headers(_) => {
+                if let Some(walk) = self.walk.as_mut() {
+                    if walk.asked == Some(id) {
+                        walk.asked = None;
+                    }
+                }
+                for strand in self.strands.iter_mut() {
+                    if strand.asked == Some(id) {
+                        strand.asked = None;
+                    }
+                }
+            }
+            Cargo::Blocks(side, numbers) => {
+                for number in numbers.iter() {
+                    if let Some(slot) = self.slot_mut(*number) {
+                        slot.side(*side).let_go(id);
+                    }
+                }
+            }
+            Cargo::Pieces(pieces) => {
+                if let Some(slot) = self.slot_mut(pieces.number) {
+                    slot.extra.let_go(id);
+                }
+            }
+        }
+    }
+
+    fn drop_peer(&mut self, id: u64, fault: Option<Fault>) {
+        self.remove_peer(id);
+        self.orders.push(Order::Drop { peer: id, fault: fault });
+    }
+
+    fn strike(&mut self, id: u64, now: u64) {
+        let others = self.peers.len() > 1;
+        let Some(peer) = self.peer_mut(id) else { return };
+        peer.rest_until = now.saturating_add(REST_MS);
+        peer.strikes = peer.strikes.saturating_add(1);
+        if peer.strikes >= MOST_STRIKES && others {
+            self.drop_peer(id, None);
+        }
+    }
+
+    fn expire(&mut self, now: u64) {
+        let mut at: usize = 0;
+        while at < self.flights.len() {
+            if now.saturating_sub(self.flights[at].asked_at) < TIMEOUT_MS {
+                at += 1;
+                continue;
+            }
+            let late = self.flights.remove(at);
+            self.release(&late);
+            self.stats.timeouts = self.stats.timeouts.saturating_add(1);
+            self.strike(late.peer, now);
+            at = 0;
+        }
+    }
+
+    fn hurry(&mut self, now: u64) {
+        let patience = LEAST_PATIENCE_MS.max(self.pace_ms.saturating_mul(2));
+        let mut gone: usize = 0;
+        for flight in self.flights.iter() {
+            if flight.let_go {
+                gone = gone.saturating_add(1);
+            }
+        }
+        let mut at: usize = 0;
+        while at < self.flights.len() && gone < MOST_LET_GO {
+            if !self.flights[at].let_go && now.saturating_sub(self.flights[at].since) > patience {
+                let mut flight = self.flights.remove(at);
+                self.release(&flight);
+                flight.let_go = true;
+                self.flights.push(flight);
+                self.stats.second = self.stats.second.saturating_add(1);
+                gone = gone.saturating_add(1);
+            } else {
+                at += 1;
+            }
+        }
+    }
+
+    fn open_later(&mut self) {
+        if self.walk.is_some() {
+            return;
+        }
+        let Some((number, hash)) = self.later.take() else { return };
+        let Some((top, top_hash)) = self.top else { return };
+        let mut hashes: HashSet<[u8; 32]> = HashSet::default();
+        hashes.insert(top_hash);
+        self.walk = Some(walk_to(Target { hash: hash, number: Some(number) }, Floor::Known { hashes: hashes, lowest: top.saturating_add(1) }));
+    }
+
+    fn open_window(&mut self) {
+        let Some((top, _)) = self.top else { return };
+        if self.strands.is_empty() {
+            return;
+        }
+        while self.slots.len() < WINDOW && self.next.saturating_add(self.slots.len() as u64) <= top {
+            self.slots.push_back(None);
+        }
+    }
+
+    pub fn poll(&mut self, now: u64) {
+        self.expire(now);
+        if self.fate() != Fate::Going || self.peers.is_empty() {
+            return;
+        }
+        self.hurry(now);
+        self.open_later();
+        self.open_window();
+        let mut scan = Scan { body: 0, extra: 0 };
+        let count = self.peers.len();
+        self.turn = self.turn.wrapping_add(1) % count.max(1);
+        for step in 0..count {
+            let at = self.turn.wrapping_add(step) % count.max(1);
+            let (id, version, earliest) = match self.peers.get(at) {
+                Some(peer) if now >= peer.rest_until => (peer.id, peer.version, peer.earliest),
+                Some(_) | None => continue,
+            };
+            let mut room = self.room_of(id);
+            while room > 0 && self.ask(id, version, earliest, &mut scan, now) {
+                room -= 1;
+            }
+        }
+    }
+
+    fn room_of(&self, id: u64) -> usize {
+        let mut room: usize = match self.want {
+            Want::Bodies => 4,
+            Want::Receipts | Want::AccessLists => 2,
+        };
+        for flight in self.flights.iter() {
+            if flight.peer == id {
+                if flight.let_go {
+                    return 0;
+                }
+                room = room.saturating_sub(1);
+            }
+        }
+        room
+    }
+
+    fn fly(&mut self, peer: u64, since: u64, now: u64, code: u64, payload: Vec<u8>, cargo: Cargo) {
+        self.flights.push(Flight { id: self.next_id, peer: peer, since: since, asked_at: now, let_go: false, cargo: cargo });
+        self.next_id = self.next_id.wrapping_add(1);
+        self.stats.requests = self.stats.requests.saturating_add(1);
+        self.orders.push(Order::Send { peer: peer, code: code, payload: payload });
+    }
+
+    fn ask_headers(&mut self, peer: u64, start: [u8; 32], limit: u64, now: u64) {
+        let mut payload: Vec<u8> = Vec::new();
+        let request = wire::GetBlockHeaders { request_id: self.next_id, start: wire::BlockId::Hash(start), limit: limit, skip: 0, reverse: true };
+        wire::encode_get_block_headers(&request, &mut payload);
+        self.fly(peer, now, now, wire::GET_BLOCK_HEADERS, payload, Cargo::Headers(start));
+    }
+
+    fn ask(&mut self, peer: u64, version: u64, earliest: u64, scan: &mut Scan, now: u64) -> bool {
+        let id = self.next_id;
+        let mut start: Option<([u8; 32], u64)> = None;
+        if let Some(walk) = self.walk.as_mut() {
+            if walk.asked.is_none() {
+                walk.asked = Some(id);
+                start = Some((walk.cursor, walk.limit()));
+            }
+        }
+        let end = self.next.saturating_add(self.slots.len() as u64);
+        for strand in self.strands.iter_mut() {
+            if start.is_none() && strand.asked.is_none() && strand.lowest >= earliest && strand.number < end {
+                strand.asked = Some(id);
+                start = Some((strand.hash, strand.number.saturating_sub(strand.lowest).saturating_add(1)));
+            }
+        }
+        if let Some((hash, limit)) = start {
+            self.ask_headers(peer, hash, limit, now);
+            return true;
+        }
+        let lists = self.want == Want::AccessLists;
+        if self.ask_blocks(peer, Side::Body, earliest, scan, now, version) {
+            return true;
+        }
+        (!lists || version >= wire::ETH71) && self.ask_blocks(peer, Side::Extra, earliest, scan, now, version)
+    }
+
+    fn ask_blocks(&mut self, peer: u64, side: Side, earliest: u64, scan: &mut Scan, now: u64, version: u64) -> bool {
+        let id = self.next_id;
+        let most: usize = match (side, self.want) {
+            (Side::Body, Want::Bodies) => 64,
+            (Side::Body, Want::Receipts) | (Side::Body, Want::AccessLists) => 24,
+            (Side::Extra, _) => 16,
+        };
+        let reach = if self.held > self.most_held { BLOCKS_WHEN_FULL } else { self.slots.len() };
+        let from = match side {
+            Side::Body => &mut scan.body,
+            Side::Extra => &mut scan.extra,
+        };
+        let mut numbers: Vec<u64> = Vec::new();
+        let mut hashes: Vec<[u8; 32]> = Vec::new();
+        let mut at = *from;
+        while at < reach && numbers.len() < most {
+            let wanted = match self.slots.get_mut(at) {
+                Some(Some(slot)) if slot.info.number >= earliest => {
+                    let (number, hash) = (slot.info.number, slot.info.hash);
+                    let part = slot.side(side);
+                    if part.is_missing() {
+                        *part = Part::Asked(id);
+                        numbers.push(number);
+                        hashes.push(hash);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Some(Some(slot)) => slot.side(side).is_missing(),
+                Some(None) => false,
+                None => break,
+            };
+            if !wanted && at == *from {
+                *from = at.saturating_add(1);
+            }
+            at = at.saturating_add(1);
+        }
+        if numbers.is_empty() {
+            return false;
+        }
+        let mut payload: Vec<u8> = Vec::new();
+        let code = match (side, self.want) {
+            (Side::Body, _) => wire::GET_BLOCK_BODIES,
+            (Side::Extra, Want::AccessLists) => wire::GET_BLOCK_ACCESS_LISTS,
+            (Side::Extra, Want::Bodies) | (Side::Extra, Want::Receipts) => wire::GET_RECEIPTS,
+        };
+        if code == wire::GET_RECEIPTS && version >= wire::ETH70 {
+            wire::encode_get_receipts70(id, 0, hashes.as_slice(), &mut payload);
+        } else {
+            wire::encode_hash_request(id, hashes.as_slice(), &mut payload);
+        }
+        self.fly(peer, now, now, code, payload, Cargo::Blocks(side, numbers));
+        true
+    }
+
+    fn take_flight(&mut self, peer: u64, id: u64) -> Option<Flight> {
+        let mut at: usize = 0;
+        while at < self.flights.len() {
+            if self.flights[at].id == id && self.flights[at].peer == peer {
+                return Some(self.flights.remove(at));
+            }
+            at += 1;
+        }
+        None
+    }
+
+    fn code_of(&self, cargo: &Cargo) -> u64 {
+        match (cargo, self.want) {
+            (Cargo::Headers(_), _) => wire::BLOCK_HEADERS,
+            (Cargo::Blocks(Side::Body, _), _) => wire::BLOCK_BODIES,
+            (Cargo::Blocks(Side::Extra, _), Want::AccessLists) => wire::BLOCK_ACCESS_LISTS,
+            (Cargo::Blocks(Side::Extra, _), Want::Bodies) | (Cargo::Blocks(Side::Extra, _), Want::Receipts) | (Cargo::Pieces(_), _) => wire::RECEIPTS,
+        }
+    }
+
+    pub fn hear(&mut self, peer: u64, code: u64, data: &[u8], now: u64) {
+        let (version, latest) = match self.peer_mut(peer) {
+            Some(peer) => (peer.version, peer.latest),
+            None => return,
+        };
+        let response = match wire::decode_receipts(data, if code == wire::RECEIPTS { version } else { wire::ETH69 }) {
+            Ok(response) => response,
+            Err(_) => return self.drop_peer(peer, Some(Fault::Malformed)),
+        };
+        let Some(flight) = self.take_flight(peer, response.request_id) else { return };
+        if self.code_of(&flight.cargo) != code {
+            self.release(&flight);
+            return self.drop_peer(peer, Some(Fault::Unasked));
+        }
+        self.pace_ms = self.pace_ms.saturating_mul(15).saturating_add(now.saturating_sub(flight.asked_at)) / 16;
+        let claimed = match highest_of(&flight.cargo) {
+            Some(highest) => highest <= latest,
+            None => false,
+        };
+        self.release(&flight);
+        let taken = match flight.cargo {
+            Cargo::Headers(cursor) => self.take_headers(peer, &cursor, response.blocks),
+            Cargo::Blocks(Side::Extra, numbers) if self.want == Want::AccessLists => self.take_lists(numbers.as_slice(), response.blocks),
+            Cargo::Blocks(side, numbers) => match (response.last_incomplete, response.blocks.count(), numbers.first()) {
+                (true, Ok(1), Some(number)) => {
+                    let pieces = Pieces { number: *number, count: 0, rounds: 0, bytes: Vec::new() };
+                    self.take_piece(peer, flight.since, now, pieces, response.blocks, true)
+                }
+                (incomplete, _, _) => self.take_parts(side, numbers.as_slice(), response.blocks, incomplete),
+            },
+            Cargo::Pieces(pieces) => self.take_piece(peer, flight.since, now, pieces, response.blocks, response.last_incomplete),
+        };
+        match taken {
+            Ok(0) => {
+                self.stats.empty = self.stats.empty.saturating_add(1);
+                if claimed {
+                    self.strike(peer, now);
+                } else if let Some(held) = self.peer_mut(peer) {
+                    held.rest_until = now.saturating_add(REST_MS);
+                }
+            }
+            Ok(count) => {
+                self.stats.items = self.stats.items.saturating_add(count as u64);
+                if let Some(held) = self.peer_mut(peer) {
+                    held.strikes = 0;
+                }
+            }
+            Err(fault) => self.drop_peer(peer, Some(fault)),
+        }
+    }
+
+    fn slot_of(&self, info: HeaderInfo, header: &[u8], supplier: u64) -> Slot {
+        let extra = match (self.want, info.roots.access_list) {
+            (Want::Receipts, _) | (Want::AccessLists, Some(_)) => Part::Missing,
+            (Want::Bodies, _) | (Want::AccessLists, None) => Part::Unneeded,
+        };
+        Slot { info: info, header: header.to_vec(), supplier: supplier, transaction_count: 0, body: Part::Missing, extra: extra }
+    }
+
+    fn take_headers<'a>(&mut self, peer: u64, start: &[u8; 32], mut items: wire::ItemCursor<'a>) -> Result<usize, Fault> {
+        let mut found: Vec<Slot> = Vec::new();
+        let mut cursor = *start;
+        while let Some(item) = items.next() {
+            let item = item?;
+            if found.len() >= HEADERS_AT_ONCE as usize {
+                return Err(Fault::TooManyItems);
+            }
+            let info = chain::read_header(item.raw())?;
+            if info.hash != cursor {
+                return Err(Fault::Header);
+            }
+            cursor = info.parent;
+            found.push(self.slot_of(info, item.raw(), peer));
+        }
+        let count = found.len();
+        match self.walk.take() {
+            Some(walk) if walk.cursor == *start => self.walk_on(walk, found),
+            other => {
+                self.walk = other;
+                self.fill(start, found);
+            }
+        }
+        Ok(count)
+    }
+
+    fn walk_on(&mut self, mut walk: Walk, found: Vec<Slot>) {
+        for slot in found {
+            match walk.step(slot, self.want) {
+                Step::On => {}
+                Step::Landed => return self.land(walk),
+                Step::Over(fate) => {
+                    self.broken = Some(fate);
+                    return;
+                }
+            }
+        }
+        self.walk = Some(walk);
+    }
+
+    fn land(&mut self, mut walk: Walk) {
+        let lowest = walk.above.unwrap_or(self.next);
+        if self.top.is_none() {
+            self.next = lowest;
+        }
+        self.top = walk.marks.first().copied();
+        if walk.kept.len() as u64 == walk.count && self.next.saturating_add(self.slots.len() as u64) == lowest {
+            while let Some(slot) = walk.kept.pop() {
+                self.slots.push_back(Some(slot));
+            }
+            return;
+        }
+        let mut below = lowest;
+        while let Some((number, hash)) = walk.marks.pop() {
+            self.strands.push(Strand { number: number, hash: hash, lowest: below, asked: None });
+            below = number.saturating_add(1);
+        }
+    }
+
+    fn fill(&mut self, start: &[u8; 32], found: Vec<Slot>) {
+        let next = self.next;
+        let mut at: usize = 0;
+        while at < self.strands.len() && self.strands[at].hash != *start {
+            at += 1;
+        }
+        if at >= self.strands.len() {
+            return;
+        }
+        for slot in found {
+            let Some(strand) = self.strands.get_mut(at) else { return };
+            let place = strand.number.saturating_sub(next) as usize;
+            strand.hash = slot.info.parent;
+            if let Some(place) = self.slots.get_mut(place) {
+                *place = Some(slot);
+            }
+            if strand.number <= strand.lowest {
+                self.strands.remove(at);
+                return;
+            }
+            strand.number = strand.number.saturating_sub(1);
+        }
+    }
+
+    fn put(&mut self, number: u64, read: Read) {
+        let mut more: usize = 0;
+        if let Some(slot) = self.slot_mut(number) {
+            let (part, bytes) = match read {
+                Read::Body(roots, bytes) => {
+                    slot.transaction_count = roots.transaction_count;
+                    (&mut slot.body, bytes)
+                }
+                Read::Receipts(_, bytes) => (&mut slot.extra, bytes),
+            };
+            if !part.is_settled() {
+                more = bytes.len();
+                *part = Part::Here(bytes);
+            }
+        }
+        self.held = self.held.saturating_add(more);
+    }
+
+    fn take_parts<'a>(&mut self, side: Side, numbers: &[u64], mut items: wire::ItemCursor<'a>, incomplete: bool) -> Result<usize, Fault> {
+        let mut left = items.count()?;
+        if left > numbers.len() {
+            return Err(Fault::TooManyItems);
+        }
+        let mut taken: usize = 0;
+        let mut from: usize = 0;
+        while let Some(item) = items.next() {
+            let item = item?;
+            left = left.saturating_sub(1);
+            if incomplete && left == 0 {
+                break;
+            }
+            let read = match side {
+                Side::Body => Read::Body(chain::read_body(&item)?, item.raw().to_vec()),
+                Side::Extra => {
+                    let encodings = chain::encode_receipts(&item)?;
+                    Read::Receipts(encodings.root, encodings.compact)
+                }
+            };
+            let mut at = from;
+            let mut owner: Option<u64> = None;
+            let mut handed_out = false;
+            while at < numbers.len() && owner.is_none() {
+                let number = numbers[at];
+                at += 1;
+                let want = self.want;
+                match self.slot_mut(number) {
+                    Some(slot) if belongs(&read, &slot.info.roots, want) => owner = Some(number),
+                    Some(_) => {}
+                    None => handed_out = true,
+                }
+            }
+            match owner {
+                Some(number) => {
+                    from = at;
+                    self.put(number, read);
+                }
+                None if handed_out => {}
+                None => return Err(if side == Side::Body { Fault::Body } else { Fault::Receipts }),
+            }
+            taken = taken.saturating_add(1);
+        }
+        Ok(taken)
+    }
+
+    fn take_lists<'a>(&mut self, numbers: &[u64], mut items: wire::ItemCursor<'a>) -> Result<usize, Fault> {
+        let mut taken: usize = 0;
+        let mut at: usize = 0;
+        while let Some(item) = items.next() {
+            let item = item?;
+            let Some(number) = numbers.get(at).copied() else { return Err(Fault::TooManyItems) };
+            at = at.saturating_add(1);
+            let raw = wire::access_list_of(&item);
+            if raw.is_empty() {
+                continue;
+            }
+            let hash = keccak::keccak256(raw);
+            if let Some(slot) = self.slot_mut(number) {
+                if slot.info.roots.access_list != Some(hash) {
+                    return Err(Fault::AccessList);
+                }
+                self.put(number, Read::Receipts(hash, raw.to_vec()));
+            }
+            taken = taken.saturating_add(1);
+        }
+        Ok(taken)
+    }
+
+    fn take_piece<'a>(&mut self, peer: u64, since: u64, now: u64, mut pieces: Pieces, mut items: wire::ItemCursor<'a>, incomplete: bool) -> Result<usize, Fault> {
+        let item = match (items.next(), items.next()) {
+            (Some(Ok(item)), None) => item,
+            (None, _) => return Ok(0),
+            (Some(Err(_)), _) => return Err(Fault::Malformed),
+            (Some(Ok(_)), Some(_)) => return Err(Fault::TooManyItems),
+        };
+        let added = chain::count_receipts(&item)?;
+        pieces.count = pieces.count.saturating_add(added);
+        pieces.rounds = pieces.rounds.saturating_add(1);
+        pieces.bytes.extend_from_slice(item.payload());
+        let number = pieces.number;
+        if incomplete {
+            if added == 0 || pieces.bytes.len() > MOST_PIECE_BYTES {
+                return Err(Fault::Receipts);
+            }
+            if pieces.rounds >= MOST_PIECES {
+                self.drop_peer(peer, None);
+                return Ok(1);
+            }
+            self.ask_on(peer, since, now, pieces);
+            self.bound_pieces();
+            return Ok(1);
+        }
+        let mut whole: Vec<u8> = Vec::with_capacity(pieces.bytes.len().saturating_add(9));
+        rlp::encode_list_header(&mut whole, pieces.bytes.len());
+        whole.extend_from_slice(pieces.bytes.as_slice());
+        let encodings = chain::encode_receipts(&rlp::decode_exact(whole.as_slice())?)?;
+        if let Some(slot) = self.slot_mut(number) {
+            if slot.info.roots.receipts != encodings.root {
+                return Err(Fault::Receipts);
+            }
+            self.put(number, Read::Receipts(encodings.root, encodings.compact));
+        }
+        Ok(1)
+    }
+
+    fn ask_on(&mut self, peer: u64, since: u64, now: u64, pieces: Pieces) {
+        let id = self.next_id;
+        let hash = match self.slot_mut(pieces.number) {
+            Some(slot) => {
+                if slot.extra.is_settled() {
+                    return;
+                }
+                if slot.extra.is_missing() {
+                    slot.extra = Part::Asked(id);
+                }
+                slot.info.hash
+            }
+            None => return,
+        };
+        let mut payload: Vec<u8> = Vec::new();
+        wire::encode_get_receipts70(id, pieces.count, &[hash], &mut payload);
+        self.fly(peer, since, now, wire::GET_RECEIPTS, payload, Cargo::Pieces(pieces));
+    }
+
+    fn bound_pieces(&mut self) {
+        loop {
+            let mut total: usize = 0;
+            let mut last: Option<(u64, usize)> = None;
+            let mut at: usize = 0;
+            while at < self.flights.len() {
+                if let Cargo::Pieces(pieces) = &self.flights[at].cargo {
+                    total = total.saturating_add(pieces.bytes.len());
+                    last = match last {
+                        Some((number, other)) if number >= pieces.number => Some((number, other)),
+                        Some(_) | None => Some((pieces.number, at)),
+                    };
+                }
+                at += 1;
+            }
+            let Some((_, at)) = last else { return };
+            if total <= MOST_PIECE_BYTES || at >= self.flights.len() {
+                return;
+            }
+            let flight = self.flights.remove(at);
+            self.release(&flight);
+        }
+    }
+}
+
+fn belongs(read: &Read, roots: &Roots, want: Want) -> bool {
+    match read {
+        Read::Body(body, _) => {
+            let withdrawals = match want {
+                Want::Bodies => body.withdrawal_count == 0,
+                Want::Receipts | Want::AccessLists => body.withdrawals == roots.withdrawals,
+            };
+            withdrawals && body.ommers == roots.ommers && body.transactions == roots.transactions
+        }
+        Read::Receipts(root, _) => *root == roots.receipts,
+    }
+}

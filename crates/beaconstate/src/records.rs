@@ -46,10 +46,7 @@ impl Records {
     }
 
     pub fn get(&self, index: usize) -> &[u8] {
-        match self.bytes.get(self.span(index)) {
-            Some(record) => record,
-            None => &[],
-        }
+        self.bytes.get(self.span(index)).unwrap_or(&[])
     }
 
     pub fn set(&mut self, index: usize, record: &[u8]) -> Option<Vec<u8>> {
@@ -59,9 +56,7 @@ impl Records {
             return None;
         }
         let old = place.to_vec();
-        for (to, from) in place.iter_mut().zip(record.iter()) {
-            *to = *from;
-        }
+        place.copy_from_slice(record);
         self.stale.push(index);
         Some(old)
     }
@@ -86,12 +81,7 @@ impl Records {
         let old = std::mem::replace(&mut self.bytes, bytes);
         let len = self.len();
         self.roots.swap_all(vec![[0u8; 32]; len]);
-        self.stale.clear();
-        let mut index: usize = 0;
-        while index < len {
-            self.stale.push(index);
-            index += 1;
-        }
+        self.stale = (0..len).collect();
         old
     }
 
@@ -116,20 +106,10 @@ impl Records {
         sound
     }
 
-    pub fn listed(&self) -> bool {
-        self.listed
-    }
-
     pub fn drop_front(&mut self, schema: &Schema, count: usize, added: &[u8]) -> Vec<u8> {
         self.settle(schema);
-        let kept = if count < self.len() { count } else { self.len() };
-        let rest: &[u8] = match self.bytes.get(kept.saturating_mul(self.width)..) {
-            Some(rest) => rest,
-            None => &[],
-        };
-        let mut bytes: Vec<u8> = Vec::with_capacity(rest.len().saturating_add(added.len()));
-        bytes.extend_from_slice(rest);
-        bytes.extend_from_slice(added);
+        let kept = count.min(self.len());
+        let bytes = [self.bytes.get(kept.saturating_mul(self.width)..).unwrap_or(&[]), added].concat();
         let old = std::mem::replace(&mut self.bytes, bytes);
         let len = self.len();
         let mut values: Vec<[u8; 32]> = vec![[0u8; 32]; len];
@@ -139,11 +119,7 @@ impl Records {
             *to = *from;
         }
         self.roots.swap_all(values);
-        let mut index = moved;
-        while index < len {
-            self.stale.push(index);
-            index += 1;
-        }
+        self.stale.extend(moved..len);
         old
     }
 

@@ -1,10 +1,7 @@
-use crate::engine::{Config, Datagram, Engine, Event};
-use crate::packet::{self, Endpoint, Error, Message, Node};
-use crate::table::{is_closer, log_distance, Insert, Table, BUCKET_SIZE};
-use crate::vectors::{
-    DISTANCES, EIP8_PACKETS, EIP8_SENDER, GENERATED, REJECTED, REJECTED_SENDER, TABLE_CLOSEST, TABLE_KEYS, TABLE_LOCAL_KEY,
-    TABLE_PLACEMENT,
-};
+use crate::crawler::{Crawler, Datagram, Found, AGAIN_MS, MOST_PEERS, TIMEOUT_MS};
+use crate::packet::{self, Endpoint, Message, Node, Outgoing};
+use crate::vectors::{EIP8_PACKETS, EIP8_SENDER, GENERATED, REJECTED, REJECTED_SENDER};
+use keyops::Native;
 
 const START: u64 = 1_700_000_000_000;
 
@@ -42,158 +39,47 @@ fn unhex64(text: &str) -> [u8; 64] {
     fixed
 }
 
-fn push_hex(out: &mut Vec<u8>, bytes: &[u8]) {
-    let digits = b"0123456789abcdef";
-    let mut index = 0;
-    while index < bytes.len() {
-        out.push(digits[(bytes[index] >> 4) as usize]);
-        out.push(digits[(bytes[index] & 15) as usize]);
-        index += 1;
-    }
+fn number(text: &str) -> u64 {
+    text.parse().unwrap()
 }
 
-fn push_decimal(out: &mut Vec<u8>, value: u64) {
-    let mut digits = [0u8; 20];
-    let mut count = 0;
-    let mut rest = value;
-    loop {
-        digits[count] = b'0' + (rest % 10) as u8;
-        count += 1;
-        rest /= 10;
-        if rest == 0 {
-            break;
-        }
-    }
-    while count > 0 {
-        count -= 1;
-        out.push(digits[count]);
-    }
+fn endpoint_in(text: &str) -> Option<Endpoint> {
+    let fields: Vec<&str> = text.split('/').collect();
+    Some(Endpoint { ip: unhex(fields[0]).try_into().ok()?, udp: fields[1].parse().unwrap(), tcp: fields[2].parse().unwrap() })
 }
 
-fn push_endpoint(out: &mut Vec<u8>, endpoint: &Endpoint) {
-    push_hex(out, endpoint.ip_bytes());
-    out.push(b'/');
-    push_decimal(out, endpoint.udp as u64);
-    out.push(b'/');
-    push_decimal(out, endpoint.tcp as u64);
+fn nodes_in(fields: &[&str]) -> Vec<Option<Node>> {
+    fields.iter().map(|text| Some(Node { endpoint: endpoint_in(text)?, key: unhex64(text.split('/').nth(3).unwrap()) })).collect()
 }
 
-fn push_sequence(out: &mut Vec<u8>, sequence: Option<u64>) {
-    match sequence {
-        Some(value) => push_decimal(out, value),
-        None => out.push(b'-'),
-    }
-}
-
-fn describe(message: &Message) -> Vec<u8> {
-    let mut out = Vec::new();
-    match *message {
-        Message::Ping { version, from, to, expiration, enr_sequence } => {
-            out.extend_from_slice(b"ping ");
-            push_decimal(&mut out, version);
-            out.push(b' ');
-            push_endpoint(&mut out, &from);
-            out.push(b' ');
-            push_endpoint(&mut out, &to);
-            out.push(b' ');
-            push_decimal(&mut out, expiration);
-            out.push(b' ');
-            push_sequence(&mut out, enr_sequence);
-        }
-        Message::Pong { to, ping_hash, expiration, enr_sequence } => {
-            out.extend_from_slice(b"pong ");
-            push_endpoint(&mut out, &to);
-            out.push(b' ');
-            push_hex(&mut out, &ping_hash);
-            out.push(b' ');
-            push_decimal(&mut out, expiration);
-            out.push(b' ');
-            push_sequence(&mut out, enr_sequence);
-        }
-        Message::FindNode { target, expiration } => {
-            out.extend_from_slice(b"findnode ");
-            push_hex(&mut out, &target);
-            out.push(b' ');
-            push_decimal(&mut out, expiration);
-        }
+fn is_described(message: &Message, expected: &str) -> bool {
+    let fields: Vec<&str> = expected.split(' ').collect();
+    match message {
+        Message::Ping { tcp, expiration } => fields[0] == "ping" && fields[2].ends_with(&format!("/{tcp}")) && number(fields[4]) == *expiration,
+        Message::Pong { ping_hash, expiration } => fields[0] == "pong" && unhex32(fields[2]) == *ping_hash && number(fields[3]) == *expiration,
+        Message::FindNode { target, expiration } => fields[0] == "findnode" && unhex64(fields[1]) == *target && number(fields[2]) == *expiration,
         Message::Neighbors { nodes, expiration } => {
-            out.extend_from_slice(b"neighbors ");
-            push_decimal(&mut out, expiration);
-            out.push(b' ');
-            let listed = collect(&Message::Neighbors { nodes: nodes, expiration: expiration });
-            push_decimal(&mut out, listed.len() as u64);
-            let mut index = 0;
-            while index < listed.len() {
-                out.push(b' ');
-                push_endpoint(&mut out, &listed[index].endpoint);
-                out.push(b'/');
-                push_hex(&mut out, &listed[index].key);
-                index += 1;
-            }
+            let listed: Vec<Node> = nodes_in(&fields[3..]).into_iter().flatten().collect();
+            fields[0] == "neighbors" && number(fields[1]) == *expiration && *nodes == listed
         }
-        Message::EnrRequest { expiration } => {
-            out.extend_from_slice(b"enrrequest ");
-            push_decimal(&mut out, expiration);
-        }
-        Message::EnrResponse { request_hash, record } => {
-            out.extend_from_slice(b"enrresponse ");
-            push_hex(&mut out, &request_hash);
-            out.push(b' ');
-            push_hex(&mut out, record);
-        }
+        Message::EnrRequest { expiration } => fields[0] == "enrrequest" && number(fields[1]) == *expiration,
+        Message::EnrResponse { request_hash, record } => fields[0] == "enrresponse" && unhex32(fields[1]) == *request_hash && unhex(fields[2]) == *record,
     }
-    out
 }
 
-fn collect(message: &Message) -> Vec<Node> {
-    let mut listed = Vec::new();
-    match *message {
-        Message::Neighbors { nodes, expiration: _ } => {
-            let mut cursor = nodes;
-            loop {
-                match cursor.next() {
-                    Some(Ok(node)) => listed.push(node),
-                    Some(Err(_)) => panic!("neighbors entry failed after validation"),
-                    None => break,
-                }
-            }
-        }
-        _ => {}
-    }
-    listed
-}
-
-fn reencode(secret: &[u8; 32], message: &Message, out: &mut Vec<u8>) -> [u8; 32] {
-    let sealed = match *message {
-        Message::Ping { version: _, from, to, expiration, enr_sequence } => {
-            packet::encode_ping(secret, &from, &to, expiration, enr_sequence, out)
-        }
-        Message::Pong { to, ping_hash, expiration, enr_sequence } => {
-            packet::encode_pong(secret, &to, &ping_hash, expiration, enr_sequence, out)
-        }
-        Message::FindNode { target, expiration } => packet::encode_find_node(secret, &target, expiration, out),
-        Message::Neighbors { nodes: _, expiration } => {
-            packet::encode_neighbors(secret, collect(message).as_slice(), expiration, out)
-        }
-        Message::EnrRequest { expiration } => packet::encode_enr_request(secret, expiration, out),
-        Message::EnrResponse { request_hash, record } => packet::encode_enr_response(secret, &request_hash, record, out),
+fn encoded_again(secret: &[u8; 32], expected: &str) -> Option<Vec<u8>> {
+    let fields: Vec<&str> = expected.split(' ').collect();
+    let encode = |message: Outgoing, expiration: &str, sequence: &str| {
+        let sequence = sequence.parse().ok()?;
+        Some(packet::encode_by::<Native>(secret, &message, number(expiration), sequence).unwrap().1)
     };
-    sealed.unwrap()
-}
-
-fn error_name(error: Error) -> &'static str {
-    match error {
-        Error::TooShort => "TooShort",
-        Error::TooLarge => "TooLarge",
-        Error::HashMismatch => "HashMismatch",
-        Error::InvalidSignature => "InvalidSignature",
-        Error::UnknownType(_) => "UnknownType",
-        Error::Rlp(_) => "Rlp",
-        Error::MissingField => "MissingField",
-        Error::InvalidAddress => "InvalidAddress",
-        Error::InvalidPort => "InvalidPort",
-        Error::InvalidKey => "InvalidKey",
-        Error::InvalidSecret => "InvalidSecret",
+    match fields[0] {
+        "ping" => encode(Outgoing::Ping { from: endpoint_in(fields[2])?, to: endpoint_in(fields[3])? }, fields[4], fields[5]),
+        "pong" => encode(Outgoing::Pong { to: endpoint_in(fields[1])?, ping_hash: unhex32(fields[2]) }, fields[3], fields[4]),
+        "findnode" => encode(Outgoing::FindNode { target: unhex64(fields[1]) }, fields[2], "0"),
+        "neighbors" => encode(Outgoing::Neighbors { nodes: &nodes_in(&fields[3..]).into_iter().collect::<Option<Vec<Node>>>()? }, fields[1], "0"),
+        "enrrequest" => encode(Outgoing::EnrRequest, fields[1], "0"),
+        _ => encode(Outgoing::EnrResponse { request_hash: unhex32(fields[1]), record: &unhex(fields[2]) }, "0", "0"),
     }
 }
 
@@ -204,44 +90,56 @@ fn eip8_discovery_packets_are_accepted_with_forward_compatible_extras() {
     while index < EIP8_PACKETS.len() {
         let (_, expected, raw) = EIP8_PACKETS[index];
         let datagram = unhex(raw);
-        let decoded = packet::decode(datagram.as_slice()).unwrap();
+        let decoded = packet::decode_by::<Native>(datagram.as_slice()).unwrap();
         assert!(decoded.sender == sender);
         assert!(decoded.hash.as_slice() == &datagram.as_slice()[0..32]);
-        assert!(describe(&decoded.message).as_slice() == expected.as_bytes());
+        assert!(is_described(&decoded.message, expected));
         index += 1;
     }
 }
 
 #[test]
 fn packets_match_the_python_oracle_in_both_directions() {
+    let mut kinds = std::collections::BTreeSet::new();
     let mut index = 0;
     while index < GENERATED.len() {
         let (secret, sender, expected, raw) = GENERATED[index];
         let datagram = unhex(raw);
-        let decoded = packet::decode(datagram.as_slice()).unwrap();
+        let decoded = packet::decode_by::<Native>(datagram.as_slice()).unwrap();
         assert!(decoded.sender == unhex64(sender));
-        assert!(describe(&decoded.message).as_slice() == expected.as_bytes());
-        let mut encoded = Vec::new();
-        let hash = reencode(&unhex32(secret), &decoded.message, &mut encoded);
-        assert!(encoded == datagram);
-        assert!(hash == decoded.hash);
+        assert!(is_described(&decoded.message, expected));
+        if let Some(encoded) = encoded_again(&unhex32(secret), expected) {
+            assert!(encoded == datagram);
+            kinds.insert(expected.split(' ').next());
+        }
         index += 1;
     }
+    assert_eq!(kinds.len(), 5);
 }
 
 #[test]
-fn malformed_packets_are_rejected_with_the_expected_reason() {
+fn a_ping_is_the_oracles_ping_with_our_sequence_after_it() {
+    let fields_of = |datagram: &[u8]| rlp::decode_prefix(&datagram[97..], 1).unwrap().0.payload().to_vec();
+    let pings = GENERATED.iter().filter(|row| row.2.starts_with("ping") && row.2.ends_with(" -"));
+    let mut compared = 0;
+    for (secret, _, expected, raw) in pings {
+        let Some(encoded) = encoded_again(&unhex32(secret), &expected.replace(" -", " 5")) else { continue };
+        assert_eq!(fields_of(&encoded), [fields_of(&unhex(raw)).as_slice(), &[5]].concat());
+        compared += 1;
+    }
+    assert_eq!(compared, 1);
+}
+
+#[test]
+fn malformed_packets_are_rejected() {
     let sender = unhex64(REJECTED_SENDER);
     let mut index = 0;
     while index < REJECTED.len() {
         let (expected, raw) = REJECTED[index];
         let datagram = unhex(raw);
-        match packet::decode(datagram.as_slice()) {
-            Ok(decoded) => {
-                assert!(expected == "Accepted");
-                assert!(decoded.sender == sender);
-            }
-            Err(error) => assert!(error_name(error) == expected),
+        match packet::decode_by::<Native>(datagram.as_slice()) {
+            Some(decoded) => assert!(expected == "Accepted" && decoded.sender == sender),
+            None => assert!(expected != "Accepted"),
         }
         index += 1;
     }
@@ -253,20 +151,20 @@ fn every_truncation_and_bit_flip_of_a_packet_is_rejected_or_changes_the_sender()
     let datagram = unhex(raw);
     let mut length = 0;
     while length < datagram.len() {
-        assert!(packet::decode(&datagram.as_slice()[0..length]).is_err());
+        assert!(packet::decode_by::<Native>(&datagram.as_slice()[0..length]).is_none());
         length += 1;
     }
     let mut position = 0;
     while position < datagram.len() {
         let mut mutated = datagram.clone();
         mutated[position] ^= 0x10;
-        assert!(packet::decode(mutated.as_slice()).is_err());
+        assert!(packet::decode_by::<Native>(mutated.as_slice()).is_none());
         let hash = keccak::keccak256(&mutated.as_slice()[32..]);
         mutated.as_mut_slice()[0..32].copy_from_slice(&hash);
         if position >= 32 {
-            match packet::decode(mutated.as_slice()) {
-                Ok(decoded) => assert!(decoded.sender != unhex64(sender)),
-                Err(_) => {}
+            match packet::decode_by::<Native>(mutated.as_slice()) {
+                Some(decoded) => assert!(decoded.sender != unhex64(sender)),
+                None => {}
             }
         }
         position += 1;
@@ -275,464 +173,234 @@ fn every_truncation_and_bit_flip_of_a_packet_is_rejected_or_changes_the_sender()
 
 #[test]
 fn oversized_neighbors_are_refused_by_the_encoder() {
-    let endpoint = Endpoint::v6([9u8; 16], 30303, 30303);
-    let mut nodes = Vec::new();
-    let mut index = 0;
-    while index < 16 {
-        nodes.push(Node { endpoint: endpoint, key: [index as u8; 64] });
-        index += 1;
-    }
-    let mut out = Vec::new();
-    assert!(packet::encode_neighbors(&[3u8; 32], nodes.as_slice(), 1, &mut out) == Err(Error::TooLarge));
-    assert!(packet::encode_neighbors(&[3u8; 32], &nodes.as_slice()[0..packet::MAX_NEIGHBORS_PER_PACKET], 1, &mut out).is_ok());
-    assert!(out.len() <= packet::MAX_PACKET_BYTES);
-    assert!(packet::encode_enr_request(&[0u8; 32], 1, &mut out) == Err(Error::InvalidSecret));
+    let nodes: Vec<Node> = (0..16).map(|index| Node { endpoint: endpoint_of(9), key: [index; 64] }).collect();
+    assert!(packet::encode_by::<Native>(&[3; 32], &Outgoing::Neighbors { nodes: &nodes }, 1, 1).is_none());
+    let (_, bytes) = packet::encode_by::<Native>(&[3; 32], &Outgoing::Neighbors { nodes: &nodes[..packet::MAX_NEIGHBORS_PER_PACKET] }, 1, 1).unwrap();
+    assert!(bytes.len() <= packet::MAX_PACKET_BYTES);
+    assert!(packet::encode_by::<Native>(&[0; 32], &Outgoing::EnrRequest, 1, 1).is_none());
 }
 
-#[test]
-fn log_distance_matches_the_python_oracle() {
-    let mut index = 0;
-    while index < DISTANCES.len() {
-        let (left, right, expected) = DISTANCES[index];
-        assert!(log_distance(&unhex32(left), &unhex32(right)) == expected);
-        assert!(log_distance(&unhex32(right), &unhex32(left)) == expected);
-        index += 1;
-    }
+fn sent_by(secret: usize, message: Outgoing, expiration: u64) -> Vec<u8> {
+    packet::encode_by::<Native>(&secret_of(secret), &message, expiration, 9).unwrap().1
 }
 
-fn table_node(index: usize) -> Node {
-    Node { endpoint: Endpoint::v4([10, 1, (index >> 8) as u8, index as u8], 30303, 30303), key: unhex64(TABLE_KEYS[index]) }
-}
-
-#[test]
-fn table_placement_and_closest_match_the_python_model() {
-    let local = keccak::keccak256_64(&unhex64(TABLE_LOCAL_KEY));
-    let mut table = Table::new(local);
-    let mut stored = 0;
-    let mut index = 0;
-    while index < TABLE_KEYS.len() {
-        let (bucket, accepted) = TABLE_PLACEMENT[index];
-        let node = table_node(index);
-        assert!(table.bucket_index(&node.id()) == Some(bucket));
-        let outcome = table.insert(node, 100 + index as u64);
-        if accepted {
-            assert!(outcome == Insert::Added);
-            stored += 1;
-        } else {
-            match outcome {
-                Insert::BucketFull { least_recently_seen } => {
-                    assert!(table.bucket_index(&least_recently_seen.id()) == Some(bucket));
-                    assert!(table.bucket_len(bucket) == BUCKET_SIZE);
-                }
-                _ => panic!("a full bucket accepted another node"),
-            }
-        }
-        assert!(table.len() == stored);
-        index += 1;
-    }
-    let mut query = 0;
-    while query < TABLE_CLOSEST.len() {
-        let (target, limit, expected) = TABLE_CLOSEST[query];
-        let mut found = Vec::new();
-        table.closest(&unhex32(target), limit, &mut found);
-        assert!(found.len() == expected.len());
-        let mut position = 0;
-        while position < expected.len() {
-            assert!(found[position] == table_node(expected[position]));
-            position += 1;
-        }
-        query += 1;
-    }
-}
-
-#[test]
-fn table_refresh_moves_a_node_behind_its_bucket_peers_and_removal_frees_a_slot() {
-    let local = keccak::keccak256_64(&unhex64(TABLE_LOCAL_KEY));
-    let mut table = Table::new(local);
-    let mut crowded: Vec<usize> = Vec::new();
-    let mut index = 0;
-    while index < TABLE_KEYS.len() {
-        if TABLE_PLACEMENT[index].0 == 255 {
-            crowded.push(index);
-        }
-        index += 1;
-    }
-    assert!(crowded.len() > BUCKET_SIZE);
-    index = 0;
-    while index < BUCKET_SIZE {
-        assert!(table.insert(table_node(crowded[index]), 10 + index as u64) == Insert::Added);
-        index += 1;
-    }
-    let newcomer = table_node(crowded[BUCKET_SIZE]);
-    assert!(table.insert(newcomer, 50) == Insert::BucketFull { least_recently_seen: table_node(crowded[0]) });
-    assert!(table.insert(table_node(crowded[0]), 60) == Insert::Refreshed);
-    assert!(table.insert(newcomer, 70) == Insert::BucketFull { least_recently_seen: table_node(crowded[1]) });
-    assert!(table.least_recently_seen(12) == Some(table_node(crowded[1])));
-    assert!(table.least_recently_seen(11).is_none());
-    assert!(table.remove(&table_node(crowded[1]).id()));
-    assert!(!table.remove(&table_node(crowded[1]).id()));
-    assert!(table.insert(newcomer, 80) == Insert::Added);
-    assert!(table.len() == BUCKET_SIZE);
-    assert!(table.get(&newcomer.id()).unwrap().last_seen == 80);
-    assert!(table.insert(Node { endpoint: newcomer.endpoint, key: unhex64(TABLE_LOCAL_KEY) }, 90) == Insert::IsLocal);
-}
-
-struct Network {
-    engines: Vec<Engine>,
-    endpoints: Vec<Endpoint>,
-    queue: Vec<(usize, Datagram)>,
-    events: Vec<Vec<Event>>,
-    now: u64,
-    delivered: usize,
+fn ping(from: usize, to: usize) -> Outgoing<'static> {
+    Outgoing::Ping { from: endpoint_of(from), to: endpoint_of(to) }
 }
 
 fn secret_of(index: usize) -> [u8; 32] {
     keccak::keccak256(&[0x51u8, (index >> 8) as u8, index as u8, 0x77])
 }
 
+fn endpoint_of(index: usize) -> Endpoint {
+    Endpoint { ip: [10, 0, (index >> 8) as u8, index as u8], udp: 30303, tcp: 30303 }
+}
+
+fn node_of(index: usize) -> Node {
+    Node { endpoint: endpoint_of(index), key: secp256k1::public_key(&secret_of(index)).unwrap() }
+}
+
+fn record_of(index: usize) -> enr::Enr {
+    enr::Enr::sign_by::<Native>(&secret_of(index), 42, &[(b"udp".as_slice(), [0x82u8, 0x76, 0x5f].as_slice())]).unwrap()
+}
+
+fn crawler(index: usize) -> Crawler {
+    Crawler::new_by::<Native>(secret_of(index), endpoint_of(index), record_of(index), 0).unwrap()
+}
+
+struct Network {
+    crawlers: Vec<Crawler>,
+    found: Vec<Vec<Found>>,
+    now: u64,
+    delivered: usize,
+}
+
 impl Network {
     fn new(count: usize) -> Network {
-        let mut network =
-            Network { engines: Vec::new(), endpoints: Vec::new(), queue: Vec::new(), events: Vec::new(), now: START, delivered: 0 };
-        let mut index = 0;
-        while index < count {
-            let endpoint = Endpoint::v4([10, 0, (index >> 8) as u8, index as u8], 30303, 30303);
-            network.engines.push(Engine::new(secret_of(index), endpoint, Config::standard()).unwrap());
-            network.endpoints.push(endpoint);
-            network.events.push(Vec::new());
-            index += 1;
-        }
-        network
+        Network { crawlers: (0..count).map(crawler).collect(), found: (0..count).map(|_| Vec::new()).collect(), now: START, delivered: 0 }
     }
 
-    fn node(&self, index: usize) -> Node {
-        self.engines[index].local_node()
-    }
-
-    fn enqueue(&mut self, from: usize, out: Vec<Datagram>) {
-        let mut out = out;
-        while out.len() > 0 {
-            let datagram = out.remove(0);
-            self.queue.push((from, datagram));
-        }
-    }
-
-    fn ping(&mut self, from: usize, to: usize) {
-        let mut out = Vec::new();
-        let target = self.node(to);
-        self.engines[from].ping(&target, self.now, &mut out);
-        self.enqueue(from, out);
-    }
-
-    fn lookup(&mut self, from: usize, target: [u8; 64]) {
-        let mut out = Vec::new();
-        self.engines[from].start_lookup(target, self.now, &mut out, &mut self.events[from]);
-        self.enqueue(from, out);
-    }
-
-    fn step(&mut self) {
-        let mut pending = Vec::new();
-        core::mem::swap(&mut pending, &mut self.queue);
-        while pending.len() > 0 {
-            let (from, datagram) = pending.remove(0);
-            let mut destination = 0;
-            while destination < self.endpoints.len() {
-                if self.endpoints[destination].same_udp_address(&datagram.to) {
-                    let mut out = Vec::new();
-                    let source = self.endpoints[from];
-                    let handled = self.engines[destination].handle(
-                        source.ip_bytes(),
-                        source.udp,
-                        datagram.bytes.as_slice(),
-                        self.now,
-                        &mut out,
-                        &mut self.events[destination],
-                    );
-                    assert!(handled.is_ok());
+    fn step(&mut self, wanted: Option<&[u8; 64]>) {
+        for from in 0..self.crawlers.len() {
+            self.crawlers[from].poll_by::<Native>(wanted, self.now);
+            for datagram in self.crawlers[from].take_datagrams() {
+                if let Some(to) = (0..self.crawlers.len()).find(|index| endpoint_of(*index).ip == datagram.to.ip) {
+                    let source = endpoint_of(from);
+                    assert!(self.crawlers[to].handle_by::<Native>((source.ip, source.udp), &datagram.bytes, self.now));
                     self.delivered += 1;
-                    self.enqueue(destination, out);
                 }
-                destination += 1;
             }
-        }
-        let mut index = 0;
-        while index < self.engines.len() {
-            let mut out = Vec::new();
-            self.engines[index].poll(self.now, &mut out, &mut self.events[index]);
-            self.enqueue(index, out);
-            index += 1;
+            let found = self.crawlers[from].take_found();
+            self.found[from].extend(found);
         }
         self.now += 10;
     }
 
-    fn settle(&mut self) {
-        let mut rounds = 0;
-        while rounds < 400 {
-            self.step();
-            rounds += 1;
+    fn settle(&mut self, wanted: Option<&[u8; 64]>) {
+        for _ in 0..400 {
+            self.step(wanted);
         }
     }
 
-    fn count_bonded_events(&self, index: usize) -> usize {
-        let mut count = 0;
-        let mut at = 0;
-        while at < self.events[index].len() {
-            match self.events[index][at] {
-                Event::Bonded(_) => count += 1,
-                _ => {}
-            }
-            at += 1;
-        }
-        count
+    fn hand(&mut self, to: usize, from: usize, datagram: &[u8], now: u64) -> Vec<Datagram> {
+        let source = endpoint_of(from);
+        assert!(self.crawlers[to].handle_by::<Native>((source.ip, source.udp), datagram, now));
+        self.crawlers[to].take_datagrams()
     }
 }
 
 #[test]
-fn a_ping_exchange_bonds_both_sides_and_fills_both_tables() {
+fn a_ping_exchange_proves_both_endpoints_for_a_day() {
     let mut network = Network::new(2);
-    network.ping(0, 1);
-    assert!(network.queue.len() == 1);
-    assert!(!network.engines[0].is_bonded(&network.engines[1].local_id(), network.now));
-    network.settle();
+    network.crawlers[0].add(&node_of(1));
+    network.settle(None);
     let now = network.now;
-    assert!(network.engines[0].is_bonded(&network.engines[1].local_id(), now));
-    assert!(network.engines[1].is_bonded(&network.engines[0].local_id(), now));
-    assert!(network.engines[0].table().len() == 1);
-    assert!(network.engines[1].table().len() == 1);
-    assert!(network.count_bonded_events(0) == 1);
-    assert!(network.count_bonded_events(1) == 1);
-    assert!(network.delivered == 4);
-    let day = Config::standard().bond_expiration_ms;
-    assert!(!network.engines[0].is_bonded(&network.engines[1].local_id(), now + day));
+    assert_eq!((network.crawlers[0].proved(now), network.crawlers[1].proved(now)), (1, 1));
+    assert_eq!(network.delivered, 4);
+    assert_eq!(network.crawlers[0].proved(now + 86_400_000), 0);
 }
 
 #[test]
-fn bonded_peers_beyond_the_limit_are_forgotten_unless_the_table_holds_them() {
-    let mut network = Network::new(80);
-    let mut limited = Config::standard();
-    limited.max_peers = 4;
-    network.engines[0] = Engine::new(secret_of(0), network.endpoints[0], limited).unwrap();
-    let mut index = 1;
-    while index < 80 {
-        network.ping(index, 0);
-        index += 1;
-    }
-    network.settle();
-    let now = network.now;
-    assert!(network.count_bonded_events(0) == 79);
-    let seated = network.engines[0].table().len();
-    assert!(seated > 4 && seated < 79);
-    assert!(network.engines[0].peer_count() == seated);
-    let mut held = 0;
-    let mut index = 1;
-    while index < 80 {
-        let id = network.engines[index].local_id();
-        if network.engines[0].table().get(&id).is_some() {
-            assert!(network.engines[0].is_bonded(&id, now));
-            held += 1;
-        } else {
-            assert!(!network.engines[0].is_bonded(&id, now));
-        }
-        index += 1;
-    }
-    assert!(held == seated);
-}
-
-#[test]
-fn forged_expired_and_late_pongs_do_not_bond() {
+fn a_node_is_found_at_the_tcp_port_its_own_ping_names() {
     let mut network = Network::new(2);
-    let victim = network.node(1);
-    let mut out = Vec::new();
-    let mut events = Vec::new();
-    network.engines[0].ping(&victim, START, &mut out);
-    let ping_hash = packet::decode(out[0].bytes.as_slice()).unwrap().hash;
-    let home = network.endpoints[0];
-    let from = network.endpoints[1];
-    let mut forged = Vec::new();
-    packet::encode_pong(&secret_of(1), &home, &[7u8; 32], START / 1000 + 20, None, &mut forged).unwrap();
-    assert!(network.engines[0].handle(from.ip_bytes(), from.udp, forged.as_slice(), START + 1, &mut out, &mut events).is_ok());
-    assert!(!network.engines[0].is_bonded(&victim.id(), START + 1));
-    packet::encode_pong(&secret_of(1), &home, &ping_hash, START / 1000 - 1, None, &mut forged).unwrap();
-    assert!(network.engines[0].handle(from.ip_bytes(), from.udp, forged.as_slice(), START + 2, &mut out, &mut events).is_ok());
-    assert!(!network.engines[0].is_bonded(&victim.id(), START + 2));
-    packet::encode_pong(&secret_of(1), &home, &ping_hash, START / 1000 + 20, None, &mut forged).unwrap();
-    let late = START + Config::standard().request_timeout_ms;
-    assert!(network.engines[0].handle(from.ip_bytes(), from.udp, forged.as_slice(), late, &mut out, &mut events).is_ok());
-    assert!(!network.engines[0].is_bonded(&victim.id(), late));
-    packet::encode_pong(&secret_of(0), &home, &ping_hash, START / 1000 + 20, None, &mut forged).unwrap();
-    assert!(network.engines[0].handle(from.ip_bytes(), from.udp, forged.as_slice(), START + 3, &mut out, &mut events).is_ok());
-    assert!(!network.engines[0].is_bonded(&victim.id(), START + 3));
-    assert!(events.len() == 0);
-    assert!(out.len() == 1);
-    assert!(network.engines[0].handle(from.ip_bytes(), from.udp, forged.as_slice(), START + 4, &mut out, &mut events).is_ok());
-    packet::encode_pong(&secret_of(1), &home, &ping_hash, START / 1000 + 20, None, &mut forged).unwrap();
-    assert!(network.engines[0].handle(from.ip_bytes(), from.udp, forged.as_slice(), START + 5, &mut out, &mut events).is_ok());
-    assert!(network.engines[0].is_bonded(&victim.id(), START + 5));
-    assert!(events.len() == 1);
+    let told = Node { endpoint: Endpoint { tcp: 9, ..endpoint_of(1) }, ..node_of(1) };
+    network.crawlers[0].add(&told);
+    network.settle(Some(&[7; 64]));
+    assert_eq!(network.found[0][0].node, node_of(1));
+}
+
+#[test]
+fn a_crawl_from_one_node_finds_the_records_of_all() {
+    let count = 24;
+    let mut network = Network::new(count);
+    for index in 1..count {
+        network.crawlers[index].add(&node_of(0));
+    }
+    network.settle(None);
+    for target in 0..8u8 {
+        network.settle(Some(&[target; 64]));
+        network.now += AGAIN_MS;
+    }
+    let known: Vec<(Node, enr::Enr)> = (0..count).map(|index| (node_of(index), record_of(index))).collect();
+    for (index, found) in network.found.iter().enumerate() {
+        for one in found {
+            let other = (0..count).find(|other| known[*other].0 == one.node).unwrap();
+            assert_ne!(other, index);
+            assert_eq!(one.record.raw(), known[other].1.raw());
+        }
+    }
+    let met: std::collections::BTreeSet<[u8; 32]> = network.found[7].iter().map(|found| found.node.id()).collect();
+    assert_eq!(met.len(), count - 1);
+}
+
+#[test]
+fn forged_expired_and_late_pongs_prove_nothing() {
+    let mut network = Network::new(1);
+    network.crawlers[0].add(&node_of(1));
+    network.crawlers[0].poll_by::<Native>(None, START);
+    let sent = network.crawlers[0].take_datagrams();
+    let ping_hash = packet::decode_by::<Native>(&sent[0].bytes).unwrap().hash;
+    let good = START / 1000 + 20;
+    let pong = |secret: usize, hash: &[u8; 32], expiration: u64| sent_by(secret, Outgoing::Pong { to: endpoint_of(0), ping_hash: *hash }, expiration);
+    for (from, datagram, at) in [
+        (1, pong(1, &[7; 32], good), START + 1),
+        (1, pong(1, &ping_hash, START / 1000 - 1), START + 2),
+        (1, pong(1, &ping_hash, good), START + TIMEOUT_MS),
+        (2, pong(2, &ping_hash, good), START + 3),
+    ] {
+        assert!(network.hand(0, from, &datagram, at).is_empty());
+        assert_eq!(network.crawlers[0].proved(at), 0);
+    }
+    network.hand(0, 1, &pong(1, &ping_hash, good), START + 5);
+    assert_eq!(network.crawlers[0].proved(START + 5), 1);
 }
 
 #[test]
 fn queries_without_an_endpoint_proof_get_no_answer_and_expired_pings_get_no_pong() {
-    let mut network = Network::new(3);
-    network.ping(0, 1);
-    network.settle();
-    let stranger = network.endpoints[2];
-    let mut datagram = Vec::new();
-    let mut out = Vec::new();
-    let mut events = Vec::new();
+    let mut network = Network::new(2);
+    network.crawlers[0].add(&node_of(1));
+    network.settle(None);
     let now = network.now;
-    packet::encode_find_node(&secret_of(2), &[5u8; 64], now / 1000 + 20, &mut datagram).unwrap();
-    assert!(network.engines[0].handle(stranger.ip_bytes(), stranger.udp, datagram.as_slice(), now, &mut out, &mut events).is_ok());
-    packet::encode_enr_request(&secret_of(2), now / 1000 + 20, &mut datagram).unwrap();
-    assert!(network.engines[0].handle(stranger.ip_bytes(), stranger.udp, datagram.as_slice(), now, &mut out, &mut events).is_ok());
-    packet::encode_ping(&secret_of(2), &stranger, &network.endpoints[0], now / 1000 - 1, None, &mut datagram).unwrap();
-    assert!(network.engines[0].handle(stranger.ip_bytes(), stranger.udp, datagram.as_slice(), now, &mut out, &mut events).is_ok());
-    assert!(out.len() == 0);
-    let friend = network.endpoints[1];
-    packet::encode_find_node(&secret_of(1), &[5u8; 64], now / 1000 + 20, &mut datagram).unwrap();
-    assert!(network.engines[0].handle(friend.ip_bytes(), friend.udp, datagram.as_slice(), now, &mut out, &mut events).is_ok());
-    assert!(out.len() == 1);
-    let answer = packet::decode(out[0].bytes.as_slice()).unwrap();
-    let listed = collect(&answer.message);
-    assert!(listed.len() == 1);
-    assert!(listed[0] == network.node(1));
-    packet::encode_ping(&secret_of(2), &stranger, &network.endpoints[0], now / 1000, Some(9), &mut datagram).unwrap();
-    out.clear();
-    assert!(network.engines[0].handle(stranger.ip_bytes(), stranger.udp, datagram.as_slice(), now, &mut out, &mut events).is_ok());
-    assert!(out.len() == 2);
-    let pong = packet::decode(out[0].bytes.as_slice()).unwrap();
-    match pong.message {
-        Message::Pong { to, ping_hash, expiration, enr_sequence } => {
-            assert!(to == stranger);
-            assert!(ping_hash.as_slice() == &datagram.as_slice()[0..32]);
-            assert!(expiration == now / 1000 + 20);
-            assert!(enr_sequence.is_none());
-        }
-        _ => panic!("the first reply to a ping was not a pong"),
+    let good = now / 1000 + 20;
+    let find = |secret| sent_by(secret, Outgoing::FindNode { target: [5; 64] }, good);
+    let ask = |secret| sent_by(secret, Outgoing::EnrRequest, good);
+    for datagram in [find(2), ask(2), sent_by(2, ping(2, 0), now / 1000 - 1)] {
+        assert!(network.hand(0, 2, &datagram, now).is_empty());
+    }
+    let answers = network.hand(0, 1, &find(1), now);
+    assert_eq!(answers.len(), 1);
+    let Message::Neighbors { nodes, .. } = packet::decode_by::<Native>(&answers[0].bytes).unwrap().message else { panic!() };
+    assert_eq!(nodes, [node_of(1)]);
+    assert_eq!(network.hand(0, 1, &ask(1), now).len(), 1);
+    let ping = sent_by(2, ping(2, 0), now / 1000);
+    let answers = network.hand(0, 2, &ping, now);
+    assert_eq!((answers.len(), answers[0].to), (1, endpoint_of(2)));
+    match packet::decode_by::<Native>(&answers[0].bytes).unwrap().message {
+        Message::Pong { ping_hash, expiration } => assert_eq!((ping_hash.as_slice(), expiration), (&ping[..32], good)),
+        _ => panic!("the reply to a ping was not a pong"),
     }
 }
 
 #[test]
-fn an_unanswered_ping_evicts_the_node_from_the_table() {
+fn a_peer_that_moves_must_prove_its_new_address() {
     let mut network = Network::new(2);
-    network.ping(0, 1);
-    network.settle();
-    assert!(network.engines[0].table().len() == 1);
-    let later = network.now + Config::standard().revalidate_after_ms;
-    let mut out = Vec::new();
-    let mut events = Vec::new();
-    network.engines[0].poll(later, &mut out, &mut events);
-    assert!(out.len() == 1);
-    assert!(out[0].to == network.endpoints[1]);
-    network.engines[0].poll(later + Config::standard().request_timeout_ms, &mut out, &mut events);
-    assert!(network.engines[0].table().len() == 0);
-    assert!(!network.engines[0].is_bonded(&network.engines[1].local_id(), later + 2000));
-    assert!(events.len() == 1);
-    match events[0] {
-        Event::Evicted(id) => assert!(id == network.engines[1].local_id()),
-        _ => panic!("expected an eviction"),
-    }
+    network.crawlers[0].add(&node_of(1));
+    network.settle(None);
+    let now = network.now;
+    let ping = sent_by(1, ping(5, 0), now / 1000 + 20);
+    assert_eq!(network.hand(0, 5, &ping, now)[0].to, endpoint_of(5));
+    assert_eq!(network.crawlers[0].proved(now), 0);
 }
 
 #[test]
-fn records_are_served_to_bonded_peers_and_verified_on_receipt() {
+fn an_unanswered_ping_ends_the_proof_and_the_node_can_be_added_again() {
     let mut network = Network::new(2);
-    let mut record = Vec::new();
-    let udp = [0x82u8, 0x76, 0x5f];
-    enr::sign_record(&secret_of(1), 42, &[enr::Pair { key: b"udp", encoded_value: &udp }], &mut record).unwrap();
-    network.engines[1].set_record(record.as_slice(), 42);
-    network.ping(0, 1);
-    network.settle();
-    let mut out = Vec::new();
-    let peer = network.engines[1].local_id();
-    assert!(network.engines[0].request_record(&peer, network.now, &mut out));
-    assert!(!network.engines[0].request_record(&peer, network.now, &mut out));
-    assert!(!network.engines[0].request_record(&[1u8; 32], network.now, &mut out));
-    network.enqueue(0, out);
-    network.settle();
-    let mut found = 0;
-    let mut at = 0;
-    while at < network.events[0].len() {
-        match &network.events[0][at] {
-            Event::Record { id, raw } => {
-                assert!(*id == peer);
-                assert!(raw.as_slice() == record.as_slice());
-                found += 1;
-            }
-            _ => {}
-        }
-        at += 1;
-    }
-    assert!(found == 1);
+    network.crawlers[0].add(&node_of(1));
+    network.settle(Some(&[3; 64]));
+    let later = network.now + AGAIN_MS;
+    network.crawlers[0].poll_by::<Native>(None, later);
+    let sent = network.crawlers[0].take_datagrams();
+    assert_eq!((sent.len(), sent[0].to), (1, endpoint_of(1)));
+    network.crawlers[0].poll_by::<Native>(None, later + TIMEOUT_MS);
+    assert_eq!(network.crawlers[0].proved(later + TIMEOUT_MS), 0);
+    assert!(network.crawlers[0].take_datagrams().is_empty());
+    network.crawlers[0].add(&node_of(1));
+    network.crawlers[0].poll_by::<Native>(None, later + TIMEOUT_MS);
+    assert_eq!(network.crawlers[0].take_datagrams().len(), 1);
 }
 
 #[test]
-fn iterative_lookup_converges_on_the_globally_closest_nodes() {
-    let count = 48;
-    let mut network = Network::new(count);
-    let mut index = 1;
-    while index < count {
-        network.ping(index, 0);
-        index += 1;
+fn strangers_fill_half_the_list_and_offered_nodes_take_the_place_of_dead_and_finished_ones() {
+    let mut one = crawler(0);
+    let mut key = [0u8; 64];
+    for index in 0..MOST_PEERS + 9 {
+        key[..8].copy_from_slice(&(index as u64).to_be_bytes());
+        one.add(&Node { endpoint: endpoint_of(1), key });
     }
-    network.settle();
-    index = 0;
-    while index < count {
-        let own = network.node(index).key;
-        network.lookup(index, own);
-        network.settle();
-        assert!(!network.engines[index].lookup_active());
-        index += 1;
+    assert_eq!(one.len(), MOST_PEERS);
+    one.poll_by::<Native>(None, START);
+    assert_eq!(one.take_datagrams().len(), 32);
+    one.poll_by::<Native>(None, START + TIMEOUT_MS);
+    one.add(&node_of(3));
+    assert_eq!(one.len(), MOST_PEERS);
+    let mut other = crawler(0);
+    for index in 0..MOST_PEERS / 2 + 5 {
+        assert!(other.handle_by::<Native>(([10, 0, 0, 1], 30303), &sent_by(index + 10, ping(1, 0), START / 1000), START));
     }
-    let seeker = 7;
-    let target_key = secp256k1::public_key(&secret_of(4242)).unwrap();
-    let target = keccak::keccak256_64(&target_key);
-    network.lookup(seeker, target_key);
-    assert!(network.engines[seeker].lookup_active());
-    network.settle();
-    assert!(!network.engines[seeker].lookup_active());
-    let mut found = Vec::new();
-    network.engines[seeker].lookup_closest(&mut found);
-    assert!(found.len() == BUCKET_SIZE);
-    let mut ranked: Vec<[u8; 32]> = Vec::new();
-    index = 0;
-    while index < count {
-        if index != seeker {
-            let id = network.engines[index].local_id();
-            let mut slot = ranked.len();
-            while slot > 0 && is_closer(&target, &id, &ranked[slot - 1]) {
-                slot -= 1;
-            }
-            ranked.insert(slot, id);
-        }
-        index += 1;
-    }
-    let mut position = 0;
-    while position < BUCKET_SIZE {
-        assert!(found[position].id() == ranked[position]);
-        position += 1;
-    }
+    assert_eq!((other.len(), other.take_datagrams().len()), (MOST_PEERS / 2, MOST_PEERS / 2 + 5));
 }
 
 #[test]
-fn an_engine_told_the_time_of_day_sends_and_judges_expiries_by_it() {
-    let mut timing = Config::standard();
-    timing.unix_ms_at_zero = 1_800_000_000_000;
-    let endpoint = Endpoint::v4([10, 0, 0, 1], 30303, 30303);
-    let mut told = Engine::new(secret_of(1), endpoint, timing).unwrap();
-    let untold = Engine::new(secret_of(2), endpoint, Config::standard()).unwrap();
-    let mut out = Vec::new();
-    told.ping(&untold.local_node(), 5_000, &mut out);
-    match packet::decode(out[0].bytes.as_slice()).unwrap().message {
+fn a_crawler_told_the_time_of_day_sends_and_judges_expiries_by_it() {
+    let mut told = Crawler::new_by::<Native>(secret_of(1), endpoint_of(1), record_of(1), 1_800_000_000_000).unwrap();
+    told.add(&node_of(2));
+    told.poll_by::<Native>(None, 5_000);
+    match packet::decode_by::<Native>(&told.take_datagrams()[0].bytes).unwrap().message {
         Message::Ping { expiration, .. } => assert_eq!(expiration, 1_800_000_025),
         _ => panic!(),
     }
-    let mut events = Vec::new();
     for (expiration, answers) in [(1_800_000_004u64, 0usize), (1_800_000_005, 1)] {
-        let mut ping = Vec::new();
-        packet::encode_ping(&secret_of(2), &endpoint, &endpoint, expiration, None, &mut ping).unwrap();
-        let mut out = Vec::new();
-        told.handle(&[10, 0, 0, 2], 30303, ping.as_slice(), 5_000, &mut out, &mut events).unwrap();
-        assert_eq!(out.len(), answers);
+        assert!(told.handle_by::<Native>(([10, 0, 0, 2], 30303), &sent_by(2, ping(2, 1), expiration), 5_000));
+        assert_eq!(told.take_datagrams().len(), answers);
     }
 }

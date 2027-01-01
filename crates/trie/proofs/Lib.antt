@@ -62,8 +62,7 @@ from Rattle.trie.crate.needs use
     node-encoded_path_len-returns-clause-bounded-goal, node-encode_branch-loop-i-preserved-goal,
     node-encode_branch-loop-i-2-preserved-goal, node-encode_branch-returns-goal,
     nibbles-hex_prefix_decode-loop-i-init-goal, nibbles-hex_prefix_decode-loop-i-preserved-goal,
-    nibbles-joined-returns-clause-fits-goal, nibbles-joined-returns-clause-otherwise-goal,
-    nibbles-impl-Nibbles-extend-returns-clause-state-goal, nibbles-impl-Nibbles-from_key-loop-i-preserved-goal,
+    nibbles-impl-Nibbles-from_key-loop-i-preserved-goal,
     nibbles-impl-Nibbles-from_key-returns-goal, nibbles-impl-Nibbles-from_nibbles-returns-goal,
     nibbles-hex_prefix_encode-loop-i-init-goal, nibbles-hex_prefix_encode-loop-i-preserved-goal
 from Rattle.trie.specs.Paths use common_prefix, compare, flag, hp, hp_odd, is_nibbles, low, pairs, starts, unpack
@@ -272,24 +271,6 @@ nibbles-impl-Nibbles-from_nibbles-returns known =
   let done : known.loop-i.i ≡ length path = omega (inv.0, known.loop-i-test.is, known.len-2.ensures.value) in
   grind only (done, inv.2, inv.3, take-length path, known.len-3.ensures.value, known.len.ensures.value,
     known.if-len-gt64.is)
-
-pub nibbles-impl-Nibbles-extend-returns-clause-state {𝓁} : nibbles-impl-Nibbles-extend-returns-clause-state-goal {𝓁}
-nibbles-impl-Nibbles-extend-returns-clause-state known =
-  let inv = known.loop-i.invariant in
-  let path = known.args.path.now in
-  let done : known.loop-i.i ≡ length path = omega (inv.0, known.loop-i-test.is, known.len-2-2.ensures.value) in
-  grind only (done, inv.3, take-length path, known.len-3.ensures.value, known.len-2.ensures.value,
-    known.if-len-sub.is, known.end-self, known.invariant_of-self.fits, known.len.is)
-
-pub nibbles-joined-returns-clause-fits {𝓁} : nibbles-joined-returns-clause-fits-goal {𝓁}
-nibbles-joined-returns-clause-fits known fits =
-  grind only (known.new-out.ensures.value, known.extend.ensures.value, known.extend.ensures.state,
-    known.extend-2.ensures.value, known.extend-2.ensures.state, length_low known.args.head.now, fits, lengths)
-
-pub nibbles-joined-returns-clause-otherwise {𝓁} : nibbles-joined-returns-clause-otherwise-goal {𝓁}
-nibbles-joined-returns-clause-otherwise known long =
-  grind only (known.new-out.ensures.value, known.extend.ensures.value, known.extend.ensures.state,
-    known.extend-2.ensures.value, known.extend-2.ensures.state, length_low known.args.head.now, long, lengths)
 
 pub nibbles-hex_prefix_decode-loop-i-init {𝓁} : nibbles-hex_prefix_decode-loop-i-init-goal {𝓁}
 nibbles-hex_prefix_decode-loop-i-init known =

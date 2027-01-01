@@ -1,35 +1,15 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.json.crate.given use
-    reader-scan_literal-given, reader-scan_string-given,
-    writer-impl-Writer-quoted-given, writer-impl-Writer-quantity_u64-given, writer-impl-Writer-number_u64-given
-from RattleGenerated.Prelude use length, ◌+◌, ◌≤◌
+from Rattle.json.crate.given use writer-impl-Writer-put_digits-given, writer-impl-Writer-quantity_word-given
+from RattleGenerated.Prelude use ◌≤◌
 
-abbrev pub writer-impl-Writer-quoted {𝓁} : writer-impl-Writer-quoted-given {𝓁, _}
-writer-impl-Writer-quoted = record {
-  loop-index = λ now. (now.run_start ≤ now.index) × (now.index ≤ length now.text.now);
+abbrev pub writer-impl-Writer-put_digits {𝓁} : writer-impl-Writer-put_digits-given {𝓁, _}
+writer-impl-Writer-put_digits = record {
+  loop-first = λ now. now.first ≤ 20;
 }
 
-abbrev pub writer-impl-Writer-quantity_u64 {𝓁} : writer-impl-Writer-quantity_u64-given {𝓁, _}
-writer-impl-Writer-quantity_u64 = record {
-  loop-digits = λ now. now.count ≤ 16;
-  loop-count = λ now. now.count ≤ 16;
-}
-
-abbrev pub writer-impl-Writer-number_u64 {𝓁} : writer-impl-Writer-number_u64-given {𝓁, _}
-writer-impl-Writer-number_u64 = record {
-  loop-digits = λ now. now.count ≤ 20;
-  loop-count = λ now. now.count ≤ 20;
-}
-
-abbrev pub reader-scan_literal {𝓁} : reader-scan_literal-given {𝓁, _}
-reader-scan_literal = record {
-  loop-index = λ now. (now.index ≤ length now.literal.now) × (now.start + now.index ≤ length now.input.now);
-}
-
-abbrev pub reader-scan_string {𝓁} : reader-scan_string-given {𝓁, _}
-reader-scan_string = record {
-  loop-position = λ now. now.position ≤ length now.input.now;
-  loop-position-2 = λ now. now.position ≤ length now.input.now;
+abbrev pub writer-impl-Writer-quantity_word {𝓁} : writer-impl-Writer-quantity_word-given {𝓁, _}
+writer-impl-Writer-quantity_word = record {
+  loop-first = λ now. now.first ≤ 63;
 }

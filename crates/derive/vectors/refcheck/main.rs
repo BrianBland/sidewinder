@@ -41,7 +41,6 @@ fn optional(value: Option<u64>) -> String {
 }
 
 fn check_config<'a>(tokens: &mut impl Iterator<Item = &'a str>) {
-    let ecotone = number(tokens.next().unwrap()) == 1;
     let count = number(tokens.next().unwrap());
     let mut topics = Vec::new();
     for _ in 0..count {
@@ -51,13 +50,12 @@ fn check_config<'a>(tokens: &mut impl Iterator<Item = &'a str>) {
     let data: Bytes = if token == "-" { Bytes::new() } else { token.parse().unwrap() };
     let log = Log { address: Address::ZERO, data: LogData::new_unchecked(topics, data) };
     let mut config = SystemConfig::default();
-    match SystemConfigLog::new(log, ecotone).build() {
+    match SystemConfigLog::new(log, true).build() {
         Ok(update) => {
             update.apply(&mut config);
             println!(
-                "ok {} {} {} {} {} {} {} {} {} {}",
+                "ok {} {} {} {} {} {} {} {} {}",
                 config.batcher_address,
-                B256::from(config.overhead),
                 B256::from(config.scalar),
                 config.gas_limit,
                 optional(config.eip1559_denominator.map(u64::from)),
@@ -123,14 +121,7 @@ fn check_decode<'a>(tokens: &mut impl Iterator<Item = &'a str>) {
             batch.transactions.len(),
             batch.transactions.iter().map(|tx| tx.len()).sum::<usize>()
         ),
-        Ok(Batch::Span(batch)) => println!(
-            "span {} {} {} {}",
-            batch.batches.len(),
-            batch.batches.iter().map(|element| element.transactions.len()).sum::<usize>(),
-            batch.batches.iter().flat_map(|element| element.transactions.iter()).map(|tx| tx.len()).sum::<usize>(),
-            batch.batches.iter().fold(0u64, |sum, element| sum.wrapping_add(element.epoch_num).wrapping_add(element.timestamp))
-        ),
-        Err(_) => println!("err"),
+        Ok(Batch::Span(_)) | Err(_) => println!("err"),
     }
 }
 

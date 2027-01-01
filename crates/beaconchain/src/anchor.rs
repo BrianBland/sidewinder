@@ -3,7 +3,6 @@ use std::sync::Arc;
 use beacon::Network;
 use beaconstate::BeaconState;
 use beaconstate::Config;
-use beaconstate::Fork;
 use beaconstate::Forms;
 use beaconstate::bytes::root_at;
 use beaconstate::bytes::u64_at;
@@ -30,9 +29,9 @@ pub struct Anchor {
 impl Anchor {
     pub fn hashes(&self) -> Option<(Root, Root)> {
         let forms = self.state.forms();
-        let held = if forms.fork.is_gloas() { (forms.bid, blob::LATEST_BID, BID_BLOCK_HASH, BID_PARENT_HASH) } else { (forms.payload_header, blob::LATEST_EXECUTION, PAYLOAD_BLOCK_HASH, PAYLOAD_PARENT_HASH) };
+        let held = if forms.fork.is_gloas() { (forms.types.bids.map(|held| held.bid), blob::LATEST_BID, BID_BLOCK_HASH, BID_PARENT_HASH) } else { (forms.types.execution_header, blob::LATEST_EXECUTION, PAYLOAD_BLOCK_HASH, PAYLOAD_PARENT_HASH) };
         let bytes = self.state.blob(held.1);
-        let parts = forms.schema.fields(held.0?, bytes)?;
+        let parts = forms.types.schema.fields(held.0?, bytes)?;
         Some((root_at(parts.get(held.2)?.of(bytes), 0), root_at(parts.get(held.3)?.of(bytes), 0)))
     }
 }
@@ -51,38 +50,22 @@ pub fn slot_in(bytes: &[u8]) -> Option<u64> {
 }
 
 pub fn read(network: &Network, bytes: &[u8], threads: usize) -> Result<Anchor, Fault> {
-    let slot = match slot_in(bytes) {
-        Some(slot) => slot,
-        None => return Err(Fault::TooShort),
-    };
+    let slot = slot_in(bytes).ok_or(Fault::TooShort)?;
     if root_at(bytes, VALIDATORS_ROOT_AT) != network.genesis_validators_root {
         return Err(Fault::OtherNetwork);
     }
-    let fork = match network.fork_of_slot(slot) {
-        beacon::config::Fork::Fulu => Fork::Fulu,
-        beacon::config::Fork::Gloas => Fork::Gloas,
-        _ => return Err(Fault::OldFork),
-    };
-    let preset = match Config::of(network) {
-        Some(config) => config.preset,
-        None => return Err(Fault::OtherNetwork),
-    };
-    let forms = Arc::new(Forms::new(&preset, fork));
-    let mut state = match BeaconState::decode(&forms, bytes, threads) {
-        Some(state) => state,
-        None => return Err(Fault::NotAState),
-    };
+    if network.epoch_of(slot) < network.forks.fulu.epoch {
+        return Err(Fault::OldFork);
+    }
+    let preset = Config::of(network).ok_or(Fault::OtherNetwork)?.preset;
+    let forms = Arc::new(Forms::new(&preset, network.fork_of_slot(slot)));
+    let mut state = BeaconState::decode(&forms, bytes, threads).ok_or(Fault::NotAState)?;
     let state_root = state.root();
     let mut header = state.blob(blob::LATEST_BLOCK_HEADER).to_vec();
     if root_at(header.as_slice(), HEADER_STATE_ROOT) != [0u8; 32] {
         return Err(Fault::BetweenBlocks);
     }
-    match header.get_mut(HEADER_STATE_ROOT..HEADER_STATE_ROOT + 32) {
-        Some(place) => place.copy_from_slice(&state_root),
-        None => return Err(Fault::NotAState),
-    }
-    match forms.schema.root(forms.header, header.as_slice()) {
-        Some(root) => Ok(Anchor { state: state, root: root, slot: slot, state_root: state_root }),
-        None => Err(Fault::NotAState),
-    }
+    header.get_mut(HEADER_STATE_ROOT..HEADER_STATE_ROOT + 32).ok_or(Fault::NotAState)?.copy_from_slice(&state_root);
+    let root = forms.types.schema.root(forms.types.header, header.as_slice()).ok_or(Fault::NotAState)?;
+    Ok(Anchor { state: state, root: root, slot: slot, state_root: state_root })
 }

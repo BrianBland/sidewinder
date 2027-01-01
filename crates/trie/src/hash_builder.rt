@@ -129,13 +129,6 @@ impl HashBuilder {
         &self.proof
     }
 
-    #[total]
-    pub fn clear_proof(&mut self)
-        ensures { self.new ≡ self.old }
-    {
-        self.proof.clear();
-    }
-
     pub fn add_leaf(&mut self, key: &[u8], value: &[u8]) -> Result<(), Error>
         total_if { specs.Ready self.old }
         panics_only_if { ¬ (specs.Ready self.old) }

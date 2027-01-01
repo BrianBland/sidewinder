@@ -9,16 +9,14 @@ store is also closed and opened again.
 """
 import argparse
 import ctypes
-import importlib.util
 import os
 import subprocess
 import sys
 import tempfile
 
 here = os.path.dirname(os.path.abspath(__file__))
-spec = importlib.util.spec_from_file_location("node_run", os.path.join(here, "run.py"))
-node = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(node)
+sys.path.insert(0, here)
+import build
 
 PR_SET_THP_DISABLE = 41
 NETWORKS = ("prague", "osaka", "amsterdam", "bpo")
@@ -39,7 +37,7 @@ def main():
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--build-only", action="store_true")
     args, rest = parser.parse_known_args()
-    driver = args.driver or node.build(args.build, extra=["--cfg", "engine_fixtures"])
+    driver = args.driver or build.build(args.build, extra=["--cfg", "engine_fixtures"])
     if args.build_only:
         print(driver)
         return

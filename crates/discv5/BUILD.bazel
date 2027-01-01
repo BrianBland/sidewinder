@@ -7,6 +7,7 @@ rattle_library(
         "@rattle//library/std",
         "//crates/aes",
         "//crates/aesgcm",
+        "//crates/enr",
         "//crates/hex",
         "//crates/hmac",
         "//crates/keccak",
@@ -14,6 +15,7 @@ rattle_library(
         "//crates/rlp",
         "//crates/secp256k1",
         "//crates/sha256",
+        "//crates/sys",
     ],
 )
 

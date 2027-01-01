@@ -1,18 +1,19 @@
-from Prim.Native.Nat use suc, zero
-from Rattle.derive.specs use
-    ValidSingleBatch, single_batch_body, single_batch_txs_rlp
-from Rattle.derive.types use batch-SingleBatch as SingleBatch
+
+from Rattle.derive.specs use single_batch_txs_rlp
+from Rattle.derive.types use
+    batch-SingleBatch as SingleBatch
 from Rattle.rlp.specs use
-    Framed, IsFrameAt, IsScalar, IsString, NoFrameAt, encoded, frame, scalar as rlp_scalar,
-    sequence as rlp_sequence, string as rlp_string
+    Framed, IsFrameAt, NoFrameAt, frame,
+    scalar as rlp_scalar,
+    sequence as rlp_sequence,
+    string as rlp_string
 from Rattle.rlp.specs.Lemmas.Unique use frame-unique
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, refl,
-    take, true, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+    Bool, List, [], drop, false, length, ltb, refl, true, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌,
+    ◌≤◌, ◌⊎◌
 from native.List use drop_of_length-le, get_or, length-append, length-drop
 from std.List use append-nil, append_assoc
-from std.Path use ap, subst, sym, ◌∙◌
-
+from std.Path use ap, sym, ◌∙◌
 pub frame_payload_le : (l : Bool) (p : List ℕ) → length p ≤ length (frame l p)
 frame_payload_le false p =
   let c : ((length p ≡ 1) × (ltb (get_or p 0 0) 128 ≡ true)) ⊎ ¬ ((length p ≡ 1) × (ltb (get_or p 0 0) 128 ≡ true)) =

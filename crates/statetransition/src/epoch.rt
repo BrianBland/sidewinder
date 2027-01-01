@@ -44,6 +44,7 @@ use crate::refusal::span;
 use crate::refusal::sub;
 use crate::refusal::sum;
 use crate::refusal::within;
+use crate::refusal::there;
 use crate::registry;
 use crate::shuffle;
 
@@ -51,12 +52,6 @@ pub const STEP_INACTIVITY: u32 = 1;
 pub const STEP_REWARDS: u32 = 2;
 pub const STEP_REGISTRY: u32 = 4;
 pub const STEP_SLASHINGS: u32 = 8;
-pub const STEP_ALL: u32 = 15;
-
-pub struct Deltas {
-    pub rewards: Vec<u64>,
-    pub penalties: Vec<u64>,
-}
 
 struct Frame {
     current: u64,
@@ -237,48 +232,7 @@ fn inactivity_delta(frame: &Frame, effective: u64, own: u8, score: u64) -> Resul
     if access::has_flag(own, TIMELY_TARGET) {
         return Ok(0);
     }
-    match math::inactivity_penalty(effective, score, frame.bias, frame.quotient) {
-        Some(penalty) => Ok(penalty),
-        None => refuse("a penalty overflows"),
-    }
-}
-
-pub fn flag_deltas(ctx: &mut Context, state: &BeaconState, flag: u8) -> Result<Deltas, Refusal> {
-    ensure(state.consistent() && flag < 3, "the state lists differ in length")?;
-    let frame = frame(ctx, state, true)?;
-    let table = rows(ctx, &frame);
-    let count = state.validator_count();
-    let effective = state.effective_balances();
-    let mut deltas = Deltas { rewards: vec![0u64; count], penalties: vec![0u64; count] };
-    for (index, ((effective, reward), penalty)) in effective.iter().zip(deltas.rewards.iter_mut()).zip(deltas.penalties.iter_mut()).enumerate() {
-        let seen = seen(state, &frame, index);
-        if seen.entitled {
-            let increments = div(*effective, frame.increment)?;
-            let found = match table.get(increments as usize) {
-                Some(row) => flag_delta(&frame, row, seen.own, flag)?,
-                None => flag_delta(&frame, &row_of(&frame, increments), seen.own, flag)?,
-            };
-            *reward = found.0;
-            *penalty = found.1;
-        }
-    }
-    Ok(deltas)
-}
-
-pub fn inactivity_deltas(ctx: &mut Context, state: &BeaconState) -> Result<Deltas, Refusal> {
-    ensure(state.consistent(), "the state lists differ in length")?;
-    let frame = frame(ctx, state, false)?;
-    let count = state.validator_count();
-    let mut deltas = Deltas { rewards: vec![0u64; count], penalties: vec![0u64; count] };
-    let scores = state.numbers(numbers::INACTIVITY_SCORES);
-    let effective = state.effective_balances();
-    for (index, ((effective, score), penalty)) in effective.iter().zip(scores.iter()).zip(deltas.penalties.iter_mut()).enumerate() {
-        let seen = seen(state, &frame, index);
-        if seen.entitled {
-            *penalty = inactivity_delta(&frame, *effective, seen.own, *score)?;
-        }
-    }
-    Ok(deltas)
+    there(math::inactivity_penalty(effective, score, frame.bias, frame.quotient), "a penalty overflows")
 }
 
 pub struct Targets {
@@ -347,15 +301,6 @@ pub fn target_lost(ctx: &Context, state: &mut BeaconState, index: usize) -> Resu
     Ok(())
 }
 
-pub fn targets_after_epoch(ctx: &Context, state: &mut BeaconState) -> Result<(), Refusal> {
-    ensure(state.consistent(), "the state lists differ in length")?;
-    let ended = access::current_epoch(ctx.preset(), state);
-    let previous = target_balance(state, flags::PREVIOUS_PARTICIPATION, ended)?;
-    let current = target_balance(state, flags::CURRENT_PARTICIPATION, add(ended, 1)?)?;
-    keep_targets(state, &Targets { previous: previous, current: current });
-    Ok(())
-}
-
 pub struct Weighed {
     pub previous_justified: [u8; 40],
     pub current_justified: [u8; 40],
@@ -368,10 +313,7 @@ fn checkpoint_of(bytes: &[u8]) -> [u8; 40] {
 }
 
 fn two_thirds(part: u64, total: u64) -> Result<bool, Refusal> {
-    match math::two_thirds(part, total) {
-        Some(holds) => Ok(holds),
-        None => refuse("a balance overflows"),
-    }
+    there(math::two_thirds(part, total), "a balance overflows")
 }
 
 pub fn weighed(ctx: &Context, state: &BeaconState, total: u64, previous_target: u64, current_target: u64) -> Result<Weighed, Refusal> {
@@ -423,18 +365,6 @@ pub fn weigh_justification_and_finalization(ctx: &Context, state: &mut BeaconSta
 }
 
 pub fn justification_and_finalization(ctx: &mut Context, state: &mut BeaconState) -> Result<(), Refusal> {
-    let preset = *ctx.preset();
-    let current = access::current_epoch(&preset, state);
-    if current <= 1 {
-        return Ok(());
-    }
-    let total = ctx.total_active_balance(state)?;
-    let counted = count_targets(ctx, state)?;
-    let increment = preset.effective_balance_increment;
-    weigh_justification_and_finalization(ctx, state, total, least(increment, counted.previous), least(increment, counted.current))
-}
-
-pub fn justification_from_sums(ctx: &mut Context, state: &mut BeaconState) -> Result<(), Refusal> {
     let preset = *ctx.preset();
     if access::current_epoch(&preset, state) <= 1 {
         return Ok(());
@@ -576,14 +506,14 @@ fn put_numbers(state: &mut BeaconState, id: usize, fresh: Vec<u64>, changed: usi
     }
 }
 
+pub fn steps_of(epoch: u64) -> u32 {
+    if epoch == 0 { STEP_REGISTRY | STEP_SLASHINGS } else { STEP_INACTIVITY | STEP_REWARDS | STEP_REGISTRY | STEP_SLASHINGS }
+}
+
 pub fn validator_pass(ctx: &mut Context, state: &mut BeaconState, wanted: u32) -> Result<(), Refusal> {
     ensure(state.consistent(), "the state lists differ in length")?;
     let preset = *ctx.preset();
     let current = access::current_epoch(&preset, state);
-    let mut wanted = wanted;
-    if current == 0 {
-        wanted &= !(STEP_INACTIVITY | STEP_REWARDS);
-    }
     let mut steps = Steps {
         inactivity: wanted & STEP_INACTIVITY != 0,
         rewards: wanted & STEP_REWARDS != 0,
@@ -605,10 +535,7 @@ pub fn validator_pass(ctx: &mut Context, state: &mut BeaconState, wanted: u32) -
         for held in state.numbers(numbers::SLASHINGS).iter() {
             sum = add(sum, *held)?;
         }
-        steps.per_increment = match math::slashing_penalty_per_increment(sum, preset.proportional_slashing_multiplier_bellatrix, total, preset.effective_balance_increment) {
-            Some(penalty) => penalty,
-            None => return refuse("the slashing penalty overflows"),
-        };
+        steps.per_increment = there(math::slashing_penalty_per_increment(sum, preset.proportional_slashing_multiplier_bellatrix, total, preset.effective_balance_increment), "the slashing penalty overflows")?;
     }
     let mut balances: Vec<u64> = vec![0u64; count];
     let made = {
@@ -826,10 +753,7 @@ fn settle_part(state: &BeaconState, preset: &beaconstate::Preset, band: &math::B
             Some(false) => {}
             Some(true) => {
                 let ceiling = access::max_effective_balance(preset, &credentials[index]);
-                own = match math::effective_balance_after(balances[index], own, ceiling, preset.effective_balance_increment, band) {
-                    Some(value) => value,
-                    None => return refuse("an effective balance overflows"),
-                };
+                own = there(math::effective_balance_after(balances[index], own, ceiling, preset.effective_balance_increment, band), "an effective balance overflows")?;
                 if own != effective[index] {
                     made.changed.push((index as u32, own));
                 }
@@ -857,10 +781,7 @@ pub fn settle_effective_balances(ctx: &mut Context, state: &mut BeaconState) -> 
     let preset = *ctx.preset();
     let count = state.validator_count();
     let current = access::current_epoch(&preset, state);
-    let band = match math::band(preset.effective_balance_increment, preset.hysteresis_quotient, preset.hysteresis_downward_multiplier, preset.hysteresis_upward_multiplier) {
-        Some(band) => band,
-        None => return refuse("an effective balance overflows"),
-    };
+    let band = there(math::band(preset.effective_balance_increment, preset.hysteresis_quotient, preset.hysteresis_downward_multiplier, preset.hysteresis_upward_multiplier), "an effective balance overflows")?;
     let ahead = add(add(current, preset.min_seed_lookahead)?, 1)?;
     let made = {
         let state: &BeaconState = state;
@@ -891,11 +812,6 @@ pub fn settle_effective_balances(ctx: &mut Context, state: &mut BeaconState) -> 
 pub fn keep_carried(ctx: &mut Context, state: &mut BeaconState, carried: &Carried) {
     ctx.hold_total(state, carried.epoch, carried.total);
     keep_targets(state, &Targets { previous: carried.target, current: 0 });
-}
-
-pub fn effective_balance_updates(ctx: &mut Context, state: &mut BeaconState) -> Result<(), Refusal> {
-    settle_effective_balances(ctx, state)?;
-    Ok(())
 }
 
 pub fn slashings_reset(ctx: &Context, state: &mut BeaconState) -> Result<(), Refusal> {
@@ -938,7 +854,7 @@ pub fn next_sync_committee_indices(ctx: &mut Context, state: &BeaconState) -> Re
     let mut list = ctx.active(state, epoch).as_ref().clone();
     ensure(!list.is_empty(), "no active validators")?;
     let seed = access::seed(&preset, state, epoch, &access::DOMAIN_SYNC_COMMITTEE)?;
-    ensure(shuffle::shuffle_list(list.as_mut_slice(), &seed, preset.shuffle_round_count as u8, state.threads()), "the shuffle did not end")?;
+    there(shuffle::shuffle_list(list.as_mut_slice(), &seed, preset.shuffle_round_count as u8, state.threads()), "the shuffle did not end")?;
     let total = list.len() as u64;
     let effective = state.effective_balances();
     let mut out: Vec<u32> = Vec::with_capacity(preset.sync_committee_size as usize);
@@ -962,14 +878,8 @@ pub fn next_sync_committee(ctx: &mut Context, state: &mut BeaconState) -> Result
     let mut total = G1_INFINITY;
     for index in indices.iter() {
         let index = *index as usize;
-        match state.pubkeys().get(index) {
-            Some(key) => bytes.extend_from_slice(key),
-            None => return refuse("no such validator"),
-        }
-        match state.point(index) {
-            Some(point) => total = g1_add_affine(&total, &point),
-            None => return refuse("a sync committee key is not a valid key"),
-        }
+        bytes.extend_from_slice(there(state.pubkeys().get(index), "no such validator")?);
+        total = g1_add_affine(&total, &there(state.point(index), "a sync committee key is not a valid key")?);
     }
     bytes.extend_from_slice(&g1_affine_to_compressed(&g1_to_affine(&total)));
     Ok(bytes)
@@ -1009,8 +919,8 @@ pub fn proposer_lookahead(ctx: &mut Context, state: &mut BeaconState) -> Result<
 pub fn process_epoch(ctx: &mut Context, state: &mut BeaconState) -> Result<(), Refusal>
     panics_only_if { specs.Unmarked }
 {
-    justification_from_sums(ctx, state)?;
-    validator_pass(ctx, state, STEP_ALL)?;
+    justification_and_finalization(ctx, state)?;
+    validator_pass(ctx, state, steps_of(access::current_epoch(ctx.preset(), state)))?;
     eth1_data_reset(ctx, state)?;
     pending_deposits(ctx, state)?;
     pending_consolidations(ctx, state)?;

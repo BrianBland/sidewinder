@@ -568,14 +568,6 @@ RANDOM_SHAPES = [
 ]
 
 
-def is_prefix_free(keys):
-    ordered = sorted(keys)
-    for a, b in zip(ordered, ordered[1:]):
-        if b[:len(a)] == a:
-            return False
-    return True
-
-
 def trie_vectors():
     rng = Rng(0x51DE)
     tries = named_tries()
@@ -590,7 +582,7 @@ def trie_vectors():
         tree = tree_of(mapping)
         root = root_of_tree(tree)
         keys = sorted(mapping)
-        out.append((is_prefix_free(keys), [(k, mapping[k]) for k in keys], root))
+        out.append(([(k, mapping[k]) for k in keys], root))
         targets = []
         picks = min(len(keys), 2 if len(keys) > 100 else 3)
         for _ in range(picks):
@@ -619,151 +611,6 @@ def trie_vectors():
                 raise SystemExit("reference verify disagrees with prove")
             proofs.append((index, key, nodes, value))
     return out, proofs
-
-
-SEQUENCE_SHAPES = [
-    (("bytes", 1), "tiny", 200, 0xA1),
-    (("bytes", 2), "mixed", 160, 0xA2),
-    (("narrow", 4), "small", 220, 0xA3),
-    (("narrow", 32), "mixed", 140, 0xA4),
-    (("tail", 32), "large", 120, 0xA5),
-    (("secure", 4), "mixed", 160, 0xA6),
-    (("secure", 4), "tiny", 140, 0xA7),
-]
-
-
-def sequence_vectors():
-    out = []
-    for shape, mode, steps, seed in SEQUENCE_SHAPES:
-        rng = Rng(seed)
-        mapping = {}
-        pool = []
-        ops = []
-        for step in range(steps):
-            growing = step < steps * 2 // 3
-            roll = rng.next(100)
-            if pool and (roll < 25 if growing else roll < 70):
-                key = pool[rng.next(len(pool))]
-                existed = key in mapping
-                mapping.pop(key, None)
-                ops.append((0, key, b"\x01" if existed else b"", None))
-            elif pool and roll < (40 if growing else 80):
-                key = pool[rng.next(len(pool))]
-                value = mapping[key] if key in mapping and rng.next(4) == 0 else random_value(rng, mode)
-                mapping[key] = value
-                ops.append((1, key, value, None))
-            else:
-                key = random_key(rng, shape)
-                value = random_value(rng, mode)
-                mapping[key] = value
-                pool.append(key)
-                ops.append((1, key, value, None))
-            ops[-1] = ops[-1][:3] + (trie_root(mapping),)
-        for key in sorted(mapping):
-            del mapping[key]
-            ops.append((0, key, b"\x01", trie_root(mapping)))
-        out.append(ops)
-    return out
-
-
-def neighbors(keys, key):
-    ordered = sorted(keys)
-    out = []
-    below = [k for k in ordered if k < key]
-    above = [k for k in ordered if k > key]
-    if below:
-        out.append(below[-1])
-    if above:
-        out.append(above[0])
-    return out
-
-
-REVEAL_SHAPES = [
-    (("secure", 8), "large", 200, 40, 0xB1),
-    (("secure", 8), "mixed", 120, 60, 0xB2),
-    (("tail", 32), "mixed", 150, 50, 0xB3),
-    (("narrow", 32), "tiny", 80, 60, 0xB4),
-]
-
-
-def reveal_vectors():
-    out = []
-    for shape, mode, count, steps, seed in REVEAL_SHAPES:
-        rng = Rng(seed)
-        mapping = {}
-        while len(mapping) < count:
-            mapping[random_key(rng, shape)] = random_value(rng, mode)
-        base_tree = tree_of(mapping)
-        base_root = root_of_tree(base_tree)
-        base_keys = sorted(mapping)
-        reveal = []
-        ops = []
-        touched = []
-        for _ in range(steps):
-            roll = rng.next(100)
-            if roll < 35:
-                key = base_keys[rng.next(len(base_keys))]
-                for near in neighbors(base_keys, key):
-                    reveal.append(near)
-                reveal.append(key)
-                existed = key in mapping
-                mapping.pop(key, None)
-                ops.append((0, key, b"\x01" if existed else b"", trie_root(mapping)))
-            elif roll < 60:
-                key = base_keys[rng.next(len(base_keys))]
-                reveal.append(key)
-                mapping[key] = random_value(rng, mode)
-                ops.append((1, key, mapping[key], trie_root(mapping)))
-            elif roll < 75 and touched:
-                key = touched[rng.next(len(touched))]
-                existed = key in mapping
-                mapping.pop(key, None)
-                ops.append((0, key, b"\x01" if existed else b"", trie_root(mapping)))
-            else:
-                key = random_key(rng, shape)
-                reveal.append(key)
-                for near in neighbors(base_keys, key):
-                    reveal.append(near)
-                touched.append(key)
-                mapping[key] = random_value(rng, mode)
-                ops.append((1, key, mapping[key], trie_root(mapping)))
-        keys = []
-        nodes = []
-        for key in reveal:
-            if key in keys:
-                continue
-            keys.append(key)
-            for node in prove(base_tree, key)[0]:
-                if node not in nodes:
-                    nodes.append(node)
-        out.append((base_root, nodes, keys, ops))
-    return out
-
-
-def blinded_vector():
-    rng = Rng(0xC1)
-    mapping = {}
-    while len(mapping) < 64:
-        mapping[keccak(rng.blob(8))] = rng.blob(40)
-    tree = tree_of(mapping)
-    for key in sorted(mapping):
-        path = nibbles(key)
-        node = tree
-        pos = 0
-        parent = None
-        while node[0] != "leaf":
-            if node[0] == "ext":
-                pos += len(node[1])
-                node = node[2]
-                continue
-            parent = (node, path[pos])
-            node = node[1][path[pos]]
-            pos += 1
-        branch, nibble = parent
-        others = [c for i, c in enumerate(branch[1]) if c is not None and i != nibble]
-        if len(others) == 1 and len(encode_node(others[0])) >= 32:
-            return root_of_tree(tree), key, prove(tree, key)[0]
-    raise SystemExit("no blinded collapse candidate")
 
 
 def hex_prefix_vectors():
@@ -854,11 +701,6 @@ def str_list(items):
     return "&[" + ", ".join(q(i) for i in items) + "]"
 
 
-def emit_ops(w, ops):
-    for op, key, value, root in ops:
-        w(f"        ({op}, {q(key)}, {q(value)}, {q(root)}),\n")
-
-
 def main():
     empty_root = trie_root({})
     if empty_root.hex() != KNOWN_EMPTY_ROOT:
@@ -868,9 +710,6 @@ def main():
     blocks = block_vectors()
     state_root, accounts = eth_vectors()
     tries, proofs = trie_vectors()
-    sequences = sequence_vectors()
-    reveals = reveal_vectors()
-    blinded = blinded_vector()
     hp = hex_prefix_vectors()
     bad_hp = invalid_hex_prefix()
     bad_nodes, good_nodes = invalid_nodes()
@@ -890,9 +729,9 @@ def main():
     for case in good_nodes:
         w(f"    {q(case)},\n")
     w("];\n\n")
-    w("pub const TRIES: &[(bool, &[(&str, &str)], &str)] = &[\n")
-    for prefix_free, pairs, root in tries:
-        w(f"    ({'true' if prefix_free else 'false'}, &[\n")
+    w("pub const TRIES: &[(&[(&str, &str)], &str)] = &[\n")
+    for pairs, root in tries:
+        w("    (&[\n")
         for key, value in pairs:
             w(f"        ({q(key)}, {q(value)}),\n")
         w(f"    ], {q(root)}),\n")
@@ -918,22 +757,6 @@ def main():
             w(f"        b{q(receipt)},\n")
         w("    ]),\n")
     w("];\n\n")
-    w("pub const SEQUENCES: &[&[(u8, &str, &str, &str)]] = &[\n")
-    for ops in sequences:
-        w("    &[\n")
-        emit_ops(w, ops)
-        w("    ],\n")
-    w("];\n\n")
-    w("pub const REVEALS: &[(&str, &[&str], &[&str], &[(u8, &str, &str, &str)])] = &[\n")
-    for base_root, nodes, keys, ops in reveals:
-        w(f"    ({q(base_root)}, &[\n")
-        for node in nodes:
-            w(f"        {q(node)},\n")
-        w(f"    ], {str_list(keys)}, &[\n")
-        emit_ops(w, ops)
-        w("    ]),\n")
-    w("];\n\n")
-    w(f"pub const BLINDED_COLLAPSE: (&str, &str, &[&str]) = ({q(blinded[0])}, {q(blinded[1])}, {str_list(blinded[2])});\n\n")
     w(f"pub const ETH_STATE_ROOT: &str = {q(state_root)};\n\n")
     w("pub const ETH_ACCOUNTS: &[(&str, &[&str], bool, u64, &str, &str, &str, &[(&str, &[&str], &str)])] = &[\n")
     for address, proof, exists, nonce, balance, storage_root, code_hash, slots in accounts:
@@ -945,7 +768,7 @@ def main():
     text = "".join(parts)
     with open(OUT, "w") as f:
         f.write(text)
-    print(f"wrote {len(text)} bytes: {len(tries)} tries, {len(proofs)} proofs, {len(sequences)} sequences, {len(reveals)} reveal cases", file=sys.stderr)
+    print(f"wrote {len(text)} bytes: {len(tries)} tries, {len(proofs)} proofs", file=sys.stderr)
 
 
 if __name__ == "__main__":

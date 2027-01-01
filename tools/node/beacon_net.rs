@@ -1,11 +1,9 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use beacon::config::Fork;
 use beacon::Network;
 use beaconchain::gossip::Kind as Topic;
 use beaconchain::{Head, Root};
@@ -21,11 +19,11 @@ use gossiprules::verdict::Kind as Ruling;
 use gossipsub::Validation;
 use keyed::HashMap;
 
-use crate::beacon_view::{Guest, Hub, NetFacts, Said, LOCAL};
 use crate::beacon_chain::{Event, Gate, Shut, Word};
 use crate::beacon_checks::Heard;
 use crate::beacon_serve::Errand;
 use crate::run::hex;
+use crate::worker::Worker;
 
 const PATIENCE_MS: i32 = 100;
 const BLOCK_BYTES: usize = 16 << 20;
@@ -37,7 +35,6 @@ const MOST_UNJUDGED: usize = 24_576;
 const MOST_UNJUDGED_BYTES: usize = 48 << 20;
 const MOST_TRIES: usize = 4;
 const REPORT_EVERY: Duration = Duration::from_secs(30);
-const SHOW_EVERY: Duration = Duration::from_secs(1);
 const SLOW_ANSWER: Duration = Duration::from_millis(1_500);
 const OLD_STATUS_MS: u64 = 12_000;
 const IDLE_RANGE: Duration = Duration::from_secs(30);
@@ -61,7 +58,6 @@ pub struct Plan {
     pub port: u16,
     pub peers: usize,
     pub seed: [u8; 32],
-    pub hub: Option<Arc<Hub>>,
     pub statics: Vec<([u8; 4], u16)>,
 }
 
@@ -142,41 +138,15 @@ pub struct Net {
     unjudged: (usize, usize),
     judging: HashMap<u64, usize>,
     stuck: bool,
-    hub: Option<Arc<Hub>>,
-    shown: Instant,
-}
-
-pub struct Running {
-    stopping: Arc<AtomicBool>,
-    bell: Bell,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl Running {
-    pub fn stop(&mut self) {
-        self.stopping.store(true, Ordering::Release);
-        self.bell.ring();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
 }
 
 pub fn topic_of(kind: Kind) -> Topic {
     match kind {
         Kind::Block => Topic::Block,
         Kind::Aggregate => Topic::Aggregate,
-        Kind::Attestation(subnet) => Topic::Attestation(u64::from(subnet)),
-        Kind::Exit => Topic::Exit,
-        Kind::ProposerSlashing => Topic::ProposerSlashing,
-        Kind::AttesterSlashing => Topic::AttesterSlashing,
-        Kind::BlsChange => Topic::BlsChange,
-        Kind::Contribution => Topic::Contribution,
         Kind::Column(subnet) => Topic::Column(u64::from(subnet)),
         Kind::Payload => Topic::Payload,
         Kind::PayloadAttestation => Topic::PayloadAttestation,
-        Kind::Preferences => Topic::Preferences,
-        Kind::Bid => Topic::Bid,
     }
 }
 
@@ -237,7 +207,7 @@ impl Net {
         let any = [0; 4];
         let mut wires = Wires::new(node, (any, plan.port), Some((any, plan.port))).map_err(|error| format!("beacon port {}: {:?}", plan.port, error))?;
         wires.set_waker(*bell.0);
-        Ok(Net { wires, network: plan.network, range: None, moved: (Instant::now(), 0), peers: Vec::new(), words, events, errands, open: HashMap::default(), next_id: 1, ranges: 0, head: Some(*head), told: Instant::now(), again: VecDeque::new(), rotated: 0, unjudged: (0, 0), judging: HashMap::default(), stuck: false, hub: plan.hub, shown: Instant::now() })
+        Ok(Net { wires, network: plan.network, range: None, moved: (Instant::now(), 0), peers: Vec::new(), words, events, errands, open: HashMap::default(), next_id: 1, ranges: 0, head: Some(*head), told: Instant::now(), again: VecDeque::new(), rotated: 0, unjudged: (0, 0), judging: HashMap::default(), stuck: false })
     }
 
     pub fn sampled(&self) -> Vec<u64> {
@@ -249,21 +219,13 @@ impl Net {
         subnets::custody_columns(node.node_id(), node.custody_groups())
     }
 
-    pub fn start(mut self, bell: Bell) -> Result<Running, String> {
-        let stopping = Arc::new(AtomicBool::new(false));
-        let told = Arc::clone(&stopping);
-        let work = move || {
-            while !told.load(Ordering::Acquire) {
-                if self.turn().is_err() {
-                    break;
-                }
-            }
+    pub fn start(mut self) -> Result<Worker, String> {
+        Worker::start("beacon-net", move |stopping| {
+            while !stopping.load(Ordering::Acquire) && self.turn().is_ok() {}
             self.wires.node_mut().farewell(clock());
             self.wires.run_once(0);
             self.wires.shutdown();
-        };
-        let thread = std::thread::Builder::new().name(String::from("beacon-net")).spawn(work).map_err(|error| error.to_string())?;
-        Ok(Running { stopping, bell, thread: Some(thread) })
+        })
     }
 
     fn turn(&mut self) -> Result<(), ()> {
@@ -287,39 +249,7 @@ impl Net {
         if self.told.elapsed() >= REPORT_EVERY {
             self.report();
         }
-        if self.hub.is_some() && self.shown.elapsed() >= SHOW_EVERY {
-            self.show();
-        }
         Ok(())
-    }
-
-    fn show(&mut self) {
-        self.shown = Instant::now();
-        let Some(hub) = &self.hub else { return };
-        let node = self.wires.node();
-        let text = |record: &Enr| {
-            let mut out = Vec::new();
-            record.to_text(&mut out);
-            out
-        };
-        let name = |peer: &multiaddr::PeerId| {
-            let mut out = Vec::new();
-            peer.to_base58(&mut out);
-            out
-        };
-        let (record, metadata) = (node.local_record(), node.metadata());
-        let guests = node.seen().iter().map(|seen| Guest { peer_id: name(&seen.peer), enr: seen.record.as_ref().map(text), ip: seen.ip, port: seen.port, outbound: seen.outbound, established: seen.established }).collect();
-        hub.show_net(NetFacts {
-            peer_id: name(&node.local_peer()),
-            enr: text(record),
-            tcp: record.ip4().zip(record.tcp4()),
-            udp: record.ip4().zip(record.udp4()),
-            seq: metadata.seq,
-            attnets: metadata.attnets,
-            syncnets: metadata.syncnets,
-            custody: metadata.custody,
-            guests,
-        });
     }
 
     fn report(&mut self) {
@@ -333,7 +263,7 @@ impl Net {
             node.friend_count(),
             node.held_count(),
             arrived(Kind::Block),
-            arrived(Kind::Aggregate) + arrived(Kind::Attestation(0)),
+            arrived(Kind::Aggregate),
             arrived(Kind::Column(0)),
             tally.late_verdicts,
             tally.asks,
@@ -392,17 +322,6 @@ impl Net {
         let mut verdicts = 0;
         while let Ok(word) = self.words.try_recv() {
             match word {
-                Word::Verdict(ticket, ruling) if ticket >= LOCAL => {
-                    let said = match ruling {
-                        Ruling::Accept => Said::Accepted,
-                        Ruling::Ignore => Said::Ignored,
-                        Ruling::Reject => Said::Rejected,
-                    };
-                    if let Some((kind, bytes)) = self.hub.as_ref().and_then(|hub| hub.judged(ticket, said)) {
-                        let peers = self.wires.node_mut().publish(kind, &bytes, clock());
-                        say!("I\tbeacon_api\tpublished\t{}\tpeers={peers}", String::from_utf8_lossy(&kind.name()));
-                    }
-                }
                 Word::Verdict(ticket, ruling) => {
                     if let Some(bytes) = self.judging.remove(&ticket) {
                         self.unjudged = (self.unjudged.0 - 1, self.unjudged.1 - bytes);
@@ -459,9 +378,8 @@ impl Net {
             }
             for (conn, status, columns) in &self.peers {
                 if let Some(status) = status {
-                    range.set_peer(*conn, *status, now.mono_ms);
+                    range.set_peer(*conn, *status, *columns, now.mono_ms);
                 }
-                range.set_columns(*conn, *columns);
             }
             self.range = Some(range);
             self.moved = (Instant::now(), 0);
@@ -506,7 +424,7 @@ impl Net {
                 self.wires.node_mut().verdict(ticket, Validation::Ignore, now);
                 return Ok(());
             }
-            Out::Arrival { ticket, conn: _, kind, fork, bytes } => Event::Heard(Heard { ticket, kind: topic_of(kind), gloas: fork.at_least(Fork::Gloas), bytes }),
+            Out::Arrival { ticket, conn: _, kind, fork, bytes } => Event::Heard(Heard { ticket, kind: topic_of(kind), gloas: fork.is_gloas(), bytes }),
             Out::Answered { id, conn, chunks, outcome } => {
                 if let Some(range) = self.range.as_mut().filter(|range| range.owns(id)) {
                     range.answered(id, chunks, outcome, now.mono_ms);
@@ -528,17 +446,11 @@ impl Net {
             Out::More { ticket } => return self.errands.send(Errand::More(ticket)).map_err(|_| ()),
             Out::Dropped { ticket } => Event::Dropped(ticket),
             Out::Status { conn, status } => {
-                self.learn(conn, Some(status), None);
-                if let Some(range) = &mut self.range {
-                    range.set_peer(conn, status, now.mono_ms);
-                }
+                self.learn(conn, Some(status), None, now);
                 return Ok(());
             }
             Out::Custody { conn, groups: _, columns } => {
-                self.learn(conn, None, Some(columns));
-                if let Some(range) = &mut self.range {
-                    range.set_columns(conn, columns);
-                }
+                self.learn(conn, None, Some(columns), now);
                 return Ok(());
             }
             Out::Gone { conn } => {
@@ -561,10 +473,13 @@ impl Net {
         self.unjudged.0 >= MOST_UNJUDGED * share || self.unjudged.1 + bytes > MOST_UNJUDGED_BYTES * share
     }
 
-    fn learn(&mut self, conn: u64, status: Option<beaconwire::wire::Status>, columns: Option<u128>) {
-        match self.peers.iter_mut().find(|peer| peer.0 == conn) {
-            Some(peer) => *peer = (conn, status.or(peer.1), columns.unwrap_or(peer.2)),
-            None => self.peers.push((conn, status, columns.unwrap_or(0))),
+    fn learn(&mut self, conn: u64, status: Option<beaconwire::wire::Status>, columns: Option<u128>, now: clnet::swarm::Now) {
+        let place = self.peers.iter().position(|peer| peer.0 == conn);
+        let (_, before, held) = place.map_or((conn, None, 0), |place| self.peers.swap_remove(place));
+        let (status, columns) = (status.or(before), columns.unwrap_or(held));
+        self.peers.push((conn, status, columns));
+        if let (Some(range), Some(status)) = (&mut self.range, status) {
+            range.set_peer(conn, status, columns, now.mono_ms);
         }
     }
 

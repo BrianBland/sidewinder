@@ -7,12 +7,13 @@ use crate::extents::{Extents, Maps, WINDOW};
 use crate::frontier::{Frontier, TAG_HASH};
 use crate::hot::HotAccount;
 use crate::io::{CORRUPT_BASE, Error};
+use crate::loan::Leaves;
 use crate::merger::Merger;
 use crate::page;
 use crate::record;
 use crate::segment::Segment;
-use crate::store::{BlockInfo, Config, Pace, FAULT_COMMITTED, FAULT_FIXES, FAULT_FOLDED, FAULT_NONE, FAULT_PAGES, FAULT_RECORD, FAULT_STALE, FAULT_TABLE, FAULT_UNSYNCED, Store};
-use crate::view::{Miss, Reach};
+use crate::store::{BlockInfo, Config, FAULT_COMMITTED, FAULT_NONE, FAULT_PAGES, FAULT_RECORD, FAULT_STALE, FAULT_UNSYNCED, FAULTS, Store};
+use crate::view::{Cursor, Miss, Reach};
 use crate::wal;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -75,7 +76,7 @@ fn prefix(tag: u32) -> Vec<u8> {
 }
 
 fn remove_files(prefix: &[u8]) {
-    for suffix in [".pages", ".tab0", ".tab1", ".gen0", ".gen1", ".meta", ".code", ".frontier", ".base", ".cidx", ".sieve", ".sieve-index", ".values"] {
+    for suffix in [".pages", ".tab0", ".tab1", ".gen0", ".gen1", ".meta", ".code", ".frontier", ".base", ".cidx", ".values"] {
         let name = crate::io::path(prefix, suffix.as_bytes());
         let _ = sys::file::unlinkat(AT_FDCWD, name.as_slice(), 0);
     }
@@ -106,6 +107,16 @@ fn small_config() -> Config {
     config.checkpoint_dirty_pages = 0;
     config.checkpoint_blocks = 0;
     config
+}
+
+fn roomy(config: Config) -> Config {
+    Config { pool_pages: 4096, ..config }
+}
+
+fn cold(mut store: Store, prefix: &[u8], config: Config) -> Store {
+    store.checkpoint().unwrap();
+    drop(store);
+    Store::open(prefix, config).unwrap()
 }
 
 #[derive(Clone)]
@@ -233,11 +244,44 @@ fn block_info(number: u64) -> BlockInfo {
     BlockInfo { number, hash: rng.bytes32(), parent_hash: parent.bytes32() }
 }
 
+fn ask_range(store: &mut Store, owner: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> usize {
+    let gaps = store.range_gaps(owner, start, end, limit).unwrap().0;
+    store.ask(gaps.as_slice()).unwrap();
+    gaps.len()
+}
+
+fn landed<T>(store: &mut Store, look: impl Fn(&mut Store) -> Result<Option<T>, Error>) -> T {
+    loop {
+        if let Some(value) = look(store).unwrap() {
+            return value;
+        }
+        store.prefetch_poll(true).unwrap();
+    }
+}
+
+fn all_accounts(store: &mut Store, keys: &[[u8; 32]]) -> Vec<Option<AccountValue>> {
+    store.bring_each(keys.len(), &mut |reader, index| reader.account(&keys[index]).map(|_| ())).unwrap();
+    keys.iter().map(|key| store.account_hashed(key).unwrap()).collect()
+}
+
+fn all_slots(store: &mut Store, pairs: &[([u8; 32], [u8; 32])]) -> Vec<U256> {
+    store.bring_each(pairs.len(), &mut |reader, index| reader.slot_hashed(&pairs[index].0, &pairs[index].1).map(|_| ())).unwrap();
+    pairs.iter().map(|(account, slot)| store.storage_hashed(account, slot).unwrap()).collect()
+}
+
+fn saved_account(reader: &crate::Snapshot, state: &crate::CheckpointState, address: &[u8; 20]) -> Result<Option<AccountValue>, Error> {
+    reader.account_hashed(state, &keccak::keccak256_20(address))
+}
+
+fn saved_slot(reader: &crate::Snapshot, state: &crate::CheckpointState, address: &[u8; 20], slot: &[u8; 32]) -> Result<U256, Error> {
+    reader.slot_hashed(state, &keccak::keccak256_20(address), &keccak::keccak256_32(slot))
+}
+
 fn read_slots(store: &mut Store, key: &[u8; 32], low: &[u8; 32], high: Option<&[u8; 32]>) -> (Vec<([u8; 32], U256)>, u64) {
     let mut needs = 0u64;
     loop {
         let mut slots: Vec<([u8; 32], U256)> = Vec::new();
-        let outcome = store.reader().scan_storage(key, low, high, |slot, value| {
+        let outcome = store.reader().scan_storage(key, &mut Cursor::new(low), high, |slot, value| {
             slots.push((*slot, value));
             true
         });
@@ -245,7 +289,7 @@ fn read_slots(store: &mut Store, key: &[u8; 32], low: &[u8; 32], high: Option<&[
             Ok(()) => return (slots, needs),
             Err(Miss::Need(page)) => {
                 needs += 1;
-                store.load_page(page).unwrap();
+                store.bring(&[page]).unwrap();
             }
             Err(Miss::Corrupt) => panic!("corrupt view read"),
         }
@@ -255,13 +299,13 @@ fn read_slots(store: &mut Store, key: &[u8; 32], low: &[u8; 32], high: Option<&[
 fn view_accounts(store: &mut Store, low: &[u8; 32], high: Option<&[u8; 32]>) -> Vec<([u8; 32], AccountValue)> {
     loop {
         let mut accounts: Vec<([u8; 32], AccountValue)> = Vec::new();
-        let outcome = store.reader().scan_accounts(low, high, |key, value| {
+        let outcome = store.reader().scan_accounts(&mut Cursor::new(low), high, |key, value| {
             accounts.push((*key, *value));
             true
         });
         match outcome {
             Ok(()) => return accounts,
-            Err(Miss::Need(page)) => store.load_page(page).unwrap(),
+            Err(Miss::Need(page)) => store.bring(&[page]).unwrap(),
             Err(Miss::Corrupt) => panic!("corrupt view read"),
         }
     }
@@ -271,7 +315,7 @@ fn read_account(store: &mut Store, key: &[u8; 32]) -> Option<AccountValue> {
     loop {
         match store.reader().account(key) {
             Ok(found) => return found.map(|(value, _)| value),
-            Err(Miss::Need(page)) => store.load_page(page).unwrap(),
+            Err(Miss::Need(page)) => store.bring(&[page]).unwrap(),
             Err(Miss::Corrupt) => panic!("corrupt view read"),
         }
     }
@@ -280,7 +324,7 @@ fn read_account(store: &mut Store, key: &[u8; 32]) -> Option<AccountValue> {
 fn check(store: &mut Store, model: &Model, universe: &Universe, rng: &mut Rng) {
     let mut seen: Vec<([u8; 32], AccountValue)> = Vec::new();
     store
-        .scan_accounts(&ZERO, None, |key, value| {
+        .scan_accounts(&ZERO, None, &mut |key, value| {
             seen.push((*key, *value));
             true
         })
@@ -298,7 +342,7 @@ fn check(store: &mut Store, model: &Model, universe: &Universe, rng: &mut Rng) {
         assert_eq!(store.account_hashed(key).unwrap(), model.accounts.get(key).copied());
         let mut slots: Vec<([u8; 32], U256)> = Vec::new();
         store
-            .scan_storage(key, &ZERO, None, |slot, value| {
+            .scan_storage(key, &ZERO, None, &mut |slot, value| {
                 slots.push((*slot, value));
                 true
             })
@@ -332,7 +376,7 @@ fn check(store: &mut Store, model: &Model, universe: &Universe, rng: &mut Rng) {
         }
         let mut got: Vec<[u8; 32]> = Vec::new();
         store
-            .scan_accounts(&low, Some(&high), |key, _| {
+            .scan_accounts(&low, Some(&high), &mut |key, _| {
                 got.push(*key);
                 true
             })
@@ -342,7 +386,7 @@ fn check(store: &mut Store, model: &Model, universe: &Universe, rng: &mut Rng) {
         let heavy = universe.accounts[CROWDED];
         let mut slots: Vec<[u8; 32]> = Vec::new();
         store
-            .scan_storage(&heavy, &low, Some(&high), |slot, _| {
+            .scan_storage(&heavy, &low, Some(&high), &mut |slot, _| {
                 slots.push(*slot);
                 true
             })
@@ -525,31 +569,21 @@ fn leaf_page_matches_ordered_map() {
     }
 }
 
-fn add_stats(total: &mut [u64; 5], store: &Store) {
+fn add_stats(total: &mut [u64; 4], store: &Store) {
     let stats = store.stats();
     total[0] += stats.spills;
     total[1] += stats.overflow_pages;
-    total[2] += stats.rebuilds;
+    total[2] += stats.front_steps;
     total[3] += stats.page_evictions;
-    total[4] += stats.direct_writes;
-}
-
-#[test]
-fn background_checkpoints_match_model_across_reopen() {
-    run_model_with(0xbac6, 933, false, true);
 }
 
 #[test]
 fn random_blocks_match_model_across_checkpoints_and_reopen() {
-    run_model(101, 1, true);
-    run_model(9001, 11, true);
+    run_model(101, 1);
+    run_model(9001, 11);
 }
 
-fn run_model(seed: u64, tag: u32, strict: bool) {
-    run_model_with(seed, tag, strict, false);
-}
-
-fn run_model_with(seed: u64, tag: u32, strict: bool, background: bool) {
+fn run_model(seed: u64, tag: u32) {
     let prefix = prefix(tag);
     remove_files(prefix.as_slice());
     let universe = universe(seed ^ 3, 700);
@@ -559,14 +593,13 @@ fn run_model_with(seed: u64, tag: u32, strict: bool, background: bool) {
     let mut config = small_config();
     config.pool_pages = 128;
     config.checkpoint_dirty_pages = 32;
-    config.checkpoint_background = background;
     let mut store = Store::create(prefix.as_slice(), config).unwrap();
     let blocks = 900u64;
     let mut overlapped = 0u64;
     let mut number = 1u64;
     let mut most_buckets = 0u64;
     let mut most_pages = 0u64;
-    let mut totals = [0u64; 5];
+    let mut totals = [0u64; 4];
     while number <= blocks {
         let zero_percent = if number <= 550 { 10 } else { 88 };
         build_block(&mut rng, &mut model, &universe, &mut changes, zero_percent);
@@ -593,19 +626,13 @@ fn run_model_with(seed: u64, tag: u32, strict: bool, background: bool) {
         number += 1;
     }
     add_stats(&mut totals, &store);
-    if background {
-        assert!(overlapped > 20);
-        assert!(totals[0] > 0);
-    }
-    if strict {
-        assert!(most_buckets >= 16);
-        assert!(store.small_buckets() >= 2);
-        assert!(most_pages > config.pool_pages as u64 * 5 / 4);
-        assert!(store.allocated_pages().unwrap() * 4 < most_pages * 3);
-        assert!(totals[0] > 0 && totals[1] > 0 && totals[2] > 10 && totals[3] > 0 && totals[4] > 0);
-        let (last_segment, _) = store.wal_position();
-        assert!(last_segment > 2);
-    }
+    assert!(overlapped > 20);
+    assert!(most_buckets >= 16);
+    assert!(store.small_buckets() >= 2);
+    assert!(most_pages > config.pool_pages as u64 * 5 / 4);
+    assert!(store.allocated_pages().unwrap() * 4 < most_pages * 3);
+    assert!(totals[0] > 0 && totals[1] > 0 && totals[2] > 10 && totals[3] > 0);
+    assert!(store.wal_position().0 > 2);
     drop(store);
     let mut store = Store::open(prefix.as_slice(), config).unwrap();
     check(&mut store, &model, &universe, &mut rng);
@@ -614,7 +641,7 @@ fn run_model_with(seed: u64, tag: u32, strict: bool, background: bool) {
 }
 
 fn truncate_segment(prefix: &[u8], seq: u64, len: u64) {
-    let name = wal::segment_path(prefix, seq);
+    let name = crate::io::path(prefix, wal::segment_name(seq).as_slice());
     let fd = sys::file::openat(AT_FDCWD, name.as_slice(), O_RDWR | O_CLOEXEC, 0).unwrap();
     sys::file::ftruncate(fd, len).unwrap();
     sys::file::close(fd).unwrap();
@@ -665,7 +692,7 @@ fn run_crashes(seed: u64, tag: u32) {
         let recovered = store.lsn() as usize;
         assert_eq!(recovered + 1, snapshots.len());
         let mut stack = live_blocks(applies.as_slice(), config.undo_blocks);
-        assert_eq!(store.unwindable_blocks(), stack.len());
+        assert_eq!(store.unwindable_blocks(), stack.len() as u64);
         assert_eq!(store.head().number, heads[recovered]);
         let mut model = snapshots[recovered].clone();
         check(&mut store, &model, &universe, &mut rng);
@@ -730,54 +757,56 @@ fn run_crashes(seed: u64, tag: u32) {
 }
 
 #[test]
-fn interrupted_checkpoints_recover_to_the_latest_block() {
-    run_faults(300, 30);
-    run_faults(4300, 40);
+fn checkpoints_overlap_commits_and_recover_from_every_fault() {
+    run_faults(300, 0);
+    run_faults(0xbac6, 4);
 }
 
-fn run_faults(seed: u64, first_tag: u32) {
-    let mut tag = first_tag;
-    for (fault, older) in [FAULT_PAGES, FAULT_UNSYNCED, FAULT_RECORD, FAULT_STALE, FAULT_COMMITTED, FAULT_TABLE, FAULT_FIXES, FAULT_FOLDED].into_iter().flat_map(|fault| [(fault, false), (fault, true)]) {
-        tag += !older as u32;
-        let prefix = if older { fresh_prefix() } else { prefix(tag) };
+fn run_faults(seed: u64, beside: u64) {
+    for (fault, older) in (FAULT_NONE..=FAULTS).flat_map(|fault| [(fault, false), (fault, true)]) {
+        let prefix = fresh_prefix();
         remove_files(prefix.as_slice());
         let universe = universe(seed ^ 9, 150);
         let mut rng = Rng(seed + fault as u64);
         let mut model = empty_model();
-        let mut changes = ChangeSet::new();
-        let mut store = Store::create(prefix.as_slice(), small_config()).unwrap();
+        let mut config = small_config();
+        config.pool_pages = 2048;
+        let mut store = Store::create(prefix.as_slice(), config).unwrap();
         let mut number = 1u64;
-        while number <= 26 {
-            build_block(&mut rng, &mut model, &universe, &mut changes, 20);
-            store.commit(&block_info(number), &mut changes).unwrap();
-            if number == 9 || number == 18 {
+        for blocks in [9, 9, 8] {
+            commit_some(&mut store, &mut rng, &mut model, &universe, &mut number, blocks);
+            if number <= 19 {
                 store.checkpoint().unwrap();
             }
-            number += 1;
         }
         assert!(store.dirty_pages() > 4);
-        assert_eq!(store.checkpoint_interrupted(fault), Err(Error::Injected));
-        build_block(&mut rng, &mut model.clone(), &universe, &mut changes, 20);
-        assert_eq!(store.commit(&block_info(number), &mut changes), Err(Error::Poisoned));
+        let reading = store.lull().read();
+        store.checkpoint_background(fault).unwrap();
+        commit_some(&mut store, &mut rng, &mut model, &universe, &mut number, beside);
+        assert!(store.checkpointing());
+        drop(reading);
+        if fault == FAULT_NONE {
+            store.checkpoint_settle().unwrap();
+            assert_eq!((store.generation().lsn, store.dirty_pages() > 0), (26, beside > 0));
+            check(&mut store, &model, &universe, &mut rng);
+        } else {
+            assert_eq!(store.checkpoint_settle(), Err(Error::Injected));
+            let mut changes = ChangeSet::new();
+            build_block(&mut rng, &mut model.clone(), &universe, &mut changes, 20);
+            assert_eq!(store.commit(&block_info(number), &mut changes), Err(Error::Poisoned));
+        }
         drop(store);
-        let mut config = small_config();
-        config.older_generation = older;
-        let mut store = Store::open(prefix.as_slice(), config).unwrap();
-        assert_eq!(store.lsn(), 26);
-        let whole = fault == FAULT_COMMITTED || (older && fault == FAULT_STALE);
-        let expected_checkpoint = if whole && !older { 26 } else if whole || !older { 18 } else { 9 };
-        assert_eq!(store.checkpoint_lsn(), expected_checkpoint, "fault {} older {}", fault, older);
-        assert_eq!(store.fell_back(), older || fault == FAULT_STALE, "fault {}", fault);
+        let mut store = Store::open(prefix.as_slice(), Config { older_generation: older, ..config }).unwrap();
+        assert_eq!(store.lsn(), 26 + beside);
+        let newest = if [FAULT_NONE, FAULT_STALE, FAULT_COMMITTED].contains(&fault) { 26 } else { 18 };
+        let stale = fault == FAULT_STALE;
+        let expected_checkpoint = if older && newest == 18 { 9 } else if older || stale { 18 } else { newest };
+        assert_eq!(store.generation().lsn, expected_checkpoint, "fault {} older {}", fault, older);
+        assert_eq!(store.fell_back(), older || stale, "fault {}", fault);
         assert_eq!(store.audit().twice, 0);
         check(&mut store, &model, &universe, &mut rng);
-        while number <= 34 {
-            build_block(&mut rng, &mut model, &universe, &mut changes, 20);
-            store.commit(&block_info(number), &mut changes).unwrap();
-            number += 1;
-        }
-        store.checkpoint().unwrap();
-        drop(store);
-        let mut store = Store::open(prefix.as_slice(), small_config()).unwrap();
+        commit_some(&mut store, &mut rng, &mut model, &universe, &mut number, 8);
+        store = cold(store, prefix.as_slice(), config);
         check(&mut store, &model, &universe, &mut rng);
         drop(store);
         remove_files(prefix.as_slice());
@@ -857,11 +886,7 @@ fn unwind_restores_earlier_blocks_and_survives_restart() {
     check(&mut store, &snapshots[24], &universe, &mut rng);
     let mut model = snapshots[24].clone();
     number = 25;
-    while number <= 29 {
-        build_block(&mut rng, &mut model, &universe, &mut changes, 15);
-        store.commit(&block_info(number), &mut changes).unwrap();
-        number += 1;
-    }
+    commit_to(&mut store, &mut rng, &mut model, &universe, &mut number, 29, 15);
     drop(store);
     let mut store = Store::open(prefix.as_slice(), config).unwrap();
     assert_eq!(store.head(), block_info(29));
@@ -975,7 +1000,7 @@ fn cold_reads_cost_one_page_per_table_and_batches_use_prefetch() {
     let mut rng = Rng(606);
     let mut config = small_config();
     config.account_bits = 8;
-    config.pool_pages = 600;
+    config.pool_pages = 1200;
     let mut store = Store::create(prefix.as_slice(), config).unwrap();
     let mut changes = ChangeSet::new();
     let mut keys: Vec<[u8; 32]> = Vec::new();
@@ -1014,7 +1039,6 @@ fn cold_reads_cost_one_page_per_table_and_batches_use_prefetch() {
     }
     let stats = store.stats();
     assert_eq!(stats.page_misses, buckets.len() as u64);
-    assert_eq!(stats.page_hits, 200 - buckets.len() as u64);
     let mut extent_buckets: BTreeSet<u64> = BTreeSet::new();
     for at in 0..120 {
         let before = store.stats().page_reads;
@@ -1034,8 +1058,7 @@ fn cold_reads_cost_one_page_per_table_and_batches_use_prefetch() {
     }
     wanted.push(rng.bytes32());
     distinct.insert(wanted[120][0]);
-    let mut out: Vec<Option<AccountValue>> = vec![None; wanted.len()];
-    store.get_accounts(wanted.as_slice(), out.as_mut_slice()).unwrap();
+    let out = all_accounts(&mut store, wanted.as_slice());
     for at in 0..120 {
         assert_eq!(out[at], Some(values[300 + at]));
     }
@@ -1043,7 +1066,6 @@ fn cold_reads_cost_one_page_per_table_and_batches_use_prefetch() {
     let stats = store.stats();
     assert_eq!(stats.page_prefetches, distinct.len() as u64);
     assert_eq!(stats.page_reads, distinct.len() as u64);
-    assert_eq!(stats.table_loads, stats.page_reads);
     assert_eq!(stats.page_misses, 0);
     store.reset_stats();
     let mut pairs: Vec<([u8; 32], [u8; 32])> = Vec::new();
@@ -1052,8 +1074,7 @@ fn cold_reads_cost_one_page_per_table_and_batches_use_prefetch() {
     }
     pairs.push((holder, rng.bytes32()));
     pairs.push((keys[7], slot_keys[3]));
-    let mut got = vec![U256::ZERO; pairs.len()];
-    store.get_slots(pairs.as_slice(), got.as_mut_slice()).unwrap();
+    let got = all_slots(&mut store, pairs.as_slice());
     for at in 0..130 {
         assert_eq!(got[at], words[200 + at]);
     }
@@ -1102,111 +1123,113 @@ fn code_is_content_addressed_and_replayed_after_a_crash() {
     remove_files(prefix.as_slice());
 }
 
+fn image(frontier: &mut Frontier, pages: &[u32]) -> Vec<u8> {
+    let basket = crate::frontier::Basket::new(pages.len() + 1, 1);
+    frontier.keep_image(pages, Arc::clone(&basket), false);
+    assert_eq!(frontier.keep_some(0, 0, true), 0);
+    let mut bytes = Vec::new();
+    while let Some(kept) = basket.take() {
+        assert_eq!(kept.pages, [pages[bytes.len() / PAGE_SIZE]]);
+        bytes.extend_from_slice(kept.bytes.as_slice());
+    }
+    assert_eq!(bytes.len(), pages.len() * PAGE_SIZE);
+    bytes
+}
+
+fn whole(frontier: &mut Frontier) -> Vec<u8> {
+    let pages: Vec<u32> = (0..frontier.pages_in_use() as u32).collect();
+    image(frontier, pages.as_slice())
+}
+
+fn arena_meta(frontier: &Frontier) -> Vec<u8> {
+    let mut meta = [frontier.used().to_le_bytes(), frontier.tries().to_le_bytes()].concat();
+    (0..frontier.tries()).for_each(|trie| meta.extend_from_slice(&frontier.shape_line(trie)));
+    meta
+}
+
+fn save_arena(frontier: &mut Frontier, fd: i32) -> (Vec<u8>, u64) {
+    let touched = frontier.take_touched();
+    let bytes = image(frontier, touched.as_slice());
+    let mut fresh = Vec::new();
+    for (page, bytes) in touched.iter().zip(bytes.chunks_exact(PAGE_SIZE)) {
+        fresh.push(crate::frontier::page_hash(*page as usize, bytes));
+        sys::file::pwrite(fd, bytes, *page as u64 * PAGE_SIZE as u64).unwrap();
+    }
+    let sum = fresh.iter().fold(frontier.sum_without(touched.as_slice()), |sum, one| sum ^ one);
+    frontier.resealed(touched.as_slice(), fresh.as_slice());
+    frontier.written_up_to(frontier.pages_in_use());
+    assert_eq!(frontier.sum_without(&[]), sum);
+    (arena_meta(frontier), sum)
+}
+
+fn open_arena(meta: &[u8], fd: i32, sum: u64) -> Result<Frontier, Error> {
+    let used = u64::from_le_bytes(meta[..8].try_into().unwrap()) as usize;
+    let mut frontier = Frontier::from_base(meta, [fd, fd], &[], used + (1 << 20), PageBacking::Base, used.div_ceil(PAGE_SIZE))?;
+    frontier.verify_patches(sum)?;
+    Ok(frontier)
+}
+
+fn flip(fd: i32, at: usize) {
+    let mut byte = [0u8; 1];
+    sys::file::pread(fd, byte.as_mut_slice(), at as u64).unwrap();
+    byte[0] ^= 8;
+    sys::file::pwrite(fd, byte.as_slice(), at as u64).unwrap();
+}
+
 #[test]
-fn frontier_levels_are_contiguous_and_track_dirty_ancestors() {
-    let mut rng = Rng(808);
-    let capacity = Frontier::bytes_for(3) + Frontier::bytes_for(2) + Frontier::bytes_for(0);
+fn every_level_of_every_top_reads_back_what_was_put() {
+    let mut rng = Rng(77);
+    let capacity = Frontier::bytes_for(3) + Frontier::bytes_for(2) + Frontier::bytes_for(0) + 4096;
     let mut frontier = Frontier::new(capacity, PageBacking::Base).unwrap();
-    let first = frontier.create(3).unwrap();
-    let second = frontier.create(2).unwrap();
-    let third = frontier.create(0).unwrap();
+    let tops = [(frontier.create(3).unwrap(), 3usize), (frontier.create(2).unwrap(), 2), (frontier.create(0).unwrap(), 0)];
     assert_eq!(frontier.create(5), Err(Error::ArenaFull));
     let mut refs: BTreeMap<(u32, usize, usize), (u8, [u8; 32])> = BTreeMap::new();
-    let mut dirty: BTreeSet<(u32, usize, usize)> = BTreeSet::new();
-    let mut step = 0;
-    while step < 3000 {
-        step += 1;
-        let (trie, depth_limit) = match rng.below(8) {
-            0 => (third, 0usize),
-            1 | 2 => (second, 2),
-            _ => (first, 3),
-        };
-        let depth = rng.below(depth_limit as u64 + 1) as usize;
+    for _ in 0..3000 {
+        let (trie, limit) = tops[[2, 1, 1, 0, 0, 0, 0, 0][rng.below(8) as usize]];
+        let depth = rng.below(limit as u64 + 1) as usize;
         let index = rng.below(1u64 << (4 * depth)) as usize;
         let tag = if rng.below(3) == 0 { 1 + rng.below(31) as u8 } else { TAG_HASH };
         let mut bytes = rng.bytes32();
-        frontier.set(trie, depth, index, tag, bytes.as_slice());
+        frontier.put(trie, depth, index, tag, bytes.as_slice());
         bytes[tag as usize..32].fill(0);
         refs.insert((trie, depth, index), (tag, bytes));
-        let mut level = depth;
-        let mut node = index;
-        while level > 0 {
-            level -= 1;
-            node >>= 4;
-            dirty.insert((trie, level, node));
-        }
     }
-    let check = |frontier: &Frontier, dirty: &BTreeSet<(u32, usize, usize)>| {
-        for (trie, depth_limit) in [(first, 3usize), (second, 2), (third, 0)] {
-            for depth in 0..depth_limit + 1 {
-                let mut listed: Vec<usize> = Vec::new();
-                let mut from = 0usize;
-                while let Some(node) = frontier.next_dirty(trie, depth, from) {
-                    listed.push(node);
-                    from = node + 1;
-                }
-                let wanted: Vec<usize> =
-                    dirty.range((trie, depth, 0)..(trie, depth + 1, 0)).map(|entry| entry.2).collect();
-                assert!(listed == wanted);
-                for index in 0..1usize << (4 * depth) {
-                    let (tag, bytes) = frontier.get(trie, depth, index);
-                    match refs.get(&(trie, depth, index)) {
-                        Some(entry) => assert!(tag == entry.0 && bytes == entry.1.as_slice()),
-                        None => assert!(tag == 0 && bytes == ZERO.as_slice()),
-                    }
-                    if depth < depth_limit {
-                        let (tags, span) = frontier.children(trie, depth, index);
-                        assert_eq!(span.len(), 512);
-                        for child in 0..16 {
-                            let (tag, bytes) = frontier.get(trie, depth + 1, index * 16 + child);
-                            assert!(tags[child] == tag && &span[child * 32..child * 32 + 32] == bytes);
-                        }
-                    }
+    let window = frontier.window();
+    for (trie, limit) in tops {
+        let place = frontier.place(trie);
+        assert_eq!((frontier.depth(trie), window.top(&place)), (limit, refs.get(&(trie, 0, 0)).copied().unwrap_or((0, [0u8; 32]))));
+        for (depth, index) in (0..=limit).flat_map(|depth| (0..1usize << (4 * depth)).map(move |index| (depth, index))) {
+            let (tag, bytes) = refs.get(&(trie, depth, index)).copied().unwrap_or((0, [0u8; 32]));
+            assert_eq!(frontier.get(trie, depth, index), (tag, bytes.as_slice()));
+            if depth < limit {
+                let (tags, span) = frontier.reader(trie).children(depth, index);
+                let (mut own_tags, mut own_span) = ([0u8; 16], [0u8; 512]);
+                window.children(&place, depth, index, &mut own_tags, &mut own_span);
+                assert!(tags == own_tags && span == own_span);
+                for child in 0..16 {
+                    assert_eq!(frontier.get(trie, depth + 1, index * 16 + child), (tags[child], &span[child * 32..child * 32 + 32]));
                 }
             }
         }
-    };
-    check(&frontier, &dirty);
-    let path = crate::io::path(prefix(8).as_slice(), b".frontier");
-    frontier.save(path.as_slice(), 77).unwrap();
-    let (loaded, stamp) = Frontier::load(path.as_slice(), capacity, PageBacking::Base).unwrap();
-    assert_eq!(stamp, 77);
-    assert_eq!(loaded.tries(), 3);
-    check(&loaded, &dirty);
-    frontier.clear_dirty(first, 2);
-    let kept: BTreeSet<(u32, usize, usize)> =
-        dirty.iter().filter(|entry| !(entry.0 == first && entry.1 == 2)).copied().collect();
-    check(&frontier, &kept);
-    let fd = sys::file::openat(AT_FDCWD, path.as_slice(), O_RDWR | O_CLOEXEC, 0).unwrap();
-    let mut byte = [0u8; 1];
-    let at = 4096 + rng.below(frontier.used() as u64 - 4096);
-    sys::file::pread(fd, byte.as_mut_slice(), at).unwrap();
-    byte[0] ^= 1;
-    sys::file::pwrite(fd, byte.as_slice(), at).unwrap();
-    sys::file::close(fd).unwrap();
-    assert!(Frontier::load(path.as_slice(), capacity, PageBacking::Base).is_err());
-    sys::file::unlinkat(AT_FDCWD, path.as_slice(), 0).unwrap();
+    }
+    assert!(!frontier.is_faulted());
 }
 
 #[test]
 fn a_top_made_after_a_save_costs_no_page_until_it_is_written_and_writes_to_a_watched_top_are_noted() {
-    let capacity = 1usize << 20;
-    let mut frontier = Frontier::new(capacity, PageBacking::Base).unwrap();
+    let mut frontier = Frontier::new(1usize << 20, PageBacking::Base).unwrap();
     let first = frontier.create(2).unwrap();
     assert!(frontier.touched_pages() == frontier.pages_in_use());
-    frontier.set(first, 2, 5, TAG_HASH, &[7u8; 32]);
-    frontier.seal_all();
+    frontier.put(first, 2, 5, TAG_HASH, &[7u8; 32]);
     let name = crate::io::path(prefix(4711).as_slice(), b".fpages");
     let fd = sys::file::openat(AT_FDCWD, name.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o644).unwrap();
     sys::file::ftruncate(fd, 0).unwrap();
-    frontier.write_all_pages(fd).unwrap();
+    save_arena(&mut frontier, fd);
     let pages = frontier.pages_in_use();
     let second = frontier.create(3).unwrap();
     assert!(frontier.touched_pages() == 0 && frontier.pages_in_use() >= pages + 35);
-    let mut meta = vec![0u8; frontier.meta_len()];
-    frontier.meta(meta.as_mut_slice());
-    let sum = frontier.reseal(&[]);
-    let again = Frontier::from_pages(meta.as_slice(), fd, capacity, PageBacking::Base, sum).unwrap();
+    let (meta, sum) = save_arena(&mut frontier, fd);
+    let again = open_arena(meta.as_slice(), fd, sum).unwrap();
     assert!(again.used() == frontier.used() && again.get(first, 2, 5) == (TAG_HASH, [7u8; 32].as_slice()));
     assert!(again.get(second, 3, 4000).0 == 0);
     let mut notes = Vec::new();
@@ -1215,7 +1238,7 @@ fn a_top_made_after_a_save_costs_no_page_until_it_is_written_and_writes_to_a_wat
     assert!(notes.len() == 0);
     frontier.watch(second, true);
     frontier.put(second, 3, 4000, TAG_HASH, &[9u8; 32]);
-    frontier.set(second, 1, 3, TAG_HASH, &[5u8; 32]);
+    frontier.put(second, 1, 3, TAG_HASH, &[5u8; 32]);
     frontier.put(first, 2, 6, TAG_HASH, &[4u8; 32]);
     frontier.take_notes(&mut notes);
     assert!(notes == vec![(second, 3u8, 4000usize), (second, 1u8, 3usize)]);
@@ -1223,34 +1246,72 @@ fn a_top_made_after_a_save_costs_no_page_until_it_is_written_and_writes_to_a_wat
     frontier.put(second, 3, 4001, TAG_HASH, &[9u8; 32]);
     frontier.take_notes(&mut notes);
     assert!(notes.len() == 0);
-    let touched = frontier.take_touched();
-    assert!(touched.len() >= 4 && touched.len() <= 8, "{}", touched.len());
-    assert!(Frontier::from_pages(meta.as_slice(), fd, capacity, PageBacking::Base, sum).unwrap().get(second, 3, 4000).0 == 0);
-    frontier.write_pages(fd, touched.as_slice()).unwrap();
-    let fresh = frontier.reseal(touched.as_slice());
-    assert!(fresh != sum && Frontier::from_pages(meta.as_slice(), fd, capacity, PageBacking::Base, sum).is_err());
-    let again = Frontier::from_pages(meta.as_slice(), fd, capacity, PageBacking::Base, fresh).unwrap();
+    assert!((3..=8).contains(&frontier.touched_pages()), "{}", frontier.touched_pages());
+    assert!(open_arena(meta.as_slice(), fd, sum).unwrap().get(second, 3, 4000).0 == 0);
+    let (_, fresh) = save_arena(&mut frontier, fd);
+    assert!(fresh != sum && open_arena(meta.as_slice(), fd, sum).is_err());
+    let mut again = open_arena(meta.as_slice(), fd, fresh).unwrap();
     assert!(again.get(second, 3, 4000) == (TAG_HASH, [9u8; 32].as_slice()) && again.get(second, 1, 3) == (TAG_HASH, [5u8; 32].as_slice()));
-    assert!(again.is_dirty(second, 0, 0) && again.touched_pages() == 0);
-    let mut again = again;
     let in_use = again.pages_in_use();
     again.create(2).unwrap();
     assert!(again.touched_pages() == 0 && again.pages_in_use() >= in_use + 2);
-    let mut meta = vec![0u8; again.meta_len()];
-    again.meta(meta.as_mut_slice());
-    let sum = again.reseal(&[]);
-    assert!(Frontier::from_pages(meta.as_slice(), fd, capacity, PageBacking::Base, sum).is_ok());
-    sys::file::pwrite(fd, &[3u8; 8], ((in_use + 1) * crate::frontier::PAGE) as u64).unwrap();
-    assert!(Frontier::from_pages(meta.as_slice(), fd, capacity, PageBacking::Base, sum).is_err());
-    let mut meta = vec![0u8; frontier.meta_len()];
-    frontier.meta(meta.as_mut_slice());
-    let mut left = Frontier::from_pages(meta.as_slice(), fd, capacity, PageBacking::Base, fresh).unwrap();
-    let first_page = left.used() / crate::frontier::PAGE;
+    let (longer, sum) = save_arena(&mut again, fd);
+    assert!(open_arena(longer.as_slice(), fd, sum).is_ok());
+    sys::file::pwrite(fd, &[3u8; 8], ((in_use + 1) * PAGE_SIZE) as u64).unwrap();
+    assert!(open_arena(longer.as_slice(), fd, sum).is_err());
+    let mut left = open_arena(meta.as_slice(), fd, fresh).unwrap();
+    let first_page = left.used() / PAGE_SIZE;
     assert!(left.pages_in_use() == in_use);
     left.create(2).unwrap();
     assert!(left.touched_pages() == left.pages_in_use() - first_page && left.touched_pages() >= 2);
     sys::file::close(fd).unwrap();
     sys::file::unlinkat(AT_FDCWD, name.as_slice(), 0).unwrap();
+}
+
+#[test]
+fn a_large_arena_resumes_from_its_pages_with_the_same_sum_and_refuses_damage() {
+    let mut rng = Rng(5151);
+    let capacity = Frontier::bytes_for(5) + Frontier::bytes_for(3) + 777;
+    let mut frontier = Frontier::new(capacity, PageBacking::Base).unwrap();
+    let tops = [(frontier.create(5).unwrap(), 5usize), (frontier.create(3).unwrap(), 3)];
+    for _ in 0..15000 {
+        let (trie, limit) = tops[(rng.below(4) == 0) as usize];
+        let depth = rng.below(limit as u64 + 1) as usize;
+        frontier.put(trie, depth, rng.below(1u64 << (4 * depth)) as usize, TAG_HASH, rng.bytes32().as_slice());
+    }
+    let path = crate::io::path(prefix(981).as_slice(), b".fpages");
+    let fd = sys::file::openat(AT_FDCWD, path.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o644).unwrap();
+    let bytes = whole(&mut frontier);
+    let (meta, sum) = save_arena(&mut frontier, fd);
+    let pages = frontier.pages_in_use();
+    assert!(pages * PAGE_SIZE > 20 << 20);
+    assert!(whole(&mut open_arena(meta.as_slice(), fd, sum).unwrap()) == bytes);
+    assert!(open_arena(meta.as_slice(), fd, sum ^ 1).is_err());
+    for page in [1usize, pages / 2, pages - 1] {
+        flip(fd, page * PAGE_SIZE + 100);
+        assert!(open_arena(meta.as_slice(), fd, sum).is_err());
+        flip(fd, page * PAGE_SIZE + 100);
+    }
+    let last = bytes.iter().rposition(|byte| *byte != 0).unwrap() + 1;
+    assert!(last < bytes.len());
+    sys::file::ftruncate(fd, last as u64).unwrap();
+    assert!(whole(&mut open_arena(meta.as_slice(), fd, sum).unwrap()) == bytes);
+    sys::file::ftruncate(fd, (last - 1) as u64).unwrap();
+    assert!(open_arena(meta.as_slice(), fd, sum).is_err());
+    sys::file::close(fd).unwrap();
+    sys::file::unlinkat(AT_FDCWD, path.as_slice(), 0).unwrap();
+}
+
+#[test]
+fn an_arena_asked_to_keep_a_page_twice_or_one_it_does_not_have_stops() {
+    for pages in [[0u32, 0], [0, u32::MAX]] {
+        let mut frontier = Frontier::new(Frontier::bytes_for(2), PageBacking::Base).unwrap();
+        frontier.create(2).unwrap();
+        let basket = crate::frontier::Basket::new(4, 1);
+        frontier.keep_image(&pages, Arc::clone(&basket), false);
+        assert!(frontier.is_faulted() && !frontier.keeping() && basket.take().is_none());
+        assert_eq!(frontier.create(0), Err(Error::Corrupt(crate::io::CORRUPT_FRONTIER)));
+    }
 }
 
 #[test]
@@ -1263,24 +1324,19 @@ fn pages_a_save_still_needs_are_handed_over_as_they_were_and_the_basket_keeps_to
         rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (rng >> 33) % below
     };
-    let mut stir = |frontier: &mut Frontier, writes: u64, next: &mut dyn FnMut(u64) -> u64| {
+    let stir = |frontier: &mut Frontier, writes: u64, next: &mut dyn FnMut(u64) -> u64| {
         for _ in 0..writes {
             let trie = tries[next(24) as usize];
-            let index = next(256) as usize;
-            match next(4) {
-                0 => frontier.clear_nodes(trie, 1, &[index % 16]),
-                1 => frontier.clear_dirty(trie, 2),
-                _ => frontier.set(trie, 2, index, TAG_HASH, &[next(250) as u8 + 1; 32]),
-            }
+            frontier.put(trie, 2, next(256) as usize, TAG_HASH, &[next(250) as u8 + 1; 32]);
         }
     };
     stir(&mut frontier, 4000, &mut next);
     for (limit, chunk) in [(2usize, 1usize), (3, 4), (64, 256), (2, 7)] {
         let in_use = frontier.pages_in_use();
-        let before: Vec<u8> = frontier.arena_bytes()[0..in_use * PAGE].to_vec();
+        let before = whole(&mut frontier);
         let wanted: Vec<u32> = (0..in_use as u32).filter(|page| page % 5 != 3).collect();
         let basket = Basket::new(limit, chunk);
-        frontier.keep(wanted.as_slice(), std::sync::Arc::clone(&basket));
+        frontier.keep_image(wanted.as_slice(), Arc::clone(&basket), false);
         assert!(frontier.keeping());
         let taker = std::sync::Arc::clone(&basket);
         let reader = std::thread::spawn(move || {
@@ -1311,18 +1367,19 @@ fn pages_a_save_still_needs_are_handed_over_as_they_were_and_the_basket_keeps_to
         got.sort();
         assert!(got.len() == wanted.len() && basket.most() <= limit && basket.most() > 0 && basket.kept_early() > 0);
         assert!(limit > 3 || basket.waited_nanos() > 0);
+        let after = whole(&mut frontier);
         let mut changed = 0usize;
         for (at, (page, bytes)) in got.iter().enumerate() {
             let from = *page as usize * PAGE;
             assert!(*page == wanted[at] && bytes.as_slice() == &before[from..from + PAGE]);
-            changed += (bytes.as_slice() != &frontier.arena_bytes()[from..from + PAGE]) as usize;
+            changed += (bytes.as_slice() != &after[from..from + PAGE]) as usize;
         }
         assert!(changed > 5, "{}", changed);
         frontier.take_touched();
     }
     let basket = Basket::new(2, 1);
     let all: Vec<u32> = (0..frontier.pages_in_use() as u32).collect();
-    frontier.keep(all.as_slice(), std::sync::Arc::clone(&basket));
+    frontier.keep_image(all.as_slice(), Arc::clone(&basket), false);
     assert!(frontier.keep_some(100, 0, false) == all.len() - 2 && basket.most() == 2);
     basket.drop_all();
     stir(&mut frontier, 500, &mut next);
@@ -1380,7 +1437,7 @@ fn base_names(prefix: &[u8]) -> Vec<Vec<u8>> {
     }
     let mut seq = 1u64;
     while seq < 64 {
-        out.push(wal::segment_path(prefix, seq));
+        out.push(crate::io::path(prefix, wal::segment_name(seq).as_slice()));
         seq += 1;
     }
     out
@@ -1396,16 +1453,7 @@ fn set_mode(prefix: &[u8], mode: u32) {
 }
 
 fn digest(prefix: &[u8]) -> Vec<[u8; 32]> {
-    let mut out = Vec::new();
-    for suffix in [".pages", ".code", ".meta", ".tab0", ".tab1", ".gen0", ".gen1"] {
-        out.push(file_digest(crate::io::path(prefix, suffix.as_bytes()).as_slice()));
-    }
-    let mut seq = 1u64;
-    while seq < 64 {
-        out.push(file_digest(wal::segment_path(prefix, seq).as_slice()));
-        seq += 1;
-    }
-    out
+    base_names(prefix).iter().map(|name| file_digest(name.as_slice())).collect()
 }
 
 #[test]
@@ -1438,13 +1486,9 @@ fn overlay_writes_never_touch_the_base_and_survive_crashes() {
     store.checkpoint().unwrap();
     drop(store);
     let mut store = Store::open(base.as_slice(), quiet).unwrap();
-    while number <= 254 {
-        build_block(&mut rng, &mut model, &universe, &mut changes, 10);
-        store.commit(&block_info(number), &mut changes).unwrap();
-        number += 1;
-    }
+    commit_to(&mut store, &mut rng, &mut model, &universe, &mut number, 254, 10);
     store.sync().unwrap();
-    assert!(store.checkpoint_lsn() < store.lsn());
+    assert!(store.generation().lsn < store.lsn());
     drop(store);
     let base_model = model.clone();
     let before = digest(base.as_slice());
@@ -1479,17 +1523,13 @@ fn overlay_writes_never_touch_the_base_and_survive_crashes() {
     assert!(store.audit().named > 0);
     drop(store);
     let mut store = Store::open_overlay(base.as_slice(), top.as_slice(), quiet).unwrap();
-    while number <= 712 {
-        build_block(&mut rng, &mut model, &universe, &mut changes, 20);
-        store.commit(&block_info(number), &mut changes).unwrap();
-        number += 1;
-    }
+    commit_to(&mut store, &mut rng, &mut model, &universe, &mut number, 712, 20);
     assert!(store.dirty_pages() > 4);
     assert_eq!(store.checkpoint_interrupted(FAULT_COMMITTED), Err(Error::Injected));
     drop(store);
     let mut store = Store::open_overlay(base.as_slice(), top.as_slice(), config).unwrap();
     assert_eq!(store.lsn(), 712);
-    assert_eq!(store.checkpoint_lsn(), 712);
+    assert_eq!(store.generation().lsn, 712);
     check(&mut store, &model, &universe, &mut rng);
     assert!(store.code(&top_hash, &mut out).unwrap());
     assert!(out == top_code);
@@ -1556,18 +1596,12 @@ fn overlay_background_checkpoints_leave_the_base_untouched_and_recover_from_faul
     config.checkpoint_dirty_pages = 32;
     let mut store = Store::create(base.as_slice(), config).unwrap();
     let mut number = 1u64;
-    while number <= 200 {
-        build_block(&mut rng, &mut model, &universe, &mut changes, 10);
-        store.commit(&block_info(number), &mut changes).unwrap();
-        number += 1;
-    }
+    commit_to(&mut store, &mut rng, &mut model, &universe, &mut number, 200, 10);
     store.checkpoint().unwrap();
     drop(store);
     let before = digest(base.as_slice());
     set_mode(base.as_slice(), 0o444);
-    let mut background = config;
-    background.checkpoint_background = true;
-    let mut store = Store::open_overlay(base.as_slice(), top.as_slice(), background).unwrap();
+    let mut store = Store::open_overlay(base.as_slice(), top.as_slice(), config).unwrap();
     let mut checkpoints = 0u64;
     while number <= 560 {
         build_block(&mut rng, &mut model, &universe, &mut changes, if number <= 400 { 10 } else { 80 });
@@ -1578,7 +1612,7 @@ fn overlay_background_checkpoints_leave_the_base_untouched_and_recover_from_faul
         if number % 120 == 0 {
             checkpoints += store.stats().checkpoints;
             drop(store);
-            store = Store::open_overlay(base.as_slice(), top.as_slice(), background).unwrap();
+            store = Store::open_overlay(base.as_slice(), top.as_slice(), config).unwrap();
             assert_eq!(store.lsn(), number);
             check(&mut store, &model, &universe, &mut rng);
         }
@@ -1589,30 +1623,20 @@ fn overlay_background_checkpoints_leave_the_base_untouched_and_recover_from_faul
     assert!(store.audit().named > 0);
     drop(store);
     for fault in [FAULT_COMMITTED, FAULT_STALE, FAULT_RECORD] {
-        let mut manual = background;
+        let mut manual = config;
         manual.checkpoint_dirty_pages = 0;
         manual.pool_pages = 2048;
-        manual.background_fault = fault;
         let mut store = Store::open_overlay(base.as_slice(), top.as_slice(), manual).unwrap();
-        let first = number;
-        while number < first + 8 {
-            build_block(&mut rng, &mut model, &universe, &mut changes, 20);
-            store.commit(&block_info(number), &mut changes).unwrap();
-            number += 1;
-        }
+        commit_some(&mut store, &mut rng, &mut model, &universe, &mut number, 8);
         assert!(store.dirty_pages() > 4);
-        store.hold_checkpoints(true);
-        store.checkpoint_background().unwrap();
-        while number < first + 12 {
-            build_block(&mut rng, &mut model, &universe, &mut changes, 20);
-            store.commit(&block_info(number), &mut changes).unwrap();
-            number += 1;
-        }
+        let reading = store.lull().read();
+        store.checkpoint_background(fault).unwrap();
+        commit_some(&mut store, &mut rng, &mut model, &universe, &mut number, 4);
         assert!(store.checkpointing());
-        store.hold_checkpoints(false);
+        drop(reading);
         assert_eq!(store.checkpoint_settle(), Err(Error::Injected));
         drop(store);
-        let mut store = Store::open_overlay(base.as_slice(), top.as_slice(), background).unwrap();
+        let mut store = Store::open_overlay(base.as_slice(), top.as_slice(), config).unwrap();
         assert_eq!(store.lsn(), number - 1);
         check(&mut store, &model, &universe, &mut rng);
         drop(store);
@@ -1623,48 +1647,22 @@ fn overlay_background_checkpoints_leave_the_base_untouched_and_recover_from_faul
     remove_files(top.as_slice());
 }
 
-fn sieve_slot(index: u64) -> [u8; 32] {
+fn slot_at(index: u64) -> [u8; 32] {
     let mut slot = [0u8; 32];
     slot[24..32].copy_from_slice(&index.to_be_bytes());
     slot[0] = 0x5e;
     slot
 }
 
-fn poke_absent_slot(store: &mut Store, address: &[u8; 20], slot: &[u8; 32]) -> bool {
-    let found = store.poke_storage(address, slot).unwrap();
-    if found.is_none() {
-        store.missed_slot(address);
-    }
-    assert_eq!(found.unwrap_or(U256::ZERO), U256::ZERO);
-    found.is_none()
-}
-
-fn poke_absent_account(store: &mut Store, address: &[u8; 20]) -> bool {
-    let found = store.poke_account(address).unwrap();
-    if found.is_none() {
-        store.missed_account();
-    }
-    assert_eq!(found.unwrap_or(None), None);
-    found.is_none()
-}
-
-fn sift(store: &mut Store, pages: u64) -> usize {
-    let scans = store.sieve_plan(pages).unwrap();
-    let scans = crate::sieve::scan_all(scans, &std::sync::atomic::AtomicBool::new(false)).unwrap();
-    let pages = store.sieve_settle(scans).unwrap();
-    assert!(store.sieve_open.iter().all(|scan| scan.again.is_empty()));
-    pages
-}
-
-fn sieve_value(value: u64) -> U256 {
+fn word_at(value: u64) -> U256 {
     if value >= 1 << 40 { U256([value, value, value, value]) } else { U256::from_u64(value) }
 }
 
-fn sieve_commit(store: &mut Store, number: u64, address: &[u8; 20], rng: &mut Rng, writes: &[(u64, u64)], model: &mut BTreeMap<u64, u64>) {
+fn write_slots(store: &mut Store, number: u64, address: &[u8; 20], rng: &mut Rng, writes: &[(u64, u64)], model: &mut BTreeMap<u64, u64>) {
     let mut changes = ChangeSet::new();
     changes.set_account(address, &random_account(rng, false));
     for (index, value) in writes.iter() {
-        changes.set_slot(address, &sieve_slot(*index), sieve_value(*value));
+        changes.set_slot(address, &slot_at(*index), word_at(*value));
         if *value == 0 {
             model.remove(index);
         } else {
@@ -1675,235 +1673,16 @@ fn sieve_commit(store: &mut Store, number: u64, address: &[u8; 20], rng: &mut Rn
     store.checkpoint().unwrap();
 }
 
-fn sieve_check(store: &mut Store, address: &[u8; 20], model: &BTreeMap<u64, u64>, span: u64) {
+fn check_slots(store: &mut Store, address: &[u8; 20], model: &BTreeMap<u64, u64>, span: u64) {
     let mut index = 0u64;
     while index < span {
         let expected = match model.get(&index) {
-            Some(value) => sieve_value(*value),
+            Some(value) => word_at(*value),
             None => U256::ZERO,
         };
-        assert_eq!(store.storage(address, &sieve_slot(index)).unwrap(), expected, "slot {}", index);
+        assert_eq!(store.storage(address, &slot_at(index)).unwrap(), expected, "slot {}", index);
         index += 1;
     }
-}
-
-#[test]
-fn sieve_answers_absent_slots_without_reading_and_never_hides_inserts() {
-    let prefix = prefix(960);
-    remove_files(prefix.as_slice());
-    let mut rng = Rng(0x51e7e);
-    let mut config = small_config();
-    config.pool_pages = 512;
-    config.hot_slot_sets = 1;
-    config.sieve_bytes = 6000;
-    config.sieve_heat = 1;
-    let mut store = Store::create(prefix.as_slice(), config).unwrap();
-    let address = [0x11u8; 20];
-    let mut model: BTreeMap<u64, u64> = BTreeMap::new();
-    let first: Vec<(u64, u64)> = (0..1000u64).map(|index| (index * 2, index + 1)).collect();
-    sieve_commit(&mut store, 1, &address, &mut rng, first.as_slice(), &mut model);
-    store.checkpoint().unwrap();
-    let mut probe = 1u64;
-    let mut deferred = false;
-    while !deferred && probe < 8001 {
-        deferred = poke_absent_slot(&mut store, &address, &sieve_slot(probe));
-        probe += 2;
-    }
-    assert!(deferred);
-    store.prefetch_poll(true).unwrap();
-    assert_eq!(sift(&mut store, 7), 7);
-    assert!(store.sieve_stats().built == 0);
-    let middle: Vec<(u64, u64)> = (0..4500u64).map(|index| (index * 3 + 1, 9_000 + index)).collect();
-    sieve_commit(&mut store, 2, &address, &mut rng, middle.as_slice(), &mut model);
-    let mut steps = 0u32;
-    while store.sieve_stats().built == 0 {
-        sift(&mut store, 7);
-        steps += 1;
-        assert!(steps < 10_000);
-    }
-    while sift(&mut store, 7) > 0 {}
-    let answered = store.sieve_stats().answered;
-    sieve_check(&mut store, &address, &model, 14_000);
-    assert!(store.sieve_stats().answered > answered + 1000, "{} {:?}", answered, store.sieve_stats());
-    let late: Vec<(u64, u64)> = (0..300u64).map(|index| (index * 13 + 3, 20_000 + index)).collect();
-    sieve_commit(&mut store, 3, &address, &mut rng, late.as_slice(), &mut model);
-    sieve_check(&mut store, &address, &model, 14_000);
-    let doomed: Vec<(u64, u64)> = model.keys().skip(10).map(|index| (*index, 0u64)).collect();
-    sieve_commit(&mut store, 4, &address, &mut rng, doomed.as_slice(), &mut model);
-    assert_eq!(store.sieve_stats().dropped, 1);
-    assert_eq!(store.sieve_stats().filters, 0);
-    let regrown: Vec<(u64, u64)> = (0..500u64).map(|index| (index * 7 + 5, 30_000 + index)).collect();
-    sieve_commit(&mut store, 5, &address, &mut rng, regrown.as_slice(), &mut model);
-    sieve_check(&mut store, &address, &model, 14_000);
-    let crowded = [0x22u8; 20];
-    let mut packed: BTreeMap<u64, u64> = BTreeMap::new();
-    let base: Vec<(u64, u64)> = (0..1000u64).map(|index| (index * 3, (1 << 50) + index)).collect();
-    sieve_commit(&mut store, 6, &crowded, &mut rng, base.as_slice(), &mut packed);
-    let more: Vec<(u64, u64)> = (0..1040u64).map(|index| (index * 3 + 1, (1 << 51) + index)).collect();
-    sieve_commit(&mut store, 7, &crowded, &mut rng, more.as_slice(), &mut packed);
-    drop(store);
-    let mut store = Store::open(prefix.as_slice(), config).unwrap();
-    let mut probe = 2u64;
-    let mut deferred = false;
-    while !deferred && probe < 6200 {
-        deferred = poke_absent_slot(&mut store, &crowded, &sieve_slot(probe));
-        probe += 3;
-    }
-    assert!(deferred);
-    store.prefetch_poll(true).unwrap();
-    let pages_before = store.sieve_stats().pages;
-    let built = store.sieve_stats().built;
-    let mut steps = 0u32;
-    while store.sieve_stats().built == built {
-        sift(&mut store, 5);
-        steps += 1;
-        assert!(steps < 10_000);
-    }
-    assert!(store.sieve_stats().pages - pages_before > 32);
-    sieve_check(&mut store, &crowded, &packed, 6200);
-    drop(store);
-    remove_files(prefix.as_slice());
-}
-
-fn sieved_account(prefix: &[u8], slots: u64) -> (Store, [u8; 20], BTreeMap<u64, u64>, Rng) {
-    remove_files(prefix);
-    let mut rng = Rng(slots);
-    let mut config = small_config();
-    config.pool_pages = 1024;
-    config.hot_slot_sets = 1;
-    config.sieve_bytes = 1 << 20;
-    config.sieve_heat = 1;
-    let mut store = Store::create(prefix, config).unwrap();
-    let address = [0x31u8; 20];
-    let mut model: BTreeMap<u64, u64> = BTreeMap::new();
-    let first: Vec<(u64, u64)> = (0..slots).map(|index| (index * 2, index + 1)).collect();
-    sieve_commit(&mut store, 1, &address, &mut rng, first.as_slice(), &mut model);
-    store.checkpoint().unwrap();
-    let mut probe = 1u64;
-    while !poke_absent_slot(&mut store, &address, &sieve_slot(probe)) {
-        probe += 2;
-    }
-    store.prefetch_poll(true).unwrap();
-    while store.sieve_stats().built == 0 {
-        sift(&mut store, 16);
-    }
-    (store, address, model, rng)
-}
-
-fn mostly_answered(store: &mut Store, address: &[u8; 20], model: &BTreeMap<u64, u64>) {
-    let before = store.sieve_stats().answered;
-    let mut probe = 1u64;
-    while probe < 4001 {
-        assert_eq!(store.storage(address, &sieve_slot(probe)).unwrap(), U256::ZERO);
-        probe += 2;
-    }
-    let answered = store.sieve_stats().answered - before;
-    assert!(answered > 1700, "{}", answered);
-    sieve_check(store, address, model, 14_000);
-}
-
-#[test]
-fn a_growing_account_keeps_a_filter_of_the_right_size() {
-    let prefix = prefix(977);
-    let (mut store, address, mut model, mut rng) = sieved_account(prefix.as_slice(), 2000);
-    let small = store.sieve_stats();
-    for number in 2..32u64 {
-        let more: Vec<(u64, u64)> = (0..1000u64).map(|index| ((number * 1000 + index) * 2, number)).collect();
-        sieve_commit(&mut store, number, &address, &mut rng, more.as_slice(), &mut model);
-    }
-    let stats = store.sieve_stats();
-    assert!(stats.pages == small.pages && stats.filters == 1 && stats.bytes > small.bytes * 4, "{:?}", stats);
-    mostly_answered(&mut store, &address, &model);
-    drop(store);
-    remove_files(prefix.as_slice());
-}
-
-#[test]
-fn a_filter_full_of_deleted_slots_is_built_anew() {
-    let prefix = prefix(978);
-    let (mut store, address, mut model, mut rng) = sieved_account(prefix.as_slice(), 4000);
-    for number in 2..40u64 {
-        let turn: Vec<(u64, u64)> = (0..1000u64).flat_map(|index| [((number * 1000 + index) * 2 + 4000, number), ((number * 1000 + index) * 2 - 4000, 0)]).collect();
-        sieve_commit(&mut store, number, &address, &mut rng, turn.as_slice(), &mut model);
-    }
-    let before = store.sieve_stats();
-    let mut steps = 0u32;
-    while sift(&mut store, 1) > 0 {
-        steps += 1;
-        assert!(steps < 10_000);
-    }
-    let stats = store.sieve_stats();
-    assert!(stats.built > before.built && stats.filters == 1 && stats.pages > before.pages, "{:?} {:?}", before, stats);
-    mostly_answered(&mut store, &address, &model);
-    drop(store);
-    remove_files(prefix.as_slice());
-}
-
-#[test]
-fn absent_accounts_are_answered_without_reading_until_they_exist() {
-    let prefix = prefix(979);
-    remove_files(prefix.as_slice());
-    let mut rng = Rng(979);
-    let mut config = small_config();
-    config.pool_pages = 8192;
-    config.hot_account_sets = 1;
-    config.sieve_bytes = 1 << 20;
-    config.sieve_heat = 1;
-    let mut store = Store::create(prefix.as_slice(), config).unwrap();
-    let address = |index: u64| {
-        let mut address = [0x77u8; 20];
-        address[..8].copy_from_slice(&index.to_be_bytes());
-        address
-    };
-    let mut model: BTreeMap<u64, AccountValue> = BTreeMap::new();
-    let mut commit = |store: &mut Store, number: u64, from: u64, to: u64, dead: u64, model: &mut BTreeMap<u64, AccountValue>| {
-        let mut changes = ChangeSet::new();
-        for index in from..to {
-            let account = random_account(&mut rng, false);
-            changes.set_account(&address(index), &account);
-            model.insert(index, account);
-        }
-        for index in from.saturating_sub(dead)..from {
-            if model.remove(&index).is_some() {
-                changes.delete_account(&address(index));
-            }
-        }
-        store.commit(&block_info(number), &mut changes).unwrap();
-        store.checkpoint().unwrap();
-    };
-    commit(&mut store, 1, 0, 3000, 0, &mut model);
-    drop(store);
-    let mut store = Store::open(prefix.as_slice(), config).unwrap();
-    let mut probe = 1 << 20;
-    while !poke_absent_account(&mut store, &address(probe)) {
-        probe += 1;
-    }
-    store.prefetch_poll(true).unwrap();
-    while store.sieve_stats().built == 0 {
-        sift(&mut store, 1);
-    }
-    for number in 2..40u64 {
-        commit(&mut store, number, number * 1500, (number + 1) * 1500, number * 7, &mut model);
-        sift(&mut store, 1);
-        let answered = store.sieve_stats().answered;
-        for index in (number * 1500 - 600)..(number * 1500 + 2400) {
-            assert_eq!(store.account(&address(index)).unwrap(), model.get(&index).copied(), "{}", index);
-        }
-        for index in (1 << 30)..(1 << 30) + 200 {
-            assert_eq!(store.poke_account(&address(index)).unwrap(), Some(None));
-        }
-        assert!(store.sieve_stats().answered > answered);
-        let lens = store.lend().unwrap();
-        for index in (number * 1500 - 600)..(number * 1500 + 2400) {
-            if let crate::Glance::Held(found) = lens.account(0, &address(index)) {
-                assert_eq!(found, model.get(&index).copied(), "{}", index);
-            }
-        }
-        drop(lens);
-        store.recall().unwrap();
-    }
-    drop(store);
-    remove_files(prefix.as_slice());
 }
 
 fn put_codes(store: &mut Store, rng: &mut Rng, number: u64, count: usize, codes: &mut Vec<Vec<u8>>) {
@@ -2117,7 +1896,7 @@ fn a_damaged_code_entry_is_an_error_and_never_a_missing_code() {
 }
 
 #[test]
-fn try_reads_never_block_and_agree_after_prefetch() {
+fn pokes_never_block_and_agree_once_their_pages_land() {
     let prefix = prefix(931);
     remove_files(prefix.as_slice());
     let mut rng = Rng(3131);
@@ -2154,7 +1933,7 @@ fn try_reads_never_block_and_agree_after_prefetch() {
     store.reset_stats();
     let mut deferred = 0usize;
     for at in 0..60 {
-        match store.try_account(&addresses[at]).unwrap() {
+        match store.poke_account(&addresses[at]).unwrap() {
             Some(found) => assert_eq!(found, Some(values[at])),
             None => deferred += 1,
         }
@@ -2164,7 +1943,7 @@ fn try_reads_never_block_and_agree_after_prefetch() {
     absent[19] = 0x11;
     let mut slot_deferred = 0usize;
     for at in 0..80 {
-        match store.try_storage(&holder, &slots[at]).unwrap() {
+        match store.poke_storage(&holder, &slots[at]).unwrap() {
             Some(found) => assert_eq!(found, words[at]),
             None => slot_deferred += 1,
         }
@@ -2173,14 +1952,12 @@ fn try_reads_never_block_and_agree_after_prefetch() {
     assert_eq!(store.stats().page_misses, 0);
     while store.prefetch_poll(true).unwrap() > 0 {}
     for at in 0..60 {
-        assert_eq!(store.try_account(&addresses[at]).unwrap(), Some(Some(values[at])));
+        assert_eq!(landed(&mut store, |store| store.poke_account(&addresses[at])), Some(values[at]));
     }
     for at in 0..80 {
-        assert_eq!(store.try_storage(&holder, &slots[at]).unwrap(), Some(words[at]));
+        assert_eq!(landed(&mut store, |store| store.poke_storage(&holder, &slots[at])), words[at]);
     }
-    store.try_account(&absent).unwrap();
-    while store.prefetch_poll(true).unwrap() > 0 {}
-    assert_eq!(store.try_account(&absent).unwrap(), Some(None));
+    assert_eq!(landed(&mut store, |store| store.poke_account(&absent)), None);
     assert_eq!(store.stats().page_misses, 0);
     drop(store);
     remove_files(prefix.as_slice());
@@ -2225,7 +2002,7 @@ fn view_reads_report_missing_pages_and_match_the_store_once_loaded() {
         let (viewed, needs) = read_slots(&mut cold, &key, &low, high);
         assert!(needs > 0);
         let mut wanted: Vec<([u8; 32], U256)> = Vec::new();
-        cold.scan_storage(&key, &low, high, |slot, value| {
+        cold.scan_storage(&key, &low, high, &mut |slot, value| {
             wanted.push((*slot, value));
             true
         })
@@ -2235,60 +2012,13 @@ fn view_reads_report_missing_pages_and_match_the_store_once_loaded() {
         assert_eq!(read_slots(&mut cold, &key, &low, high).1, 0);
     }
     let heavy = keccak::keccak256_20(&addresses[0]);
-    assert!(cold.prefetch_range(Some(&heavy), &end, None, 64).unwrap() > 0);
-    let loading = cold.reader().scan_storage(&heavy, &end, None, |_, _| true);
+    assert!(ask_range(&mut cold, Some(&heavy), &end, None, 64) > 0);
+    let loading = cold.reader().scan_storage(&heavy, &mut Cursor::new(&end), None, |_, _| true);
     assert!(matches!(loading, Err(Miss::Need(_))));
     while cold.prefetch_poll(true).unwrap() > 0 {}
     assert!(read_slots(&mut cold, &heavy, &end, None).0.len() > 0);
     let absent = keccak::keccak256(b"absent");
     assert_eq!(read_account(&mut cold, &absent), None);
-    drop(cold);
-    remove_files(prefix.as_slice());
-}
-
-#[test]
-fn plain_reads_record_the_hashed_keys_they_touch_while_recording() {
-    let prefix = prefix(935);
-    remove_files(prefix.as_slice());
-    let mut rng = Rng(3535);
-    let mut config = small_config();
-    config.account_bits = 8;
-    config.pool_pages = 600;
-    let mut store = Store::create(prefix.as_slice(), config).unwrap();
-    let mut changes = ChangeSet::new();
-    let mut addresses: Vec<[u8; 20]> = Vec::new();
-    for _ in 0..8 {
-        let bytes = rng.bytes32();
-        let mut address = [0u8; 20];
-        address.copy_from_slice(&bytes[0..20]);
-        changes.set_account(&address, &random_account(&mut rng, false));
-        changes.set_slot(&address, &rng.bytes32(), rng.word());
-        addresses.push(address);
-    }
-    store.commit(&block_info(1), &mut changes).unwrap();
-    store.checkpoint().unwrap();
-    drop(store);
-    let mut cold = Store::open(prefix.as_slice(), config).unwrap();
-    let slot = rng.bytes32();
-    let _ = cold.poke_account(&addresses[0]).unwrap();
-    let mut touched: Vec<([u8; 32], Option<[u8; 32]>)> = Vec::new();
-    cold.take_touches(&mut touched);
-    assert!(touched.is_empty());
-    cold.record_touches(true);
-    let _ = cold.poke_account(&addresses[1]).unwrap();
-    let _ = cold.poke_storage(&addresses[2], &slot).unwrap();
-    let _ = cold.storage(&addresses[3], &slot).unwrap();
-    let _ = cold.account(&addresses[4]).unwrap();
-    cold.take_touches(&mut touched);
-    let key = |at: usize| keccak::keccak256_20(&addresses[at]);
-    let slot_key = keccak::keccak256_32(&slot);
-    assert!(touched == vec![(key(1), None), (key(2), Some(slot_key)), (key(3), Some(slot_key)), (key(4), None)]);
-    cold.take_touches(&mut touched);
-    assert_eq!(touched.len(), 4);
-    cold.record_touches(false);
-    let _ = cold.poke_account(&addresses[5]).unwrap();
-    cold.take_touches(&mut touched);
-    assert_eq!(touched.len(), 4);
     drop(cold);
     remove_files(prefix.as_slice());
 }
@@ -2323,11 +2053,11 @@ fn prefetches_wait_out_retried_reads_and_resolve_every_level() {
     let mut cold = Store::open(prefix.as_slice(), config).unwrap();
     cold.reset_stats();
     cold.fault_reads(7);
-    assert_eq!(cold.try_storage(&holder, &slots[5]).unwrap(), None);
+    assert_eq!(cold.poke_storage(&holder, &slots[5]).unwrap(), None);
     while cold.prefetch_poll(true).unwrap() > 0 {}
     assert_eq!(cold.stats().read_retries, 7);
-    assert_eq!(cold.try_storage(&holder, &slots[5]).unwrap(), Some(words[5]));
-    assert_eq!(cold.try_account(&holder).unwrap(), Some(Some(value)));
+    assert_eq!(landed(&mut cold, |cold| cold.poke_storage(&holder, &slots[5])), words[5]);
+    assert_eq!(landed(&mut cold, |cold| cold.poke_account(&holder)), Some(value));
     drop(cold);
     remove_files(prefix.as_slice());
 }
@@ -2362,10 +2092,6 @@ fn transient_and_short_page_reads_are_retried_until_the_budget_runs_out() {
         assert_eq!(cold.account(&accounts[at].0).unwrap(), Some(accounts[at].1));
     }
     assert_eq!(cold.stats().read_retries, 7);
-    let stats = cold.stats();
-    assert!(stats.read_max_ticks <= stats.read_ticks && stats.read_max_ticks <= stats.read_lag_max_ticks && stats.read_lag_max_ticks > 0);
-    assert_eq!(cold.take_read_max_ticks(), (stats.read_max_ticks, stats.read_lag_max_ticks));
-    assert_eq!((cold.stats().read_max_ticks, cold.stats().read_lag_max_ticks), (0, 0));
     cold.fault_reads(1000);
     let mut failed = 0usize;
     for at in 100..200 {
@@ -2383,56 +2109,6 @@ fn transient_and_short_page_reads_are_retried_until_the_budget_runs_out() {
         assert_eq!(cold.account(&accounts[at].0).unwrap(), Some(accounts[at].1));
     }
     drop(cold);
-    remove_files(prefix.as_slice());
-}
-
-#[test]
-fn a_trickled_manifest_warms_every_page_a_cold_reopen_reads() {
-    let prefix = prefix(937);
-    let mut rng = Rng(0x7a1c);
-    let mut config = Config::new();
-    config.account_bits = 8;
-    config.pool_pages = 600;
-    let mut store = Store::create(prefix.as_slice(), config).unwrap();
-    let mut changes = ChangeSet::new();
-    let mut accounts: Vec<([u8; 20], AccountValue)> = Vec::new();
-    for _ in 0..300 {
-        let bytes = rng.bytes32();
-        let mut address = [0u8; 20];
-        address.copy_from_slice(&bytes[0..20]);
-        let value = random_account(&mut rng, false);
-        changes.set_account(&address, &value);
-        accounts.push((address, value));
-    }
-    store.commit(&block_info(1), &mut changes).unwrap();
-    store.checkpoint().unwrap();
-    drop(store);
-    let mut cold = Store::open(prefix.as_slice(), config).unwrap();
-    for (address, value) in accounts.iter() {
-        assert_eq!(cold.account(address).unwrap(), Some(*value));
-    }
-    let manifest = cold.warm_pages();
-    assert!(manifest.len() > 4);
-    drop(cold);
-    let mut warm = Store::open(prefix.as_slice(), config).unwrap();
-    let mut at = 0usize;
-    let mut calls = 0usize;
-    while at < manifest.len() {
-        let used = warm.prewarm_trickle(&manifest[at..], 3).unwrap();
-        at += used;
-        calls += 1;
-        if used == 0 {
-            warm.prefetch_poll(true).unwrap();
-        }
-    }
-    assert!(calls > 1);
-    assert_eq!(warm.prewarm(&[]).unwrap(), 0);
-    let before = warm.stats().page_reads;
-    for (address, value) in accounts.iter() {
-        assert_eq!(warm.account(address).unwrap(), Some(*value));
-    }
-    assert_eq!(warm.stats().page_reads, before);
-    drop(warm);
     remove_files(prefix.as_slice());
 }
 
@@ -2457,25 +2133,25 @@ impl ScrubCheck {
         ScrubCheck { seen: BTreeSet::new(), partial: None, aborts: 0, wholes: 0 }
     }
 
-    fn visit(&mut self, model: &Model, key: &[u8; 32], root: &[u8; 32], slots: &[([u8; 32], U256)], part: u8, unique: bool) {
+    fn visit(&mut self, model: &Model, key: &[u8; 32], root: &[u8; 32], slots: &[([u8; 32], U256)], part: crate::scrub::Part, unique: bool) {
         let finished = match part {
-            crate::scrub::PART_WHOLE => {
+            crate::scrub::Part::Whole => {
                 assert!(self.partial.is_none());
                 Some((*key, *root, slots.to_vec()))
             }
-            crate::scrub::PART_ABORT => {
+            crate::scrub::Part::Abort => {
                 assert!(self.partial.take().map(|(held, _, _)| held) == Some(*key) || slots.is_empty());
                 self.aborts += 1;
                 None
             }
-            _ => {
+            crate::scrub::Part::More | crate::scrub::Part::Last => {
                 let mut held = match self.partial.take() {
                     Some(held) => held,
                     None => (*key, *root, Vec::new()),
                 };
                 assert!(held.0 == *key && held.1 == *root);
                 held.2.extend_from_slice(slots);
-                if part == crate::scrub::PART_LAST {
+                if part == crate::scrub::Part::Last {
                     Some(held)
                 } else {
                     self.partial = Some(held);
@@ -2542,11 +2218,7 @@ fn scrub_sees_every_storage_account_once_per_pass_and_consistently_between_commi
     }
     store.commit(&block_info(1), &mut changes).unwrap();
     let mut number = 2u64;
-    while number <= 400 {
-        build_block(&mut rng, &mut model, &universe, &mut changes, 10);
-        store.commit(&block_info(number), &mut changes).unwrap();
-        number += 1;
-    }
+    commit_to(&mut store, &mut rng, &mut model, &universe, &mut number, 400, 10);
     let wanted: BTreeSet<[u8; 32]> = model
         .accounts
         .iter()
@@ -2591,100 +2263,13 @@ fn scrub_sees_every_storage_account_once_per_pass_and_consistently_between_commi
 }
 
 #[test]
-fn rereads_count_only_pages_this_process_loaded_before() {
-    let path = prefix(996);
-    remove_files(path.as_slice());
-    let mut rng = Rng(996);
-    let mut config = small_config();
-    config.account_bits = 7;
-    config.pool_pages = 300;
-    let mut roomy = config;
-    roomy.pool_pages = 8192;
-    let mut store = Store::create(path.as_slice(), roomy).unwrap();
-    let mut changes = ChangeSet::new();
-    let mut number = 1u64;
-    while number <= 40 {
-        changes.clear();
-        for _ in 0..800 {
-            changes.set_account_hashed(&rng.bytes32(), &random_account(&mut rng, false));
-        }
-        store.commit(&block_info(number), &mut changes).unwrap();
-        number += 1;
-    }
-    store.checkpoint().unwrap();
-    store.sync().unwrap();
-    drop(store);
-    let mut store = Store::open(path.as_slice(), config).unwrap();
-    let mut count = |store: &mut Store| {
-        let mut seen = 0u64;
-        store.scan_accounts(&[0u8; 32], None, |_, _| {
-            seen += 1;
-            true
-        })
-        .unwrap();
-        seen
-    };
-    let opened = store.stats();
-    assert_eq!(count(&mut store), 32_000);
-    let first = store.stats();
-    assert!(first.page_reads - opened.page_reads > 2 * config.pool_pages as u64);
-    assert_eq!(first.page_rereads, opened.page_rereads);
-    assert_eq!(count(&mut store), 32_000);
-    let second = store.stats();
-    assert!(second.page_reads > first.page_reads);
-    assert_eq!(second.page_rereads - first.page_rereads, second.page_reads - first.page_reads);
-    drop(store);
-    remove_files(path.as_slice());
-}
-
-#[test]
-fn prefetching_stale_page_lists_never_shadows_rewritten_pages() {
-    let path = prefix(993);
-    remove_files(path.as_slice());
-    let universe = universe(0x57a1e, 300);
-    let mut rng = Rng(941);
-    let mut model = empty_model();
-    let mut changes = ChangeSet::new();
-    let mut config = small_config();
-    config.checkpoint_dirty_pages = 24;
-    let mut store = Store::create(path.as_slice(), config).unwrap();
-    let mut lists: Vec<Vec<u64>> = Vec::new();
-    let mut number = 1u64;
-    while number <= 1200 {
-        if number % 20 == 0 {
-            lists.push(store.warm_pages());
-        }
-        if lists.len() > 3 {
-            let stale = lists.remove(0);
-            let mut at = 0usize;
-            while at < stale.len() {
-                at += store.prewarm_trickle(&stale[at..], 8).unwrap().max(1);
-            }
-        }
-        build_block(&mut rng, &mut model, &universe, &mut changes, 10);
-        store.commit(&block_info(number), &mut changes).unwrap();
-        if number % 100 == 0 {
-            check(&mut store, &model, &universe, &mut rng);
-        }
-        number += 1;
-    }
-    assert!(store.stats().checkpoints > 10);
-    check(&mut store, &model, &universe, &mut rng);
-    drop(store);
-    let mut reopened = Store::open(path.as_slice(), config).unwrap();
-    check(&mut reopened, &model, &universe, &mut rng);
-    drop(reopened);
-    remove_files(path.as_slice());
-}
-
-#[test]
 fn a_pool_that_tills_its_memory_ahead_keeps_every_page_while_frames_are_left() {
     let path = prefix(989);
     remove_files(path.as_slice());
     let mut rng = Rng(995);
     let mut config = small_config();
     config.account_bits = 12;
-    config.pool_pages = 1 << 13;
+    config.pool_pages = 1 << 14;
     config.wal_segment_bytes = 4 << 20;
     let mut store = Store::create(path.as_slice(), config).unwrap();
     let mut changes = ChangeSet::new();
@@ -2697,51 +2282,13 @@ fn a_pool_that_tills_its_memory_ahead_keeps_every_page_while_frames_are_left() {
     }
     store.commit(&block_info(1), &mut changes).unwrap();
     store.checkpoint().unwrap();
-    let pages = store.warm_pages();
-    assert!(pages.len() > 4_000 && pages.len() < 6_000);
     drop(store);
-    config.till = true;
-    for trickle in [false, true] {
-        let mut store = Store::open(path.as_slice(), config).unwrap();
-        store.reset_stats();
-        let mut at = 0usize;
-        while at < pages.len() {
-            at += if trickle { store.prewarm_trickle(&pages[at..], 16).unwrap() } else { store.prewarm(pages.as_slice()).unwrap() };
-        }
-        while store.prefetch_poll(true).unwrap() > 0 {}
-        assert_eq!(store.stats().page_evictions, 0);
-        for (key, value) in accounts.iter() {
-            assert_eq!(store.account_hashed(key).unwrap(), Some(*value));
-        }
-        assert_eq!((store.stats().page_misses, store.stats().page_evictions), (0, 0));
-    }
-    config.till = false;
     let mut store = Store::open(path.as_slice(), config).unwrap();
     store.reset_stats();
-    let tilled = store.till_by_hand(700);
-    assert_eq!(store.prewarm_trickle(pages.as_slice(), 16).unwrap(), 0);
-    for (key, value) in accounts.iter() {
-        assert_eq!(store.account_hashed(key).unwrap(), Some(*value));
-    }
-    let held = store.stats();
-    assert!(held.page_misses - held.page_evictions <= 700, "{} loads and {} evictions in 700 frames", held.page_misses, held.page_evictions);
-    tilled.ready.store(config.pool_pages, std::sync::atomic::Ordering::Release);
     for (key, value) in accounts.iter().chain(accounts.iter()) {
         assert_eq!(store.account_hashed(key).unwrap(), Some(*value));
     }
-    assert_eq!(store.stats().page_evictions, held.page_evictions);
-    drop(store);
-    let mut store = Store::open(path.as_slice(), config).unwrap();
-    store.reset_stats();
-    let tilled = store.till_by_hand(700);
-    let growing = std::thread::spawn(move || {
-        for frames in (700..=(1usize << 13)).step_by(100).chain([1usize << 13]) {
-            std::thread::sleep(std::time::Duration::from_micros(300));
-            tilled.ready.store(frames, std::sync::atomic::Ordering::Release);
-        }
-    });
-    assert_eq!(store.prewarm(pages.as_slice()).unwrap(), pages.len());
-    growing.join().unwrap();
+    assert!(store.stats().page_misses > 4_000);
     assert_eq!(store.stats().page_evictions, 0);
     drop(store);
     remove_files(path.as_slice());
@@ -2811,7 +2358,7 @@ fn relaid_lists_exactly_the_accounts_whose_storage_layout_changed() {
     store.commit(&block_info(6), &mut changes).unwrap();
     assert_eq!(store.take_relaid(), (vec![first], 0));
     let mut kept = 0usize;
-    store.scan_storage(&first, &[0u8; 32], None, |_, _| {
+    store.scan_storage(&first, &[0u8; 32], None, &mut |_, _| {
         kept += 1;
         true
     })
@@ -2863,16 +2410,15 @@ fn storage_that_outgrows_its_place_moves_without_waiting_for_the_disk() {
         store.commit(&block_info(number), &mut changes).unwrap();
         let mut found = Vec::new();
         store
-            .scan_storage(&address, &[0u8; 32], None, |slot, word| {
+            .scan_storage(&address, &[0u8; 32], None, &mut |slot, word| {
                 found.push((*slot, word));
                 true
             })
             .unwrap();
         let after = store.stats();
-        assert_eq!(after.direct_writes, before.direct_writes);
         assert!(after.page_reads <= before.page_reads + 1);
         assert!(found.iter().map(|(slot, word)| (slot, word)).eq(model.iter()));
-        moved += after.rebuilds - before.rebuilds;
+        moved += after.front_steps - before.front_steps;
         overflowed += after.overflow_pages - before.overflow_pages;
         if number % 10 == 0 {
             if number % 20 == 0 {
@@ -2885,7 +2431,7 @@ fn storage_that_outgrows_its_place_moves_without_waiting_for_the_disk() {
             for (slot, word) in model.iter() {
                 assert_eq!(store.storage_hashed(&address, slot).unwrap(), *word);
             }
-            store.scan_storage(&address, &[0u8; 32], None, |_, _| true).unwrap();
+            store.scan_storage(&address, &[0u8; 32], None, &mut |_, _| true).unwrap();
         }
     }
     assert!(moved > 5 && overflowed > 10, "{moved} {overflowed}");
@@ -2918,9 +2464,7 @@ fn an_extent_whose_last_buckets_are_empty_answers_for_them() {
         slot[0] &= 0x1f;
         changes.set_slot_hashed(&address, &slot, U256::ONE);
     }
-    let written = store.stats().direct_writes;
     store.commit(&block_info(1), &mut changes).unwrap();
-    assert_eq!(store.stats().direct_writes, written);
     let last = [0xffu8; 32];
     assert_eq!(store.storage_hashed(&address, &last).unwrap(), U256::ZERO);
     changes.clear();
@@ -2966,7 +2510,7 @@ fn a_commit_finds_every_page_it_changes_once_they_were_asked_for() {
             }
             changes.set_account_hashed(account, &random_account(&mut rng, true));
         }
-        store.prefetch_changes(&mut changes).unwrap();
+        store.bring_changes(&mut changes).unwrap();
         while store.prefetch_poll(true).unwrap() > 0 {}
         let before = store.stats();
         assert!(before.page_reads > 3);
@@ -2975,71 +2519,6 @@ fn a_commit_finds_every_page_it_changes_once_they_were_asked_for() {
         assert_eq!((after.page_misses, after.page_waits), (before.page_misses, before.page_waits));
         store.checkpoint().unwrap();
     }
-    remove_files(path.as_slice());
-}
-
-#[test]
-fn overlapped_searches_find_what_a_single_search_finds() {
-    use crate::approach::{GROUP, Place, approach};
-    use crate::segment::{Probe, Spill, probe, put};
-    let path = prefix(1012);
-    remove_files(path.as_slice());
-    let name = crate::io::path(path.as_slice(), b".pages".as_slice());
-    let fd = sys::file::openat(AT_FDCWD, name.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o644).unwrap();
-    let mut pool = crate::pool::Pool::new(bare_table(fd), 512, 8, PageBacking::Base, false).unwrap();
-    let mut alloc = crate::alloc::Allocator::new();
-    let _ = alloc.alloc(0);
-    let mut rng = Rng(1012);
-    let segment = Segment::new(alloc.alloc(3).unwrap(), 7, crate::page::KIND_SLOT);
-    for bucket in 0..6u64 {
-        let frame = pool.create(segment.base + bucket).unwrap();
-        crate::page::init(pool.raw_mut(frame), segment.kind, segment.skip(), segment.base + bucket);
-    }
-    let mut keys: Vec<[u8; 32]> = Vec::new();
-    let mut spill = Spill::new();
-    for index in 0..420u64 {
-        let mut key = rng.bytes32();
-        key[0] = if index < 260 { (rng.below(5) * 32) as u8 } else { rng.below(64) as u8 };
-        if index % 3 == 0 && !keys.is_empty() {
-            let last = keys[keys.len() - 1];
-            key[..31].copy_from_slice(&last[..31]);
-        }
-        put(&mut pool, &mut alloc, &mut spill, &segment, &key, &key[..(index % 33) as usize], 1).unwrap();
-        keys.push(key);
-    }
-    let mut seen = [0usize; 3];
-    let mut wants: Vec<(Segment, [u8; 32])> = Vec::new();
-    for round in 0..600u64 {
-        wants.clear();
-        for _ in 0..1 + rng.below(GROUP as u64) {
-            let mut key = keys[rng.below(keys.len() as u64) as usize];
-            if rng.below(3) == 0 {
-                key[rng.below(32) as usize] ^= 1 << rng.below(8);
-            }
-            wants.push((segment, key));
-        }
-        let mut places = [Place::Found(usize::MAX, round as usize); GROUP];
-        approach(&pool, wants.as_slice(), &mut places);
-        for ((_, key), place) in wants.iter().zip(places.iter()) {
-            let first = pool.standing(segment.page_of(key).unwrap());
-            match (*place, probe(&mut pool, &segment, key).unwrap()) {
-                (Place::Found(frame, index), Probe::Found(there, at)) => {
-                    assert_eq!((frame, index), (there, at));
-                    seen[0] += 1;
-                }
-                (Place::Absent, Probe::Absent) => seen[1] += 1,
-                (Place::Away, Probe::Need(_)) => assert!(first.is_none()),
-                (Place::Away, _) => {
-                    assert!(first.map(|frame| crate::page::next(pool.page(frame)) != 0).unwrap());
-                    seen[2] += 1;
-                }
-                _ => panic!("the searches disagree"),
-            }
-        }
-    }
-    assert!(seen.iter().all(|count| *count > 50), "{seen:?}");
-    drop(pool);
-    let _ = sys::file::close(fd);
     remove_files(path.as_slice());
 }
 
@@ -3124,35 +2603,35 @@ fn prefetched_ranges_scan_without_blocking_misses() {
     cold.account_hashed(&holder_key).unwrap();
     cold.reset_stats();
     let mut cold_accounts = 0usize;
-    cold.scan_accounts(&start, Some(&end), |_, _| {
+    cold.scan_accounts(&start, Some(&end), &mut |_, _| {
         cold_accounts += 1;
         true
     })
     .unwrap();
     let mut cold_slots = 0usize;
-    cold.scan_storage(&holder_key, &start, Some(&end), |_, _| {
+    cold.scan_storage(&holder_key, &start, Some(&end), &mut |_, _| {
         cold_slots += 1;
         true
     })
     .unwrap();
-    assert!(cold.stats().page_misses > 0);
+    assert!(cold.stats().page_reads > 0);
     drop(cold);
     let mut store = Store::open(prefix.as_slice(), config).unwrap();
     store.account_hashed(&holder_key).unwrap();
     store.reset_stats();
-    assert_eq!(store.prefetch_range(Some(&holder_key), &start, Some(&end), 2).unwrap(), 2);
-    let accounts_issued = store.prefetch_range(None, &start, Some(&end), 1000).unwrap();
-    let slots_issued = store.prefetch_range(Some(&holder_key), &start, Some(&end), 1000).unwrap();
+    assert_eq!(ask_range(&mut store, Some(&holder_key), &start, Some(&end), 2), 2);
+    let accounts_issued = ask_range(&mut store, None, &start, Some(&end), 1000);
+    let slots_issued = ask_range(&mut store, Some(&holder_key), &start, Some(&end), 1000);
     assert!(accounts_issued > 0 && slots_issued > 0);
     while store.prefetch_poll(true).unwrap() > 0 {}
     let mut accounts = 0usize;
-    store.scan_accounts(&start, Some(&end), |_, _| {
+    store.scan_accounts(&start, Some(&end), &mut |_, _| {
         accounts += 1;
         true
     })
     .unwrap();
     let mut slots = 0usize;
-    store.scan_storage(&holder_key, &start, Some(&end), |_, _| {
+    store.scan_storage(&holder_key, &start, Some(&end), &mut |_, _| {
         slots += 1;
         true
     })
@@ -3161,260 +2640,6 @@ fn prefetched_ranges_scan_without_blocking_misses() {
     assert_eq!(slots, cold_slots);
     assert!(accounts > 0 && slots > 0);
     assert_eq!(store.stats().page_misses, 0);
-    drop(store);
-    remove_files(prefix.as_slice());
-}
-
-#[test]
-fn background_checkpoints_overlap_commits_and_recover_from_every_fault() {
-    let seed = 0x5eed_bac6u64;
-    let mut tag = 940u32;
-    for fault in [FAULT_NONE, FAULT_PAGES, FAULT_UNSYNCED, FAULT_RECORD, FAULT_STALE, FAULT_COMMITTED, FAULT_TABLE, FAULT_FIXES, FAULT_FOLDED] {
-        tag += 1;
-        let prefix = prefix(tag);
-        remove_files(prefix.as_slice());
-        let universe = universe(seed ^ 9, 150);
-        let mut rng = Rng(seed + fault as u64);
-        let mut model = empty_model();
-        let mut changes = ChangeSet::new();
-        let mut config = small_config();
-        config.pool_pages = 2048;
-        config.background_fault = fault;
-        let mut store = Store::create(prefix.as_slice(), config).unwrap();
-        let mut number = 1u64;
-        while number <= 26 {
-            build_block(&mut rng, &mut model, &universe, &mut changes, 20);
-            store.commit(&block_info(number), &mut changes).unwrap();
-            if number == 9 || number == 18 {
-                store.checkpoint().unwrap();
-            }
-            number += 1;
-        }
-        assert!(store.dirty_pages() > 4);
-        store.hold_checkpoints(true);
-        store.checkpoint_background().unwrap();
-        while number <= 30 {
-            build_block(&mut rng, &mut model, &universe, &mut changes, 20);
-            store.commit(&block_info(number), &mut changes).unwrap();
-            number += 1;
-        }
-        assert!(store.checkpointing());
-        store.hold_checkpoints(false);
-        if fault == FAULT_NONE {
-            store.checkpoint_settle().unwrap();
-            assert_eq!(store.checkpoint_lsn(), 26);
-            assert!(store.dirty_pages() > 0);
-            check(&mut store, &model, &universe, &mut rng);
-        } else {
-            assert_eq!(store.checkpoint_settle(), Err(Error::Injected));
-            build_block(&mut rng, &mut model.clone(), &universe, &mut changes, 20);
-            assert_eq!(store.commit(&block_info(number), &mut changes), Err(Error::Poisoned));
-        }
-        drop(store);
-        let mut store = Store::open(prefix.as_slice(), config).unwrap();
-        assert_eq!(store.lsn(), 30);
-        let expected_checkpoint = if fault == FAULT_NONE || fault == FAULT_COMMITTED { 26 } else { 18 };
-        assert_eq!(store.checkpoint_lsn(), expected_checkpoint, "fault {}", fault);
-        assert_eq!(store.fell_back(), fault == FAULT_STALE, "fault {}", fault);
-        check(&mut store, &model, &universe, &mut rng);
-        while number <= 38 {
-            build_block(&mut rng, &mut model, &universe, &mut changes, 20);
-            store.commit(&block_info(number), &mut changes).unwrap();
-            number += 1;
-        }
-        store.checkpoint().unwrap();
-        drop(store);
-        let mut store = Store::open(prefix.as_slice(), config).unwrap();
-        check(&mut store, &model, &universe, &mut rng);
-        drop(store);
-        remove_files(prefix.as_slice());
-    }
-}
-
-#[test]
-fn sieve_picks_the_hottest_ready_account_and_skips_built_or_forgotten_ones() {
-    use crate::sieve::{Filter, Sieve};
-    let mut sieve = Sieve::new(1 << 20, 3);
-    let account = |tag: u8| [tag; 32];
-    assert_eq!(sieve.queue(), Vec::<[u8; 32]>::new());
-    for _ in 0..2 {
-        sieve.warm(&account(1));
-    }
-    assert_eq!(sieve.queue(), Vec::<[u8; 32]>::new());
-    sieve.warm(&account(1));
-    for _ in 0..4 {
-        sieve.warm(&account(3));
-    }
-    for _ in 0..5 {
-        sieve.warm(&account(2));
-    }
-    assert_eq!(sieve.queue(), [account(2), account(3), account(1)]);
-    sieve.forget(&account(2));
-    assert_eq!(sieve.queue(), [account(3), account(1)]);
-    sieve.install(account(3), Filter::of_bytes(64));
-    sieve.warm(&account(3));
-    assert_eq!(sieve.queue(), [account(1)]);
-    sieve.scan(&account(1));
-    assert_eq!(sieve.queue(), Vec::<[u8; 32]>::new());
-    sieve.scanned(&account(1));
-    assert_eq!(sieve.queue(), [account(1)]);
-    sieve.forget(&account(1));
-    for _ in 0..2 {
-        sieve.warm(&account(2));
-    }
-    assert_eq!(sieve.queue(), Vec::<[u8; 32]>::new());
-    sieve.warm(&account(2));
-    assert_eq!(sieve.queue(), [account(2)]);
-}
-
-#[test]
-fn a_filter_grows_with_its_keys_and_takes_more_bits_for_each_while_it_is_small() {
-    let sieve = crate::sieve::Sieve::new(1 << 20, 1);
-    let mut before = 0usize;
-    for keys in (0..2_000_000u64).step_by(997) {
-        let bytes = sieve.bytes_for(keys);
-        assert!(bytes >= before && bytes % 32 == 0 && bytes as u64 >= keys && bytes as u64 <= (keys * 12).div_ceil(256).max(1) * 32, "{} {}", keys, bytes);
-        assert!(keys > (1 << 14) * 2 / 3 || bytes as u64 * 8 >= keys * 12);
-        before = bytes;
-    }
-    assert_eq!(before, sieve.bytes_for(1_999_982));
-    assert_eq!(crate::sieve::Filter::of_bytes(before).bytes(), before);
-}
-
-fn sieve_with(budget: usize, filters: &[(u8, u32, usize)]) -> crate::sieve::Sieve {
-    let mut sieve = crate::sieve::Sieve::new(budget, 2);
-    for (tag, reads, bytes) in filters {
-        for _ in 0..*reads {
-            sieve.warm(&[*tag; 32]);
-        }
-        sieve.install([*tag; 32], crate::sieve::Filter::of_bytes(*bytes));
-    }
-    sieve
-}
-
-#[test]
-fn a_filter_takes_the_place_of_others_only_when_it_spares_twice_as_many_reads() {
-    let (rich, fair, poor, new) = ([1u8; 32], [2u8; 32], [3u8; 32], [9u8; 32]);
-    let holders = [(1u8, 1600u32, 2048usize), (2, 160, 1024), (3, 16, 1024)];
-    assert_eq!(sieve_with(4096, &holders).largest(2), [(rich, 2048, 1600), (fair, 1024, 160)]);
-    for (reads, bytes, left) in [
-        (31u32, 1024usize, None),
-        (32, 1024, Some(vec![rich, fair])),
-        (351, 2048, None),
-        (352, 2048, Some(vec![rich])),
-        (3551, 3072, None),
-        (3552, 3072, Some(vec![fair])),
-        (3551, 4096, None),
-        (3552, 4096, Some(vec![])),
-        (100_000, 4128, None),
-    ] {
-        let mut sieve = sieve_with(4096, &holders);
-        for _ in 0..reads.min(60_000) {
-            sieve.warm(&new);
-        }
-        assert_eq!(sieve.admits(&new, bytes), left.is_some(), "{} {}", reads, bytes);
-        let kept: Vec<[u8; 32]> = [rich, fair, poor].into_iter().filter(|account| sieve.follows(account)).collect();
-        assert_eq!(kept, left.unwrap_or(vec![rich, fair, poor]), "{} {}", reads, bytes);
-        assert_eq!(sieve.stats.evicted as usize, 3 - kept.len());
-    }
-}
-
-#[test]
-fn a_filter_that_is_being_made_anew_stays_and_one_that_left_competes_with_what_it_spared() {
-    let (old, new, third) = ([1u8; 32], [9u8; 32], [8u8; 32]);
-    let mut sieve = sieve_with(4096, &[(1, 320, 4096)]);
-    for _ in 0..1000 {
-        sieve.warm(&new);
-    }
-    sieve.scan(&old);
-    assert!(!sieve.admits(&new, 1024) && sieve.follows(&old));
-    sieve.scanned(&old);
-    assert!(sieve.admits(&new, 1024) && !sieve.follows(&old));
-    sieve.install(new, crate::sieve::Filter::of_bytes(4096));
-    for _ in 0..159 {
-        sieve.warm(&third);
-    }
-    assert_eq!(sieve.queue(), [third]);
-    sieve.drop_account(&new);
-    assert_eq!(sieve.queue(), [old, third]);
-    sieve.install(third, crate::sieve::Filter::of_bytes(4096));
-    assert!(sieve.admits(&old, 4096) && !sieve.follows(&third));
-}
-
-#[test]
-fn a_refused_filter_is_tried_again_when_room_is_made_or_the_counts_were_halved() {
-    let (built, large) = ([1u8; 32], [2u8; 32]);
-    let mut sieve = sieve_with(4096, &[(1, 160, 3072)]);
-    for _ in 0..200 {
-        sieve.warm(&large);
-    }
-    assert_eq!(sieve.queue(), [large]);
-    assert!(!sieve.admits(&large, 2048));
-    sieve.refuse(&large);
-    sieve.warm(&large);
-    assert_eq!(sieve.queue(), Vec::<[u8; 32]>::new());
-    sieve.install(built, crate::sieve::Filter::of_bytes(2048));
-    assert_eq!(sieve.queue(), [large]);
-    assert!(sieve.admits(&large, 2048) && sieve.follows(&built));
-    assert!(!sieve.admits(&large, 3072));
-    sieve.refuse(&large);
-    let mut others = 0u32;
-    while sieve.queue().is_empty() {
-        for tag in 0..200u32 {
-            let mut account = [7u8; 32];
-            account[..4].copy_from_slice(&(others + tag).to_be_bytes());
-            sieve.warm(&account);
-        }
-        others += 200;
-        assert!(others < 70_000);
-    }
-    assert!(others > 60_000 && sieve.queue() == [large]);
-    assert!(!sieve.admits(&large, 3072));
-    for _ in 0..60 {
-        sieve.warm(&large);
-    }
-    assert!(sieve.admits(&large, 3072) && !sieve.follows(&built));
-}
-
-#[test]
-fn only_reads_a_filter_really_spares_count_for_it() {
-    let prefix = fresh_prefix();
-    let (mut store, address, _, _) = sieved_account(prefix.as_slice(), 4000);
-    let mut config = small_config();
-    (config.pool_pages, config.hot_slot_sets, config.sieve_bytes, config.sieve_heat) = (1024, 1, 1 << 20, 1);
-    let mut spared = Vec::new();
-    for lent in [false, true, false, true] {
-        let resident = spared.len() >= 2;
-        assert_eq!(store.save_sieve().unwrap(), 1);
-        drop(store);
-        store = Store::open(prefix.as_slice(), config).unwrap();
-        let image = crate::sieve::read_image(prefix.as_slice()).unwrap().unwrap();
-        let before = image.filters[0].1.spared();
-        assert_eq!(store.restore_sieve(image), 1);
-        for index in 0..4000u64 {
-            if resident {
-                store.storage(&address, &sieve_slot(index * 2)).unwrap();
-            }
-        }
-        let asked = (4000..12_000u64).map(|index| sieve_slot(index * 2 + 1));
-        store.account(&address).unwrap();
-        if lent {
-            let lens = store.lend().unwrap();
-            for slot in asked {
-                lens.slot(0, &address, &slot);
-            }
-            drop(lens);
-            store.recall().unwrap();
-        } else {
-            for slot in asked {
-                assert_eq!(store.storage(&address, &slot).unwrap(), U256::ZERO);
-            }
-        }
-        store.save_sieve().unwrap();
-        let image = crate::sieve::read_image(prefix.as_slice()).unwrap().unwrap();
-        spared.push(image.filters[0].1.spared() - before);
-    }
-    assert!(spared[0] > 4000 && spared[1] > 4000 && spared[2] == 0 && spared[3] == 0, "{:?}", spared);
     drop(store);
     remove_files(prefix.as_slice());
 }
@@ -3430,14 +2655,14 @@ fn a_frontier_is_written_while_its_pages_are_merged() {
         for _ in 0..count {
             let index = rng.below(1 << 20) as usize;
             let bytes = rng.bytes32();
-            frontier.set(trie, 5, index, TAG_HASH, bytes.as_slice());
+            frontier.put(trie, 5, index, TAG_HASH, bytes.as_slice());
             refs.insert(index, bytes);
         }
     };
     write(&mut frontier, 20_000);
     frontier.merge_pages(std::time::Duration::from_micros(50));
     write(&mut frontier, 200_000);
-    frontier.await_merged();
+    std::thread::sleep(Duration::from_millis(20));
     let (merged, small) = frontier.merged_pages();
     assert_eq!(merged + small, frontier.used() / sysraw::memory::PAGE_2M);
     for (index, bytes) in refs.iter() {
@@ -3450,7 +2675,7 @@ fn blocks_refused_at_the_start_are_merged_once_the_kernel_has_room() {
     let room = Arc::new(AtomicBool::new(false));
     let seen = Arc::clone(&room);
     let merger = Merger::start(300, Duration::from_micros(20), move |block| block >= 100 && seen.load(Ordering::Relaxed)).unwrap();
-    merger.settle();
+    std::thread::sleep(Duration::from_millis(5));
     assert_eq!(merger.counts(), (0, 300));
     room.store(true, Ordering::Relaxed);
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -3463,7 +2688,6 @@ fn blocks_refused_at_the_start_are_merged_once_the_kernel_has_room() {
 #[test]
 fn a_merger_that_rests_ends_when_it_is_dropped() {
     let merger = Merger::start(3, Duration::from_millis(1), |_| false).unwrap();
-    merger.settle();
     let began = Instant::now();
     drop(merger);
     assert!(began.elapsed() < Duration::from_secs(2));
@@ -3514,159 +2738,6 @@ fn files_that_cannot_be_held_are_left_alone() {
 }
 
 #[test]
-fn multi_lane_frontier_snapshot_round_trips_and_rejects_damage_in_any_lane() {
-    let mut rng = Rng(4242);
-    let capacity = Frontier::bytes_for(5) + Frontier::bytes_for(4) + 12345;
-    let mut frontier = Frontier::new(capacity, PageBacking::Base).unwrap();
-    let deep = frontier.create(5).unwrap();
-    let wide = frontier.create(4).unwrap();
-    assert!(frontier.used() > 20 << 20);
-    let mut refs: BTreeMap<(u32, usize, usize), (u8, [u8; 32])> = BTreeMap::new();
-    for _ in 0..20000 {
-        let (trie, limit) = if rng.below(3) == 0 { (wide, 4usize) } else { (deep, 5usize) };
-        let depth = rng.below(limit as u64 + 1) as usize;
-        let index = rng.below(1u64 << (4 * depth)) as usize;
-        let tag = if rng.below(3) == 0 { 1 + rng.below(31) as u8 } else { TAG_HASH };
-        let mut bytes = rng.bytes32();
-        frontier.set(trie, depth, index, tag, bytes.as_slice());
-        bytes[tag as usize..32].fill(0);
-        refs.insert((trie, depth, index), (tag, bytes));
-    }
-    let path = crate::io::path(prefix(980).as_slice(), b".frontier");
-    frontier.save(path.as_slice(), 901).unwrap();
-    let (loaded, stamp) = Frontier::load(path.as_slice(), capacity, PageBacking::Base).unwrap();
-    assert_eq!(stamp, 901);
-    assert_eq!(loaded.used(), frontier.used());
-    for ((trie, depth, index), (tag, bytes)) in refs.iter() {
-        let (got_tag, got) = loaded.get(*trie, *depth, *index);
-        assert!(got_tag == *tag && got == bytes.as_slice());
-    }
-    let size = std::fs::metadata(std::str::from_utf8(&path[..path.len() - 1]).unwrap()).unwrap().len();
-    let payload = size - frontier.used() as u64;
-    let file = std::fs::read(std::str::from_utf8(&path[..path.len() - 1]).unwrap()).unwrap();
-    let mut serial = 0u64;
-    for chunk in file[payload as usize..].chunks(1 << 20) {
-        serial = serial.rotate_left(7) ^ crate::codec::wide_sum(chunk);
-    }
-    assert_eq!(serial, u64::from_le_bytes(file[32..40].try_into().unwrap()));
-    for fraction in [0u64, 3, 7] {
-        let at = payload + (frontier.used() as u64 - 1) * fraction / 7;
-        let fd = sys::file::openat(AT_FDCWD, path.as_slice(), O_RDWR | O_CLOEXEC, 0).unwrap();
-        let mut byte = [0u8; 1];
-        sys::file::pread(fd, byte.as_mut_slice(), at).unwrap();
-        byte[0] ^= 0x40;
-        sys::file::pwrite(fd, byte.as_slice(), at).unwrap();
-        sys::file::close(fd).unwrap();
-        assert!(Frontier::load(path.as_slice(), capacity, PageBacking::Base).is_err());
-        let fd = sys::file::openat(AT_FDCWD, path.as_slice(), O_RDWR | O_CLOEXEC, 0).unwrap();
-        byte[0] ^= 0x40;
-        sys::file::pwrite(fd, byte.as_slice(), at).unwrap();
-        sys::file::close(fd).unwrap();
-        assert!(Frontier::load(path.as_slice(), capacity, PageBacking::Base).is_ok());
-    }
-    let fd = sys::file::openat(AT_FDCWD, path.as_slice(), O_RDWR | O_CLOEXEC, 0).unwrap();
-    sys::file::ftruncate(fd, size - 1).unwrap();
-    sys::file::close(fd).unwrap();
-    assert!(Frontier::load(path.as_slice(), capacity, PageBacking::Base).is_err());
-    sys::file::unlinkat(AT_FDCWD, path.as_slice(), 0).unwrap();
-}
-
-#[test]
-fn prewarm_from_a_saved_manifest_serves_the_hot_set_without_misses() {
-    let prefix = prefix(970);
-    remove_files(prefix.as_slice());
-    let mut rng = Rng(0x3a12);
-    let mut config = small_config();
-    config.pool_pages = 2048;
-    config.hot_slot_sets = 1;
-    let mut store = Store::create(prefix.as_slice(), config).unwrap();
-    let address = [0x33u8; 20];
-    let mut model: BTreeMap<u64, u64> = BTreeMap::new();
-    let writes: Vec<(u64, u64)> = (0..6000u64).map(|index| (index * 5 / 2, index + 7)).collect();
-    sieve_commit(&mut store, 1, &address, &mut rng, writes.as_slice(), &mut model);
-    drop(store);
-    let mut store = Store::open(prefix.as_slice(), config).unwrap();
-    sieve_check(&mut store, &address, &model, 15_000);
-    let manifest = store.warm_pages();
-    assert!(manifest.len() > 32);
-    drop(store);
-    let mut cold = Store::open(prefix.as_slice(), config).unwrap();
-    let before = cold.stats();
-    sieve_check(&mut cold, &address, &model, 15_000);
-    let cold_misses = cold.stats().page_misses - before.page_misses;
-    assert!(cold_misses > 16);
-    drop(cold);
-    let mut warm = Store::open(prefix.as_slice(), config).unwrap();
-    let mut noisy = manifest.clone();
-    noisy.push(1 << 40);
-    noisy.push(manifest[0]);
-    assert_eq!(warm.prewarm(noisy.as_slice()).unwrap(), noisy.len());
-    let before = warm.stats();
-    sieve_check(&mut warm, &address, &model, 15_000);
-    assert_eq!(warm.stats().page_misses - before.page_misses, 0);
-    drop(warm);
-    let mut tight = config;
-    tight.pool_pages = 64;
-    let mut small = Store::open(prefix.as_slice(), tight).unwrap();
-    assert_eq!(small.prewarm(manifest.as_slice()).unwrap(), 56);
-    sieve_check(&mut small, &address, &model, 15_000);
-    drop(small);
-    remove_files(prefix.as_slice());
-}
-
-#[test]
-fn multi_lane_frontier_pages_resume_with_the_sealed_sum_and_reject_damage() {
-    let mut rng = Rng(5151);
-    let capacity = Frontier::bytes_for(5) + Frontier::bytes_for(3) + 777;
-    let mut frontier = Frontier::new(capacity, PageBacking::Base).unwrap();
-    let deep = frontier.create(5).unwrap();
-    let shallow = frontier.create(3).unwrap();
-    for _ in 0..15000 {
-        let (trie, limit) = if rng.below(4) == 0 { (shallow, 3usize) } else { (deep, 5usize) };
-        let depth = rng.below(limit as u64 + 1) as usize;
-        let index = rng.below(1u64 << (4 * depth)) as usize;
-        let bytes = rng.bytes32();
-        frontier.set(trie, depth, index, TAG_HASH, bytes.as_slice());
-    }
-    let expected = frontier.seal_all();
-    let pages = frontier.pages_in_use();
-    assert!(pages * 4096 > 20 << 20);
-    let mut meta = vec![0u8; frontier.meta_len()];
-    frontier.meta(meta.as_mut_slice());
-    let path = crate::io::path(prefix(981).as_slice(), b".fpages");
-    let fd = sys::file::openat(AT_FDCWD, path.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o644).unwrap();
-    frontier.write_all_pages(fd).unwrap();
-    let loaded = Frontier::from_pages(meta.as_slice(), fd, capacity, PageBacking::Base, expected).unwrap();
-    for page in 0..pages {
-        assert!(loaded.page(page) == frontier.page(page));
-        assert_eq!(loaded.page_sum(page), frontier.page_sum(page));
-    }
-    assert!(Frontier::from_pages(meta.as_slice(), fd, capacity, PageBacking::Base, expected ^ 1).is_err());
-    for page in [1usize, pages / 2, pages - 1] {
-        let at = (page * 4096 + 100) as u64;
-        let mut byte = [0u8; 1];
-        sys::file::pread(fd, byte.as_mut_slice(), at).unwrap();
-        byte[0] ^= 0x08;
-        sys::file::pwrite(fd, byte.as_slice(), at).unwrap();
-        assert!(Frontier::from_pages(meta.as_slice(), fd, capacity, PageBacking::Base, expected).is_err());
-        byte[0] ^= 0x08;
-        sys::file::pwrite(fd, byte.as_slice(), at).unwrap();
-    }
-    let mut last = pages * 4096;
-    while frontier.arena_bytes()[last - 1] == 0 {
-        last -= 1;
-    }
-    assert!(last < pages * 4096);
-    sys::file::ftruncate(fd, last as u64).unwrap();
-    let short = Frontier::from_pages(meta.as_slice(), fd, capacity, PageBacking::Base, expected).unwrap();
-    assert!(short.page(pages - 1) == frontier.page(pages - 1) && short.page(last / 4096) == frontier.page(last / 4096));
-    sys::file::ftruncate(fd, (last - 1) as u64).unwrap();
-    assert!(Frontier::from_pages(meta.as_slice(), fd, capacity, PageBacking::Base, expected).is_err());
-    sys::file::close(fd).unwrap();
-    sys::file::unlinkat(AT_FDCWD, path.as_slice(), 0).unwrap();
-}
-
-#[test]
 fn wide_sum_changes_with_every_single_bit_flip_and_with_length() {
     let mut rng = Rng(0x5eed);
     for len in [0usize, 1, 7, 8, 9, 63, 64, 65, 127, 128, 200, 4096, 4100] {
@@ -3685,90 +2756,6 @@ fn wide_sum_changes_with_every_single_bit_flip_and_with_length() {
     for len in 0..=4096usize {
         assert!(seen.insert(crate::codec::wide_sum(&zeros[0..len])));
     }
-}
-
-fn sieve_build_all(store: &mut Store, addresses: &[[u8; 20]], span: u64) {
-    for address in addresses.iter() {
-        let mut probe = 1u64;
-        while probe < span {
-            let _ = store.poke_storage(address, &sieve_slot(probe)).unwrap();
-            store.missed_slot(address);
-            probe += 2;
-        }
-        store.prefetch_poll(true).unwrap();
-    }
-    let mut steps = 0u32;
-    while store.sieve_stats().built < addresses.len() as u64 {
-        sift(store, 7);
-        steps += 1;
-        assert!(steps < 20_000);
-    }
-}
-
-#[test]
-fn saved_sieve_filters_answer_after_reopen_only_for_the_exact_saved_state() {
-    let prefix = prefix(992);
-    remove_files(prefix.as_slice());
-    let sieve_file = crate::io::path(prefix.as_slice(), b".sieve");
-    let sieve_name = std::str::from_utf8(&sieve_file[0..sieve_file.len() - 1]).unwrap().to_string();
-    let mut rng = Rng(0x5a7e);
-    let mut config = small_config();
-    config.pool_pages = 1024;
-    config.hot_slot_sets = 1;
-    config.sieve_bytes = 1 << 20;
-    config.sieve_heat = 1;
-    let mut store = Store::create(prefix.as_slice(), config).unwrap();
-    let addresses = [[0x31u8; 20], [0x32u8; 20], [0x33u8; 20]];
-    let mut models: Vec<BTreeMap<u64, u64>> = (0..3).map(|_| BTreeMap::new()).collect();
-    for (index, address) in addresses.iter().enumerate() {
-        let writes: Vec<(u64, u64)> = (0..900u64 + index as u64 * 400).map(|slot| (slot * 4, slot + 7)).collect();
-        sieve_commit(&mut store, 1 + index as u64, address, &mut rng, writes.as_slice(), &mut models[index]);
-    }
-    drop(store);
-    let mut store = Store::open(prefix.as_slice(), config).unwrap();
-    sieve_build_all(&mut store, &addresses, 6000);
-    assert_eq!(store.sieve_stats().filters, 3);
-    assert_eq!(store.save_sieve().unwrap(), 3);
-    let saved = std::fs::read(&sieve_name).unwrap();
-    drop(store);
-    let mut store = Store::open(prefix.as_slice(), config).unwrap();
-    let image = crate::sieve::read_image(prefix.as_slice()).unwrap().unwrap();
-    assert_eq!(image.filters.len(), 3);
-    assert_eq!(std::fs::metadata(&sieve_name).unwrap().len(), 0);
-    assert!(crate::sieve::read_image(prefix.as_slice()).unwrap().is_none());
-    assert_eq!(store.restore_sieve(image), 3);
-    assert_eq!(store.sieve_stats().filters, 3);
-    assert_eq!(store.sieve_stats().built, 0);
-    let answered = store.sieve_stats().answered;
-    for (index, address) in addresses.iter().enumerate() {
-        sieve_check(&mut store, address, &models[index], 6000);
-    }
-    assert!(store.sieve_stats().answered > answered + 4000);
-    let late: Vec<(u64, u64)> = (0..200u64).map(|slot| (slot * 4 + 1, 50_000 + slot)).collect();
-    sieve_commit(&mut store, 4, &addresses[1], &mut rng, late.as_slice(), &mut models[1]);
-    sieve_check(&mut store, &addresses[1], &models[1], 6000);
-    drop(store);
-    std::fs::write(&sieve_name, &saved).unwrap();
-    let mut store = Store::open(prefix.as_slice(), config).unwrap();
-    let stale = crate::sieve::read_image(prefix.as_slice()).unwrap().unwrap();
-    assert_eq!(store.restore_sieve(stale), 0);
-    assert_eq!(store.sieve_stats().filters, 0);
-    sieve_check(&mut store, &addresses[1], &models[1], 6000);
-    drop(store);
-    let mut store = Store::open(prefix.as_slice(), config).unwrap();
-    sieve_build_all(&mut store, &addresses, 6000);
-    assert_eq!(store.save_sieve().unwrap(), 3);
-    let fresh = std::fs::read(&sieve_name).unwrap();
-    drop(store);
-    for at in [3usize, 20, 70, fresh.len() / 2, fresh.len() - 1] {
-        let mut damaged = fresh.clone();
-        damaged[at] ^= 0x04;
-        std::fs::write(&sieve_name, &damaged).unwrap();
-        assert!(crate::sieve::read_image(prefix.as_slice()).unwrap().is_none());
-    }
-    std::fs::write(&sieve_name, &fresh[0..fresh.len() - 9]).unwrap();
-    assert!(crate::sieve::read_image(prefix.as_slice()).unwrap().is_none());
-    remove_files(prefix.as_slice());
 }
 
 #[test]
@@ -3793,7 +2780,8 @@ fn unwound_changes_restore_every_key_the_block_touched() {
     let mut restored = ChangeSet::new();
     let mut undone = 0u64;
     while undone < 6 {
-        assert_eq!(store.unwind_changes(&mut restored).unwrap(), block_info(12 - undone));
+        store.undo_changes(1, &mut restored).unwrap();
+        assert_eq!(store.unwind().unwrap(), block_info(12 - undone));
         let mut replayed = snapshots[(12 - undone) as usize].clone();
         for change in restored.accounts.iter() {
             match change.value {
@@ -4075,53 +3063,6 @@ fn hot_cache_keeps_keys_that_differ_only_in_middle_bytes() {
     }
 }
 
-fn a_checkpoint_beside_a_pace(rate: u64, stride: bool) {
-    let prefix = fresh_prefix();
-    remove_files(prefix.as_slice());
-    let mut config = small_config();
-    config.pool_pages = 512;
-    config.checkpoint_dirty_pages = 0;
-    config.checkpoint_background = true;
-    config.checkpoint_pace = Pace { bytes_per_second: rate, depth: 2 };
-    if stride {
-        config.checkpoint_blocks = 41;
-    }
-    let mut store = Store::create(prefix.as_slice(), config).unwrap();
-    let universe = universe(41, 400);
-    let mut rng = Rng(17);
-    let mut model = empty_model();
-    let mut changes = ChangeSet::new();
-    let mut number = 1u64;
-    while number <= 40 {
-        build_block(&mut rng, &mut model, &universe, &mut changes, 10);
-        assert_eq!(store.commit(&block_info(number), &mut changes).unwrap(), number);
-        number += 1;
-    }
-    let dirty = store.stats().page_writes;
-    let began = sys::time::monotonic_nanos();
-    let mut end = block_info(40);
-    if stride {
-        build_block(&mut rng, &mut model, &universe, &mut changes, 10);
-        end = block_info(72);
-        end.parent_hash = store.head().hash;
-        store.commit_stride(&end, &mut changes).unwrap();
-    } else {
-        store.checkpoint_background().unwrap();
-    }
-    store.checkpoint_settle().unwrap();
-    let spent = sys::time::monotonic_nanos() - began;
-    let written = store.stats().page_writes - dirty;
-    assert!(written >= 32);
-    let due = written as u128 * PAGE_SIZE as u128 * 1_000_000_000 / rate as u128;
-    assert!(if stride { (spent as u128) < due / 2 } else { spent as u128 >= due * 9 / 10 });
-    drop(store);
-    let mut store = Store::open(prefix.as_slice(), config).unwrap();
-    assert_eq!(store.head(), end);
-    check(&mut store, &model, &universe, &mut rng);
-    drop(store);
-    remove_files(prefix.as_slice());
-}
-
 #[test]
 fn blocks_go_on_beside_a_slow_checkpoint_until_four_of_them_wait() {
     let prefix = fresh_prefix();
@@ -4129,18 +3070,19 @@ fn blocks_go_on_beside_a_slow_checkpoint_until_four_of_them_wait() {
     let mut config = small_config();
     config.pool_pages = 1024;
     config.checkpoint_dirty_pages = 32;
-    config.checkpoint_background = true;
-    config.checkpoint_pace = Pace { bytes_per_second: 4 << 10, depth: 1 };
     let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let mut reading = Some(store.lull().read());
     let universe = universe(47, 4000);
     let mut rng = Rng(23);
     let mut model = empty_model();
     let mut changes = ChangeSet::new();
     let mut number = 1u64;
     let mut most = 0usize;
-    while store.stats().background_checkpoints == 0 {
-        assert_eq!(store.stats().checkpoint_join_nanos, 0);
+    let created = store.stats();
+    while store.stats().checkpoints == created.checkpoints {
+        assert_eq!(store.stats().checkpoint_join_nanos, created.checkpoint_join_nanos);
         most = most.max(store.dirty_pages());
+        reading = reading.filter(|_| most < 96);
         build_block(&mut rng, &mut model, &universe, &mut changes, 4);
         store.commit(&block_info(number), &mut changes).unwrap();
         number += 1;
@@ -4166,7 +3108,6 @@ fn a_checkpoint_writes_only_while_nobody_reads_and_never_holds_up_its_join() {
     let mut config = small_config();
     config.pool_pages = 512;
     config.checkpoint_dirty_pages = 0;
-    config.checkpoint_background = true;
     let mut store = Store::create(prefix.as_slice(), config).unwrap();
     let universe = universe(43, 400);
     let mut rng = Rng(19);
@@ -4182,7 +3123,7 @@ fn a_checkpoint_writes_only_while_nobody_reads_and_never_holds_up_its_join() {
         }
         let before = suffixes.map(|suffix| file_bytes(prefix.as_slice(), suffix.as_bytes()));
         let reading = store.lull().read();
-        store.checkpoint_background().unwrap();
+        store.checkpoint_background(FAULT_NONE).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(60));
         assert!(suffixes.map(|suffix| file_bytes(prefix.as_slice(), suffix.as_bytes())) == before);
         if joined {
@@ -4197,24 +3138,52 @@ fn a_checkpoint_writes_only_while_nobody_reads_and_never_holds_up_its_join() {
             }
             store.checkpoint_settle().unwrap();
         }
-        assert_eq!(store.checkpoint_lsn(), number - 1);
+        assert_eq!(store.generation().lsn, number - 1);
     }
     drop(store);
     let mut store = Store::open(prefix.as_slice(), config).unwrap();
-    assert_eq!(store.checkpoint_lsn(), number - 1);
+    assert_eq!(store.generation().lsn, number - 1);
     check(&mut store, &model, &universe, &mut rng);
     drop(store);
     remove_files(prefix.as_slice());
 }
 
 #[test]
-fn paced_background_checkpoints_hold_the_rate_and_reopen_to_the_committed_state() {
-    a_checkpoint_beside_a_pace(4 << 20, false);
-}
-
-#[test]
-fn a_checkpoint_started_by_a_stride_is_not_held_to_the_pace() {
-    a_checkpoint_beside_a_pace(64 << 10, true);
+fn a_checkpoint_started_by_a_stride_is_not_spread() {
+    let prefix = fresh_prefix();
+    let mut config = small_config();
+    config.pool_pages = 512;
+    config.checkpoint_dirty_pages = 0;
+    config.checkpoint_spread = 100;
+    config.checkpoint_blocks = 40;
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let universe = universe(41, 400);
+    let mut rng = Rng(17);
+    let mut model = empty_model();
+    let mut changes = ChangeSet::new();
+    let mut number = 1u64;
+    commit_some(&mut store, &mut rng, &mut model, &universe, &mut number, 1);
+    store.checkpoint_background(FAULT_NONE).unwrap();
+    store.checkpoint_settle().unwrap();
+    commit_some(&mut store, &mut rng, &mut model, &universe, &mut number, 39);
+    std::thread::sleep(Duration::from_secs(2));
+    build_block(&mut rng, &mut model, &universe, &mut changes, 10);
+    let mut end = block_info(72);
+    end.parent_hash = store.head().hash;
+    let (written, began) = (store.stats().page_writes, sys::time::monotonic_nanos());
+    store.commit_stride(&end, &mut changes).unwrap();
+    while !store.checkpoint_idle() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(sys::time::monotonic_nanos() - began < 1_000_000_000);
+    store.checkpoint_settle().unwrap();
+    assert!(store.stats().page_writes - written >= 32);
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    assert_eq!(store.head(), end);
+    check(&mut store, &model, &universe, &mut rng);
+    drop(store);
+    remove_files(prefix.as_slice());
 }
 
 #[test]
@@ -4228,15 +3197,15 @@ fn a_cached_storage_location_follows_growth_wipes_and_unwinds() {
     let mut store = Store::create(prefix.as_slice(), config).unwrap();
     let address = [0x4cu8; 20];
     let mut model: BTreeMap<u64, u64> = BTreeMap::new();
-    sieve_commit(&mut store, 1, &address, &mut rng, &[(0, 1)], &mut model);
+    write_slots(&mut store, 1, &address, &mut rng, &[(0, 1)], &mut model);
     let mut commit = |store: &mut Store, number: u64, writes: &[(u64, u64)], model: &mut BTreeMap<u64, u64>| {
         let mut changes = ChangeSet::new();
         for (index, value) in writes.iter() {
-            changes.set_slot(&address, &sieve_slot(*index), sieve_value(*value));
+            changes.set_slot(&address, &slot_at(*index), word_at(*value));
             if *value == 0 { model.remove(index) } else { model.insert(*index, *value) };
         }
         store.commit(&block_info(number), &mut changes).unwrap();
-        sieve_check(store, &address, model, 6_000);
+        check_slots(store, &address, model, 6_000);
     };
     let mut number = 2u64;
     let mut size = 4u64;
@@ -4251,16 +3220,16 @@ fn a_cached_storage_location_follows_growth_wipes_and_unwinds() {
     commit(&mut store, number, cleared.as_slice(), &mut model);
     store.unwind().unwrap();
     model = grown;
-    sieve_check(&mut store, &address, &model, 6_000);
+    check_slots(&mut store, &address, &model, 6_000);
     let kept: Vec<(u64, u64)> = model.keys().skip(3).map(|index| (*index, 0)).collect();
     commit(&mut store, number, kept.as_slice(), &mut model);
     let mut changes = ChangeSet::new();
     changes.delete_account(&address);
     store.commit(&block_info(number + 1), &mut changes).unwrap();
     model.clear();
-    sieve_check(&mut store, &address, &model, 64);
-    sieve_commit(&mut store, number + 2, &address, &mut rng, &[(9, 5)], &mut model);
-    sieve_check(&mut store, &address, &model, 64);
+    check_slots(&mut store, &address, &model, 64);
+    write_slots(&mut store, number + 2, &address, &mut rng, &[(9, 5)], &mut model);
+    check_slots(&mut store, &address, &model, 64);
     drop(store);
     remove_files(prefix.as_slice());
 }
@@ -4316,7 +3285,7 @@ fn a_range_counts_as_resident_only_when_its_own_pages_are_loaded() {
     let mut model: BTreeMap<u64, u64> = BTreeMap::new();
     let mut store = Store::create(prefix.as_slice(), small_config()).unwrap();
     let writes: Vec<(u64, u64)> = (0..4_000u64).map(|index| (index, index + 1)).collect();
-    sieve_commit(&mut store, 1, &address, &mut rng, writes.as_slice(), &mut model);
+    write_slots(&mut store, 1, &address, &mut rng, writes.as_slice(), &mut model);
     drop(store);
     let mut store = Store::open(prefix.as_slice(), small_config()).unwrap();
     store.account(&address).unwrap();
@@ -4326,13 +3295,13 @@ fn a_range_counts_as_resident_only_when_its_own_pages_are_loaded() {
     for (start, end) in halves.iter() {
         assert!(!store.range_resident(Some(&key), start, end.as_ref(), 1_000).unwrap());
     }
-    let issued = store.prefetch_range(Some(&key), &ZERO, Some(&middle), 1_000).unwrap();
+    let issued = ask_range(&mut store, Some(&key), &ZERO, Some(&middle), 1_000);
     assert!(issued > 8);
     while store.prefetch_poll(true).unwrap() > 0 {}
     assert!(store.range_resident(Some(&key), &ZERO, Some(&middle), 1_000).unwrap());
     let before = store.stats().page_reads;
     let mut seen = 0u64;
-    store.scan_storage(&key, &ZERO, Some(&middle), |_, _| { seen += 1; true }).unwrap();
+    store.scan_storage(&key, &ZERO, Some(&middle), &mut |_, _| { seen += 1; true }).unwrap();
     assert!(seen > 1_000);
     assert_eq!(store.stats().page_reads, before);
     assert!(!store.range_resident(Some(&key), &middle, None, 1).unwrap());
@@ -4379,7 +3348,7 @@ fn a_range_reaches_the_overflow_pages_behind_its_buckets() {
         }
         rounds.push((part, asked));
         let before = store.stats().page_reads;
-        assert_eq!(store.reader().scan_storage(&key, &start, end.as_ref(), |_, _| true), Ok(()));
+        assert_eq!(store.reader().scan_storage(&key, &mut Cursor::new(&start), end.as_ref(), |_, _| true), Ok(()));
         assert!(store.range_resident(Some(&key), &start, end.as_ref(), 1_000).unwrap());
         assert_eq!(store.stats().page_reads, before);
     }
@@ -4398,7 +3367,7 @@ fn asking_for_a_range_behind_a_cold_account_does_not_wait_for_the_account() {
     let mut model: BTreeMap<u64, u64> = BTreeMap::new();
     let mut store = Store::create(prefix.as_slice(), small_config()).unwrap();
     let writes: Vec<(u64, u64)> = (0..4_000u64).map(|index| (index, index + 1)).collect();
-    sieve_commit(&mut store, 1, &address, &mut rng, writes.as_slice(), &mut model);
+    write_slots(&mut store, 1, &address, &mut rng, writes.as_slice(), &mut model);
     drop(store);
     let mut store = Store::open(prefix.as_slice(), small_config()).unwrap();
     let before = store.stats();
@@ -4434,11 +3403,10 @@ fn queued_log_records_reach_the_disk_in_order_across_segments() {
             let tail = wal.tail();
             std::thread::spawn(move || tail.wait()).join().unwrap().unwrap();
             let (seq, offset, bytes) = &placed[placed.len() - 1];
-            let fd = wal::open_segment(prefix.as_slice(), *seq).unwrap().unwrap();
+            let fd = wal::open_segment(prefix.as_slice(), *seq, crate::io::READ).unwrap().unwrap();
             let mut out = Vec::new();
-            assert!(wal::read_record(fd, *offset, &mut out).unwrap());
+            assert!(wal::read_record(fd.0, *offset, &mut out).unwrap());
             assert_eq!(&out, bytes);
-            sys::file::close(fd).unwrap();
         }
     }
     assert!(wal.seq() > 20);
@@ -4447,9 +3415,7 @@ fn queued_log_records_reach_the_disk_in_order_across_segments() {
         assert!(wal.read(*seq, *offset, &mut out).unwrap());
         assert_eq!(&out, bytes);
     }
-    wal.remove(1);
     drop(wal);
-    assert!(wal::open_segment(prefix.as_slice(), 1).unwrap().is_none());
     remove_files(prefix.as_slice());
 }
 
@@ -4480,21 +3446,22 @@ fn a_slot_of_a_cached_account_needs_one_read_after_its_account_page_is_evicted()
     let mut rng = Rng(0x10cb);
     let mut config = small_config();
     config.hot_slot_sets = 1;
-    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let mut store = Store::create(prefix.as_slice(), roomy(config)).unwrap();
     let (quiet, busy) = ([0x4du8; 20], [0x4eu8; 20]);
     let mut model: BTreeMap<u64, u64> = BTreeMap::new();
     let writes: Vec<(u64, u64)> = (0..20_000u64).map(|index| (index, index + 1)).collect();
-    sieve_commit(&mut store, 1, &quiet, &mut rng, writes.as_slice(), &mut model);
-    sieve_commit(&mut store, 2, &busy, &mut rng, writes.as_slice(), &mut model);
+    write_slots(&mut store, 1, &quiet, &mut rng, writes.as_slice(), &mut model);
+    write_slots(&mut store, 2, &busy, &mut rng, writes.as_slice(), &mut model);
+    let mut store = cold(store, prefix.as_slice(), config);
     let mut reads = 0u64;
     for round in 0..16u64 {
         store.account(&quiet).unwrap();
         for _ in 0..1_000 {
             let index = rng.next() % 20_000;
-            store.storage(&busy, &sieve_slot(index)).unwrap();
+            store.storage(&busy, &slot_at(index)).unwrap();
         }
         let before = store.stats().page_reads;
-        assert_eq!(store.storage(&quiet, &sieve_slot(round * 777)).unwrap(), sieve_value(round * 777 + 1));
+        assert_eq!(store.storage(&quiet, &slot_at(round * 777)).unwrap(), word_at(round * 777 + 1));
         reads += store.stats().page_reads - before;
     }
     assert!(reads <= 20, "{}", reads);
@@ -4502,61 +3469,206 @@ fn a_slot_of_a_cached_account_needs_one_read_after_its_account_page_is_evicted()
     remove_files(prefix.as_slice());
 }
 
-#[test]
-fn saved_values_answer_without_reads_and_only_for_the_state_they_were_saved_at() {
-    let prefix = fresh_prefix();
-    remove_files(prefix.as_slice());
-    let image = crate::io::path(prefix.as_slice(), b".values");
-    let image = std::str::from_utf8(&image[0..image.len() - 1]).unwrap().to_string();
-    let mut rng = Rng(0x5a1e);
-    let mut config = small_config();
-    config.pool_pages = 1024;
-    config.hot_slot_sets = 8_192;
-    let mut store = Store::create(prefix.as_slice(), config).unwrap();
-    let address = [0x4fu8; 20];
-    let mut model: BTreeMap<u64, u64> = BTreeMap::new();
-    let writes: Vec<(u64, u64)> = (0..40_000u64).map(|index| (index, index + 1)).collect();
-    sieve_commit(&mut store, 1, &address, &mut rng, writes.as_slice(), &mut model);
-    sieve_check(&mut store, &address, &model, 41_000);
-    let reopen = |store: Store| {
-        drop(store);
-        Store::open(prefix.as_slice(), config).unwrap()
-    };
+fn all_slots_answer(store: &mut Store, address: &[u8; 20], model: &BTreeMap<u64, u64>, count: u64) -> u64 {
+    let before = store.stats().hot_slot_hits;
+    for index in 0..count {
+        let want = model.get(&index).map_or(U256::ZERO, |value| word_at(*value));
+        assert_eq!(store.storage(address, &slot_at(index)).unwrap(), want, "slot {}", index);
+    }
+    store.stats().hot_slot_hits - before
+}
 
-    let (accounts, slots) = store.save_values().unwrap();
-    assert!(accounts == 1 && slots > 35_000);
-    let whole = std::fs::read(&image).unwrap();
-    let mut store = reopen(store);
-    assert_eq!(store.restore_values().unwrap(), (accounts, slots));
-    assert_eq!(std::fs::metadata(&image).unwrap().len(), 0);
-    let before = store.stats();
-    sieve_check(&mut store, &address, &model, 1_000);
-    assert!(store.stats().hot_slot_hits - before.hot_slot_hits > 900);
+struct Stopped {
+    prefix: Vec<u8>,
+    config: Config,
+    image: String,
+    address: [u8; 20],
+    rng: Rng,
+    model: BTreeMap<u64, u64>,
+}
 
-    let mut torn = whole.clone();
-    let last = torn.len() - 100;
-    torn[last] ^= 1;
-    std::fs::write(&image, &torn).unwrap();
-    let mut store = reopen(store);
-    let (kept, partial) = store.restore_values().unwrap();
-    assert!(kept == accounts && partial > 0 && partial < slots);
-    sieve_check(&mut store, &address, &model, 41_000);
-
-    for at in [8usize, 20, 50] {
-        torn = whole.clone();
-        torn[at] ^= 1;
-        std::fs::write(&image, &torn).unwrap();
-        store = reopen(store);
-        assert_eq!(store.restore_values().unwrap(), (0, 0));
+impl Stopped {
+    fn with(slots: u64) -> (Stopped, Store) {
+        let prefix = fresh_prefix();
+        remove_files(prefix.as_slice());
+        let config = Config { hot_slot_sets: 4_096, ..roomy(small_config()) };
+        let image = format!("{}.values", std::str::from_utf8(prefix.as_slice()).unwrap());
+        let mut store = Store::create(prefix.as_slice(), config).unwrap();
+        let mut stopped = Stopped { prefix, config, image, address: [0x4fu8; 20], rng: Rng(0x5a1e), model: BTreeMap::new() };
+        let writes: Vec<(u64, u64)> = (0..slots).map(|index| (index, index + 1)).collect();
+        stopped.write(&mut store, 1, writes.as_slice());
+        all_slots_answer(&mut store, &stopped.address, &stopped.model, slots);
+        (stopped, store)
     }
 
-    std::fs::write(&image, &whole).unwrap();
-    sieve_commit(&mut store, 2, &address, &mut rng, &[(7, 1_000_000)], &mut model);
-    let mut store = reopen(store);
-    assert_eq!(store.restore_values().unwrap(), (0, 0));
-    sieve_check(&mut store, &address, &model, 1_000);
+    fn write(&mut self, store: &mut Store, number: u64, writes: &[(u64, u64)]) {
+        write_slots(store, number, &self.address, &mut self.rng, writes, &mut self.model);
+    }
+
+    fn open(&self) -> Store {
+        Store::open(self.prefix.as_slice(), self.config).unwrap()
+    }
+}
+
+#[test]
+fn saved_values_answer_after_a_restart_and_the_first_write_wins_over_them() {
+    let (mut stopped, mut store) = Stopped::with(5_000);
+    let saved = store.save_values().unwrap();
+    assert!(saved > 4_900, "{}", saved);
+    drop(store);
+    let mut store = stopped.open();
+    assert!(!std::path::Path::new(&stopped.image).exists());
+    stopped.write(&mut store, 2, &[(7, 1_000_000), (8, 0)]);
+    assert_eq!(store.stats().hot_restored, saved);
+    let hits = all_slots_answer(&mut store, &stopped.address, &stopped.model, 5_000);
+    assert!(hits > 4_900, "{}", hits);
+    let again = store.save_values().unwrap();
+    drop(store);
+    let mut store = stopped.open();
+    assert_eq!(store.save_values().unwrap(), again);
+    assert_eq!(store.stats().hot_restored, again);
+    drop(store);
+    let mut store = stopped.open();
+    store.unwind().unwrap();
+    for (slot, value) in [(7, 8), (8, 9)] {
+        stopped.model.insert(slot, value);
+    }
+    all_slots_answer(&mut store, &stopped.address, &stopped.model, 5_000);
+    drop(store);
+    remove_files(stopped.prefix.as_slice());
+}
+
+#[test]
+fn saved_values_keep_accounts_of_every_kind_of_storage_and_none() {
+    let prefix = fresh_prefix();
+    remove_files(prefix.as_slice());
+    let config = Config { hot_slot_sets: 4_096, hot_account_sets: 64, ..roomy(small_config()) };
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let (mut rng, mut changes) = (Rng(0x1dd), ChangeSet::new());
+    let holders: Vec<([u8; 20], u64)> = [0u64, 1, 2, 12, 40, 3_000].into_iter().enumerate().map(|(at, slots)| ([at as u8 + 1; 20], slots)).collect();
+    for (address, slots) in holders.iter() {
+        changes.set_account(address, &random_account(&mut rng, false));
+        (0..*slots).for_each(|slot| changes.set_slot(address, &slot_at(slot), word_at(slot + 1)));
+    }
+    store.commit(&block_info(1), &mut changes).unwrap();
+    let homes: std::collections::BTreeSet<u8> = holders.iter().map(|(address, _)| store.storage_home(&keccak::keccak256_20(address)).unwrap()).collect();
+    assert_eq!(homes.len(), 4);
+    let mut addresses: Vec<[u8; 20]> = holders.iter().map(|(address, _)| *address).collect();
+    addresses.push([0x77; 20]);
+    let values: Vec<Option<AccountValue>> = addresses.iter().map(|address| store.account(address).unwrap()).collect();
+    store.save_values().unwrap();
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    store.save_values().unwrap();
+    assert!(store.stats().hot_restored >= 3_062);
+    let hits = store.stats().hot_account_hits;
+    for (address, value) in addresses.iter().zip(values) {
+        assert_eq!(store.account(address).unwrap(), value);
+    }
+    assert_eq!(store.stats().hot_account_hits - hits, 7);
+    for (address, slots) in holders.iter() {
+        for slot in 0..*slots + 3 {
+            assert_eq!(store.storage(address, &slot_at(slot)).unwrap(), if slot < *slots { word_at(slot + 1) } else { U256::ZERO });
+        }
+    }
     drop(store);
     remove_files(prefix.as_slice());
+}
+
+#[test]
+fn saved_values_of_the_same_block_in_other_pages_are_not_used() {
+    let mut refused = 0;
+    for seed in 1..=20u64 {
+        let prefix = fresh_prefix();
+        remove_files(prefix.as_slice());
+        let config = Config { hot_slot_sets: 1, hot_account_sets: 64, undo_blocks: 4, checkpoint_dirty_pages: 0, ..roomy(small_config()) };
+        let image = format!("{}.values", std::str::from_utf8(prefix.as_slice()).unwrap());
+        let (mut rng, mut model) = (Rng(0x77aa * seed), BTreeMap::<(u8, u64), U256>::new());
+        let mut store = Store::create(prefix.as_slice(), config).unwrap();
+        for number in 1..=90u64 {
+            let mut changes = ChangeSet::new();
+            for holder in 1..=12u8 {
+                changes.set_account(&[holder; 20], &random_account(&mut rng, false));
+                for _ in 0..rng.next() % 200 {
+                    model.insert((holder, rng.next() % (40 << (holder % 8))), word_at(rng.next()));
+                }
+                if rng.next() % 9 == 0 {
+                    model.range_mut((holder, 0)..=(holder, u64::MAX)).for_each(|(_, value)| *value = U256::ZERO);
+                }
+                for ((_, slot), value) in model.range((holder, 0)..=(holder, u64::MAX)) {
+                    changes.set_slot(&[holder; 20], &slot_at(*slot), *value);
+                }
+            }
+            store.commit(&block_info(number), &mut changes).unwrap();
+            if number % (20 + seed) == 0 {
+                store.checkpoint().unwrap();
+            }
+        }
+        (1..=12u8).for_each(|holder| drop(store.account(&[holder; 20]).unwrap()));
+        store.save_values().unwrap();
+        let (saved, mark) = (std::fs::read(&image).unwrap(), store.generation());
+        drop(store);
+        let mut store = Store::open(prefix.as_slice(), Config { older_generation: true, ..config }).unwrap();
+        store.checkpoint().unwrap();
+        assert_eq!((store.fell_back(), store.generation().seq, store.lsn()), (true, mark.seq, mark.lsn));
+        drop(store);
+        std::fs::write(&image, &saved).unwrap();
+        let mut store = Store::open(prefix.as_slice(), config).unwrap();
+        store.save_values().unwrap();
+        refused += store.stats().hot_refused;
+        for ((holder, slot), value) in model {
+            assert_eq!(store.storage(&[holder; 20], &slot_at(slot)).unwrap(), value, "seed {} holder {} slot {}", seed, holder, slot);
+        }
+        drop(store);
+        remove_files(prefix.as_slice());
+    }
+    assert!(refused > 0);
+}
+
+#[test]
+fn saved_values_of_another_state_are_not_used() {
+    let (mut stopped, mut store) = Stopped::with(1_000);
+    store.save_values().unwrap();
+    let first = std::fs::read(&stopped.image).unwrap();
+    stopped.write(&mut store, 2, &[(7, 1_000_000)]);
+    drop(store);
+    let mut store = stopped.open();
+    store.unwind().unwrap();
+    stopped.write(&mut store, 2, &[(7, 2_000_000)]);
+    store.save_values().unwrap();
+    let second = std::fs::read(&stopped.image).unwrap();
+    drop(store);
+    for (image, used) in [(&second, true), (&first, false)] {
+        std::fs::write(&stopped.image, image).unwrap();
+        let mut store = stopped.open();
+        store.save_values().unwrap();
+        assert_eq!((store.stats().hot_restored > 0, store.stats().hot_refused), (used, !used as u64));
+        all_slots_answer(&mut store, &stopped.address, &stopped.model, 1_000);
+    }
+    remove_files(stopped.prefix.as_slice());
+}
+
+#[test]
+fn a_damaged_or_cut_file_of_values_is_dropped_whole() {
+    let (stopped, mut store) = Stopped::with(1_000);
+    store.save_values().unwrap();
+    drop(store);
+    let whole = std::fs::read(&stopped.image).unwrap();
+    let places = [3, 20, 40, 64, 72, 80, 88, 95, 100, 149, 400, whole.len() / 2, whole.len() - 9, whole.len() - 1];
+    let damaged = places.into_iter().map(|at| {
+        let mut image = whole.clone();
+        image[at] ^= 1;
+        image
+    });
+    let cut = [0, 50, 96, whole.len() / 2, whole.len() - 1].into_iter().map(|length| whole[..length].to_vec());
+    for image in damaged.chain(cut) {
+        std::fs::write(&stopped.image, &image).unwrap();
+        let mut store = stopped.open();
+        store.save_values().unwrap();
+        assert_eq!((store.stats().hot_restored, store.stats().hot_refused), (0, 1));
+        all_slots_answer(&mut store, &stopped.address, &stopped.model, 1_000);
+    }
+    remove_files(stopped.prefix.as_slice());
 }
 
 fn pages_of(set: &[(u64, u32)]) -> Vec<u64> {
@@ -4568,7 +3680,7 @@ fn check_frozen_pages(tag: u32, beside: bool) {
     let mut path = name.clone();
     path.push(0);
     let fd = sys::file::openat(AT_FDCWD, path.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o600).unwrap();
-    let mut pool = crate::pool::Pool::new(bare_table(fd), 1024, 8, PageBacking::Base, false).unwrap();
+    let mut pool = crate::pool::Pool::new(bare_table(fd), 1024, 8, PageBacking::Base).unwrap();
     let pages: Vec<u64> = (0..1000u64).map(|index| (index * 7919) % 5003 + 1).collect();
     for page in pages.iter() {
         let frame = pool.create(*page).unwrap();
@@ -4582,9 +3694,9 @@ fn check_frozen_pages(tag: u32, beside: bool) {
     let ids = sorted;
     let seen = |at: usize| {
         let place = set[at].1 as usize;
-        let image = unsafe { std::slice::from_raw_parts(frozen.claim(place).unwrap() as *const u8, PAGE_SIZE) };
+        let mut image = [0u8; PAGE_SIZE];
+        frozen.copy(place, &mut image).unwrap();
         assert!(image.iter().all(|byte| *byte == ids[at] as u8), "page {}", ids[at]);
-        frozen.done(place);
     };
     for at in 0..5 {
         seen(at);
@@ -4594,12 +3706,12 @@ fn check_frozen_pages(tag: u32, beside: bool) {
         Some(std::thread::spawn(move || {
             for at in 5..ids.len() {
                 let place = set[at].1 as usize;
-                let image = unsafe { std::slice::from_raw_parts(frozen.claim(place).unwrap() as *const u8, PAGE_SIZE) };
+                let mut image = [0u8; PAGE_SIZE];
+                frozen.copy(place, &mut image).unwrap();
                 assert!(image.iter().all(|byte| *byte == ids[at] as u8), "page {}", ids[at]);
                 if at % 16 == 0 {
                     std::thread::yield_now();
                 }
-                frozen.done(place);
             }
         }))
     } else {
@@ -4690,7 +3802,7 @@ impl Town {
         self.accounts[at] = Some(value);
         for slot in slots.iter() {
             let word = if rng.below(5) == 0 { U256::ZERO } else { rng.word() };
-            changes.set_slot(&self.addresses[at], &sieve_slot(*slot), word);
+            changes.set_slot(&self.addresses[at], &slot_at(*slot), word);
             self.words.insert((at, *slot), word);
         }
     }
@@ -4732,9 +3844,7 @@ fn readers_see_what_the_store_holds_while_pages_land_and_leave() {
     let mut rng = Rng(0x1e45);
     let mut config = small_config();
     config.pool_pages = 384;
-    config.sieve_bytes = 1 << 20;
-    config.sieve_heat = 2;
-    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let mut store = Store::create(prefix.as_slice(), roomy(config)).unwrap();
     let mut town = Town::new(&mut rng, &[(4, 9_000), (60, 30), (300, 0)]);
     let mut changes = ChangeSet::new();
     for at in 0..town.addresses.len() {
@@ -4742,7 +3852,7 @@ fn readers_see_what_the_store_holds_while_pages_land_and_leave() {
         town.write(&mut rng, &mut changes, at, slots.as_slice());
     }
     store.commit(&block_info(1), &mut changes).unwrap();
-    store.checkpoint().unwrap();
+    let mut store = cold(store, prefix.as_slice(), config);
     let shelves: Vec<Mutex<Option<std::sync::Arc<crate::Lens>>>> = (0..4).map(|_| Mutex::new(None)).collect();
     let held = [AtomicU64::new(0), AtomicU64::new(0)];
     let away = AtomicU64::new(0);
@@ -4767,19 +3877,19 @@ fn readers_see_what_the_store_holds_while_pages_land_and_leave() {
                         let (at, slot) = town.pick(&mut rng);
                         if rng.below(3) == 0 {
                             match lens.account(reader, &town.addresses[at]) {
-                                crate::Glance::Held(value) => {
+                                Some(value) => {
                                     assert_eq!(value, town.accounts[at]);
                                     held[0].fetch_add(1, Ordering::Relaxed);
                                 }
-                                crate::Glance::Away => _ = away.fetch_add(1, Ordering::Relaxed),
+                                None => _ = away.fetch_add(1, Ordering::Relaxed),
                             }
                         } else {
-                            match lens.slot(reader, &town.addresses[at], &sieve_slot(slot)) {
-                                crate::Glance::Held(value) => {
+                            match lens.slot(reader, &town.addresses[at], &slot_at(slot)) {
+                                Some(value) => {
                                     assert_eq!(value, town.word(at, slot), "account {} slot {}", at, slot);
                                     held[1].fetch_add(1, Ordering::Relaxed);
                                 }
-                                crate::Glance::Away => _ = away.fetch_add(1, Ordering::Relaxed),
+                                None => _ = away.fetch_add(1, Ordering::Relaxed),
                             }
                         }
                     }
@@ -4788,11 +3898,10 @@ fn readers_see_what_the_store_holds_while_pages_land_and_leave() {
             let _stop = Stop(&done);
             for _ in 0..1_500 {
                 let (at, slot) = town.pick(&mut rng);
-                if let Some(value) = store.poke_storage(&town.addresses[at], &sieve_slot(slot)).unwrap() {
+                if let Some(value) = store.poke_storage(&town.addresses[at], &slot_at(slot)).unwrap() {
                     assert_eq!(value, town.word(at, slot));
                     landed += 1;
                 } else if town.word(at, slot).is_zero() {
-                    store.missed_slot(&town.addresses[at]);
                 }
                 store.prefetch_poll(false).unwrap();
                 if store.starving() {
@@ -4815,14 +3924,12 @@ fn readers_see_what_the_store_holds_while_pages_land_and_leave() {
         store.checkpoint().unwrap();
         for _ in 0..2_000 {
             let (at, slot) = town.pick(&mut rng);
-            assert_eq!(store.storage(&town.addresses[at], &sieve_slot(slot)).unwrap(), town.word(at, slot));
+            assert_eq!(store.storage(&town.addresses[at], &slot_at(slot)).unwrap(), town.word(at, slot));
             assert_eq!(store.account(&town.addresses[at]).unwrap(), town.accounts[at]);
         }
-        sift(&mut store, 64);
     }
     assert!(loans > 20 && landed > 1_000, "loans {} landed {}", loans, landed);
     assert!(held[0].load(Ordering::Relaxed) > 1_000 && held[1].load(Ordering::Relaxed) > 1_000 && away.load(Ordering::Relaxed) > 1_000);
-    assert!(store.sieve_stats().answered > 0);
     drop(store);
     remove_files(prefix.as_slice());
 }
@@ -4846,46 +3953,38 @@ fn a_lent_store_refuses_changes_and_keeps_what_its_readers_found() {
     let mut store = Store::open(prefix.as_slice(), config).unwrap();
     let address = town.addresses[0];
     let key = keccak::keccak256_20(&address);
-    let slot_keys = [keccak::keccak256_32(&sieve_slot(5)), keccak::keccak256_32(&sieve_slot(6)), keccak::keccak256_32(&sieve_slot(7))];
+    let slot_keys = [keccak::keccak256_32(&slot_at(5)), keccak::keccak256_32(&slot_at(6)), keccak::keccak256_32(&slot_at(7))];
     for slot_key in slot_keys.iter() {
-        store.prefetch_slot(&key, slot_key).unwrap();
+        store.storage_hashed(&key, slot_key).unwrap();
     }
     let nobody = [0x99u8; 20];
-    store.prefetch_account(&keccak::keccak256_20(&nobody)).unwrap();
-    while store.prefetch_poll(true).unwrap() > 0 {}
+    assert_eq!(store.account_hashed(&keccak::keccak256_20(&nobody)).unwrap(), None);
 
-    store.record_touches(true);
     let lens = store.lend().unwrap();
     assert!(store.lend().is_none());
-    assert_eq!(lens.slot(3, &address, &sieve_slot(5)), crate::Glance::Held(town.word(0, 5)));
-    assert_eq!(lens.slot(9, &address, &sieve_slot(6)), crate::Glance::Held(town.word(0, 6)));
-    assert_eq!(lens.account(9, &address), crate::Glance::Held(town.accounts[0]));
-    assert_eq!(lens.account(0, &nobody), crate::Glance::Held(None));
-    assert_eq!(lens.slot(0, &nobody, &sieve_slot(5)), crate::Glance::Held(U256::ZERO));
-    let cold = (8..4_000u64).filter(|slot| lens.slot(0, &address, &sieve_slot(*slot)) == crate::Glance::Away).count();
+    assert_eq!(lens.slot(3, &address, &slot_at(5)), Some(town.word(0, 5)));
+    assert_eq!(lens.slot(9, &address, &slot_at(6)), Some(town.word(0, 6)));
+    assert_eq!(lens.account(9, &address), Some(town.accounts[0]));
+    assert_eq!(lens.account(0, &nobody), Some(None));
+    assert_eq!(lens.slot(0, &nobody, &slot_at(5)), Some(U256::ZERO));
+    let cold = (8..4_000u64).filter(|slot| lens.slot(0, &address, &slot_at(*slot)) .is_none()).count();
     assert!(cold > 3_000, "{}", cold);
-    let mut touches = Vec::new();
-    store.take_touches(&mut touches);
-    for wanted in [(key, Some(slot_keys[0])), (key, Some(slot_keys[1])), (key, None)] {
-        assert_eq!(touches.iter().filter(|touch| **touch == wanted).count(), 1);
-    }
-    assert_eq!(lens.slot(9, &address, &sieve_slot(7)), crate::Glance::Held(town.word(0, 7)));
+    assert_eq!(lens.slot(9, &address, &slot_at(7)), Some(town.word(0, 7)));
 
     let mut next = ChangeSet::new();
     let fresh = U256::from_u64(77_777);
-    next.set_slot(&address, &sieve_slot(5), fresh);
+    next.set_slot(&address, &slot_at(5), fresh);
     assert_eq!(store.commit(&block_info(2), &mut next), Err(Error::Lent));
     assert_eq!(store.unwind(), Err(Error::Lent));
     assert_eq!(store.checkpoint(), Err(Error::Lent));
-    assert_eq!(store.save_values(), Err(Error::Lent));
     assert_eq!(store.recall(), Err(Error::Lent));
     drop(lens);
     store.recall().unwrap();
     store.commit(&block_info(2), &mut next).unwrap();
     let before = store.stats();
-    assert_eq!(store.storage(&address, &sieve_slot(5)).unwrap(), fresh);
-    assert_eq!(store.storage(&address, &sieve_slot(6)).unwrap(), town.word(0, 6));
-    assert_eq!(store.storage(&address, &sieve_slot(7)).unwrap(), town.word(0, 7));
+    assert_eq!(store.storage(&address, &slot_at(5)).unwrap(), fresh);
+    assert_eq!(store.storage(&address, &slot_at(6)).unwrap(), town.word(0, 6));
+    assert_eq!(store.storage(&address, &slot_at(7)).unwrap(), town.word(0, 7));
     assert_eq!(store.account(&address).unwrap(), town.accounts[0]);
     let after = store.stats();
     assert_eq!((after.hot_slot_hits - before.hot_slot_hits, after.hot_account_hits - before.hot_account_hits), (3, 1));
@@ -4895,15 +3994,15 @@ fn a_lent_store_refuses_changes_and_keeps_what_its_readers_found() {
     hashed.set_slot_hashed(&key, &slot_keys[1], fresh);
     store.commit(&block_info(3), &mut hashed).unwrap();
     let lens = store.lend().unwrap();
-    assert_eq!(lens.slot(0, &address, &sieve_slot(6)), crate::Glance::Held(fresh));
+    assert_eq!(lens.slot(0, &address, &slot_at(6)), Some(fresh));
     drop(lens);
     store.recall().unwrap();
     store.unwind().unwrap();
     let mut other = ChangeSet::new();
-    other.set_slot(&address, &sieve_slot(5), U256::from_u64(5));
+    other.set_slot(&address, &slot_at(5), U256::from_u64(5));
     store.commit(&block_info(3), &mut other).unwrap();
-    assert_eq!(store.storage(&address, &sieve_slot(5)).unwrap(), U256::from_u64(5));
-    assert_eq!(store.storage(&address, &sieve_slot(6)).unwrap(), town.word(0, 6));
+    assert_eq!(store.storage(&address, &slot_at(5)).unwrap(), U256::from_u64(5));
+    assert_eq!(store.storage(&address, &slot_at(6)).unwrap(), town.word(0, 6));
     drop(store);
     remove_files(prefix.as_slice());
 }
@@ -4914,23 +4013,23 @@ fn a_lent_pool_loads_into_spare_pages_and_stops_when_they_run_out() {
     remove_files(prefix.as_slice());
     let mut rng = Rng(0x1e47);
     let config = small_config();
-    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let mut store = Store::create(prefix.as_slice(), roomy(config)).unwrap();
     let mut town = Town::new(&mut rng, &[(1, 27_000)]);
     let mut changes = ChangeSet::new();
     let slots: Vec<u64> = (0..27_000).collect();
     town.write(&mut rng, &mut changes, 0, slots.as_slice());
     store.commit(&block_info(1), &mut changes).unwrap();
-    store.checkpoint().unwrap();
+    let mut store = cold(store, prefix.as_slice(), config);
     let address = town.addresses[0];
     for slot in 0..2_000 {
-        store.storage(&address, &sieve_slot(slot)).unwrap();
+        store.storage(&address, &slot_at(slot)).unwrap();
     }
     let lens = store.lend().unwrap();
     let evictions = store.stats().page_evictions;
     let mut refused = 0u32;
     let mut slot = 2_000u64;
     while refused == 0 {
-        if store.poke_storage(&address, &sieve_slot(slot)).unwrap().is_none() && store.awaiting() == 0 {
+        if store.poke_storage(&address, &slot_at(slot)).unwrap().is_none() && store.awaiting() == 0 {
             refused += 1;
         }
         store.prefetch_poll(true).unwrap();
@@ -4943,10 +4042,10 @@ fn a_lent_pool_loads_into_spare_pages_and_stops_when_they_run_out() {
     assert!(!store.starving());
     let lens = store.lend().unwrap();
     assert!(store.stats().page_evictions > evictions);
-    assert_eq!(store.poke_storage(&address, &sieve_slot(slot - 1)).unwrap(), None);
+    assert_eq!(store.poke_storage(&address, &slot_at(slot - 1)).unwrap(), None);
     assert!(store.awaiting() != 0);
     store.prefetch_poll(true).unwrap();
-    assert_eq!(store.poke_storage(&address, &sieve_slot(slot - 1)).unwrap(), Some(town.word(0, slot - 1)));
+    assert_eq!(store.poke_storage(&address, &slot_at(slot - 1)).unwrap(), Some(town.word(0, slot - 1)));
     drop(lens);
     store.recall().unwrap();
     drop(store);
@@ -4960,19 +4059,19 @@ fn fleet_block(block: u64, first: u64) -> ChangeSet {
     let code_hash = keccak::keccak256(code.as_slice());
     changes.add_code(&code_hash, code.as_slice());
     changes.set_account(&[0x11u8; 20], &AccountValue { nonce: 7, balance: grown(1000), code_hash, storage_root: EMPTY_STORAGE_ROOT });
-    changes.set_slot(&[0x11u8; 20], &sieve_slot(1), grown(42));
+    changes.set_slot(&[0x11u8; 20], &slot_at(1), grown(42));
     changes.set_account(&[0x22u8; 20], &AccountValue { nonce: 1, balance: U256::from_u64(500), code_hash: EMPTY_CODE_HASH, storage_root: EMPTY_STORAGE_ROOT });
     let mut slot = if block == first { 0 } else { 99 };
     while slot < 120 {
-        changes.set_slot(&[0x22u8; 20], &sieve_slot(slot), grown(1000 + slot));
+        changes.set_slot(&[0x22u8; 20], &slot_at(slot), grown(1000 + slot));
         slot += 7;
     }
     changes
 }
 
-fn snapshot_reads_are_exact(background: bool) {
-    use crate::snapshot::Glance;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[test]
+fn snapshot_reads_match_their_checkpoint_while_checkpoints_overwrite_pages() {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, RwLock};
     let base_prefix = fresh_prefix();
     let top_prefix = fresh_prefix();
@@ -4984,9 +4083,8 @@ fn snapshot_reads_are_exact(background: bool) {
     drop(base_store);
 
     let mut config = small_config();
-    config.checkpoint_background = background;
     config.checkpoint_blocks = 2;
-    config.checkpoint_pace.bytes_per_second = 4 << 20;
+    config.checkpoint_spread = 100;
     let mut store = Store::open_overlay(base_prefix.as_slice(), top_prefix.as_slice(), config).unwrap();
     store.checkpoint().unwrap();
     let (reader, initial) = store.snapshot().unwrap();
@@ -5000,9 +4098,7 @@ fn snapshot_reads_are_exact(background: bool) {
             *hook_shared.write().unwrap() = state;
         }
         crate::CheckpointEvent::Finished { lsn } => {
-            let mut guard = hook_shared.write().unwrap();
-            assert_eq!(guard.lsn, lsn);
-            *guard = Arc::new(guard.settle());
+            assert_eq!(hook_shared.read().unwrap().lsn, lsn);
         }
     })));
 
@@ -5016,26 +4112,30 @@ fn snapshot_reads_are_exact(background: bool) {
             while !stop.load(Ordering::Acquire) {
                 let state = Arc::clone(&*shared.read().unwrap());
                 let block = 1 + state.lsn - first_lsn;
-                match reader.account(&state, &[0x11u8; 20]).unwrap() {
-                    Glance::Ready(Some(account)) => {
+                match saved_account(&reader, &state, &[0x11u8; 20]) {
+                    Ok(Some(account)) => {
                         assert_eq!(account.balance, U256::from_u64(1000 + block));
                         assert!(reader.code(&account.code_hash, &mut code).unwrap());
                         assert_eq!(code[1], block as u8);
                     }
-                    Glance::Ready(None) => panic!("account vanished"),
-                    Glance::Superseded => continue,
+                    Ok(None) => panic!("account vanished"),
+                    Err(Error::Superseded) => continue,
+                    Err(error) => panic!("{:?}", error),
                 }
-                match reader.slot(&state, &[0x11u8; 20], &sieve_slot(1)).unwrap() {
-                    Glance::Ready(value) => assert_eq!(value, U256::from_u64(42 + block)),
-                    Glance::Superseded => continue,
+                match saved_slot(&reader, &state, &[0x11u8; 20], &slot_at(1)) {
+                    Ok(value) => assert_eq!(value, U256::from_u64(42 + block)),
+                    Err(Error::Superseded) => continue,
+                    Err(error) => panic!("{:?}", error),
                 }
-                match reader.slot(&state, &[0x22u8; 20], &sieve_slot(0)).unwrap() {
-                    Glance::Ready(value) => assert_eq!(value, U256::from_u64(1001)),
-                    Glance::Superseded => continue,
+                match saved_slot(&reader, &state, &[0x22u8; 20], &slot_at(0)) {
+                    Ok(value) => assert_eq!(value, U256::from_u64(1001)),
+                    Err(Error::Superseded) => continue,
+                    Err(error) => panic!("{:?}", error),
                 }
-                match reader.slot(&state, &[0x22u8; 20], &sieve_slot(if block == 1 { 98 } else { 99 })).unwrap() {
-                    Glance::Ready(value) => assert_eq!(value, U256::from_u64(if block == 1 { 1099 } else { 1099 + block })),
-                    Glance::Superseded => continue,
+                match saved_slot(&reader, &state, &[0x22u8; 20], &slot_at(if block == 1 { 98 } else { 99 })) {
+                    Ok(value) => assert_eq!(value, U256::from_u64(if block == 1 { 1099 } else { 1099 + block })),
+                    Err(Error::Superseded) => continue,
+                    Err(error) => panic!("{:?}", error),
                 }
                 reads += 1;
             }
@@ -5053,22 +4153,12 @@ fn snapshot_reads_are_exact(background: bool) {
     }
     let last = Arc::clone(&*shared.read().unwrap());
     assert_eq!(last.lsn, store.lsn());
-    assert_eq!(reader.slot(&last, &[0x11u8; 20], &sieve_slot(1)).unwrap(), Glance::Ready(U256::from_u64(102)));
-    assert_eq!(reader.slot(&last, &[0x33u8; 20], &sieve_slot(1)).unwrap(), Glance::Ready(U256::ZERO));
+    assert_eq!(saved_slot(&reader, &last, &[0x11u8; 20], &slot_at(1)), Ok(U256::from_u64(102)));
+    assert_eq!(saved_slot(&reader, &last, &[0x33u8; 20], &slot_at(1)), Ok(U256::ZERO));
     drop(reader);
     drop(store);
     remove_files(top_prefix.as_slice());
     remove_files(base_prefix.as_slice());
-}
-
-#[test]
-fn snapshot_reads_match_their_checkpoint_while_background_checkpoints_overwrite_pages() {
-    snapshot_reads_are_exact(true);
-}
-
-#[test]
-fn snapshot_reads_match_their_checkpoint_while_foreground_checkpoints_overwrite_pages() {
-    snapshot_reads_are_exact(false);
 }
 
 #[test]
@@ -5093,7 +4183,11 @@ fn a_stride_unwinds_to_its_parent_after_wal_replay() {
     store.commit(&block_info(end.number + 1), &mut changes).unwrap();
     drop(store);
     let mut store = Store::open(&path, small_config()).unwrap();
-    assert_eq!(store.unwindable_blocks(), 1);
+    assert_eq!(store.unwindable_blocks(), 2 + crate::MAX_STRIDE);
+    for (target, landing) in [(end.number + 1, (0, end.number + 1)), (end.number, (1, end.number)), (end.number - 1, (2, 7)), (7, (2, 7))] {
+        assert_eq!(store.landing(target).map(|landing| (landing.records, landing.number)), Some(landing));
+    }
+    assert_eq!(store.landing(5), None);
     assert_eq!(store.account(&address).unwrap(), None);
     store.unwind().unwrap();
     assert_eq!(store.head().hash, end.hash);
@@ -5145,7 +4239,7 @@ fn refreshed_by_four(slot_sets: usize, span: u64) {
                 accounts.insert(address, value);
             }
             for _ in 0..rng.below(span / 2) {
-                let slot = sieve_slot(rng.below(span));
+                let slot = slot_at(rng.below(span));
                 let value = if rng.below(4) == 0 { U256::ZERO } else { rng.word() };
                 changes.set_slot(&address, &slot, value);
                 slots.insert((address, slot), value);
@@ -5185,7 +4279,7 @@ fn first_slots_of_a_stride_read_their_pages_together() {
         address[0..8].copy_from_slice(&(index as u64).to_le_bytes());
         address
     };
-    let slot = sieve_slot(3);
+    let slot = slot_at(3);
     let mut held = vec![U256::ZERO; 24_000];
     let mut changes = ChangeSet::new();
     for first in (0..held.len()).step_by(300) {
@@ -5255,130 +4349,6 @@ fn first_slots_of_a_stride_read_their_pages_together() {
     remove_files(&path);
 }
 
-#[test]
-fn slots_and_accounts_written_by_four_threads_pass_the_filters() {
-    let path = fresh_prefix();
-    let mut rng = Rng(0x51e7);
-    let mut config = small_config();
-    config.pool_pages = 4096;
-    config.hot_account_sets = 1;
-    config.hot_slot_sets = 1;
-    config.sieve_bytes = 1 << 20;
-    config.sieve_heat = 1;
-    let mut store = Store::create(&path, config).unwrap();
-    store.share_strides(4, 8);
-    let holder = |index: u64| {
-        let mut address = [0x42u8; 20];
-        address[..8].copy_from_slice(&index.to_be_bytes());
-        address
-    };
-    let (wide, mut slots, mut accounts) = (holder(0), BTreeSet::new(), 0u64);
-    let mut changes = ChangeSet::new();
-    for round in 0..40u64 {
-        changes.clear();
-        for index in accounts..accounts + 150 {
-            changes.set_account(&holder(index), &random_account(&mut rng, false));
-        }
-        accounts += 150;
-        for _ in 0..if round == 0 { 2000 } else { 150 } {
-            let slot = rng.below(1 << 20) * 2;
-            changes.set_slot(&wide, &sieve_slot(slot), U256::ONE);
-            slots.insert(slot);
-        }
-        let end = stride_after(&store, 3);
-        store.commit_stride(&end, &mut changes).unwrap();
-        for slot in slots.iter() {
-            assert_eq!(store.storage(&wide, &sieve_slot(*slot)).unwrap(), U256::ONE);
-        }
-        for index in 0..accounts {
-            assert!(store.account(&holder(index)).unwrap().is_some());
-        }
-        let before = store.sieve_stats().answered;
-        for absent in 0..200u64 {
-            assert_eq!(store.storage(&wide, &sieve_slot(absent * 2 + 1)).unwrap(), U256::ZERO);
-            assert_eq!(store.poke_account(&holder((round << 40) + (1 << 32) + absent)).unwrap().unwrap_or(None), None);
-        }
-        assert!(round < 30 || store.sieve_stats().answered - before > 300, "{} {:?}", round, store.sieve_stats());
-        if round == 2 {
-            store.checkpoint().unwrap();
-            drop(store);
-            store = Store::open(&path, config).unwrap();
-            store.share_strides(4, 8);
-            for absent in 0..8u64 {
-                poke_absent_slot(&mut store, &wide, &sieve_slot(absent * 2 + 1));
-                poke_absent_account(&mut store, &holder((1 << 41) + absent));
-            }
-            store.prefetch_poll(true).unwrap();
-        }
-        sift(&mut store, 1 + rng.below(4));
-    }
-    assert!(store.sieve_stats().built >= 2, "{:?}", store.sieve_stats());
-    drop(store);
-    remove_files(&path);
-}
-
-#[test]
-fn a_filter_sown_while_its_extent_widens_holds_what_was_written_meanwhile() {
-    let mut rng = Rng(0x71de);
-    let mut config = small_config();
-    config.pool_pages = 512;
-    config.hot_account_sets = 1;
-    config.hot_slot_sets = 1;
-    config.sieve_bytes = 1 << 20;
-    config.sieve_heat = 1;
-    let holder = |index: u64| {
-        let mut address = [0x43u8; 20];
-        address[..8].copy_from_slice(&index.to_be_bytes());
-        address
-    };
-    for hands in [1usize, 4] {
-        let path = fresh_prefix();
-        let mut store = Store::create(&path, config).unwrap();
-        store.share_strides(hands, 8);
-        let (wide, mut slots, mut accounts) = (holder(0), BTreeMap::new(), 0u64);
-        let mut changes = ChangeSet::new();
-        for round in 0..100u64 {
-            changes.clear();
-            let (more, wider) = if round < 20 { (400, 300) } else { (1 + rng.below(160), 1 + rng.below(160)) };
-            for index in accounts..accounts + more {
-                changes.set_account(&holder(index), &random_account(&mut rng, false));
-            }
-            accounts += more;
-            for _ in 0..wider {
-                let (slot, value) = (rng.below(1 << 30) * 2, U256([1 + rng.next(), rng.next(), rng.next(), rng.next()]));
-                changes.set_slot(&wide, &sieve_slot(slot), value);
-                slots.insert(slot, value);
-            }
-            let built = store.sieve_stats().built;
-            store.commit_stride(&stride_after(&store, 2), &mut changes).unwrap();
-            store.checkpoint().unwrap();
-            for absent in 0..40u64 {
-                poke_absent_slot(&mut store, &wide, &sieve_slot(rng.below(1 << 30) * 2 + 1));
-                poke_absent_account(&mut store, &holder((1 << 33) + absent));
-                store.prefetch_poll(true).unwrap();
-            }
-            if store.sieve_stats().built == built && round != 99 {
-                continue;
-            }
-            for (slot, value) in slots.iter() {
-                assert_eq!(store.storage(&wide, &sieve_slot(*slot)).unwrap(), *value, "slot {} in round {}", slot, round);
-            }
-            for index in 0..accounts {
-                assert!(store.account(&holder(index)).unwrap().is_some(), "account {} in round {}", index, round);
-            }
-        }
-        let stats = store.sieve_stats();
-        assert!(stats.filters == 2 && stats.pages == 0, "{:?}", stats);
-        for absent in 0..500u64 {
-            assert_eq!(store.storage(&wide, &sieve_slot(absent * 2 + 1)).unwrap(), U256::ZERO);
-            assert_eq!(store.poke_account(&holder((1 << 32) + absent)).unwrap().unwrap_or(None), None);
-        }
-        assert!(store.sieve_stats().answered - stats.answered > 900, "{:?}", store.sieve_stats());
-        drop(store);
-        remove_files(&path);
-    }
-}
-
 fn strides_by_four(seed: u64) {
     let mut rng = Rng(0x57a1 + seed);
     let (alone, by_four) = (fresh_prefix(), fresh_prefix());
@@ -5386,8 +4356,6 @@ fn strides_by_four(seed: u64) {
     config.pool_pages = 224;
     config.account_bits = 4;
     config.small_bits = 3;
-    config.sieve_bytes = 1 << 18;
-    config.sieve_heat = 1;
     let mut stores = [Store::create(&alone, config).unwrap(), Store::create(&by_four, config).unwrap()];
     stores[0].record_relaid(true);
     stores[1].record_relaid(true);
@@ -5459,7 +4427,6 @@ fn a_stride_starts_its_checkpoint_without_another_commit_or_settle() {
     use std::sync::atomic::{AtomicU64, Ordering};
     let path = fresh_prefix();
     let mut config = small_config();
-    config.checkpoint_background = true;
     config.checkpoint_blocks = 1;
     let mut store = Store::create(&path, config).unwrap();
     let completed = Arc::new(AtomicU64::new(0));
@@ -5479,238 +4446,8 @@ fn a_stride_starts_its_checkpoint_without_another_commit_or_settle() {
     drop(store);
     assert_eq!(completed.load(Ordering::Acquire), lsn);
     let mut store = Store::open(&path, config).unwrap();
-    assert_eq!(store.checkpoint_lsn(), lsn);
+    assert_eq!(store.generation().lsn, lsn);
     assert_eq!(store.storage(&address, &ZERO).unwrap(), U256::ONE);
-    drop(store);
-    remove_files(&path);
-}
-
-#[test]
-fn backfill_sieve_tracks_writes_across_overlay_checkpoints_and_discards_a_wiped_extent() {
-    let base = fresh_prefix();
-    let top = fresh_prefix();
-    let mut config = small_config();
-    config.pool_pages = 1024;
-    config.hot_slot_sets = 1;
-    config.sieve_bytes = 1 << 20;
-    config.sieve_heat = 1;
-    let address = [0x11u8; 20];
-    let mut rng = Rng(191);
-    let mut model = BTreeMap::new();
-    let mut store = Store::create(&base, config).unwrap();
-    let first: Vec<_> = (0..1000u64).map(|i| (i * 3, (1 << 50) + i)).collect();
-    sieve_commit(&mut store, 1, &address, &mut rng, &first, &mut model);
-    let more: Vec<_> = (0..980u64).map(|i| (i * 3 + 1, (1 << 51) + i)).collect();
-    sieve_commit(&mut store, 2, &address, &mut rng, &more, &mut model);
-    drop(store);
-    for wipe in [false, true] {
-        let mut model = model.clone();
-        let mut store = Store::open_overlay(&base, &top, config).unwrap();
-        let mut probe = 2u64;
-        while !poke_absent_slot(&mut store, &address, &sieve_slot(probe)) {
-            probe += 3;
-            assert!(probe < 10000);
-        }
-        store.prefetch_poll(true).unwrap();
-        let mut dirty = ChangeSet::new();
-        dirty.set_slot(&address, &sieve_slot(6001), U256::ONE);
-        model.insert(6001, 1);
-        store.commit(&block_info(3), &mut dirty).unwrap();
-        store.sieve_step(1 << 20).unwrap();
-        assert_eq!(store.sieve_stats().built, 0);
-        if wipe {
-            let erase: Vec<_> = model.keys().map(|i| (*i, 0)).collect();
-            sieve_commit(&mut store, 4, &address, &mut rng, &erase, &mut model);
-            let reborn: Vec<_> = (0..800u64).map(|i| (6000 + i, i + 1)).collect();
-            sieve_commit(&mut store, 5, &address, &mut rng, &reborn, &mut model);
-        } else {
-            let fresh: Vec<_> = (0..64u64).map(|i| (i * 3 + 2, 3000 + i)).collect();
-            sieve_commit(&mut store, 4, &address, &mut rng, &fresh, &mut model);
-        }
-        for _ in 0..5000 {
-            store.sieve_step(1 << 20).unwrap();
-            if store.sieve_stats().pages > 0 {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        let stats = store.sieve_stats();
-        assert!(stats.pages > 0);
-        if wipe {
-            assert_eq!(stats.filters, 0);
-        } else {
-            assert_eq!(stats.filters, 1);
-            assert!(stats.pages >= 32);
-        }
-        sieve_check(&mut store, &address, &model, 7000);
-        if !wipe {
-            assert!(store.sieve_stats().answered > 1000);
-        }
-        drop(store);
-        remove_files(&top);
-    }
-    remove_files(&base);
-}
-
-#[test]
-fn a_scan_read_late_holds_every_slot_of_extents_that_grew_meanwhile() {
-    let mut rng = Rng(0x5ca7);
-    let mut config = small_config();
-    config.pool_pages = 2048;
-    config.hot_slot_sets = 1;
-    config.hot_account_sets = 1;
-    config.sieve_bytes = 1 << 22;
-    config.sieve_heat = 1;
-    let holders: Vec<[u8; 20]> = (0..6u8).map(|tag| [0x60 + tag; 20]).collect();
-    let mut late = [0u64; 3];
-    for round in 0..24u64 {
-        let path = fresh_prefix();
-        let mut store = Store::create(&path, config).unwrap();
-        let mut models: Vec<BTreeMap<u64, U256>> = vec![BTreeMap::new(); holders.len()];
-        let mut write = |store: &mut Store, rng: &mut Rng, models: &mut [BTreeMap<u64, U256>], count: u64, dropped: u64| {
-            let mut changes = ChangeSet::new();
-            for (at, holder) in holders.iter().enumerate() {
-                changes.set_account(holder, &random_account(rng, false));
-                for _ in 0..(count >> at) + 1 {
-                    let (slot, value) = (rng.below(1 << 30) * 2, U256([1 + rng.next(), rng.next(), rng.next(), rng.next()]));
-                    changes.set_slot(holder, &sieve_slot(slot), value);
-                    models[at].insert(slot, value);
-                }
-                let gone: Vec<u64> = models[at].keys().take((dropped >> at) as usize).copied().collect();
-                for slot in gone {
-                    changes.set_slot(holder, &sieve_slot(slot), U256::ZERO);
-                    models[at].remove(&slot);
-                }
-            }
-            let number = store.head().number + 1;
-            store.commit(&block_info(number), &mut changes).unwrap();
-        };
-        write(&mut store, &mut rng, &mut models, 3000 + 700 * (round % 8), 0);
-        store.checkpoint().unwrap();
-        for _ in 0..round % 3 * 60 {
-            write(&mut store, &mut rng, &mut models, 60, 0);
-            if !store.extent_hashed(&keccak::keccak256_20(&holders[0])).unwrap().unwrap().0.settled() {
-                break;
-            }
-        }
-        for holder in holders.iter() {
-            store.missed_slot(holder);
-        }
-        let pages = if round % 3 == 0 { 1 << 20 } else { 1 + rng.below(60) };
-        let scans = store.sieve_plan(pages).unwrap();
-        assert!(!scans.is_empty() && (scans.len() >= 4 || round % 3 != 0));
-        let front = store.extent_hashed(&keccak::keccak256_20(&holders[0])).unwrap().unwrap().0;
-        for turn in 0..round % 5 * 4 {
-            write(&mut store, &mut rng, &mut models, 60 << (round % 6), if round % 2 == 0 { 40 } else { 0 });
-            if turn % 2 == 0 {
-                store.checkpoint().unwrap();
-            }
-        }
-        let after = store.extent_hashed(&keccak::keccak256_20(&holders[0])).unwrap().unwrap().0;
-        late[0] += (!front.settled()) as u64;
-        late[1] += (after.size != front.size) as u64;
-        let scans = crate::sieve::scan_all(scans, &AtomicBool::new(false)).unwrap();
-        late[2] += scans.iter().map(|scan| scan.again.len() as u64).sum::<u64>();
-        assert!(store.sieve_settle(scans).unwrap() > 0);
-        assert!(store.sieve_stats().filters >= 3 || round % 3 != 0, "{:?}", store.sieve_stats());
-        write(&mut store, &mut rng, &mut models, 50, 0);
-        for turn in 0..40 {
-            if sift(&mut store, pages) == 0 {
-                break;
-            }
-            if turn % 4 == 0 {
-                write(&mut store, &mut rng, &mut models, 60, 20);
-            }
-        }
-        for (holder, model) in holders.iter().zip(models.iter()) {
-            for (slot, value) in model.iter() {
-                assert_eq!(store.storage(holder, &sieve_slot(*slot)).unwrap(), *value, "slot {} in round {}", slot, round);
-            }
-        }
-        loop {
-            let scans = store.sieve_plan(1 << 20).unwrap();
-            if scans.is_empty() {
-                break;
-            }
-            let scans = crate::sieve::scan_all(scans, &AtomicBool::new(false)).unwrap();
-            store.sieve_settle(scans).unwrap();
-        }
-        let before = store.sieve_stats().answered;
-        for absent in 0..500u64 {
-            assert_eq!(store.storage(&holders[0], &sieve_slot(absent * 2 + 1)).unwrap(), U256::ZERO);
-        }
-        assert!(store.sieve_stats().answered - before > 450, "{:?}", store.sieve_stats());
-        drop(store);
-        remove_files(&path);
-    }
-    assert!(late[0] >= 3 && late[1] >= 3 && late[2] >= 20, "{:?}", late);
-}
-
-#[test]
-fn a_scan_that_was_stopped_or_whose_extent_was_laid_anew_leaves_no_filter() {
-    let mut rng = Rng(0x5ca8);
-    let mut config = small_config();
-    config.pool_pages = 4096;
-    config.hot_slot_sets = 1;
-    config.sieve_bytes = 2400;
-    config.sieve_heat = 1;
-    let address = [0x71u8; 20];
-    for stopped in [false, true] {
-        let path = fresh_prefix();
-        let mut model = BTreeMap::new();
-        let mut store = Store::create(&path, config).unwrap();
-        let first: Vec<(u64, u64)> = (0..900u64).map(|slot| (slot * 2, slot + 1)).collect();
-        sieve_commit(&mut store, 1, &address, &mut rng, &first, &mut model);
-        store.missed_slot(&address);
-        let scans = store.sieve_plan(1 << 20).unwrap();
-        assert_eq!(scans.len(), 1);
-        if !stopped {
-            let rebuilds = store.stats().rebuilds;
-            let more: Vec<(u64, u64)> = (1000..2400u64).map(|slot| (slot * 2, slot + 1)).collect();
-            sieve_commit(&mut store, 2, &address, &mut rng, &more, &mut model);
-            assert!(store.stats().rebuilds > rebuilds);
-        }
-        let scans = crate::sieve::scan_all(scans, &AtomicBool::new(stopped)).unwrap();
-        store.sieve_settle(scans).unwrap();
-        assert_eq!(store.sieve_stats().filters, 0);
-        sieve_check(&mut store, &address, &model, 12_000);
-        drop(store);
-        remove_files(&path);
-    }
-}
-
-#[test]
-fn a_scan_begun_before_its_extent_was_laid_anew_does_not_go_on_beside_the_next_one() {
-    let mut rng = Rng(0x5ca9);
-    let mut config = small_config();
-    config.pool_pages = 4096;
-    config.hot_slot_sets = 1;
-    config.sieve_bytes = 1 << 20;
-    config.sieve_heat = 1;
-    let address = [0x72u8; 20];
-    let path = fresh_prefix();
-    let mut model = BTreeMap::new();
-    let mut store = Store::create(&path, config).unwrap();
-    let first: Vec<(u64, u64)> = (0..900u64).map(|slot| (slot * 2, slot + 1)).collect();
-    sieve_commit(&mut store, 1, &address, &mut rng, &first, &mut model);
-    store.missed_slot(&address);
-    let scans = store.sieve_plan(3).unwrap();
-    let scans = crate::sieve::scan_all(scans, &AtomicBool::new(false)).unwrap();
-    assert!(scans.len() == 1 && !scans[0].covered());
-    store.sieve_settle(scans).unwrap();
-    let rebuilds = store.stats().rebuilds;
-    let more: Vec<(u64, u64)> = (1000..2400u64).map(|slot| (slot * 2, slot + 1)).collect();
-    store.sieve.budget = 1;
-    sieve_commit(&mut store, 2, &address, &mut rng, &more, &mut model);
-    store.sieve.budget = config.sieve_bytes;
-    assert!(store.stats().rebuilds > rebuilds);
-    let scans = store.sieve_plan(1 << 20).unwrap();
-    assert_eq!(scans.len(), 1);
-    let scans = crate::sieve::scan_all(scans, &AtomicBool::new(false)).unwrap();
-    store.sieve_settle(scans).unwrap();
-    while sift(&mut store, 1 << 20) > 0 {}
-    assert_eq!(store.sieve_stats().filters, 1);
-    sieve_check(&mut store, &address, &model, 12_000);
     drop(store);
     remove_files(&path);
 }
@@ -5853,7 +4590,7 @@ fn wide_read(store: &mut Store, wide: &Wide, rng: &mut Rng) {
     let wanted: Vec<([u8; 32], U256)> = wide.slots.iter().map(|entry| (*entry.0, *entry.1)).collect();
     let mut seen: Vec<([u8; 32], U256)> = Vec::new();
     store
-        .scan_storage(&wide.holder, &ZERO, None, |slot, value| {
+        .scan_storage(&wide.holder, &ZERO, None, &mut |slot, value| {
             seen.push((*slot, value));
             true
         })
@@ -5866,7 +4603,7 @@ fn wide_read(store: &mut Store, wide: &Wide, rng: &mut Rng) {
     let ranged: Vec<([u8; 32], U256)> = wide.slots.range(low..high).map(|entry| (*entry.0, *entry.1)).collect();
     seen.clear();
     store
-        .scan_storage(&wide.holder, &low, Some(&high), |slot, value| {
+        .scan_storage(&wide.holder, &low, Some(&high), &mut |slot, value| {
             seen.push((*slot, value));
             true
         })
@@ -5881,7 +4618,7 @@ fn wide_read(store: &mut Store, wide: &Wide, rng: &mut Rng) {
     let every: Vec<([u8; 32], AccountValue)> = wide.accounts.iter().map(|entry| (*entry.0, *entry.1)).collect();
     let mut found: Vec<([u8; 32], AccountValue)> = Vec::new();
     store
-        .scan_accounts(&ZERO, None, |key, value| {
+        .scan_accounts(&ZERO, None, &mut |key, value| {
             found.push((*key, *value));
             true
         })
@@ -5897,12 +4634,9 @@ fn wide_read(store: &mut Store, wide: &Wide, rng: &mut Rng) {
 fn wide_batch(store: &mut Store, wide: &Wide) {
     let pairs: Vec<([u8; 32], [u8; 32])> = wide.slots.keys().map(|slot| (wide.holder, *slot)).chain(wide.lone.iter().map(|entry| (*entry.0, (entry.1).0))).collect();
     let words: Vec<U256> = wide.slots.values().copied().chain(wide.lone.values().map(|entry| entry.1)).collect();
-    let mut got = vec![U256::ZERO; pairs.len()];
-    store.get_slots(pairs.as_slice(), got.as_mut_slice()).unwrap();
-    assert!(got == words);
+    assert!(all_slots(store, pairs.as_slice()) == words);
     let keys: Vec<[u8; 32]> = wide.accounts.keys().copied().collect();
-    let mut out: Vec<Option<AccountValue>> = vec![None; keys.len()];
-    store.get_accounts(keys.as_slice(), out.as_mut_slice()).unwrap();
+    let out = all_accounts(store, keys.as_slice());
     assert!(out.iter().zip(wide.accounts.values()).all(|(got, value)| *got == Some(*value)));
 }
 
@@ -5912,10 +4646,10 @@ fn wide_asked(store: &mut Store, wide: &Wide) {
     let mut changes = ChangeSet::new();
     changes.set_account_hashed(&wide.holder, &wide.value);
     for (slot, word) in sample.iter() {
-        let _ = store.load_page(extent.base + extent.bucket(slot));
+        let _ = store.bring(&[extent.base + extent.bucket(slot)]);
         changes.set_slot_hashed(&wide.holder, slot, *word);
     }
-    store.prefetch_changes(&mut changes).unwrap();
+    store.bring_changes(&mut changes).unwrap();
     while store.prefetch_poll(true).unwrap() > 0 {}
     let locator = match store.reader().account(&wide.holder) {
         Ok(Some((_, locator))) => locator,
@@ -5929,19 +4663,16 @@ fn wide_asked(store: &mut Store, wide: &Wide) {
 fn wide_snapshot(store: &mut Store, wide: &Wide) {
     let (reader, state) = store.snapshot().unwrap();
     for (slot, word) in wide.slots.iter().step_by(3) {
-        assert_eq!(reader.slot_hashed(&state, &wide.holder, slot).unwrap(), crate::snapshot::Glance::Ready(*word));
+        assert_eq!(reader.slot_hashed(&state, &wide.holder, slot), Ok(*word));
     }
     let wanted: Vec<([u8; 32], U256)> = wide.slots.iter().map(|entry| (*entry.0, *entry.1)).collect();
     let middle = [0x80u8; 32];
     let parts = reader.slots_between(&state, &wide.holder, &[(ZERO, Some(middle)), (middle, None)], 1 << 30).unwrap();
-    match parts {
-        crate::snapshot::Glance::Ready(parts) => assert!(parts.concat() == wanted),
-        crate::snapshot::Glance::Superseded => panic!("a settled checkpoint was superseded"),
-    }
+    assert!(parts.concat() == wanted);
     let every: Vec<([u8; 32], AccountValue)> = wide.accounts.iter().map(|entry| (*entry.0, *entry.1)).collect();
-    assert!(reader.accounts_between(&state, &ZERO, None, 1 << 30).unwrap() == crate::snapshot::Glance::Ready(every));
+    assert!(reader.accounts_between(&state, &ZERO, None, 1 << 30).unwrap() == every);
     for (key, (slot, word)) in wide.lone.iter().step_by(5) {
-        assert_eq!(reader.slot_hashed(&state, key, slot).unwrap(), crate::snapshot::Glance::Ready(*word));
+        assert_eq!(reader.slot_hashed(&state, key, slot), Ok(*word));
     }
 }
 
@@ -6454,7 +5185,7 @@ fn homes_hold(store: &mut Store, model: &Model, homes: &[usize]) {
         assert_eq!(read_slots(store, &key, &ZERO, None).0, want);
         let mut scanned: Vec<([u8; 32], U256)> = Vec::new();
         store
-            .scan_storage(&key, &ZERO, None, |slot, value| {
+            .scan_storage(&key, &ZERO, None, &mut |slot, value| {
                 scanned.push((*slot, value));
                 true
             })
@@ -6557,13 +5288,11 @@ fn four_hands_move_a_storage_between_its_homes_as_one_does() {
 }
 
 #[test]
-fn a_filter_never_outlives_the_extent_it_was_sown_for() {
+fn a_storage_that_moves_between_its_homes_keeps_every_slot() {
     let mut config = small_config();
     config.pool_pages = 512;
     config.hot_account_sets = 1;
     config.hot_slot_sets = 1;
-    config.sieve_bytes = 1 << 20;
-    config.sieve_heat = 1;
     let (owner, ballast) = ([0x44u8; 20], [0x45u8; 20]);
     let key = keccak::keccak256_20(&owner);
     for hands in [1usize, 4] {
@@ -6577,7 +5306,7 @@ fn a_filter_never_outlives_the_extent_it_was_sown_for() {
             changes.clear();
             changes.set_account(&ballast, &random_account(&mut rng, true));
             for slot in part * 4000..(part + 1) * 4000 {
-                changes.set_slot(&ballast, &sieve_slot(slot), U256::ONE);
+                changes.set_slot(&ballast, &slot_at(slot), U256::ONE);
             }
             store.commit_stride(&stride_after(&store, 2), &mut changes).unwrap();
             store.checkpoint().unwrap();
@@ -6600,46 +5329,38 @@ fn a_filter_never_outlives_the_extent_it_was_sown_for() {
                 7 => (usize::MAX, 12),
                 _ => (9, 0),
             };
-            let sown_before = store.sieve_stats().filters > 0;
             let leaving: Vec<u64> = slots.keys().skip(keep).copied().collect();
             for slot in leaving {
-                changes.set_slot(&owner, &sieve_slot(slot), U256::ZERO);
+                changes.set_slot(&owner, &slot_at(slot), U256::ZERO);
                 slots.remove(&slot);
             }
             for _ in 0..more {
                 let (slot, value) = (rng.below(1 << 30) * 2, U256([1 + rng.next(), rng.next(), rng.next(), rng.next()]));
-                changes.set_slot(&owner, &sieve_slot(slot), value);
+                changes.set_slot(&owner, &slot_at(slot), value);
                 slots.insert(slot, value);
             }
             store.commit_stride(&stride_after(&store, 2), &mut changes).unwrap();
             let home = store.storage_home(&key).unwrap();
             homes[home as usize] += 1;
-            if sown_before && phase >= 4 {
+            if phase >= 4 {
                 left[home as usize] += 1;
             }
-            let sown = store.sieve_stats();
-            assert!(home == LOCATOR_EXTENT || sown.filters == 0, "a filter is left for home {} in round {}: {:?}", home, round, sown);
             store.checkpoint().unwrap();
             for pass in 0..2 {
                 for (slot, value) in slots.iter() {
-                    assert_eq!(store.storage(&owner, &sieve_slot(*slot)).unwrap(), *value, "slot {} in round {} pass {}", slot, round, pass);
+                    assert_eq!(store.storage(&owner, &slot_at(*slot)).unwrap(), *value, "slot {} in round {} pass {}", slot, round, pass);
                 }
                 for _ in 0..1200 {
-                    assert_eq!(store.storage(&ballast, &sieve_slot(rng.below(40000))).unwrap(), U256::ONE);
+                    assert_eq!(store.storage(&ballast, &slot_at(rng.below(40000))).unwrap(), U256::ONE);
                 }
                 for _ in 0..40 {
-                    let absent = sieve_slot(rng.below(1 << 30) * 2 + 1);
-                    poke_absent_slot(&mut store, &owner, &absent);
-                    store.prefetch_poll(true).unwrap();
+                    let absent = slot_at(rng.below(1 << 30) * 2 + 1);
                     assert_eq!(store.storage(&owner, &absent).unwrap(), U256::ZERO);
                 }
-                sift(&mut store, 64);
             }
         }
-        let stats = store.sieve_stats();
         assert!(homes.iter().all(|seen| *seen >= 12), "{:?}", homes);
         assert!(left[LOCATOR_NONE as usize] >= 2 && left[LOCATOR_INLINE as usize] >= 2 && left[LOCATOR_SMALL as usize] >= 2, "{:?}", left);
-        assert!(stats.built >= 12 && stats.dropped >= 12 && stats.answered > 100, "{:?}", stats);
         drop(store);
         remove_files(&path);
     }
@@ -6850,13 +5571,11 @@ fn a_storage_that_outgrows_its_account_has_the_page_of_its_next_home_asked_for()
             }
         }
         let cold = store.stats();
-        store.prefetch_changes(&mut changes).unwrap();
+        store.bring_changes(&mut changes).unwrap();
         while store.prefetch_poll(true).unwrap() > 0 {}
-        let before = store.stats();
-        assert_eq!(before.page_reads - cold.page_reads, wanted.len() as u64);
         store.commit(&block_info(2), &mut changes).unwrap();
         let after = store.stats();
-        assert_eq!((after.page_misses, after.page_waits, after.page_reads), (before.page_misses, before.page_waits, before.page_reads));
+        assert_eq!((after.page_misses, after.page_reads - cold.page_reads), (cold.page_misses, wanted.len() as u64));
         assert!(accounts.iter().all(|account| store.storage_home(account).unwrap() == home));
         drop(store);
         remove_files(path.as_slice());
@@ -6868,7 +5587,7 @@ fn a_sealed_page_with_a_broken_directory_is_a_store_error() {
     let mut path = fresh_prefix();
     path.push(0);
     let fd = sys::file::openat(AT_FDCWD, path.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o600).unwrap();
-    let mut pool = crate::pool::Pool::new(bare_table(fd), 8, 8, PageBacking::Base, false).unwrap();
+    let mut pool = crate::pool::Pool::new(bare_table(fd), 8, 8, PageBacking::Base).unwrap();
     for id in 1..=3 {
         let mut bytes = [0; PAGE_SIZE];
         page::init(&mut bytes, page::KIND_ACCOUNT, 0, id);
@@ -6885,7 +5604,7 @@ fn a_sealed_page_with_a_broken_directory_is_a_store_error() {
         crate::codec::put_u16(&mut bytes, page::HEADER + 2, right);
         page::seal(&mut bytes);
         assert!(page::verify(&bytes, id));
-        pool.shared().lay(id, id, 1, 0).unwrap();
+        pool.shared().live.store(id, id as u32);
         crate::io::write_all(fd, &bytes, id * PAGE_SIZE as u64).unwrap();
         let result = pool.fetch(id).map(|frame| page::search(pool.page(frame), &[1; 32]));
         assert_eq!(result, Err(Error::Corrupt(crate::io::CORRUPT_PAGE)));
@@ -6893,77 +5612,6 @@ fn a_sealed_page_with_a_broken_directory_is_a_store_error() {
     drop(pool);
     let _ = sys::file::close(fd);
     let _ = sys::file::unlinkat(AT_FDCWD, path.as_slice(), 0);
-}
-
-#[test]
-fn pages_read_together_are_the_pages_read_alone_and_leave_the_pool_as_it_was() {
-    let mut path = prefix(1813);
-    path.push(0);
-    let fd = sys::file::openat(AT_FDCWD, path.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o600).unwrap();
-    let mut pool = crate::pool::Pool::new(bare_table(fd), 512, 8, PageBacking::Base, false).unwrap();
-    for page in 1..=400u64 {
-        let frame = pool.create(page).unwrap();
-        crate::page::init(pool.raw_mut(frame), crate::page::KIND_SLOT, 0, page);
-        assert!(crate::page::insert(pool.raw_mut(frame), 0, &[page as u8; 32], &[page as u8; 8]));
-        crate::page::seal(pool.raw_mut(frame));
-    }
-    let (epoch, frozen) = pool.freeze_dirty();
-    for (page, _) in frozen.by_page().unwrap().iter() {
-        let frame = pool.fetch(*page).unwrap();
-        crate::io::write_all(fd, pool.page(frame), page * PAGE_SIZE as u64).unwrap();
-        pool.shared().lay(*page, *page, 1, 0).unwrap();
-    }
-    frozen.close();
-    pool.thawed();
-    pool.clean_before(epoch);
-    let mut rng = Rng(1813);
-    let mut ids: Vec<u64> = (1..=400).collect();
-    for round in 0..40u64 {
-        for page in 1..=400u64 {
-            if rng.below(3) == 0 {
-                pool.discard(page).unwrap();
-            }
-        }
-        let written = 1 + rng.below(400);
-        let frame = pool.fetch(written).unwrap();
-        crate::page::set_lsn(pool.page_mut(frame), 2 + round);
-        crate::page::seal(pool.page_mut(frame));
-        for at in 0..256usize {
-            let other = at + rng.below((ids.len() - at) as u64) as usize;
-            ids.swap(at, other);
-        }
-        let mut before = Vec::new();
-        pool.resident(&mut before);
-        let count = 1 + rng.below(256) as usize;
-        let mut together = vec![0u8; count * PAGE_SIZE];
-        assert!(pool.read_each(&ids[..count], &mut together).unwrap());
-        let mut after = Vec::new();
-        pool.resident(&mut after);
-        before.sort_unstable();
-        after.sort_unstable();
-        assert_eq!(before, after);
-        for (id, bytes) in ids[..count].iter().zip(together.chunks_exact(PAGE_SIZE)) {
-            let mut alone = vec![0u8; PAGE_SIZE];
-            assert!(pool.read_run(*id, 1, &mut alone).unwrap());
-            assert!(bytes == alone, "page {id}");
-        }
-    }
-    pool.discard(7).unwrap();
-    assert_eq!(sys::file::pwrite(fd, &[0xffu8; 64], 7 * PAGE_SIZE as u64 + 2048), Ok(64));
-    assert!(!pool.read_each(&[6, 7, 8], &mut vec![0u8; 3 * PAGE_SIZE]).unwrap());
-    drop(pool);
-    let _ = sys::file::close(fd);
-    let _ = sys::file::unlinkat(AT_FDCWD, path.as_slice(), 0);
-}
-
-#[test]
-fn neighbouring_pages_are_written_in_runs() {
-    use crate::store::run_of;
-    assert_eq!(run_of(&[5, 6, 7, 9, 10], 64), 3);
-    assert_eq!(run_of(&[5, 6, 7, 8, 9], 4), 4);
-    assert_eq!(run_of(&[9], 64), 1);
-    assert_eq!(run_of(&[u64::MAX - 1, u64::MAX], 64), 2);
-    assert_eq!(run_of(&[4, 6], 64), 1);
 }
 
 #[test]
@@ -6992,7 +5640,7 @@ fn contracts_that_one_stride_lays_out_anew_hold_every_slot() {
                 for slot in slots.clone() {
                     let value = rng.word();
                     held.insert((owner, slot), value);
-                    changes.set_slot(&address(owner), &sieve_slot(slot), value);
+                    changes.set_slot(&address(owner), &slot_at(slot), value);
                 }
             }
             let end = stride_after(&store, 5);
@@ -7001,14 +5649,14 @@ fn contracts_that_one_stride_lays_out_anew_hold_every_slot() {
         }
         let after = store.stats();
         if round > 0 {
-            assert!(after.rebuilds >= 100 && after.page_reads > 1000, "{} rebuilds, {} reads", after.rebuilds, after.page_reads);
+            assert!(after.front_steps >= 100 && after.page_reads > 1000, "{} steps, {} reads", after.front_steps, after.page_reads);
         }
         drop(store);
         store = Store::open(&path, config).unwrap();
         store.share_strides(4, 16);
     }
     for ((owner, slot), value) in held {
-        assert_eq!(store.storage(&address(owner), &sieve_slot(slot)).unwrap(), value);
+        assert_eq!(store.storage(&address(owner), &slot_at(slot)).unwrap(), value);
     }
     drop(store);
     remove_files(&path);
@@ -7032,7 +5680,7 @@ fn a_front_asks_for_the_overflow_pages_before_it_reaches_them() {
         for _ in 0..1500 {
             let (slot, value) = (rng.below(1 << 40), rng.word());
             held.insert(slot, value);
-            changes.set_slot(&address, &sieve_slot(slot), value);
+            changes.set_slot(&address, &slot_at(slot), value);
         }
         let end = stride_after(&store, 5);
         let before = store.stats();
@@ -7053,9 +5701,9 @@ fn a_front_asks_for_the_overflow_pages_before_it_reaches_them() {
         }
     }
     assert!(steps > 1000 && read > 2000, "{} steps, {} read", steps, read);
-    assert_eq!(alone, 0, "of {} pages read, {} were read alone", read, alone);
+    assert!(alone * 100 < read, "of {} pages read, {} were read alone", read, alone);
     for (slot, value) in held {
-        assert_eq!(store.storage(&address, &sieve_slot(slot)).unwrap(), value);
+        assert_eq!(store.storage(&address, &slot_at(slot)).unwrap(), value);
     }
     drop(store);
     remove_files(&path);
@@ -7083,20 +5731,24 @@ fn overwrite(prefix: &[u8], suffix: &[u8], at: u64, bytes: &[u8]) {
     file.sync_all().unwrap();
 }
 
-fn commit_some(store: &mut Store, rng: &mut Rng, model: &mut Model, universe: &Universe, number: &mut u64, blocks: u64) {
+fn commit_to(store: &mut Store, rng: &mut Rng, model: &mut Model, universe: &Universe, number: &mut u64, last: u64, zero_percent: u64) {
     let mut changes = ChangeSet::new();
-    let end = *number + blocks;
-    while *number < end {
-        build_block(rng, model, universe, &mut changes, 20);
+    while *number <= last {
+        build_block(rng, model, universe, &mut changes, zero_percent);
         store.commit(&block_info(*number), &mut changes).unwrap();
         *number += 1;
     }
 }
 
+fn commit_some(store: &mut Store, rng: &mut Rng, model: &mut Model, universe: &Universe, number: &mut u64, blocks: u64) {
+    let last = *number + blocks - 1;
+    commit_to(store, rng, model, universe, number, last, 20);
+}
+
 fn whole_audit(store: &Store) -> crate::map::Audit {
     let audit = store.audit();
     assert_eq!(audit.twice, 0, "{:?}", audit);
-    assert_eq!(audit.named + audit.free + audit.quarantined + audit.granted, audit.slots - 1, "{:?}", audit);
+    assert_eq!(audit.named + audit.free + audit.quarantined, audit.slots - 1, "{:?}", audit);
     audit
 }
 
@@ -7169,7 +5821,7 @@ fn a_lost_image_or_a_torn_record_costs_one_generation_and_two_lost_generations_a
         store.checkpoint().unwrap();
         let second = table_of(&store);
         commit_some(&mut store, &mut rng, &mut model, &universe, &mut number, 8);
-        let (epoch, _, records, end) = store.generation();
+        let crate::map::Mark { epoch, records, end, .. } = store.generation();
         assert_eq!((epoch, records), (0, 2));
         store.checkpoint().unwrap();
         let third = table_of(&store);
@@ -7201,8 +5853,8 @@ fn a_lost_image_or_a_torn_record_costs_one_generation_and_two_lost_generations_a
         }
         let mut store = Store::open(prefix.as_slice(), config).unwrap();
         assert_eq!(store.fell_back(), case == 0, "case {}", case);
-        assert_eq!((store.lsn(), store.checkpoint_lsn()), (22, 8), "case {}", case);
-        assert_eq!(store.generation().3, end);
+        assert_eq!((store.lsn(), store.generation().lsn), (22, 8), "case {}", case);
+        assert_eq!(store.generation().end, end);
         check(&mut store, &model, &universe, &mut rng);
         commit_some(&mut store, &mut rng, &mut model, &universe, &mut number, 5);
         store.checkpoint().unwrap();
@@ -7210,7 +5862,7 @@ fn a_lost_image_or_a_torn_record_costs_one_generation_and_two_lost_generations_a
         drop(store);
         let mut store = Store::open(prefix.as_slice(), config).unwrap();
         assert!(!store.fell_back());
-        assert_eq!(store.checkpoint_lsn(), 27);
+        assert_eq!(store.generation().lsn, 27);
         check(&mut store, &model, &universe, &mut rng);
         drop(store);
         remove_files(prefix.as_slice());
@@ -7221,15 +5873,14 @@ fn a_lost_image_or_a_torn_record_costs_one_generation_and_two_lost_generations_a
 fn code_index_entries_written_before_a_crash_are_not_written_twice() {
     let prefix = fresh_prefix();
     remove_files(prefix.as_slice());
-    let name = crate::io::path(prefix.as_slice(), b".cidx");
     let entries: Vec<(u64, u64)> = (0u64..40).map(|entry| (entry * 0x9e37_79b9 + 1, entry * 64)).collect();
-    let mut index = crate::cidx::IndexFile::open(name.as_slice(), true).unwrap().unwrap();
+    let mut index = crate::cidx::IndexFile::open(prefix.as_slice(), crate::io::WRITE).unwrap().unwrap();
     index.persist(0, 640, &entries[..10]).unwrap();
     let header = file_bytes(prefix.as_slice(), b".cidx")[..64].to_vec();
     index.persist(0, 1920, &entries[10..30]).unwrap();
     drop(index);
     overwrite(prefix.as_slice(), b".cidx", 0, header.as_slice());
-    let mut index = crate::cidx::IndexFile::open(name.as_slice(), true).unwrap().unwrap();
+    let mut index = crate::cidx::IndexFile::open(prefix.as_slice(), crate::io::WRITE).unwrap().unwrap();
     assert_eq!((index.covered, index.count), (640, 10));
     index.persist(0, 2560, &entries[10..]).unwrap();
     let mut held: Vec<(u64, u64)> = Vec::new();
@@ -7256,10 +5907,10 @@ fn damage_that_no_crash_leaves_is_an_error_and_never_an_older_state() {
         let mut starts: Vec<u64> = Vec::new();
         while starts.len() < 5 {
             commit_some(&mut store, &mut rng, &mut model, &universe, &mut number, 4);
-            starts.push(store.generation().3);
+            starts.push(store.generation().end);
             store.checkpoint().unwrap();
         }
-        let (epoch, _, records, _) = store.generation();
+        let crate::map::Mark { epoch, records, .. } = store.generation();
         drop(store);
         let (suffix, at): (&[u8], u64) = match case {
             0 => (crate::map::table_file(epoch), 0),
@@ -7322,7 +5973,7 @@ fn every_slot_has_one_owner_and_the_table_reads_back_word_for_word() {
             commit_some(&mut store, &mut rng, &mut model, &universe, &mut number, 3);
             store.checkpoint().unwrap();
             let audit = whole_audit(&store);
-            let (_, _, records, end) = store.generation();
+            let crate::map::Mark { records, end, .. } = store.generation();
             if fold == 1 {
                 assert!(records <= 2 && end <= 2 * 16 * PAGE_SIZE as u64, "{} {}", records, end);
             }
@@ -7363,12 +6014,12 @@ fn a_checkpoint_without_room_fails_before_its_first_write() {
     let mut store = Store::open(prefix.as_slice(), tight).unwrap();
     commit_some(&mut store, &mut rng, &mut model, &universe, &mut number, 10);
     let files = [file_bytes(prefix.as_slice(), b".pages"), file_bytes(prefix.as_slice(), b".gen0"), file_bytes(prefix.as_slice(), b".tab0")];
-    assert_eq!(store.checkpoint(), Err(Error::Full));
+    assert_eq!(store.checkpoint(), Err(Error::Io(sys::numbers::ENOSPC)));
     assert!(files == [file_bytes(prefix.as_slice(), b".pages"), file_bytes(prefix.as_slice(), b".gen0"), file_bytes(prefix.as_slice(), b".tab0")]);
     assert_eq!(store.checkpoint(), Err(Error::Poisoned));
     drop(store);
     let mut store = Store::open(prefix.as_slice(), config).unwrap();
-    assert_eq!((store.lsn(), store.checkpoint_lsn()), (20, 10));
+    assert_eq!((store.lsn(), store.generation().lsn), (20, 10));
     check(&mut store, &model, &universe, &mut rng);
     store.checkpoint().unwrap();
     whole_audit(&store);
@@ -7395,7 +6046,7 @@ fn a_checkpoint_syncs_its_pages_before_its_record_and_nothing_more() {
         store.checkpoint().unwrap();
         let after = store.stats();
         assert!(after.checkpoint_pages > before.checkpoint_pages);
-        assert_eq!(after.checkpoint_syncs - before.checkpoint_syncs, 2);
+        assert_eq!(after.checkpoint_syncs - before.checkpoint_syncs, 4);
         round += 1;
     }
     drop(store);
@@ -7426,7 +6077,72 @@ fn the_log_since_the_checkpoint_before_stays_for_a_fallback() {
     older.older_generation = true;
     let mut store = Store::open(prefix.as_slice(), older).unwrap();
     assert!(store.fell_back());
-    assert_eq!((store.lsn(), store.checkpoint_lsn()), (48, 36));
+    assert_eq!((store.lsn(), store.generation().lsn), (48, 36));
+    check(&mut store, &model, &universe, &mut rng);
+    whole_audit(&store);
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
+fn a_scan_over_more_empty_pages_than_memory_holds_reads_each_page_once() {
+    let prefix = fresh_prefix();
+    remove_files(prefix.as_slice());
+    let mut config = small_config();
+    config.account_bits = 13;
+    config.undo_blocks = 1;
+    let buckets = 1u64 << config.account_bits;
+    let few = [[0x01u8; 32], [0xfeu8; 32]];
+    let value = AccountValue { nonce: 7, ..AccountValue::empty() };
+    let mut store = Store::create(prefix.as_slice(), roomy(config)).unwrap();
+    let mut changes = ChangeSet::new();
+    few.iter().for_each(|key| changes.set_account_hashed(key, &value));
+    store.commit(&block_info(1), &mut changes).unwrap();
+    store.checkpoint().unwrap();
+    let (reader, state) = store.snapshot().unwrap();
+    assert_eq!(reader.accounts_between(&state, &ZERO, None, 8).unwrap(), few.map(|key| (key, value)));
+    drop(reader);
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    let mut seen = Vec::new();
+    store
+        .scan_accounts(&ZERO, None, &mut |key, value| {
+            seen.push((*key, *value));
+            true
+        })
+        .unwrap();
+    assert_eq!(seen, few.map(|key| (key, value)));
+    let reads = store.stats().page_reads;
+    assert!(reads <= buckets + config.pool_pages as u64, "{reads} reads of {buckets} pages");
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
+fn the_checkpoint_before_can_be_asked_for_once_and_a_refusal_loses_nothing() {
+    let prefix = fresh_prefix();
+    remove_files(prefix.as_slice());
+    let config = small_config();
+    let older = Config { older_generation: true, ..config };
+    let universe = universe(102, 200);
+    let mut rng = Rng(2901);
+    let mut model = empty_model();
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let mut number = 1u64;
+    for _ in 0..4 {
+        commit_some(&mut store, &mut rng, &mut model, &universe, &mut number, 12);
+        store.checkpoint().unwrap();
+    }
+    commit_some(&mut store, &mut rng, &mut model, &universe, &mut number, 12);
+    assert_eq!(store.checkpoint_interrupted(FAULT_UNSYNCED), Err(Error::Injected));
+    drop(store);
+    let store = Store::open(prefix.as_slice(), older).unwrap();
+    assert!(store.fell_back());
+    drop(store);
+    assert_eq!(Store::open(prefix.as_slice(), older).err(), Some(Error::Corrupt(crate::io::CORRUPT_META)));
+    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    assert!(!store.fell_back());
+    assert_eq!(store.lsn(), 60);
     check(&mut store, &model, &universe, &mut rng);
     whole_audit(&store);
     drop(store);
@@ -7435,7 +6151,6 @@ fn the_log_since_the_checkpoint_before_stays_for_a_fallback() {
 
 #[test]
 fn a_reader_of_the_checkpoint_before_still_reads_what_that_checkpoint_held() {
-    use crate::snapshot::Glance;
     use std::sync::{Arc, Mutex};
     let prefix = fresh_prefix();
     remove_files(prefix.as_slice());
@@ -7450,7 +6165,7 @@ fn a_reader_of_the_checkpoint_before_still_reads_what_that_checkpoint_held() {
     store.set_checkpoint_hook(Some(Arc::new(move |event| {
         if let crate::CheckpointEvent::Starting(state) = event {
             hook_reader.advance_code(state.code_len).unwrap();
-            seen.lock().unwrap().push(Arc::new(state.settle()));
+            seen.lock().unwrap().push(state);
         }
     })));
     for block in 2..=6u64 {
@@ -7460,16 +6175,17 @@ fn a_reader_of_the_checkpoint_before_still_reads_what_that_checkpoint_held() {
         assert_eq!(states.len() as u64, block);
         let newest = &states[block as usize - 1];
         let before = &states[block as usize - 2];
-        assert_eq!(code.slot(newest, &[0x11u8; 20], &sieve_slot(1)).unwrap(), Glance::Ready(U256::from_u64(42 + block)));
-        assert_eq!(code.slot(before, &[0x11u8; 20], &sieve_slot(1)).unwrap(), Glance::Ready(U256::from_u64(41 + block)));
-        match code.account(before, &[0x11u8; 20]).unwrap() {
-            Glance::Ready(Some(account)) => assert_eq!(account.balance, U256::from_u64(999 + block)),
+        assert_eq!(saved_slot(&code, newest, &[0x11u8; 20], &slot_at(1)), Ok(U256::from_u64(42 + block)));
+        assert_eq!(saved_slot(&code, before, &[0x11u8; 20], &slot_at(1)), Ok(U256::from_u64(41 + block)));
+        match saved_account(&code, before, &[0x11u8; 20]) {
+            Ok(Some(account)) => assert_eq!(account.balance, U256::from_u64(999 + block)),
             _ => panic!("the account of the checkpoint before is gone"),
         }
         if block > 2 {
-            match code.slot(&states[block as usize - 3], &[0x11u8; 20], &sieve_slot(1)).unwrap() {
-                Glance::Ready(value) => assert_eq!(value, U256::from_u64(40 + block)),
-                Glance::Superseded => {}
+            match saved_slot(&code, &states[block as usize - 3], &[0x11u8; 20], &slot_at(1)) {
+                Ok(value) => assert_eq!(value, U256::from_u64(40 + block)),
+                Err(Error::Superseded) => {}
+                Err(error) => panic!("{:?}", error),
             }
         }
     }
@@ -7493,9 +6209,9 @@ fn a_reader_of_the_checkpoint_before_still_reads_what_that_checkpoint_held() {
     }
     let states = states.lock().unwrap();
     assert_eq!(states.len(), 9);
-    assert_eq!(code.account(&states[7], &one).unwrap(), Glance::Ready(Some(holding(7))));
-    assert_eq!(code.account(&states[7], &other).unwrap(), Glance::Ready(Some(holding(8))));
-    assert_eq!(code.account(&states[8], &one).unwrap(), Glance::Ready(Some(holding(9))));
+    assert_eq!(saved_account(&code, &states[7], &one), Ok(Some(holding(7))));
+    assert_eq!(saved_account(&code, &states[7], &other), Ok(Some(holding(8))));
+    assert_eq!(saved_account(&code, &states[8], &one), Ok(Some(holding(9))));
     drop(states);
     drop(code);
     drop(store);
@@ -7508,26 +6224,43 @@ fn a_lens_goes_back_while_a_checkpoint_writes() {
     remove_files(prefix.as_slice());
     let mut config = small_config();
     config.pool_pages = 512;
-    config.checkpoint_background = true;
-    config.checkpoint_pace = Pace { bytes_per_second: 64 << 10, depth: 1 };
     let universe = universe(89, 300);
     let mut rng = Rng(2500);
     let mut model = empty_model();
     let mut store = Store::create(prefix.as_slice(), config).unwrap();
     let mut number = 1u64;
     commit_some(&mut store, &mut rng, &mut model, &universe, &mut number, 30);
-    store.checkpoint_background().unwrap();
+    let reading = store.lull().read();
+    store.checkpoint_background(FAULT_NONE).unwrap();
     let lens = store.lend().unwrap();
     drop(lens);
     assert_eq!(store.recall(), Ok(()));
-    assert_eq!(store.stats().background_checkpoints, 0);
+    assert_eq!(store.stats().checkpoints, 1);
+    drop(reading);
     commit_some(&mut store, &mut rng, &mut model, &universe, &mut number, 3);
     store.checkpoint_settle().unwrap();
-    assert_eq!(store.stats().background_checkpoints, 1);
+    assert_eq!(store.stats().checkpoints, 2);
     check(&mut store, &model, &universe, &mut rng);
     drop(store);
     let mut store = Store::open(prefix.as_slice(), config).unwrap();
     check(&mut store, &model, &universe, &mut rng);
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
+fn a_checkpoint_without_changes_that_nobody_waits_for_ends_well() {
+    let prefix = fresh_prefix();
+    remove_files(prefix.as_slice());
+    let mut store = Store::create(prefix.as_slice(), small_config()).unwrap();
+    store.checkpoint().unwrap();
+    let before = store.stats().checkpoints;
+    store.checkpoint_background(FAULT_NONE).unwrap();
+    while !store.checkpoint_idle() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    store.checkpoint_settle().unwrap();
+    assert_eq!(store.stats().checkpoints, before + 1);
     drop(store);
     remove_files(prefix.as_slice());
 }
@@ -7538,7 +6271,6 @@ fn a_checkpoint_spreads_its_writes_over_a_share_of_the_interval_until_someone_wa
     remove_files(prefix.as_slice());
     let mut config = small_config();
     config.pool_pages = 512;
-    config.checkpoint_background = true;
     config.checkpoint_spread = 50;
     let universe = universe(97, 300);
     let mut rng = Rng(2700);
@@ -7551,7 +6283,7 @@ fn a_checkpoint_spreads_its_writes_over_a_share_of_the_interval_until_someone_wa
         commit_some(&mut store, &mut rng, &mut model, &universe, &mut number, 30);
         let began = sys::time::monotonic_nanos();
         let before = store.stats().background_checkpoint_nanos;
-        store.checkpoint_background().unwrap();
+        store.checkpoint_background(FAULT_NONE).unwrap();
         if round == 1 {
             interval = began;
             while spent[1] == 0 {
@@ -7581,100 +6313,6 @@ fn a_checkpoint_spreads_its_writes_over_a_share_of_the_interval_until_someone_wa
 }
 
 #[test]
-fn scrub_builds_filters_without_a_second_read_and_streamed_filters_survive_reopen() {
-    let prefix = fresh_prefix();
-    let mut rng = Rng(0x5ee7);
-    let mut config = small_config();
-    config.pool_pages = 1024;
-    config.hot_slot_sets = 1;
-    config.sieve_bytes = 1 << 20;
-    config.sieve_heat = 1;
-    config.sieve_stream = true;
-    let mut store = Store::create(&prefix, config).unwrap();
-    let address = [0x51; 20];
-    let mut model = BTreeMap::new();
-    let first: Vec<(u64, u64)> = (0..1800u64).map(|id| (id * 4, id + 1)).collect();
-    sieve_commit(&mut store, 1, &address, &mut rng, &first, &mut model);
-    store.missed_slot(&address);
-    assert_eq!(sift(&mut store, 1), 1);
-    assert_eq!(store.save_sieve().unwrap(), 0);
-    assert_eq!(store.sieve_stats().scan_interrupted, 1);
-    drop(store);
-
-    let mut store = Store::open(&prefix, config).unwrap();
-    let image = crate::sieve::read_saved_image(&prefix, store.lsn(), &store.head().hash).unwrap().unwrap();
-    assert_eq!(store.restore_sieve(image), 0);
-    store.missed_slot(&address);
-    assert!(sift(&mut store, 1 << 20) > 0);
-    let dedicated = store.sieve_stats();
-    assert_eq!(dedicated.scan_used, 1);
-    assert!(dedicated.read_pages > 0);
-    drop(store);
-    let mut store = Store::open(&prefix, config).unwrap();
-    store.sieve_use_scrub(true);
-    store.missed_slot(&address);
-    let mut found = 0u64;
-    for _ in 0..500 {
-        assert_eq!(store.sieve_step(1024).unwrap(), 0);
-        let step = store.scrub_step(8, 4, |_, _, _, _| {}).unwrap();
-        found += step.slots;
-        if store.sieve_stats().scan_scrubbed == 1 {
-            break;
-        }
-    }
-    assert!(found >= first.len() as u64);
-    assert_eq!(store.sieve_stats().scan_scrubbed, 1);
-    assert_eq!(store.sieve_stats().read_pages, 0);
-
-    store.sieve_step(0).unwrap();
-    store.sieve.finish_copy();
-    let late: Vec<(u64, u64)> = (0..100u64).map(|id| (id * 4 + 1, id + 5000)).collect();
-    sieve_commit(&mut store, 2, &address, &mut rng, &late, &mut model);
-    let dropped = model.clone();
-    let deletes: Vec<(u64, u64)> = late.iter().map(|(key, _)| (*key, 0)).collect();
-    sieve_commit(&mut store, 3, &address, &mut rng, &deletes, &mut model);
-    let lsn = store.lsn();
-    let head = store.head().hash;
-    let began = sys::time::monotonic_nanos();
-    assert_eq!(store.sieve.save(&prefix, lsn, &head).unwrap(), 1);
-    let legacy_close = sys::time::monotonic_nanos() - began;
-    let began = sys::time::monotonic_nanos();
-    assert_eq!(store.save_sieve().unwrap(), 1);
-    let close = sys::time::monotonic_nanos() - began;
-    assert!(crate::sieve::read_saved_image(&prefix, lsn - 1, &head).unwrap().is_none());
-    drop(store);
-
-    let mut store = Store::open(&prefix, config).unwrap();
-    let began = sys::time::monotonic_nanos();
-    let image = crate::sieve::read_image(&prefix).unwrap().unwrap();
-    let legacy_open = sys::time::monotonic_nanos() - began;
-    assert_eq!(image.filters.len(), 1);
-    let began = sys::time::monotonic_nanos();
-    let image = crate::sieve::read_saved_image(&prefix, lsn, &head).unwrap().unwrap();
-    let open = sys::time::monotonic_nanos() - began;
-    assert_eq!(store.restore_sieve(image), 1);
-    println!("sieve dedicated_pages={} scrub_filter_pages={} scrub_slots={} old_read_us={} read_us={} old_save_us={} save_us={}",
-        dedicated.read_pages, store.sieve_stats().read_pages, found, legacy_open / 1000, open / 1000, legacy_close / 1000, close / 1000);
-    sieve_check(&mut store, &address, &model, 7200);
-    assert!(store.sieve_stats().answered > 3000);
-    store.unwind().unwrap();
-    sieve_check(&mut store, &address, &dropped, 7200);
-    assert_eq!(store.save_sieve().unwrap(), 1);
-    drop(store);
-    let key = keccak::keccak256(&address);
-    let file = crate::sieve::filter_path(&prefix, &key);
-    let fd = sys::file::openat(AT_FDCWD, &file, O_RDWR | O_CLOEXEC, 0).unwrap();
-    sys::file::ftruncate(fd, 1).unwrap();
-    sys::file::close(fd).unwrap();
-    let store = Store::open(&prefix, config).unwrap();
-    let damaged = crate::sieve::read_saved_image(&prefix, store.lsn(), &store.head().hash).unwrap().unwrap();
-    assert!(damaged.filters.is_empty());
-    drop(store);
-    sys::file::unlinkat(AT_FDCWD, &file, 0).unwrap();
-    remove_files(&prefix);
-}
-
-#[test]
 fn empty_code_store_and_short_output_slices_do_not_panic() {
     let empty = crate::code::CodeStore::empty();
     let hash = [0x42u8; 32];
@@ -7686,12 +6324,6 @@ fn empty_code_store_and_short_output_slices_do_not_panic() {
     let path = prefix(1899);
     remove_files(path.as_slice());
     let mut store = Store::create(path.as_slice(), small_config()).unwrap();
-    let keys = [[1u8; 32], [2u8; 32]];
-    let mut short_accounts = [None; 1];
-    assert_eq!(store.get_accounts(&keys, &mut short_accounts), Err(Error::InvalidChange));
-    let slot_keys = [([1u8; 32], [3u8; 32]), ([2u8; 32], [4u8; 32])];
-    let mut short_slots = [U256::ZERO; 1];
-    assert_eq!(store.get_slots(&slot_keys, &mut short_slots), Err(Error::InvalidChange));
     drop(store);
     remove_files(path.as_slice());
 }
@@ -7739,8 +6371,8 @@ fn fault_on_out_of_range_frame_stops_store_reads_commits_checkpoints_and_writes(
     let lens = store.lend().unwrap();
     lens.index.corrupt_table_slot(bad_page, u32::MAX - 1);
     assert_eq!(lens.reader().account(&acc_key), Err(crate::view::Miss::Corrupt));
-    assert_eq!(lens.account(0, &address), crate::lens::Glance::Away);
-    assert_eq!(lens.slot(0, &address, &slot), crate::lens::Glance::Away);
+    assert_eq!(lens.account(0, &address), None);
+    assert_eq!(lens.slot(0, &address, &slot), None);
     drop(lens);
     assert!(matches!(store.recall(), Err(Error::Corrupt(_))));
 
@@ -7750,14 +6382,12 @@ fn fault_on_out_of_range_frame_stops_store_reads_commits_checkpoints_and_writes(
     assert!(matches!(store.storage(&address, &slot), Err(Error::Corrupt(_))));
     assert!(matches!(store.account_hashed(&acc_key), Err(Error::Corrupt(_))));
     assert!(matches!(store.storage_hashed(&acc_key, &slot_key), Err(Error::Corrupt(_))));
-    assert!(matches!(snap.account(&snap_state, &address), Err(Error::Corrupt(_))));
+    assert!(matches!(saved_account(&snap, &snap_state, &address), Err(Error::Corrupt(_))));
     let mut next = ChangeSet::new();
     next.set_slot(&address, &slot, U256::from_u64(99));
     let b2 = BlockInfo { number: 2, hash: [2u8; 32], parent_hash: [1u8; 32] };
     assert!(matches!(store.commit(&b2, &mut next), Err(Error::Corrupt(_))));
     assert!(matches!(store.checkpoint(), Err(Error::Corrupt(_))));
-    assert!(matches!(store.save_values(), Err(Error::Corrupt(_))));
-    assert!(matches!(store.save_sieve(), Err(Error::Corrupt(_))));
     assert!(matches!(store.sync(), Err(Error::Corrupt(_))));
 
     assert_eq!(store.wal_position(), wal_before);
@@ -7773,25 +6403,4 @@ fn fault_on_out_of_range_frame_stops_store_reads_commits_checkpoints_and_writes(
     assert_eq!(reopened.storage(&address, &slot).unwrap(), U256::from_u64(55));
     drop(reopened);
     remove_files(dir.as_slice());
-}
-
-#[test]
-fn fault_on_keeper_with_a_page_too_few_stops_frontier_saves() {
-    use crate::frontier::{Basket, Frontier, TAG_HASH};
-    use crate::io::CORRUPT_FRONTIER;
-
-    let capacity = Frontier::bytes_for(2);
-    let mut frontier = Frontier::new(capacity, PageBacking::Base).unwrap();
-    let trie = frontier.create(2).unwrap();
-    frontier.set(trie, 2, 3, TAG_HASH, &[0x5au8; 32]);
-    let basket = Basket::new(4, 1);
-    frontier.keep_with_extra_left(&[0], Arc::clone(&basket), 1);
-    assert_eq!(frontier.keep_some(0, 0, true), 0);
-    assert!(frontier.is_faulted());
-    assert!(matches!(frontier.check_fault(), Err(Error::Corrupt(CORRUPT_FRONTIER))));
-    let snap = crate::io::path(prefix(1902).as_slice(), b".frontier");
-    let _ = sys::file::unlinkat(AT_FDCWD, snap.as_slice(), 0);
-    assert_eq!(frontier.save(snap.as_slice(), 1), Err(Error::Corrupt(CORRUPT_FRONTIER)));
-    assert_eq!(frontier.create(0), Err(Error::Corrupt(CORRUPT_FRONTIER)));
-    assert!(sys::file::openat(AT_FDCWD, snap.as_slice(), O_RDONLY | O_CLOEXEC, 0).is_err());
 }

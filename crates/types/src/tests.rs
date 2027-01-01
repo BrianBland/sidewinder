@@ -7,7 +7,6 @@ use crate::vectors::TxCase;
 use crate::vectors::BASE_TRANSACTION;
 use crate::vectors::BLOCKS;
 use crate::vectors::HEADERS;
-use crate::vectors::KEYED_TRIE;
 use crate::vectors::MALFORMED;
 use crate::vectors::ORDERED_TRIE;
 use crate::vectors::SYNTHETIC;
@@ -123,13 +122,6 @@ fn same_mint(mint: u128, text: &str) -> bool {
     true
 }
 
-fn fails_with(result: Result<(), Error>, expected: Error) -> bool {
-    match result {
-        Ok(_) => false,
-        Err(error) => error == expected,
-    }
-}
-
 fn same_chain(left: Option<u64>, right: Option<u64>) -> bool {
     match left {
         None => right.is_none(),
@@ -187,7 +179,7 @@ fn header_matches(case: &HeaderCase) -> bool {
     let header = build_header(case, extra_data.as_slice());
     let digest = header.hash();
     let expected = unhex(case.hash);
-    header.optional_fields_form_prefix() && same(digest.as_slice(), expected.as_slice())
+    same(digest.as_slice(), expected.as_slice())
 }
 
 #[test]
@@ -233,37 +225,11 @@ fn headers_of_amsterdam_are_read_and_written_with_their_access_list_and_slot() {
     for (raw, hash, accesses, slot) in crate::amsterdam::AMSTERDAM_HEADERS.iter() {
         let header = crate::decode_header(raw).unwrap();
         assert!(header.block_access_list_hash == Some(*accesses) && header.slot_number == Some(*slot));
-        assert!(header.optional_field_count() == 8 && header.optional_fields_form_prefix());
         assert!(header.hash() == *hash);
         let mut encoded: Vec<u8> = Vec::new();
         header.encode(&mut encoded);
         assert!(encoded == *raw);
-        let mut bent = crate::decode_header(raw).unwrap();
-        bent.requests_hash = None;
-        assert!(!bent.optional_fields_form_prefix());
-        bent = crate::decode_header(raw).unwrap();
-        bent.block_access_list_hash = None;
-        assert!(!bent.optional_fields_form_prefix());
     }
-}
-
-#[test]
-fn header_with_gap_in_optional_fields_is_flagged() {
-    let mut flagged: usize = 0;
-    let mut i: usize = 0;
-    while i < HEADERS.len() {
-        let case = &HEADERS[i];
-        if case.requests_hash.is_some() {
-            let extra_data = unhex(case.extra_data);
-            let mut header = build_header(case, extra_data.as_slice());
-            header.blob_gas_used = None;
-            assert!(!header.optional_fields_form_prefix());
-            assert!(header.optional_field_count() == 2);
-            flagged += 1;
-        }
-        i += 1;
-    }
-    assert!(flagged > 0);
 }
 
 #[test]
@@ -313,7 +279,6 @@ fn check_transaction(case: &TxCase, base_fee: U256) {
     let raw = raw_bytes.as_slice();
     assert_eq!(crate::nonce_of(raw), if raw[0] == crate::DEPOSIT_TX_TYPE { None } else { crate::decode(raw).ok().map(|tx| tx.nonce) });
     assert_eq!(crate::gas_limit_of(raw), if matches!(raw[0], 0xc0..=0xff | 1 | 2 | 4) { crate::decode(raw).ok().map(|tx| tx.gas_limit) } else { None });
-    assert_eq!(crate::purpose_of(raw), if matches!(raw[0], 0xc0..=0xff | 1 | 2 | 4) { crate::decode(raw).ok().and_then(|tx| purpose(&tx)) } else { None });
     let tx = match crate::decode(raw) {
         Ok(tx) => tx,
         Err(_) => {
@@ -375,7 +340,6 @@ fn check_transaction(case: &TxCase, base_fee: U256) {
     }
     assert!(addresses == case.access_list_addresses);
     assert!(storage_keys == case.access_list_storage_keys);
-    assert!(tx.check_permitted_in_base_block().is_ok());
     let expected_signing_hash = unhex(case.signing_hash);
     if tx.is_deposit() {
         assert!(tx.signing_hash().is_none());
@@ -596,7 +560,6 @@ fn synthetic_transactions_decode_and_hash() {
         let raw = raw_bytes.as_slice();
         assert_eq!(crate::nonce_of(raw), if raw[0] == crate::DEPOSIT_TX_TYPE { None } else { crate::decode(raw).ok().map(|tx| tx.nonce) });
         assert_eq!(crate::gas_limit_of(raw), if matches!(raw[0], 0xc0..=0xff | 1 | 2 | 4) { crate::decode(raw).ok().map(|tx| tx.gas_limit) } else { None });
-    assert_eq!(crate::purpose_of(raw), if matches!(raw[0], 0xc0..=0xff | 1 | 2 | 4) { crate::decode(raw).ok().and_then(|tx| purpose(&tx)) } else { None });
         match crate::decode(raw) {
             Err(_) => {
                 assert!(false);
@@ -627,13 +590,9 @@ fn synthetic_transactions_decode_and_hash() {
                         assert!(signature.recovery_id == case.recovery_id);
                     }
                 }
-                let permitted = tx.check_permitted_in_base_block();
                 if case.type_byte == 3 {
-                    assert!(fails_with(permitted, Error::BlobTransactionNotAllowed));
                     assert!(tx.blob_versioned_hash(case.blob_versioned_hash_count).is_none());
                     assert!(tx.blob_versioned_hash(0).is_some());
-                } else {
-                    assert!(permitted.is_ok());
                 }
             }
         }
@@ -646,22 +605,19 @@ fn malformed_transactions_are_rejected() {
     let mut i: usize = 0;
     while i < WELL_FORMED.len() {
         let raw = unhex(WELL_FORMED[i].1);
-        assert!(crate::validate_canonical(raw.as_slice()).is_ok());
+        assert!(crate::decode(raw.as_slice()).is_ok());
         i += 1;
     }
     let mut j: usize = 0;
     while j < MALFORMED.len() {
         let raw = unhex(MALFORMED[j].1);
-        assert!(crate::validate_canonical(raw.as_slice()).is_err());
+        assert!(crate::decode(raw.as_slice()).is_err());
         j += 1;
     }
     let none: Vec<u8> = Vec::new();
-    assert!(fails_with(crate::validate_canonical(none.as_slice()), Error::Empty));
+    assert!(crate::decode(none.as_slice()).err() == Some(Error::Empty));
     let base_transaction = unhex(BASE_TRANSACTION);
-    assert!(fails_with(
-        crate::validate_canonical(base_transaction.as_slice()),
-        Error::BaseTransactionUnsupported
-    ));
+    assert!(crate::decode(base_transaction.as_slice()).err() == Some(Error::BaseTransactionUnsupported));
 }
 
 fn every_prefix_is_rejected(raw: &[u8]) -> bool {
@@ -839,36 +795,6 @@ fn a_transfer_receipt_is_a_receipt_without_logs() {
 }
 
 #[test]
-fn keyed_trie_roots_match_reference() {
-    let mut c: usize = 0;
-    while c < KEYED_TRIE.len() {
-        let pairs = KEYED_TRIE[c].0;
-        let mut key_storage: Vec<Vec<u8>> = Vec::new();
-        let mut value_storage: Vec<Vec<u8>> = Vec::new();
-        let mut i: usize = 0;
-        while i < pairs.len() {
-            key_storage.push(unhex(pairs[i].0));
-            value_storage.push(unhex(pairs[i].1));
-            i += 1;
-        }
-        let stored_keys = key_storage.as_slice();
-        let stored_values = value_storage.as_slice();
-        let mut keys: Vec<&[u8]> = Vec::new();
-        let mut values: Vec<&[u8]> = Vec::new();
-        let mut j: usize = 0;
-        while j < pairs.len() {
-            keys.push(stored_keys[j].as_slice());
-            values.push(stored_values[j].as_slice());
-            j += 1;
-        }
-        let root = crate::sorted_trie_root(keys.as_slice(), values.as_slice());
-        let expected = unhex(KEYED_TRIE[c].1);
-        assert!(same(root.as_slice(), expected.as_slice()));
-        c += 1;
-    }
-}
-
-#[test]
 fn batched_bloom_equals_member_by_member() {
     let mut words = [[0u8; 32]; 140];
     let mut index: usize = 0;
@@ -949,25 +875,6 @@ fn the_short_way_to_read_a_transfer_agrees_with_the_decoder_after_any_changed_by
         assert!(!transfer_agrees(&longer));
     }
     assert!(still > 1000);
-}
-
-#[test]
-fn keys_out_of_order_give_some_root_and_never_stop_the_process() {
-    let few: [&[u8]; 2] = [&[0x61, 0x62], &[0x61]];
-    let few_values: [&[u8]; 2] = [&[1], &[2]];
-    let sorted: [&[u8]; 2] = [&[0x61], &[0x61, 0x62]];
-    let sorted_values: [&[u8]; 2] = [&[2], &[1]];
-    assert!(crate::sorted_trie_root(&few, &few_values) != crate::sorted_trie_root(&sorted, &sorted_values));
-    let many: [&[u8]; 5] = [&[0x61, 0x62], &[0x61], &[0x70], &[0x71], &[0x72]];
-    let long = [7u8; 40];
-    let many_values: [&[u8]; 5] = [&long, &long, &long, &long, &long];
-    let in_order: [&[u8]; 5] = [&[0x61], &[0x61, 0x62], &[0x70], &[0x71], &[0x72]];
-    assert!(crate::sorted_trie_root(&many, &many_values) != crate::sorted_trie_root(&in_order, &many_values));
-    let twice: [&[u8]; 4] = [&[0x61], &[0x61], &[0x61], &[0x61]];
-    let four_values: [&[u8]; 4] = [&long, &long, &long, &long];
-    assert!(crate::sorted_trie_root(&twice, &four_values) != [0u8; 32]);
-    let one_value: [&[u8]; 1] = [&long];
-    assert!(crate::sorted_trie_root(&twice, &one_value) == crate::ordered_trie_root(&[]));
 }
 
 #[test]

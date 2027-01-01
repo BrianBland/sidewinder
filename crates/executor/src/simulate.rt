@@ -28,6 +28,7 @@ use precompiles::BasePrecompiles;
 use u256::U256;
 
 pub use crate::validity::TRANSFER_GAS;
+use crate::listing::seat;
 use crate::transaction::checked_add;
 use crate::transaction::evm_spec_for;
 use crate::transaction::times_gas;
@@ -79,6 +80,11 @@ pub enum Estimate {
     Halt { reason: HaltReason, limit: u64 },
 }
 
+enum End<'e> {
+    Discard,
+    Keep(&'e mut Kept),
+}
+
 pub struct Simulator<'a, D, N> {
     context: BlockContext,
     natives: &'a N,
@@ -118,10 +124,7 @@ pub fn most_call_gas(context: &BlockContext) -> u64 {
 impl<'a, D: Database, N: NativeSet> Simulator<'a, D, N> {
     pub fn new(config: &ChainConfig, db: D, natives: &'a N, block: BlockEnv) -> Result<Simulator<'a, D, N>, TxError> {
         let fork = config.fork_at(block.timestamp);
-        let spec = match evm_spec_for(fork) {
-            Some(spec) => spec,
-            None => return Err(TxError::UnsupportedFork),
-        };
+        let spec = evm_spec_for(fork).ok_or(TxError::UnsupportedFork)?;
         let context = BlockContext { chain_id: config.chain_id, fork, spec, block, precompiles: BasePrecompiles::new(fork), l1_info: None, ethereum: false };
         Ok(Simulator::over(context, db, natives))
     }
@@ -149,7 +152,7 @@ impl<'a, D: Database, N: NativeSet> Simulator<'a, D, N> {
     pub fn run(&mut self, call: &Simulation, gas_limit: u64) -> Result<Simulated, TxError>
         panics_only_if { bounds-panic ⊎ specs.Unmarked }
     {
-        self.execute(call, gas_limit, &[], None, &mut Unwatched, None)
+        self.execute(call, gas_limit, &[], &mut Unwatched, End::Discard)
     }
 
     #[never_panics]
@@ -161,7 +164,7 @@ impl<'a, D: Database, N: NativeSet> Simulator<'a, D, N> {
         panics_only_if { bounds-panic ⊎ specs.Unmarked }
     {
         let mut kept = Kept::default();
-        let ran = self.execute(call, gas_limit, &[], None, watch, Some((list, &mut kept)))?;
+        let ran = self.execute(call, gas_limit, list, watch, End::Keep(&mut kept))?;
         match ran {
             Simulated::Success { output, .. } => {
                 kept.success = true;
@@ -173,25 +176,15 @@ impl<'a, D: Database, N: NativeSet> Simulator<'a, D, N> {
         Ok(kept)
     }
 
-    fn keep(&mut self, call: &Simulation, gas_limit: u64, sender: usize, gas: GasUse, kept: &mut Kept) -> Result<(), TxError>
+    fn keep(&mut self, call: &Simulation, gas_limit: u64, gas: GasUse, kept: &mut Kept) -> Result<(), TxError>
         requires { gas.charged ≤ gas_limit }
     {
-        if sender >= self.journal.account_count() {
-            return Err(TxError::ImpossibleState);
-        }
+        let sender = seat(&mut self.journal, &call.from)?;
         let base_fee = self.context.block.basefee;
         let unspent = call.gas_price.mul_u64(gas_limit - gas.charged).0;
         self.journal.credit(sender, unspent);
         if base_fee.lt(call.gas_price) {
-            let coinbase = match self.journal.held_account(&self.context.block.coinbase) {
-                Some(account) => account,
-                None => {
-                    if self.journal.account_count() >= u32::MAX as usize {
-                        return Err(TxError::ImpossibleState);
-                    }
-                    self.journal.fetch_account(&self.context.block.coinbase)
-                }
-            };
+            let coinbase = seat(&mut self.journal, &self.context.block.coinbase)?;
             self.journal.credit(coinbase, call.gas_price.sub(base_fee).mul_u64(gas.charged).0);
         }
         kept.gas = gas;
@@ -203,25 +196,53 @@ impl<'a, D: Database, N: NativeSet> Simulator<'a, D, N> {
         Ok(())
     }
 
-    pub fn run_assuming(&mut self, call: &Simulation, gas_limit: u64, assume: &[(Address, U256, U256)], writes: &mut Vec<(Address, U256, U256, U256)>) -> Result<Simulated, TxError>
-        panics_only_if { bounds-panic ⊎ specs.Unmarked }
-    {
-        self.execute(call, gas_limit, assume, Some(writes), &mut Unwatched, None)
-    }
-
     fn execute<W: Watch>(
         &mut self,
         call: &Simulation,
         gas_limit: u64,
-        assume: &[(Address, U256, U256)],
-        writes: Option<&mut Vec<(Address, U256, U256, U256)>>,
+        list: &[(Address, Vec<U256>)],
         watch: &mut W,
-        kept: Option<(&[(Address, Vec<U256>)], &mut Kept)>,
+        end: End,
     ) -> Result<Simulated, TxError>
         panics_only_if { bounds-panic ⊎ specs.Unmarked }
     {
         let precompiles = self.context.precompiles.clone();
-        self.execute_by(&precompiles, &SignatureRecoverer, call, gas_limit, assume, writes, watch, kept)
+        self.execute_by(&precompiles, &SignatureRecoverer, call, gas_limit, list, watch, end)
+    }
+
+    fn open(&mut self, call: &Simulation, gas_cost: U256, list: &[(Address, Vec<U256>)]) -> Result<(), TxError> {
+        let sender = seat(&mut self.journal, &call.from)?;
+        let required = checked_add(gas_cost, call.value).ok_or(TxError::InsufficientFunds)?;
+        if !self.journal.covers(sender, required) {
+            return Err(TxError::InsufficientFunds);
+        }
+        let nonce = self.journal.nonce(sender).checked_add(1).ok_or(TxError::NonceOverflow)?;
+        self.journal.touch(sender);
+        self.journal.debit(sender, gas_cost);
+        if call.to.is_some() {
+            self.journal.set_nonce(sender, nonce);
+        }
+        for (address, keys) in list.iter() {
+            self.list(address, keys)?;
+        }
+        Ok(())
+    }
+
+    fn list(&mut self, address: &Address, keys: &[U256]) -> Result<(), TxError> {
+        let account = seat(&mut self.journal, address)?;
+        let _ = self.journal.warm_account(account);
+        for key in keys.iter() {
+            let Some(account) = self.journal.held_account(address) else { return Err(TxError::ImpossibleState) };
+            if self.journal.account_count() >= u32::MAX as usize || self.journal.slot_count(account) >= u32::MAX as usize {
+                return Err(TxError::ImpossibleState);
+            }
+            if self.context.spec.amsterdam {
+                self.journal.list_slot(address, *key);
+            } else {
+                self.journal.warm_slot(address, *key);
+            }
+        }
+        Ok(())
     }
 
     fn execute_by<P: evm::PrecompileSet, R: evm::RecoverAuthority, W: Watch>(
@@ -230,18 +251,13 @@ impl<'a, D: Database, N: NativeSet> Simulator<'a, D, N> {
         recoverer: &R,
         call: &Simulation,
         gas_limit: u64,
-        assume: &[(Address, U256, U256)],
-        writes: Option<&mut Vec<(Address, U256, U256, U256)>>,
+        list: &[(Address, Vec<U256>)],
         watch: &mut W,
-        kept: Option<(&[(Address, Vec<U256>)], &mut Kept)>,
+        end: End,
     ) -> Result<Simulated, TxError> {
         let input = call.input.as_slice();
         let create = call.to.is_none();
         let amsterdam = self.context.spec.amsterdam;
-        let list: &[(Address, Vec<U256>)] = match &kept {
-            Some((list, _)) => list,
-            None => &[],
-        };
         let addresses = list.len() as u64;
         let mut slots = 0u64;
         for (_, keys) in list.iter() {
@@ -259,92 +275,12 @@ impl<'a, D: Database, N: NativeSet> Simulator<'a, D, N> {
         if create && input.len() > self.context.spec.max_initcode_size {
             return Err(TxError::InitcodeTooLarge);
         }
-        let gas_cost = match times_gas(call.gas_price, gas_limit) {
-            Some(cost) => cost,
-            None => return Err(TxError::InsufficientFunds),
-        };
-        let required = match checked_add(gas_cost, call.value) {
-            Some(cost) => cost,
-            None => return Err(TxError::InsufficientFunds),
-        };
+        let gas_cost = times_gas(call.gas_price, gas_limit).ok_or(TxError::InsufficientFunds)?;
         let start = self.journal.checkpoint();
-        for (address, key, value) in assume.iter() {
-            let account = match self.journal.held_account(address) {
-                Some(account) => account,
-                None => {
-                    if self.journal.account_count() >= u32::MAX as usize {
-                        self.journal.revert(start);
-                        self.journal.end_tx();
-                        return Err(TxError::ImpossibleState);
-                    }
-                    self.journal.fetch_account(address)
-                }
-            };
-            if self.journal.slot_count(account) >= u32::MAX as usize {
-                self.journal.revert(start);
-                self.journal.end_tx();
-                return Err(TxError::ImpossibleState);
-            }
-            let _ = self.journal.sstore(account, *key, *value);
-        }
-        let own = self.journal.checkpoint();
-        let sender = match self.journal.held_account(&call.from) {
-            Some(account) => account,
-            None => {
-                if self.journal.account_count() >= u32::MAX as usize {
-                    self.journal.revert(start);
-                    self.journal.end_tx();
-                    return Err(TxError::ImpossibleState);
-                }
-                self.journal.fetch_account(&call.from)
-            }
-        };
-        if !self.journal.covers(sender, required) {
+        if let Err(error) = self.open(call, gas_cost, list) {
             self.journal.revert(start);
             self.journal.end_tx();
-            return Err(TxError::InsufficientFunds);
-        }
-        let nonce = self.journal.nonce(sender);
-        if nonce == 0xffff_ffff_ffff_ffff {
-            self.journal.revert(start);
-            self.journal.end_tx();
-            return Err(TxError::NonceOverflow);
-        }
-        self.journal.touch(sender);
-        self.journal.debit(sender, gas_cost);
-        if !create {
-            self.journal.set_nonce(sender, nonce + 1);
-        }
-        for (address, keys) in list.iter() {
-            let account = match self.journal.held_account(address) {
-                Some(account) => account,
-                None => {
-                    if self.journal.account_count() >= u32::MAX as usize {
-                        self.journal.revert(start);
-                        self.journal.end_tx();
-                        return Err(TxError::ImpossibleState);
-                    }
-                    self.journal.fetch_account(address)
-                }
-            };
-            let _ = self.journal.warm_account(account);
-            for key in keys.iter() {
-                let Some(acc) = self.journal.held_account(address) else {
-                    self.journal.revert(start);
-                    self.journal.end_tx();
-                    return Err(TxError::ImpossibleState);
-                };
-                if self.journal.account_count() >= u32::MAX as usize || self.journal.slot_count(acc) >= u32::MAX as usize {
-                    self.journal.revert(start);
-                    self.journal.end_tx();
-                    return Err(TxError::ImpossibleState);
-                }
-                if amsterdam {
-                    self.journal.list_slot(address, *key);
-                } else {
-                    self.journal.warm_slot(address, *key);
-                }
-            }
+            return Err(error);
         }
         let env = Env {
             chain_id: self.context.chain_id,
@@ -369,18 +305,15 @@ impl<'a, D: Database, N: NativeSet> Simulator<'a, D, N> {
                 charged(gas_limit, result.gas_left, refund, intrinsic.floor)
             }
         };
-        if let Some(writes) = writes {
-            self.journal.written_since(own, writes);
-        }
-        if let Some((_, kept)) = kept {
-            let refund = if result.status == ExitStatus::Success { result.gas_refund } else { 0 };
+        if let End::Keep(kept) = end {
             let gas = if amsterdam {
                 watch.settled(result.gas_left.saturating_add(result.state_gas_left), result.gas_refund);
                 settle(gas_limit, intrinsic.floor, result.gas_left, result.state_gas_left, result.state_gas_used, result.gas_refund)
             } else {
+                let refund = if result.status == ExitStatus::Success { result.gas_refund } else { 0 };
                 GasUse::plain(charged(gas_limit, result.gas_left, refund, intrinsic.floor).0)
             };
-            self.keep(call, gas_limit, sender, gas, kept)?;
+            self.keep(call, gas_limit, gas, kept)?;
         } else {
             self.journal.revert(start);
             self.journal.end_tx();
@@ -399,7 +332,7 @@ impl<'a, D: Database, N: NativeSet> Simulator<'a, D, N> {
     }
 
     fn succeeds_by<P: evm::PrecompileSet, R: evm::RecoverAuthority>(&mut self, precompiles: &P, recoverer: &R, call: &Simulation, gas_limit: u64) -> Result<bool, TxError> {
-        match self.execute_by(precompiles, recoverer, call, gas_limit, &[], None, &mut Unwatched, None) {
+        match self.execute_by(precompiles, recoverer, call, gas_limit, &[], &mut Unwatched, End::Discard) {
             Ok(Simulated::Success { .. }) => Ok(true),
             Ok(_) => Ok(false),
             Err(TxError::IntrinsicGasAboveLimit) => Ok(false),
@@ -410,15 +343,7 @@ impl<'a, D: Database, N: NativeSet> Simulator<'a, D, N> {
     fn plain_transfer(&mut self, call: &Simulation) -> bool {
         match call.to {
             Some(to) if call.input.is_empty() => {
-                let account = match self.journal.held_account(&to) {
-                    Some(account) => account,
-                    None => {
-                        if self.journal.account_count() >= u32::MAX as usize {
-                            return false;
-                        }
-                        self.journal.fetch_account(&to)
-                    }
-                };
+                let Ok(account) = seat(&mut self.journal, &to) else { return false };
                 let empty = self.journal.code(account).is_empty();
                 self.journal.end_tx();
                 empty
@@ -441,15 +366,7 @@ impl<'a, D: Database, N: NativeSet> Simulator<'a, D, N> {
             _ => cap,
         };
         if !call.gas_price.is_zero() {
-            let sender = match self.journal.held_account(&call.from) {
-                Some(account) => account,
-                None => {
-                    if self.journal.account_count() >= u32::MAX as usize {
-                        return Err(TxError::ImpossibleState);
-                    }
-                    self.journal.fetch_account(&call.from)
-                }
-            };
+            let sender = seat(&mut self.journal, &call.from)?;
             let balance = self.journal.balance(sender);
             self.journal.end_tx();
             if balance.lt(call.value) {
@@ -463,7 +380,7 @@ impl<'a, D: Database, N: NativeSet> Simulator<'a, D, N> {
         if !self.context.spec.amsterdam && self.plain_transfer(call) && highest >= TRANSFER_GAS && self.succeeds_by(precompiles, recoverer, call, TRANSFER_GAS)? {
             return Ok(Estimate::Gas(TRANSFER_GAS));
         }
-        let (gas_used, refund) = match self.execute_by(precompiles, recoverer, call, highest, &[], None, &mut Unwatched, None)? {
+        let (gas_used, refund) = match self.execute_by(precompiles, recoverer, call, highest, &[], &mut Unwatched, End::Discard)? {
             Simulated::Success { gas_used, refund, output: _ } => (gas_used, refund),
             Simulated::Revert { gas_used: _, output } => return Ok(Estimate::Revert(output)),
             Simulated::Halt { reason } => return Ok(Estimate::Halt { reason, limit: highest }),

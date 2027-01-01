@@ -52,10 +52,10 @@ class Node:
     def __init__(self, binary, chain, home, *extra, count=BLOCKS, linger=600_000):
         os.makedirs(home, exist_ok=True)
         self.log = os.path.join(home, "node.log")
-        command = [binary, "--replay-chain", chain, "--datadir", home, "--count", str(count), "--replay-linger-ms", str(linger), "--rpc-listen", "127.0.0.1:0", *extra]
+        command = [binary, "run", "--jobs", "1", "--jit", "0", "--replay-chain", chain, "--datadir", home, "--count", str(count), "--replay-linger-ms", str(linger), "--rpc-listen", "127.0.0.1:0", *extra]
         with open(self.log, "w") as log:
             self.process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
-        self.port = int(self.wait_for(r"^I\trpc\tport\t(\d+)$"))
+        self.port = int(self.wait_for(r"^I\trpc\tlistening\t.*:(\d+)$"))
 
     def text(self):
         with open(self.log, errors="replace") as log:

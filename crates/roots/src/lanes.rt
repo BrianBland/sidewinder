@@ -5,15 +5,12 @@ use std::cmp::Ordering;
 use trie::{encode_extension, NodeRef, EMPTY_ROOT};
 use u256::U256;
 
-use crate::cell::{CellHasher, CellRef};
+use crate::lookout::{rung_only_child, Path};
 use crate::memo::{Leaf, LeafValue};
-use crate::strip::Strip;
+use crate::strip::{CellRef, Strip};
 use crate::subtrie::{combine, prefix_of, ref_entry, MAX_DEPTH, NODE_BRANCH, NODE_CHAIN, NODE_EMPTY, TAG_BRANCH, TAG_EMPTY, TAG_HASH};
 
 pub const HASH_LANES: usize = 64;
-pub const MODE_DELETE: u8 = 0;
-pub const MODE_SET: u8 = 1;
-pub const MODE_INHERIT: u8 = 2;
 
 #[inline]
 pub fn key_order(left: &[u8; 32], right: &[u8; 32]) -> Ordering {
@@ -38,292 +35,168 @@ pub fn key_order(left: &[u8; 32], right: &[u8; 32]) -> Ordering {
     Ordering::Equal
 }
 
-pub struct SlotMerge<'a> {
-    strip: &'a mut Strip<U256>,
-    slots: &'a [SlotChange],
-    next: usize,
-    before: u64,
+pub trait Change<V: LeafValue> {
+    fn key(&self) -> &[u8; 32];
+    fn after(&self, old: Option<&V>) -> Option<V>;
 }
 
-impl<'a> SlotMerge<'a> {
-    pub fn new(strip: &'a mut Strip<U256>, slots: &'a [SlotChange]) -> SlotMerge<'a> {
-        SlotMerge { strip, slots, next: 0, before: 0 }
+impl Change<U256> for SlotChange {
+    #[inline]
+    fn key(&self) -> &[u8; 32] {
+        &self.slot_key
     }
 
-    fn set(&mut self, slot: &SlotChange) {
-        if !slot.value.is_zero() {
-            self.strip.push(&slot.slot_key, slot.value);
-        }
-    }
-
-    pub fn leaf(&mut self, key: &[u8; 32], value: U256) {
-        self.before = self.before.saturating_add(1);
-        while self.next < self.slots.len() {
-            let slot = self.slots[self.next];
-            let ord = key_order(&slot.slot_key, key);
-            if ord == Ordering::Greater {
-                break;
-            }
-            self.next += 1;
-            self.set(&slot);
-            if ord == Ordering::Equal {
-                return;
-            }
-        }
-        self.strip.push(key, value);
-    }
-
-    pub fn finish(mut self, depth: usize) -> (u64, u64) {
-        while self.next < self.slots.len() {
-            let slot = self.slots[self.next];
-            self.next += 1;
-            self.set(&slot);
-        }
-        (self.before, self.strip.close(depth) as u64)
+    #[inline]
+    fn after(&self, _old: Option<&U256>) -> Option<U256> {
+        if self.value.is_zero() { None } else { Some(self.value) }
     }
 }
 
 #[derive(Clone, Copy)]
-pub struct AccountOverlay {
+pub enum Wanted {
+    Delete,
+    Set { value: AccountValue, change: usize },
+    Keep,
+}
+
+#[derive(Clone, Copy)]
+pub struct AccountEntry {
     pub key: [u8; 32],
-    pub mode: u8,
-    pub value: AccountValue,
-    pub root: [u8; 32],
-    pub has_root: bool,
-    pub result: Option<AccountValue>,
-    pub changed: bool,
-    pub orphan: bool,
-    pub change: usize,
+    pub wanted: Wanted,
+    pub root: Option<[u8; 32]>,
     pub slot_start: usize,
     pub slot_end: usize,
 }
 
-pub fn resolve(entry: &mut AccountOverlay, old: Option<&AccountValue>) -> Option<AccountValue> {
-    let out = if entry.mode == MODE_DELETE {
-        None
-    } else if entry.mode == MODE_SET {
-        let mut value = entry.value;
-        value.storage_root = if entry.has_root {
-            entry.root
-        } else {
-            match old {
-                Some(current) => current.storage_root,
-                None => EMPTY_ROOT,
-            }
+impl AccountEntry {
+    pub fn writes_storage(&self) -> bool {
+        self.slot_start < self.slot_end && !matches!(self.wanted, Wanted::Delete)
+    }
+
+    pub fn is_orphan(&self, old: Option<&AccountValue>) -> bool {
+        matches!(self.wanted, Wanted::Keep) && old.is_none() && self.root.is_some_and(|root| root != EMPTY_ROOT)
+    }
+}
+
+impl Change<AccountValue> for AccountEntry {
+    #[inline]
+    fn key(&self) -> &[u8; 32] {
+        &self.key
+    }
+
+    fn after(&self, old: Option<&AccountValue>) -> Option<AccountValue> {
+        let (mut value, root) = match (&self.wanted, old) {
+            (Wanted::Delete, _) | (Wanted::Keep, None) => return None,
+            (Wanted::Set { value, .. }, None) => (*value, EMPTY_ROOT),
+            (Wanted::Set { value, .. }, Some(old)) => (*value, old.storage_root),
+            (Wanted::Keep, Some(old)) => (*old, old.storage_root),
         };
+        value.storage_root = self.root.unwrap_or(root);
         Some(value)
-    } else {
-        match old {
-            Some(current) => {
-                let mut value = *current;
-                if entry.has_root {
-                    value.storage_root = entry.root;
-                }
-                Some(value)
-            }
-            None => {
-                if entry.has_root && entry.root != EMPTY_ROOT {
-                    entry.orphan = true;
-                }
-                None
-            }
-        }
-    };
-    entry.result = out;
-    entry.changed = match (old, &out) {
-        (Some(current), Some(fresh)) => *current != *fresh,
-        (None, None) => false,
-        _ => true,
-    };
-    out
+    }
 }
 
-pub struct AccountMerge<'a> {
-    strip: &'a mut Strip<AccountValue>,
-    overlay: &'a mut [AccountOverlay],
+#[derive(Clone, Copy, PartialEq)]
+pub struct Span {
+    pub from: usize,
+    pub to: usize,
+    pub low: usize,
+    pub high: usize,
+}
+
+pub struct Merge<'a, V: LeafValue, C: Change<V>> {
+    strip: &'a mut Strip<V>,
+    changes: &'a [C],
     next: usize,
+    high: usize,
+    cell: usize,
+    to: usize,
+    depth: usize,
+    base: usize,
+    removed: bool,
     before: u64,
+    after: u64,
+    olds: &'a mut Vec<(usize, Option<V>)>,
 }
 
-impl<'a> AccountMerge<'a> {
-    pub fn new(strip: &'a mut Strip<AccountValue>, overlay: &'a mut [AccountOverlay]) -> AccountMerge<'a> {
-        AccountMerge { strip, overlay, next: 0, before: 0 }
+impl<'a, V: LeafValue, C: Change<V>> Merge<'a, V, C> {
+    pub fn new(strip: &'a mut Strip<V>, changes: &'a [C], span: &Span, depth: usize, base: usize, olds: &'a mut Vec<(usize, Option<V>)>) -> Merge<'a, V, C> {
+        let high = if span.high < changes.len() { span.high } else { changes.len() };
+        Merge { strip, changes, next: span.low, high, cell: span.from, to: span.to, depth, base, removed: false, before: 0, after: 0, olds }
     }
 
-    fn set(&mut self, old: Option<&AccountValue>)
-        requires { self.old.next < length self.old.overlay.old }
-    {
-        let entry = &mut self.overlay[self.next];
-        self.next += 1;
-        if let Some(value) = resolve(entry, old) {
-            self.strip.push(&entry.key, value);
+    fn push(&mut self, mut leaf: Leaf<V>) {
+        let cell = if self.depth <= MAX_DEPTH { prefix_of(&leaf.key, self.depth) } else { self.to };
+        if cell < self.cell || cell >= self.to {
+            self.strip.fail();
+            return;
+        }
+        while self.cell < cell {
+            self.close();
+        }
+        if self.removed {
+            leaf.clean = false;
+            self.removed = false;
+        }
+        self.strip.push(leaf);
+    }
+
+    fn close(&mut self) {
+        self.after = self.after.saturating_add(self.strip.close(self.base) as u64);
+        self.cell = self.cell.saturating_add(1);
+    }
+
+    fn enter(&mut self) {
+        let at = self.next;
+        self.next = self.next.saturating_add(1);
+        let Some(change) = self.changes.get(at) else { return };
+        self.olds.push((at, None));
+        if let Some(value) = change.after(None) {
+            self.push(Leaf::fresh(*change.key(), value));
         }
     }
 
-    pub fn leaf(&mut self, key: &[u8; 32], value: &AccountValue) {
+    pub fn leaf(&mut self, leaf: Leaf<V>) {
         self.before = self.before.saturating_add(1);
-        while self.next < self.overlay.len() {
-            match key_order(&self.overlay[self.next].key, key) {
+        while self.next < self.high {
+            let Some(change) = self.changes.get(self.next) else { break };
+            match key_order(change.key(), &leaf.key) {
                 Ordering::Greater => break,
-                Ordering::Less => self.set(None),
+                Ordering::Less => self.enter(),
                 Ordering::Equal => {
-                    self.set(Some(value));
+                    self.olds.push((self.next, Some(leaf.value)));
+                    self.next = self.next.saturating_add(1);
+                    match change.after(Some(&leaf.value)) {
+                        Some(value) if value == leaf.value => self.push(leaf),
+                        Some(value) => self.push(Leaf::fresh(leaf.key, value)),
+                        None => {
+                            self.strip.taint();
+                            self.removed = true;
+                        }
+                    }
                     return;
                 }
             }
         }
-        self.strip.push(key, *value);
+        self.push(leaf);
     }
 
-    pub fn finish(mut self, depth: usize) -> (u64, u64) {
-        while self.next < self.overlay.len() {
-            self.set(None);
+    pub fn abandon(self) {
+        self.strip.drop_open();
+    }
+
+    pub fn finish(mut self) -> (u64, u64) {
+        while self.next < self.high {
+            self.enter();
         }
-        (self.before, self.strip.close(depth) as u64)
-    }
-}
-
-pub fn fold_cell<V: LeafValue>(cells: &mut CellHasher, refs: &mut Vec<CellRef>, leaves: Vec<Leaf<V>>, depth: usize) -> Option<(Vec<Leaf<V>>, CellRef, u64)> {
-    let before = cells.leaves_hashed;
-    let mut list = vec![leaves];
-    let depths = [depth];
-    if !cells.hash_cells(list.as_mut_slice(), &depths, refs) {
-        return None;
-    }
-    let out = refs[0];
-    let leaves = list.pop()?;
-    Some((leaves, out, cells.leaves_hashed.saturating_sub(before)))
-}
-
-fn taint<V: LeafValue>(out: &mut Vec<Leaf<V>>) {
-    let last = out.len();
-    if last > 0 {
-        out[last - 1].clean = false;
-    }
-}
-
-pub fn merge_storage(old: &[Leaf<U256>], slots: &[SlotChange], low: usize, high: usize) -> Option<Vec<Leaf<U256>>> {
-    if low > high || high > slots.len() {
-        return None;
-    }
-    let mut out = Vec::with_capacity(old.len().saturating_add(high - low));
-    let mut i = 0usize;
-    let mut j = low;
-    let mut removed = false;
-    while i < old.len() || j < high {
-        let ord = if j >= high {
-            Ordering::Greater
-        } else if i >= old.len() {
-            Ordering::Less
-        } else {
-            key_order(&slots[j].slot_key, &old[i].key)
-        };
-        match ord {
-            Ordering::Less => {
-                if j < high {
-                    if !slots[j].value.is_zero() {
-                        out.push(Leaf::fresh(slots[j].slot_key, slots[j].value));
-                        removed = false;
-                    }
-                    j += 1;
-                }
-            }
-            Ordering::Equal => {
-                if i < old.len() && j < high {
-                    if slots[j].value.is_zero() {
-                        taint(&mut out);
-                        removed = true;
-                    } else {
-                        let mut kept = if slots[j].value == old[i].value { old[i] } else { Leaf::fresh(old[i].key, slots[j].value) };
-                        if removed {
-                            kept.clean = false;
-                        }
-                        out.push(kept);
-                        removed = false;
-                    }
-                    i += 1;
-                    j += 1;
-                }
-            }
-            Ordering::Greater => {
-                if i < old.len() {
-                    let mut kept = old[i];
-                    if removed {
-                        kept.clean = false;
-                    }
-                    out.push(kept);
-                    removed = false;
-                    i += 1;
-                }
-            }
+        while self.cell < self.to {
+            self.close();
         }
+        (self.before, self.after)
     }
-    Some(out)
 }
 
-pub fn merge_accounts(old: &[Leaf<AccountValue>], overlay: &mut [AccountOverlay], low: usize, high: usize) -> Option<Vec<Leaf<AccountValue>>> {
-    if low > high || high > overlay.len() {
-        return None;
-    }
-    let mut out = Vec::with_capacity(old.len().saturating_add(high - low));
-    let mut i = 0usize;
-    let mut j = low;
-    let mut removed = false;
-    while i < old.len() || j < high {
-        let ord = if j >= high {
-            Ordering::Greater
-        } else if i >= old.len() {
-            Ordering::Less
-        } else {
-            key_order(&overlay[j].key, &old[i].key)
-        };
-        match ord {
-            Ordering::Less => {
-                if j < high {
-                    if let Some(fresh) = resolve(&mut overlay[j], None) {
-                        out.push(Leaf::fresh(overlay[j].key, fresh));
-                        removed = false;
-                    }
-                    j += 1;
-                }
-            }
-            Ordering::Equal => {
-                if i < old.len() && j < high {
-                    match resolve(&mut overlay[j], Some(&old[i].value)) {
-                        Some(fresh) => {
-                            let mut kept = if fresh == old[i].value { old[i] } else { Leaf::fresh(old[i].key, fresh) };
-                            if removed {
-                                kept.clean = false;
-                            }
-                            out.push(kept);
-                            removed = false;
-                        }
-                        None => {
-                            taint(&mut out);
-                            removed = true;
-                        }
-                    }
-                    i += 1;
-                    j += 1;
-                }
-            }
-            Ordering::Greater => {
-                if i < old.len() {
-                    let mut kept = old[i];
-                    if removed {
-                        kept.clean = false;
-                    }
-                    out.push(kept);
-                    removed = false;
-                    i += 1;
-                }
-            }
-        }
-    }
-    Some(out)
-}
-
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Write {
     pub level: usize,
     pub index: usize,
@@ -331,28 +204,11 @@ pub struct Write {
     pub bytes: [u8; 32],
 }
 
-pub fn lay_write(writes: &mut Vec<Write>, level: usize, index: usize, cell: CellRef) {
-    let (tag, bytes) = ref_entry(&cell.node, cell.branch);
-    writes.push(Write { level, index, tag, bytes });
-}
-
-pub fn root_ref_of(writes: &[Write], ranges: &[(usize, usize); MAX_DEPTH + 1]) -> Option<(u8, [u8; 32])> {
-    let (low, high) = ranges[0];
-    if low > high || high > writes.len() {
-        return None;
+impl Write {
+    pub fn of(level: usize, index: usize, cell: &CellRef) -> Write {
+        let (tag, bytes) = ref_entry(&cell.node, cell.branch);
+        Write { level, index, tag, bytes }
     }
-    if low == high {
-        return Some((TAG_EMPTY, [0u8; 32]));
-    }
-    Some((writes[low].tag, writes[low].bytes))
-}
-
-pub fn append_range(out: &mut Vec<Write>, src: &[Write], range: (usize, usize)) -> bool {
-    if range.0 > range.1 || range.1 > src.len() {
-        return false;
-    }
-    out.extend_from_slice(&src[range.0..range.1]);
-    true
 }
 
 pub trait FrontierRead {
@@ -360,9 +216,9 @@ pub trait FrontierRead {
     fn children(&self, level: usize, index: usize, tags: &mut [u8; 16], refs: &mut [u8; 512]);
 }
 
-pub struct View<R: FrontierRead> {
-    pub reader: Option<R>,
-    pub ranges: [(usize, usize); MAX_DEPTH + 1],
+struct View<R: FrontierRead> {
+    reader: R,
+    ranges: [(usize, usize); MAX_DEPTH + 1],
 }
 
 impl<R: FrontierRead> View<R> {
@@ -393,10 +249,7 @@ impl<R: FrontierRead> View<R> {
         if at < self.ranges[level].1 && at < writes.len() && writes[at].index == index {
             return Some((writes[at].tag, writes[at].bytes));
         }
-        match &self.reader {
-            Some(reader) => Some(reader.get(level, index)),
-            None => Some((TAG_EMPTY, [0u8; 32])),
-        }
+        Some(self.reader.get(level, index))
     }
 
     fn children(&self, writes: &[Write], level: usize, index: usize, tags: &mut [u8; 16], refs: &mut [u8; 512]) -> bool {
@@ -416,21 +269,7 @@ impl<R: FrontierRead> View<R> {
         let Some(mut at) = self.lower(writes, level + 1, first) else {
             return false;
         };
-        match &self.reader {
-            Some(reader) => reader.children(level, index, tags, refs),
-            None => {
-                let mut i = 0usize;
-                while i < 16 {
-                    tags[i] = TAG_EMPTY;
-                    i += 1;
-                }
-                let mut j = 0usize;
-                while j < 512 {
-                    refs[j] = 0;
-                    j += 1;
-                }
-            }
-        }
+        self.reader.children(level, index, tags, refs);
         while at < end && at < writes.len() && writes[at].index < limit {
             if writes[at].index >= first {
                 let child = writes[at].index - first;
@@ -456,89 +295,48 @@ fn extension(scratch: &mut Vec<u8>, path: &[u8], child: &NodeRef) -> NodeRef
     NodeRef::of_node(scratch.as_slice())
 }
 
-fn chain<R: FrontierRead>(scratch: &mut Vec<u8>, view: &View<R>, writes: &[Write], depth: usize, level: usize, index: usize, nibble: usize, nodes: &mut u64, error: &mut Option<trie::Error>) -> Option<NodeRef> {
-    if nibble >= 16 || level >= MAX_DEPTH || depth > MAX_DEPTH {
-        *error = Some(trie::Error::InvalidNode);
+enum Link {
+    Node(NodeRef),
+    Cell(usize),
+}
+
+fn chain<R: FrontierRead>(scratch: &mut Vec<u8>, view: &View<R>, writes: &[Write], depth: usize, level: usize, index: usize, nibble: usize) -> Option<Link> {
+    let mut path = Path::new();
+    let mut at_depth = level.checked_add(1)?;
+    let mut at = index.checked_mul(16)?.checked_add(nibble)?;
+    if !path.push(nibble as u8) {
         return None;
     }
-    let mut path = [0u8; MAX_DEPTH];
-    path[0] = nibble as u8;
-    let mut path_len = 1usize;
-    let mut at_depth = level + 1;
-    let Some(base) = index.checked_mul(16) else {
-        *error = Some(trie::Error::InvalidNode);
-        return None;
-    };
-    let Some(mut at) = base.checked_add(nibble) else {
-        *error = Some(trie::Error::InvalidNode);
-        return None;
-    };
     let mut tags = [0u8; 16];
     let mut refs = [0u8; 512];
     loop {
-        if path_len > MAX_DEPTH {
-            *error = Some(trie::Error::InvalidNode);
-            return None;
-        }
-        let Some((tag, reference)) = view.get(writes, at_depth, at) else {
-            *error = Some(trie::Error::InvalidNode);
-            return None;
-        };
+        let (tag, reference) = view.get(writes, at_depth, at)?;
         if tag == TAG_BRANCH {
-            *nodes = nodes.saturating_add(1);
-            return Some(extension(scratch, &path[0..path_len], &NodeRef::hash(&reference)));
+            return Some(Link::Node(extension(scratch, path.as_slice(), &NodeRef::hash(&reference))));
         }
         if at_depth >= depth {
-            return None;
+            return Some(Link::Cell(at));
         }
         if !view.children(writes, at_depth, at, &mut tags, &mut refs) {
-            *error = Some(trie::Error::InvalidNode);
             return None;
         }
-        let mut present = 0usize;
-        let mut last = 0usize;
-        let mut child = 0usize;
-        while child < 16 {
-            if tags[child] != TAG_EMPTY {
-                present = present.saturating_add(1);
-                last = child;
-            }
-            child += 1;
-        }
+        let (present, last) = rung_only_child(&tags);
         if present == 0 || (present >= 2 && tag >= TAG_HASH) {
-            *error = Some(trie::Error::InvalidNode);
             return None;
         }
         if present >= 2 {
-            let len = tag as usize;
-            if len > 32 {
-                *error = Some(trie::Error::InvalidNode);
-                return None;
-            }
-            *nodes = nodes.saturating_add(1);
-            let inline = NodeRef::of_node(&reference[0..len]);
-            return Some(extension(scratch, &path[0..path_len], &inline));
+            let inline = NodeRef::of_node(reference.get(0..tag as usize)?);
+            return Some(Link::Node(extension(scratch, path.as_slice(), &inline)));
         }
-        if path_len >= MAX_DEPTH || at_depth >= MAX_DEPTH {
-            *error = Some(trie::Error::InvalidNode);
+        if !path.push(last) {
             return None;
         }
-        path[path_len] = last as u8;
-        path_len += 1;
-        let Some(next_base) = at.checked_mul(16) else {
-            *error = Some(trie::Error::InvalidNode);
-            return None;
-        };
-        let Some(next_at) = next_base.checked_add(last) else {
-            *error = Some(trie::Error::InvalidNode);
-            return None;
-        };
-        at = next_at;
+        at = at.checked_mul(16)?.checked_add(last as usize)?;
         at_depth += 1;
     }
 }
 
-pub fn parents(dirty: &mut Vec<usize>, writes: &[Write], range: (usize, usize)) -> bool {
+fn parents(dirty: &mut Vec<usize>, writes: &[Write], range: (usize, usize)) -> bool {
     dirty.clear();
     if range.0 > range.1 || range.1 > writes.len() {
         return false;
@@ -555,364 +353,169 @@ pub fn parents(dirty: &mut Vec<usize>, writes: &[Write], range: (usize, usize)) 
     true
 }
 
+#[derive(Clone, Copy)]
+pub struct Hang {
+    pub at: usize,
+    pub cell: usize,
+    pub base: usize,
+}
+
 pub struct Climb<R: FrontierRead> {
-    pub view: View<R>,
-    pub depth: usize,
-    pub start: usize,
-    pub stop: usize,
-    pub climbing: bool,
-    pub writes: Vec<Write>,
-    pub dirty: Vec<usize>,
-    pub first: usize,
-    pub live: bool,
-    pub nodes: u64,
-    pub error: Option<trie::Error>,
-    pub chained: bool,
+    view: View<R>,
+    depth: usize,
+    from: usize,
+    top: usize,
+    writes: Vec<Write>,
+    dirty: Vec<usize>,
+    pub hangs: Vec<Hang>,
 }
 
 impl<R: FrontierRead> Climb<R> {
-    pub fn cells(reader: Option<R>, depth: usize, top: usize, writes: Vec<Write>) -> Option<Climb<R>> {
-        if depth > MAX_DEPTH || top > depth {
+    pub fn new(reader: R, depth: usize, from: usize, top: usize, writes: Vec<Write>) -> Option<Climb<R>> {
+        if depth > MAX_DEPTH || from > depth || top > from {
             return None;
         }
-        let mut climb = Climb {
-            view: View { reader, ranges: [(0usize, 0usize); MAX_DEPTH + 1] },
-            depth,
-            start: if depth > 0 { depth - 1 } else { 0 },
-            stop: top,
-            climbing: depth > top,
-            writes,
-            dirty: Vec::new(),
-            first: 0,
-            live: true,
-            nodes: 0,
-            error: None,
-            chained: false,
-        };
-        climb.view.ranges[depth] = (0, climb.writes.len());
-        if climb.climbing && !parents(&mut climb.dirty, &climb.writes, climb.view.ranges[depth]) {
+        let mut climb = Climb { view: View { reader, ranges: [(0usize, 0usize); MAX_DEPTH + 1] }, depth, from, top, writes, dirty: Vec::new(), hangs: Vec::new() };
+        climb.view.ranges[from] = (0, climb.writes.len());
+        if !parents(&mut climb.dirty, &climb.writes, climb.view.ranges[from]) {
             return None;
         }
         Some(climb)
     }
 
-    pub fn for_join(reader: R, ranges: [(usize, usize); MAX_DEPTH + 1], depth: usize, top: usize, writes: Vec<Write>) -> Option<Climb<R>> {
-        if depth > MAX_DEPTH || top == 0 || top > depth {
-            return None;
-        }
-        let mut climb = Climb {
-            view: View { reader: Some(reader), ranges },
-            depth,
-            start: top - 1,
-            stop: 0,
-            climbing: true,
-            writes,
-            dirty: Vec::new(),
-            first: 0,
-            live: true,
-            nodes: 0,
-            error: None,
-            chained: false,
+    pub fn place(&mut self, at: usize, node: &NodeRef) -> bool {
+        let Some(write) = self.writes.get_mut(at) else {
+            return false;
         };
-        if !parents(&mut climb.dirty, &climb.writes, ranges[top]) {
-            return None;
-        }
-        Some(climb)
+        let (tag, bytes) = ref_entry(node, false);
+        write.tag = tag;
+        write.bytes = bytes;
+        true
     }
 
-    pub fn active(&self, level: usize) -> bool {
-        self.live && self.climbing && level <= self.start && level >= self.stop
+    pub fn stop(&mut self) {
+        self.top = self.from;
     }
-}
 
-pub fn hash_jobs<R: FrontierRead>(nodes: &[u8], jobs: &[(usize, usize, u8, usize, usize)], climbs: &mut [Climb<R>]) -> bool {
-    let nothing: &[u8] = &[];
-    let mut at = 0usize;
-    while at < jobs.len() {
-        let rem = jobs.len() - at;
-        let count = if rem < HASH_LANES { rem } else { HASH_LANES };
-        let mut inputs: [&[u8]; HASH_LANES] = [nothing; HASH_LANES];
-        let mut hashes = [[0u8; 32]; HASH_LANES];
-        let mut slot = 0usize;
-        while slot < count {
-            let (owner, _, _, start, len) = jobs[at + slot];
-            if owner >= climbs.len() {
+    pub fn into_writes(self) -> (Vec<Write>, usize) {
+        let first = if self.top <= MAX_DEPTH { self.view.ranges[self.top].0 } else { self.writes.len() };
+        (self.writes, first)
+    }
+
+    fn plan(&mut self, owner: usize, level: usize, desk: &mut Desk) -> bool {
+        let mut tags = [0u8; 16];
+        let mut refs = [0u8; 512];
+        let first = self.writes.len();
+        let mut visit = 0usize;
+        while visit < self.dirty.len() {
+            let index = self.dirty[visit];
+            visit += 1;
+            if !self.view.children(&self.writes, level, index, &mut tags, &mut refs) {
                 return false;
             }
-            if start > nodes.len() || len > nodes.len() - start {
-                climbs[owner].error = Some(trie::Error::InvalidNode);
-                climbs[owner].live = false;
-                return false;
-            }
-            inputs[slot] = &nodes[start..start + len];
-            slot += 1;
-        }
-        keccak256_batch(&inputs[0..count], &mut hashes[0..count]);
-        slot = 0;
-        while slot < count {
-            let (owner, position, tag, _, len) = jobs[at + slot];
-            if owner >= climbs.len() {
-                return false;
-            }
-            let climb = &mut climbs[owner];
-            climb.nodes = climb.nodes.saturating_add(1);
-            if position >= climb.writes.len() {
-                climb.error = Some(trie::Error::InvalidNode);
-                climb.live = false;
-                return false;
-            }
-            let write = &mut climb.writes[position];
-            if len < 32 {
-                let src = inputs[slot];
-                if len > src.len() {
-                    climb.error = Some(trie::Error::InvalidNode);
-                    climb.live = false;
-                    return false;
+            let start = desk.nodes.len();
+            let (kind, nibble) = combine(&tags, &refs, &mut desk.nodes);
+            let at = self.writes.len();
+            let mut write = Write { level, index, tag: TAG_EMPTY, bytes: [0u8; 32] };
+            if kind == NODE_CHAIN {
+                match chain(&mut desk.scratch, &self.view, &self.writes, self.depth, level, index, nibble) {
+                    Some(Link::Node(node)) => {
+                        desk.nodes_hashed = desk.nodes_hashed.saturating_add(1);
+                        (write.tag, write.bytes) = ref_entry(&node, false);
+                    }
+                    Some(Link::Cell(cell)) => self.hangs.push(Hang { at, cell, base: level }),
+                    None => return false,
                 }
-                write.tag = len as u8;
-                write.bytes = [0u8; 32];
-                let mut k = 0usize;
-                while k < len {
-                    write.bytes[k] = src[k];
-                    k += 1;
-                }
-            } else {
-                write.tag = tag;
-                write.bytes = hashes[slot];
+            } else if kind != NODE_EMPTY {
+                let tag = if kind == NODE_BRANCH { TAG_BRANCH } else { TAG_HASH };
+                desk.jobs.push(Job { owner, at, tag, start, len: desk.nodes.len().saturating_sub(start) });
             }
-            slot += 1;
+            self.writes.push(write);
         }
-        at += count;
-    }
-    true
-}
-
-pub fn climb_all<R: FrontierRead>(nodes: &mut Vec<u8>, jobs: &mut Vec<(usize, usize, u8, usize, usize)>, scratch: &mut Vec<u8>, climbs: &mut [Climb<R>]) -> bool {
-    let mut high = 0usize;
-    let mut low = usize::MAX;
-    let mut i = 0usize;
-    while i < climbs.len() {
-        if climbs[i].live && climbs[i].climbing {
-            if climbs[i].start > MAX_DEPTH || climbs[i].depth > MAX_DEPTH || climbs[i].stop > climbs[i].start {
-                climbs[i].error = Some(trie::Error::InvalidNode);
-                climbs[i].live = false;
-                return false;
-            }
-            if climbs[i].start > high {
-                high = climbs[i].start;
-            }
-            if climbs[i].stop < low {
-                low = climbs[i].stop;
-            }
-        }
-        i += 1;
-    }
-    if low == usize::MAX {
-        return true;
-    }
-    if high > MAX_DEPTH {
-        return false;
-    }
-    let mut tags = [0u8; 16];
-    let mut refs = [0u8; 512];
-    let mut level = high;
-    loop {
         if level > MAX_DEPTH {
             return false;
         }
-        nodes.clear();
-        jobs.clear();
+        self.view.ranges[level] = (first, self.writes.len());
+        parents(&mut self.dirty, &self.writes, self.view.ranges[level])
+    }
+}
+
+struct Job {
+    owner: usize,
+    at: usize,
+    tag: u8,
+    start: usize,
+    len: usize,
+}
+
+pub struct Desk {
+    nodes: Vec<u8>,
+    jobs: Vec<Job>,
+    scratch: Vec<u8>,
+    pub nodes_hashed: u64,
+}
+
+impl Desk {
+    pub fn new() -> Desk {
+        Desk { nodes: Vec::new(), jobs: Vec::new(), scratch: Vec::new(), nodes_hashed: 0 }
+    }
+
+    pub fn climb<R: FrontierRead>(&mut self, climbs: &mut [Climb<R>], level: usize) -> bool {
+        self.nodes.clear();
+        self.jobs.clear();
+        let mut owner = 0usize;
+        while owner < climbs.len() {
+            let climb = &mut climbs[owner];
+            if level < climb.from && level >= climb.top && !climb.plan(owner, level, self) {
+                return false;
+            }
+            owner += 1;
+        }
+        self.hash(climbs)
+    }
+
+    fn hash<R: FrontierRead>(&mut self, climbs: &mut [Climb<R>]) -> bool {
+        let nothing: &[u8] = &[];
         let mut at = 0usize;
-        while at < climbs.len() {
-            let climb = &mut climbs[at];
-            if climb.active(level) {
-                climb.first = climb.writes.len();
-                let mut visit = 0usize;
-                while visit < climb.dirty.len() {
-                    let index = climb.dirty[visit];
-                    visit += 1;
-                    if !climb.view.children(&climb.writes, level, index, &mut tags, &mut refs) {
-                        climb.error = Some(trie::Error::InvalidNode);
-                        climb.live = false;
-                        break;
-                    }
-                    let start = nodes.len();
-                    let (kind, nibble) = combine(&tags, &refs, nodes);
-                    let len = nodes.len().saturating_sub(start);
-                    if kind == NODE_EMPTY {
-                        climb.writes.push(Write { level, index, tag: TAG_EMPTY, bytes: [0u8; 32] });
-                    } else if kind == NODE_CHAIN {
-                        nodes.truncate(start);
-                        let mut extra = 0u64;
-                        let mut error = None;
-                        let found = chain(scratch, &climb.view, &climb.writes, climb.depth, level, index, nibble, &mut extra, &mut error);
-                        climb.nodes = climb.nodes.saturating_add(extra);
-                        match found {
-                            Some(node) => {
-                                let (tag, bytes) = ref_entry(&node, false);
-                                climb.writes.push(Write { level, index, tag, bytes });
-                            }
-                            None => {
-                                climb.error = error;
-                                climb.chained = error.is_none();
-                                climb.live = false;
-                                break;
-                            }
-                        }
-                    } else {
-                        jobs.push((at, climb.writes.len(), if kind == NODE_BRANCH { TAG_BRANCH } else { TAG_HASH }, start, len));
-                        climb.writes.push(Write { level, index, tag: TAG_EMPTY, bytes: [0u8; 32] });
-                    }
-                }
-            }
-            at += 1;
-        }
-        if !hash_jobs(nodes.as_slice(), jobs.as_slice(), climbs) {
-            return false;
-        }
-        let mut k = 0usize;
-        while k < climbs.len() {
-            let climb = &mut climbs[k];
-            if climb.active(level) {
-                climb.view.ranges[level] = (climb.first, climb.writes.len());
-                if level > climb.stop && !parents(&mut climb.dirty, &climb.writes, climb.view.ranges[level]) {
-                    climb.error = Some(trie::Error::InvalidNode);
-                    climb.live = false;
+        while at < self.jobs.len() {
+            let rest = self.jobs.len() - at;
+            let count = if rest < HASH_LANES { rest } else { HASH_LANES };
+            let jobs = &self.jobs[at..at + count];
+            let mut inputs: [&[u8]; HASH_LANES] = [nothing; HASH_LANES];
+            let mut hashes = [[0u8; 32]; HASH_LANES];
+            let mut lane = 0usize;
+            while lane < count {
+                let job = &jobs[lane];
+                let Some(end) = job.start.checked_add(job.len) else {
                     return false;
+                };
+                let Some(node) = self.nodes.get(job.start..end) else {
+                    return false;
+                };
+                inputs[lane] = node;
+                lane += 1;
+            }
+            keccak256_batch(&inputs[0..count], &mut hashes[0..count]);
+            lane = 0;
+            while lane < count {
+                let job = &jobs[lane];
+                let Some(climb) = climbs.get_mut(job.owner) else {
+                    return false;
+                };
+                let Some(write) = climb.writes.get_mut(job.at) else {
+                    return false;
+                };
+                if job.len < 32 {
+                    (write.tag, write.bytes) = ref_entry(&NodeRef::of_node(inputs[lane]), false);
+                } else {
+                    write.tag = job.tag;
+                    write.bytes = hashes[lane];
                 }
+                lane += 1;
             }
-            k += 1;
+            self.nodes_hashed = self.nodes_hashed.saturating_add(count as u64);
+            at += count;
         }
-        if level <= low {
-            return true;
-        }
-        level -= 1;
+        true
     }
-}
-
-pub fn split_leaf<V: LeafValue>(strip: &mut Strip<V>, depth: usize, open: &mut usize, key: &[u8; 32], value: V)
-    requires { depth < 64 }
-{
-    let next_depth = depth.saturating_add(1);
-    let child = prefix_of(key, next_depth);
-    while *open < child {
-        strip.close(next_depth);
-        *open += 1;
-    }
-    strip.push(key, value);
-}
-
-pub fn split_close_core<V: LeafValue, R: FrontierRead>(strip: &mut Strip<V>, reader: &R, depth: usize, low: usize, high: usize, mut open: usize) -> Option<(Vec<Write>, bool, u64, u64)> {
-    let next_depth = depth.checked_add(1)?;
-    let high_kids = high.checked_mul(16)?;
-    let low_kids = low.checked_mul(16)?;
-    if high < low {
-        return None;
-    }
-    let count = (high - low).checked_mul(16)?;
-    while open < high_kids {
-        strip.close(next_depth);
-        open += 1;
-    }
-    let leaves_before = strip.leaves_hashed;
-    let nodes_before = strip.nodes_hashed;
-    if !strip.hash() {
-        return None;
-    }
-    let mut writes: Vec<Write> = Vec::with_capacity(count);
-    let mut index = 0usize;
-    while index < count {
-        let cell = strip.root(index)?;
-        let (tag, bytes) = ref_entry(&cell.node, cell.branch);
-        writes.push(Write { level: next_depth, index: low_kids.saturating_add(index), tag, bytes });
-        index += 1;
-    }
-    let mut encoded: Vec<u8> = Vec::new();
-    let mut jobs: Vec<(usize, usize, usize, u8)> = Vec::new();
-    let mut tags = [0u8; 16];
-    let mut refs = [0u8; 512];
-    let mut wrong = false;
-    let span = high - low;
-    let mut step = 0usize;
-    while step < span {
-        let parent = low.saturating_add(step);
-        let offset = step * 16;
-        let mut child = 0usize;
-        while child < 16 {
-            if offset + child >= writes.len() {
-                return None;
-            }
-            tags[child] = writes[offset + child].tag;
-            let base = child * 32;
-            let mut b = 0usize;
-            while b < 32 {
-                refs[base + b] = writes[offset + child].bytes[b];
-                b += 1;
-            }
-            child += 1;
-        }
-        let start = encoded.len();
-        let (kind, _) = combine(&tags, &refs, &mut encoded);
-        let len = encoded.len().saturating_sub(start);
-        let (tag, held) = reader.get(depth, parent);
-        if kind == NODE_EMPTY {
-            wrong |= tag != TAG_EMPTY;
-        } else if kind == NODE_CHAIN {
-            wrong |= tag == TAG_EMPTY || tag == TAG_BRANCH;
-        } else if len < 32 {
-            if tag as usize != len || start > encoded.len() || len > encoded.len() - start {
-                wrong = true;
-            } else {
-                let mut b = 0usize;
-                while b < len {
-                    if held[b] != encoded[start + b] {
-                        wrong = true;
-                    }
-                    b += 1;
-                }
-            }
-        } else {
-            jobs.push((parent, start, len, if kind == NODE_BRANCH { TAG_BRANCH } else { TAG_HASH }));
-        }
-        step += 1;
-    }
-    let nothing: &[u8] = &[];
-    let mut at = 0usize;
-    while at < jobs.len() {
-        let rem = jobs.len() - at;
-        let chunk = if rem < HASH_LANES { rem } else { HASH_LANES };
-        let mut inputs: [&[u8]; HASH_LANES] = [nothing; HASH_LANES];
-        let mut hashes = [[0u8; 32]; HASH_LANES];
-        let mut slot = 0usize;
-        while slot < chunk {
-            let (_, start, len, _) = jobs[at + slot];
-            if start > encoded.len() || len > encoded.len() - start {
-                return None;
-            }
-            inputs[slot] = &encoded[start..start + len];
-            slot += 1;
-        }
-        keccak256_batch(&inputs[0..chunk], &mut hashes[0..chunk]);
-        slot = 0;
-        while slot < chunk {
-            let (parent, _, _, wanted) = jobs[at + slot];
-            let (tag, held) = reader.get(depth, parent);
-            if tag != wanted {
-                wrong = true;
-            } else {
-                let mut b = 0usize;
-                while b < 32 {
-                    if held[b] != hashes[slot][b] {
-                        wrong = true;
-                    }
-                    b += 1;
-                }
-            }
-            slot += 1;
-        }
-        at += chunk;
-    }
-    let hashed = strip.leaves_hashed.saturating_sub(leaves_before);
-    let nodes = strip.nodes_hashed.saturating_sub(nodes_before).saturating_add(jobs.len() as u64);
-    Some((writes, wrong, hashed, nodes))
 }

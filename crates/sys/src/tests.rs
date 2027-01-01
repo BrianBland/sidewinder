@@ -80,28 +80,26 @@ fn eventfd_counter_accumulates() {
     file::close(fd).unwrap();
 }
 
+fn local(port: u16) -> net::Endpoint {
+    net::Endpoint { ip: [127, 0, 0, 1], port }
+}
+
 #[test]
 fn loopback_tcp_carries_bytes() {
-    let listener = net::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0).unwrap();
-    net::setsockopt_i32(listener, SOL_SOCKET, SO_REUSEADDR, 1).unwrap();
-    assert!(net::getsockopt_i32(listener, SOL_SOCKET, SO_REUSEADDR).unwrap() == 1);
-    net::bind(listener, &net::sockaddr_in([127, 0, 0, 1], 0)).unwrap();
+    let listener = net::socket(SOCK_STREAM | SOCK_CLOEXEC).unwrap();
+    net::set(listener, net::Setting::ReuseAddress).unwrap();
+    net::bind(listener, local(0)).unwrap();
     net::listen(listener, 4).unwrap();
-    let mut bound = [0u8; SOCKADDR_IN_SIZE];
-    assert!(net::getsockname(listener, &mut bound).unwrap() == SOCKADDR_IN_SIZE);
-    let port = net::sockaddr_port(&bound).unwrap();
-    assert!(port != 0);
-    assert!(bound[SOCKADDR_IN_ADDRESS] == 127 && bound[SOCKADDR_IN_ADDRESS + 3] == 1);
+    let bound = net::getsockname(listener).unwrap();
+    assert!(bound.port != 0 && bound.ip == [127, 0, 0, 1]);
+    assert!(net::Endpoint::from_bytes(&bound.to_bytes()) == Ok(bound));
+    assert!(net::Endpoint::from_bytes(&[10; 16]).is_err() && net::Endpoint::from_bytes(&[2, 0, 1]).is_err());
 
-    let client = net::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0).unwrap();
-    net::setsockopt_i32(client, IPPROTO_TCP, TCP_NODELAY, 1).unwrap();
-    net::connect(client, &net::sockaddr_in([127, 0, 0, 1], port)).unwrap();
-    let mut peer = [0u8; SOCKADDR_IN_SIZE];
-    let (server, peer_len) = net::accept4(listener, &mut peer, SOCK_CLOEXEC).unwrap();
-    assert!(peer_len == SOCKADDR_IN_SIZE);
-    let mut client_name = [0u8; SOCKADDR_IN_SIZE];
-    net::getsockname(client, &mut client_name).unwrap();
-    assert!(net::sockaddr_port(&peer) == net::sockaddr_port(&client_name));
+    let client = net::socket(SOCK_STREAM | SOCK_CLOEXEC).unwrap();
+    net::set(client, net::Setting::NoDelay).unwrap();
+    net::connect(client, bound).unwrap();
+    let (server, peer) = net::accept4(listener, SOCK_CLOEXEC).unwrap();
+    assert!(net::getsockname(client) == Ok(peer));
 
     let message = b"sidewinder over loopback";
     assert!(file::write(client, message).unwrap() == message.len());
@@ -121,7 +119,7 @@ fn loopback_tcp_carries_bytes() {
         assert!(received[i] == message[i]);
         i += 1;
     }
-    assert!(net::connect(listener, &net::sockaddr_in([127, 0, 0, 1], port)).is_err());
+    assert!(net::connect(listener, bound).is_err());
     file::close(server).unwrap();
     file::close(client).unwrap();
     file::close(listener).unwrap();
@@ -129,52 +127,41 @@ fn loopback_tcp_carries_bytes() {
 
 #[test]
 fn poll_and_datagrams_report_readiness() {
-    let receiver = net::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0).unwrap();
-    net::bind(receiver, &net::sockaddr_in([127, 0, 0, 1], 0)).unwrap();
-    let mut bound = [0u8; SOCKADDR_IN_SIZE];
-    net::getsockname(receiver, &mut bound).unwrap();
-    let sender = net::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0).unwrap();
-    net::bind(sender, &net::sockaddr_in([127, 0, 0, 1], 0)).unwrap();
-    let mut sender_name = [0u8; SOCKADDR_IN_SIZE];
-    net::getsockname(sender, &mut sender_name).unwrap();
+    let receiver = net::socket(SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK).unwrap();
+    net::bind(receiver, local(0)).unwrap();
+    let bound = net::getsockname(receiver).unwrap();
+    let sender = net::socket(SOCK_DGRAM | SOCK_CLOEXEC).unwrap();
+    net::bind(sender, local(0)).unwrap();
 
     let mut buffer = [0u8; 64];
-    let mut from = [0u8; SOCKADDR_IN_SIZE];
-    match net::recvfrom(receiver, &mut buffer, 0, &mut from) {
-        Ok(_) => assert!(false),
-        Err(errno) => assert!(errno.0 == EAGAIN),
-    }
+    assert!(fails_with(net::recvfrom(receiver, &mut buffer, 0), EAGAIN));
     let mut entries = [net::pollfd(receiver, POLLIN)];
     assert!(net::poll(&mut entries, 0).unwrap() == 0);
     assert!(net::pollfd_revents(&entries[0]) == 0);
 
     let message = b"datagram";
-    assert!(net::sendto(sender, message, 0, &bound).unwrap() == message.len());
+    assert!(net::sendto(sender, message, 0, bound).unwrap() == message.len());
     entries[0] = net::pollfd(receiver, POLLIN | POLLOUT);
     assert!(net::poll(&mut entries, 1000).unwrap() == 1);
     assert!(net::pollfd_revents(&entries[0]) & POLLIN != 0);
     assert!(net::pollfd_revents(&entries[0]) & POLLOUT != 0);
-    let (count, from_len) = net::recvfrom(receiver, &mut buffer, 0, &mut from).unwrap();
+    let (count, from) = net::recvfrom(receiver, &mut buffer, 0).unwrap();
     assert!(count == message.len());
-    assert!(from_len == SOCKADDR_IN_SIZE);
-    assert!(net::sockaddr_port(&from) == net::sockaddr_port(&sender_name));
+    assert!(net::getsockname(sender) == Ok(from));
     assert!(&buffer[0..count] == &message[..]);
 
-    let listener = net::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0).unwrap();
-    net::bind(listener, &net::sockaddr_in([127, 0, 0, 1], 0)).unwrap();
+    let listener = net::socket(SOCK_STREAM | SOCK_CLOEXEC).unwrap();
+    net::bind(listener, local(0)).unwrap();
     net::listen(listener, 2).unwrap();
-    let mut listen_name = [0u8; SOCKADDR_IN_SIZE];
-    net::getsockname(listener, &mut listen_name).unwrap();
-    let client = net::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0).unwrap();
-    match net::connect(client, &listen_name) {
+    let client = net::socket(SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK).unwrap();
+    match net::connect(client, net::getsockname(listener).unwrap()) {
         Ok(()) => {}
         Err(errno) => assert!(errno.0 == EINPROGRESS),
     }
     let mut connect_wait = [net::pollfd(client, POLLOUT)];
     assert!(net::poll(&mut connect_wait, 1000).unwrap() == 1);
-    assert!(net::getsockopt_i32(client, SOL_SOCKET, SO_ERROR).unwrap() == 0);
-    let mut peer = [0u8; SOCKADDR_IN_SIZE];
-    let (server, _) = net::accept4(listener, &mut peer, SOCK_CLOEXEC).unwrap();
+    assert!(net::connected(client).is_ok());
+    let (server, _) = net::accept4(listener, SOCK_CLOEXEC).unwrap();
     assert!(net::send(client, message, MSG_NOSIGNAL).unwrap() == message.len());
     let mut server_wait = [net::pollfd(server, POLLIN)];
     assert!(net::poll(&mut server_wait, 1000).unwrap() == 1);
@@ -207,15 +194,16 @@ fn memfd_holds_positional_writes_and_ids_are_live() {
     assert!(net::poll(&mut [], 1).unwrap() == 0);
 }
 
-fn niceness() -> Option<i64> {
-    let stat = std::fs::read_to_string("/proc/thread-self/stat").ok()?;
-    stat.rsplit_once(')')?.1.split_whitespace().nth(16)?.parse().ok()
-}
-
 #[test]
-fn a_thread_that_takes_the_lowest_priority_has_it_and_the_others_keep_theirs() {
-    let before = niceness().expect("the niceness of this thread");
-    let lowered = std::thread::spawn(|| (thread::lowest_priority(), niceness())).join().expect("the thread ends");
-    assert_eq!(lowered, (true, Some(19)));
-    assert_eq!(niceness(), Some(before));
+fn a_refused_connection_is_told_by_its_error() {
+    let listener = net::socket(SOCK_STREAM | SOCK_CLOEXEC).unwrap();
+    net::bind(listener, local(0)).unwrap();
+    let free = net::getsockname(listener).unwrap();
+    let client = net::socket(SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK).unwrap();
+    if net::connect(client, free) == Err(Errno(EINPROGRESS)) {
+        net::poll(&mut [net::pollfd(client, POLLOUT)], 1000).unwrap();
+        assert!(net::connected(client).is_err());
+    }
+    file::close(client).unwrap();
+    file::close(listener).unwrap();
 }

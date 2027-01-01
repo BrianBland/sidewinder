@@ -10,9 +10,6 @@ from Rattle.evm.crate.needs use
     host-access_held-contains-allowed-goal,
     host-access_held-prewarmed-allowed-goal,
     journal-impl-Journal-D-code-code_by_hash-code-allowed-goal,
-    journal-impl-Journal-D-commit_delta-invariant_of-self-2-goal,
-    journal-impl-Journal-D-commit_delta-invariant_of-self-goal,
-    journal-impl-Journal-D-commit_delta-storage-db_value-allowed-goal,
     journal-impl-Journal-D-commit_slot-invariant_of-self-2-goal,
     journal-impl-Journal-D-commit_slot-invariant_of-self-goal,
     journal-impl-Journal-D-commit_slot-storage-db_value-allowed-goal,
@@ -24,17 +21,7 @@ from Rattle.evm.crate.needs use
     journal-impl-Journal-D-load_account_commit-basic-db_info-allowed-goal,
     journal-impl-Journal-D-load_account_commit-basic_since-db_info-allowed-goal,
     journal-impl-Journal-D-new-invariant_of-result-goal,
-    journal-impl-Journal-D-slot_stalls-stalls-allowed-goal,
     journal-impl-Journal-D-warm_slot-slot_position-slot-allowed-goal,
-    journal-impl-Journal-D-written_since-account-holder-allowed-goal,
-    journal-impl-Journal-D-written_since-check_bound-in-Storage-allowed-goal,
-    journal-impl-Past-a-undone-account-allowed-goal,
-    journal-impl-Past-a-undone-account-in-AccountWarmed-allowed-goal,
-    journal-impl-Past-a-undone-account-in-Code-allowed-goal,
-    journal-impl-Past-a-undone-account-in-Nonce-allowed-goal,
-    journal-impl-Past-a-undone-fleeting-held-allowed-goal,
-    journal-impl-Past-a-undone-slot_name-address-allowed-goal,
-    journal-impl-Past-a-undone-slot_name-address-in-SlotWarmed-allowed-goal,
     journal-merge-merge-push-in-None-allowed-goal,
     journal-world-impl-World-bring-load_slot-position-allowed-goal,
     journal-world-impl-World-close-returns-clause-accounts_len-goal,
@@ -42,14 +29,11 @@ from Rattle.evm.crate.needs use
     journal-world-impl-World-load_account-returns-in-Some-clause-fresh_or_kept-goal,
     journal-world-impl-World-load_account-returns-in-Some-clause-there-goal,
     journal-world-impl-World-load_slot-returns-clause-has_slot-goal,
-    journal-world-impl-World-set_tag-returns-clause-has_slot-goal,
     journal-world-impl-World-warm_slot-returns-clause-has_slot-goal,
     journal-world-impl-World-warm_slot-returns-then-accessed_tx-now-clause-has_slot-goal,
-    storing-place-ahead-allowed-goal,
     touches-impl-Journal-D-bequeath-invariant_of-self-goal,
     touches-impl-Journal-D-note_account-invariant_of-self-goal,
     touches-impl-Journal-D-note_slot-invariant_of-self-goal,
-    walk-act-learn-allowed-goal,
     walk-act-reach-allowed-goal,
     walk-act-reach-reached-allowed-goal
 from Rattle.evm.contracts use journal-Journal-invariant-as-written
@@ -125,11 +109,11 @@ place_bound p (x ∷ xs) i found = go (p x) refl found (λ j hit. place_bound p 
 pub journal-impl-Journal-D-new-invariant_of-result {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-new-invariant_of-result-goal {𝓁}
 journal-impl-Journal-D-new-invariant_of-result generics known =
     record {
-      marked_within = λ k i found. empty_within (λ x. x < length known.new.result.accounts) k i (ap (λ l. get_elem? l k) (sym known.new-8.ensures.value) ∙ found);
+      marked_within = λ k i found. empty_within (λ x. x < length known.new.result.accounts) k i (ap (λ l. get_elem? l k) (sym known.new-6.ensures.value) ∙ found);
       touches_within =
-        (λ k i found. empty_within (λ x. x < length known.new.result.accounts) k i (ap (λ l. get_elem? l k) (sym known.new-9.ensures.value.0) ∙ found),
-         λ k i w found. empty_within (λ x. x.0 < length known.new.result.accounts) k (i, w) (ap (λ l. get_elem? l k) (sym known.new-9.ensures.value.1) ∙ found),
-         λ k i found. empty_within (λ x. x < length known.new.result.accounts) k i (ap (λ l. get_elem? l k) (sym known.new-9.ensures.value.2) ∙ found))
+        (λ k i found. empty_within (λ x. x < length known.new.result.accounts) k i (ap (λ l. get_elem? l k) (sym known.new-7.ensures.value.0) ∙ found),
+         λ k i w found. empty_within (λ x. x.0 < length known.new.result.accounts) k (i, w) (ap (λ l. get_elem? l k) (sym known.new-7.ensures.value.1) ∙ found),
+         λ k i found. empty_within (λ x. x < length known.new.result.accounts) k i (ap (λ l. get_elem? l k) (sym known.new-7.ensures.value.2) ∙ found))
     }
 
 pub journal-impl-Journal-D-commit_touch-invariant_of-self {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-commit_touch-invariant_of-self-goal {𝓁}
@@ -179,38 +163,6 @@ journal-impl-Journal-D-commit_slot-invariant_of-self-2 generics known =
          λ k i found. omega only (same_len, known.ranges.self-invariant.touches_within.2 k i found))
     }
 
-pub journal-impl-Journal-D-commit_delta-invariant_of-self {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-commit_delta-invariant_of-self-goal {𝓁}
-journal-impl-Journal-D-commit_delta-invariant_of-self generics known =
-    let same_len : length known.borrow-amend-in-Some.new.accounts ≡ length known.args.self.old.world.accounts = known.amend.ensures.accounts_len in
-    record {
-      marked_within = λ k i found. omega only (same_len,
-          append_within known.args.self.old.commit_touched _ (length known.args.self.old.world.accounts)
-            known.ranges.self-invariant.marked_within
-            (cond_within (unchanged known.args.account known.in-Some.field-0 known.whole-next.result known.args.self.old.world) _ _
-              (newly_within known.args.account known.args.self.old.world known.held_slot.ensures.there))
-            k i (ap (λ l. get_elem? l k) (sym known.amend.ensures.listed) ∙ found));
-      touches_within =
-        (λ k i found. omega only (same_len, known.ranges.self-invariant.touches_within.0 k i found),
-         λ k i w found. omega only (same_len, known.ranges.self-invariant.touches_within.1 k i w found),
-         λ k i found. omega only (same_len, known.ranges.self-invariant.touches_within.2 k i found))
-    }
-
-pub journal-impl-Journal-D-commit_delta-invariant_of-self-2 {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-commit_delta-invariant_of-self-2-goal {𝓁}
-journal-impl-Journal-D-commit_delta-invariant_of-self-2 generics known =
-    let same_len : length known.borrow-bring-2.new.accounts ≡ length known.args.self.old.world.accounts = known.bring.ensures.accounts_len in
-    record {
-      marked_within = λ k i found. omega only (same_len,
-          append_within known.args.self.old.commit_touched _ (length known.args.self.old.world.accounts)
-            known.ranges.self-invariant.marked_within
-            (cond_within (same known.if-storage_cleared.db_value.field-0 known.whole-next-2.result.field-0) _ _
-              (newly_within known.args.account known.args.self.old.world known.held_slot.ensures.there))
-            k i (ap (λ l. get_elem? l k) (sym known.bring.ensures.listed) ∙ found));
-      touches_within =
-        (λ k i found. omega only (same_len, known.ranges.self-invariant.touches_within.0 k i found),
-         λ k i w found. omega only (same_len, known.ranges.self-invariant.touches_within.1 k i w found),
-         λ k i found. omega only (same_len, known.ranges.self-invariant.touches_within.2 k i found))
-    }
-
 pub journal-impl-Journal-D-fetch_account-basic_from_base-db_info-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-fetch_account-basic_from_base-db_info-allowed-goal {𝓁}
 journal-impl-Journal-D-fetch_account-basic_from_base-db_info-allowed generics known p = inl (inr (inl (inr (inr (inr (inr (inr (inl (_, (_, p))))))))))
 
@@ -226,17 +178,11 @@ journal-impl-Journal-D-commit_slot-storage_since-db_value-allowed generics known
 pub journal-impl-Journal-D-commit_slot-storage-db_value-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-commit_slot-storage-db_value-allowed-goal {𝓁}
 journal-impl-Journal-D-commit_slot-storage-db_value-allowed generics known p = inl (inr (inl (inr (inr (inl (_, (_, (_, p))))))))
 
-pub journal-impl-Journal-D-commit_delta-storage-db_value-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-commit_delta-storage-db_value-allowed-goal {𝓁}
-journal-impl-Journal-D-commit_delta-storage-db_value-allowed generics known p = inl (inr (inl (inr (inr (inl (_, (_, (_, p))))))))
-
 pub journal-impl-Journal-D-code-code_by_hash-code-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-code-code_by_hash-code-allowed-goal {𝓁}
 journal-impl-Journal-D-code-code_by_hash-code-allowed generics known p = inl (inr (inl (inr (inl (_, (_, p))))))
 
 pub journal-impl-Journal-D-has_collision-has_storage-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-has_collision-has_storage-allowed-goal {𝓁}
 journal-impl-Journal-D-has_collision-has_storage-allowed generics known p = inl (inr (inl (inr (inr (inr (inr (inl (_, (_, p)))))))))
-
-pub journal-impl-Journal-D-slot_stalls-stalls-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-slot_stalls-stalls-allowed-goal {𝓁}
-journal-impl-Journal-D-slot_stalls-stalls-allowed generics known p = inl (inr (inl (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (_, (_, (_, p)))))))))))))))
 
 pub journal-impl-Journal-D-fetch_slot-storage_from_base-loaded-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-fetch_slot-storage_from_base-loaded-allowed-goal {𝓁}
 journal-impl-Journal-D-fetch_slot-storage_from_base-loaded-allowed generics known p = inl (inr (inl (inr (inr (inr (inr (inr (inr (inl (_, (_, (_, p))))))))))))
@@ -250,17 +196,11 @@ host-access_held-contains-allowed generics known p = inl (inr (inr (inr (inl (in
 pub host-access_held-prewarmed-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → host-access_held-prewarmed-allowed-goal {𝓁}
 host-access_held-prewarmed-allowed generics known p = inl (inr (inr (inr (inr (inr (inl (inr (inr (inr (inl (_, (_, p))))))))))))
 
-pub storing-place-ahead-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → storing-place-ahead-allowed-goal {𝓁}
-storing-place-ahead-allowed generics known p = inl (inr (inr (inr (inr (inr (inr (inl (inl (_, (_, (_, (_, (_, (_, p))))))))))))))
-
-pub walk-act-learn-allowed {𝓁} : walk-act-learn-allowed-goal {𝓁}
-walk-act-learn-allowed generics known p = inl (inr (inl (inl (_, (_, (_, p))))))
-
 pub walk-act-reach-allowed {𝓁} : walk-act-reach-allowed-goal {𝓁}
-walk-act-reach-allowed generics known p = inl (inr (inl (inr (inl (_, (_, (_, (_, (_, (_, (_, p)))))))))))
+walk-act-reach-allowed generics known p = inl (inr (inl (inl (_, (_, (_, (_, (_, (_, (_, p))))))))))
 
 pub walk-act-reach-reached-allowed {𝓁} : walk-act-reach-reached-allowed-goal {𝓁}
-walk-act-reach-reached-allowed generics known p = inl (inr (inl (inr (inl (_, (_, (_, (_, (_, (_, (_, p)))))))))))
+walk-act-reach-reached-allowed generics known p = inl (inr (inl (inl (_, (_, (_, (_, (_, (_, (_, p))))))))))
 
 pub journal-impl-Journal-D-warm_slot-slot_position-slot-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-warm_slot-slot_position-slot-allowed-goal {𝓁}
 journal-impl-Journal-D-warm_slot-slot_position-slot-allowed generics known bad =
@@ -274,82 +214,6 @@ journal-impl-Journal-D-warm_slot-slot_position-slot-allowed generics known bad =
             ]
         ]
     ]
-
-pub journal-impl-Past-a-undone-slot_name-address-allowed {𝓁} : journal-impl-Past-a-undone-slot_name-address-allowed-goal {𝓁}
-journal-impl-Past-a-undone-slot_name-address-allowed known nope =
-    let held = undo_inside known.undo-undo.result.now known.index.result known.element-undo.value
-          known.args.self.now.world.now.accounts (length known.args.self.now.world.now.fleeting)
-          known.undo-undo.ensures.undoable known.element-undo.is in
-    let slot_held = subst (λ e. Within e (counts known.args.self.now.world.now.accounts) (length known.args.self.now.world.now.fleeting)) known.in-Storage.is held in
-    absurd (nope (counted_slot known.in-Storage.account known.in-Storage.slot known.args.self.now.world.now.accounts slot_held))
-
-pub journal-impl-Past-a-undone-slot_name-address-in-SlotWarmed-allowed {𝓁} : journal-impl-Past-a-undone-slot_name-address-in-SlotWarmed-allowed-goal {𝓁}
-journal-impl-Past-a-undone-slot_name-address-in-SlotWarmed-allowed known nope =
-    let held = undo_inside known.undo-undo.result.now known.index.result known.element-undo.value
-          known.args.self.now.world.now.accounts (length known.args.self.now.world.now.fleeting)
-          known.undo-undo.ensures.undoable known.element-undo.is in
-    let slot_held = subst (λ e. Within e (counts known.args.self.now.world.now.accounts) (length known.args.self.now.world.now.fleeting)) known.in-SlotWarmed.is held in
-    absurd (nope (counted_slot known.in-SlotWarmed.account known.in-SlotWarmed.slot known.args.self.now.world.now.accounts slot_held))
-
-pub journal-impl-Past-a-undone-fleeting-held-allowed {𝓁} : journal-impl-Past-a-undone-fleeting-held-allowed-goal {𝓁}
-journal-impl-Past-a-undone-fleeting-held-allowed known far =
-    let held = undo_inside known.undo-undo.result.now known.index.result known.element-undo.value
-          known.args.self.now.world.now.accounts (length known.args.self.now.world.now.fleeting)
-          known.undo-undo.ensures.undoable known.element-undo.is in
-    let tr = subst (λ e. Within e (counts known.args.self.now.world.now.accounts) (length known.args.self.now.world.now.fleeting)) known.in-Transient.is held in
-    absurd (omega only (far, tr))
-
-pub journal-impl-Past-a-undone-account-allowed {𝓁} : journal-impl-Past-a-undone-account-allowed-goal {𝓁}
-journal-impl-Past-a-undone-account-allowed known far =
-    let held = undo_inside known.undo-undo.result.now known.index.result known.element-undo.value
-          known.args.self.now.world.now.accounts (length known.args.self.now.world.now.fleeting)
-          known.undo-undo.ensures.undoable known.element-undo.is in
-    let ac = subst (λ e. Within e (counts known.args.self.now.world.now.accounts) (length known.args.self.now.world.now.fleeting)) known.in-Balance.is held in
-    absurd (omega only (far, counted_account known.in-Balance.account known.args.self.now.world.now.accounts ac))
-
-pub journal-impl-Past-a-undone-account-in-Nonce-allowed {𝓁} : journal-impl-Past-a-undone-account-in-Nonce-allowed-goal {𝓁}
-journal-impl-Past-a-undone-account-in-Nonce-allowed known far =
-    let held = undo_inside known.undo-undo.result.now known.index.result known.element-undo.value
-          known.args.self.now.world.now.accounts (length known.args.self.now.world.now.fleeting)
-          known.undo-undo.ensures.undoable known.element-undo.is in
-    let ac = subst (λ e. Within e (counts known.args.self.now.world.now.accounts) (length known.args.self.now.world.now.fleeting)) known.in-Nonce.is held in
-    absurd (omega only (far, counted_account known.in-Nonce.account known.args.self.now.world.now.accounts ac))
-
-pub journal-impl-Past-a-undone-account-in-Code-allowed {𝓁} : journal-impl-Past-a-undone-account-in-Code-allowed-goal {𝓁}
-journal-impl-Past-a-undone-account-in-Code-allowed known far =
-    let held = undo_inside known.undo-undo.result.now known.index.result known.element-undo.value
-          known.args.self.now.world.now.accounts (length known.args.self.now.world.now.fleeting)
-          known.undo-undo.ensures.undoable known.element-undo.is in
-    let ac = subst (λ e. Within e (counts known.args.self.now.world.now.accounts) (length known.args.self.now.world.now.fleeting)) known.in-Code.is held in
-    absurd (omega only (far, counted_account known.in-Code.account known.args.self.now.world.now.accounts ac))
-
-pub journal-impl-Past-a-undone-account-in-AccountWarmed-allowed {𝓁} : journal-impl-Past-a-undone-account-in-AccountWarmed-allowed-goal {𝓁}
-journal-impl-Past-a-undone-account-in-AccountWarmed-allowed known far =
-    let held = undo_inside known.undo-undo.result.now known.index.result known.element-undo.value
-          known.args.self.now.world.now.accounts (length known.args.self.now.world.now.fleeting)
-          known.undo-undo.ensures.undoable known.element-undo.is in
-    let ac = subst (λ e. Within e (counts known.args.self.now.world.now.accounts) (length known.args.self.now.world.now.fleeting)) known.in-AccountWarmed.is held in
-    absurd (omega only (far, counted_account known.in-AccountWarmed.account known.args.self.now.world.now.accounts ac))
-
-pub journal-impl-Journal-D-written_since-account-holder-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-written_since-account-holder-allowed-goal {𝓁}
-journal-impl-Journal-D-written_since-account-holder-allowed generics known far =
-    let held = undo_inside known.undo-undo.result.now known.loop-index.index known.element-undo.value
-          known.args.self.now.world.accounts (length known.args.self.now.world.fleeting)
-          known.undo-undo.ensures.undoable known.element-undo.is in
-    let st = subst (λ e. Within e (counts known.args.self.now.world.accounts) (length known.args.self.now.world.fleeting)) known.in-Storage.is held in
-    let got = counted_slot known.in-Storage.account known.in-Storage.slot known.args.self.now.world.accounts st in
-    absurd (omega only (far, at_bound known.args.self.now.world.accounts known.in-Storage.account got.1))
-
-pub journal-impl-Journal-D-written_since-check_bound-in-Storage-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-written_since-check_bound-in-Storage-allowed-goal {𝓁}
-journal-impl-Journal-D-written_since-check_bound-in-Storage-allowed generics known far =
-    let held = undo_inside known.undo-undo.result.now known.loop-index.index known.element-undo.value
-          known.args.self.now.world.accounts (length known.args.self.now.world.fleeting)
-          known.undo-undo.ensures.undoable known.element-undo.is in
-    let st = subst (λ e. Within e (counts known.args.self.now.world.accounts) (length known.args.self.now.world.fleeting)) known.in-Storage.is held in
-    let got = counted_slot known.in-Storage.account known.in-Storage.slot known.args.self.now.world.accounts st in
-    let same_a = some-injective _ _ (sym got.1 ∙ known.account-holder.ensures.value) in
-    let shown : length known.deref.result.now ≡ length known.fields_of-holder.slots = grind only (known.deref.ensures.value) in
-    absurd (omega only (far, got.2, ap (λ a. length a.slots) same_a, shown, ap (λ a. length a.slots) known.fields_of-holder.is))
 
 pub journal-merge-merge-push-in-None-allowed {𝓁} : journal-merge-merge-push-in-None-allowed-goal {𝓁}
 journal-merge-merge-push-in-None-allowed known big =
@@ -388,12 +252,6 @@ journal-world-impl-World-warm_slot-returns-then-accessed_tx-now-clause-has_slot 
 
 pub journal-world-impl-World-warm_slot-returns-clause-has_slot {𝓁} : journal-world-impl-World-warm_slot-returns-clause-has_slot-goal {𝓁}
 journal-world-impl-World-warm_slot-returns-clause-has_slot known =
-    (known.borrow-holder.new,
-      grind (with_lists, at_set_same known.deref_mut.result.old known.args.account known.borrow-holder.new (at_bound known.deref_mut.result.old known.args.account known.element-value.is)),
-      grind (with_lists, at_bound known.deref_mut-2.result.old known.args.slot known.element-value-2.is))
-
-pub journal-world-impl-World-set_tag-returns-clause-has_slot {𝓁} : journal-world-impl-World-set_tag-returns-clause-has_slot-goal {𝓁}
-journal-world-impl-World-set_tag-returns-clause-has_slot known =
     (known.borrow-holder.new,
       grind (with_lists, at_set_same known.deref_mut.result.old known.args.account known.borrow-holder.new (at_bound known.deref_mut.result.old known.args.account known.element-value.is)),
       grind (with_lists, at_bound known.deref_mut-2.result.old known.args.slot known.element-value-2.is))

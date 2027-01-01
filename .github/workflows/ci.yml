@@ -38,14 +38,9 @@ jobs:
           rustc --version
           cargo --version
           python3 --version
-          ./sidewinder check || true
-      - name: launcher tests
-        run: |
-          python3 -I tools/node/launch_test.py
-          python3 -I tools/node/preflight_test.py
-          python3 -I tools/node/status_test.py
-          python3 -I tools/release/pack_test.py
       - name: unit tests of every crate and a type check of every tool
         run: python3 -I tools/rustc_check.py
       - name: build the node
         run: ./sidewinder build
+      - name: start it, ask it, stop it
+        run: python3 -I tools/node/program_test.py

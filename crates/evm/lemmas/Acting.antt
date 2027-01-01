@@ -247,8 +247,6 @@ mod _ {padded : List ℕ} {size : ℕ} {rules : Spec} {table : List OpInfo} {sta
       (subst (λ e. Acted_ new after t e v) (sym settled.0) (subst (λ v. Acted_ new after t (Ended.Halt reason) v) (sym (value_ ∙ settled.1)) halts_), stands_, led_, under_)
   gas-told-claim (Turn.On a b c) is some opens settled state memory_ value_ = gas-claim (Turn.On a b c) (sp + 1) is (λ _ _. some) (λ _. refl) opens settled state memory_ value_
   gas-told-claim (Turn.Open a b c) is some opens settled state memory_ value_ = gas-claim (Turn.Open a b c) (sp + 1) is (λ _ _. some) (λ _. refl) opens settled state memory_ value_
-  gas-told-claim (Turn.Warm a b c) is some opens settled state memory_ value_ = gas-claim (Turn.Warm a b c) (sp + 1) is (λ _ _. some) (λ _. refl) opens settled state memory_ value_
-  gas-told-claim (Turn.Pause a b c) is some opens settled state memory_ value_ = gas-claim (Turn.Pause a b c) (sp + 1) is (λ _ _. some) (λ _. refl) opens settled state memory_ value_
   gas-told-claim (Turn.Stop a b c) is some opens settled state memory_ value_ = gas-claim (Turn.Stop a b c) (sp + 1) is (λ _ _. some) (λ _. refl) opens settled state memory_ value_
   gas-told-claim (Turn.Leave a b c) is some opens settled state memory_ value_ = gas-claim (Turn.Leave a b c) (sp + 1) is (λ _ _. some) (λ _. refl) opens settled state memory_ value_
   gas-told-claim (Turn.Astray) is some opens settled state memory_ value_ = gas-claim (Turn.Astray) (sp + 1) is (λ _ _. some) (λ _. refl) opens settled state memory_ value_
@@ -322,9 +320,7 @@ mod _ {code : List ℕ} {rules : Spec} {table : List OpInfo} {starts : List ℕ}
   pub walked-on : {from mid : Machine} {first s t : S} {memory : List ℕ} {slots : List U256} (new_end : Ended) → Passes code rules Stop does from first mid s
       → Walked code rules table starts base does way mid s memory slots t new_end → Walked code rules table starts base does way from first memory slots t new_end
   walked-on (Ended.Once sp pc gas) before (rest, at, fresh, dark) = (rest, at-on before at, fresh, dark)
-  walked-on (Ended.Pause sp pc gas) before (rest, at, others) = (rest, at-on before at, others)
   walked-on (Ended.Open sp pc gas) before at = at-on before at
-  walked-on (Ended.Warm sp pc gas) before (at, others) = (at-on before at, others)
   walked-on (Ended.Halt _) before runs = runs-on before runs
   walked-on (Ended.Stop sp pc gas) before runs = runs-on before runs
   walked-on (Ended.Leave sp pc gas) before runs = runs-on before runs

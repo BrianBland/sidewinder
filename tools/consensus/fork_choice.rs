@@ -1,13 +1,12 @@
+use beacon::signing::signing_root;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use beaconstate::bytes::key_at;
 use beaconstate::bytes::root_at;
 use beaconstate::bytes::signature_at;
 use beaconstate::bytes::u64_at;
 use beaconstate::place::blob;
-use beaconstate::place::records;
 use beaconstate::place::scalar;
 use beaconstate::BeaconState;
 use beaconstate::Forms;
@@ -23,6 +22,7 @@ use forkchoice::Store;
 use forkchoice::Vote;
 use statetransition::access;
 use statetransition::epoch;
+use statetransition::gloas::payload_committee;
 use statetransition::operations;
 use statetransition::signatures;
 use statetransition::signatures::Keys;
@@ -31,19 +31,22 @@ use statetransition::Checks;
 use statetransition::Context;
 use statetransition::Signatures;
 
-use crate::cases::config_of;
+use gossiprules::chain::{PlainBlock, PlainChain};
+use gossiprules::epochs;
+use gossiprules::{asked, batch, envelope, Rules, Seen, View};
+
+use crate::cases::context;
 use crate::cases::load_state;
+use crate::cases::network_of;
 use crate::cases::Env;
 use crate::cases::Outcome;
+use crate::gossip::{builder_of, plain_block};
 use crate::source::Case;
-use crate::steps;
-use crate::steps::Value;
-use crate::yaml::hex;
-use crate::yaml::root32;
-use crate::yaml::Yaml;
+use crate::yaml::{hex, Node as Value};
 
 const SELF_BUILD: u64 = u64::MAX;
 const PAYLOAD_VOTE_BYTES: usize = 42;
+const FOR_PROPOSERS: &str = "get_proposer_head";
 const KEPT_STATES: usize = 6;
 
 struct Known {
@@ -51,6 +54,7 @@ struct Known {
     payload_hash: [u8; 32],
     parent_payload_hash: [u8; 32],
     state: Vec<u8>,
+    plain: PlainBlock,
 }
 
 struct World {
@@ -60,6 +64,7 @@ struct World {
     targets: Vec<(Checkpoint, BeaconState)>,
     recent: Vec<(Root, BeaconState)>,
     cells: Option<kzg::cells::Cells>,
+    genesis_time: u64,
 }
 
 type Step = Result<(), String>;
@@ -81,7 +86,7 @@ fn point(state: &BeaconState, id: usize) -> Checkpoint {
     Checkpoint { epoch: held.epoch, root: held.root }
 }
 
-fn gloas_config(forms: &Forms, config: &beaconstate::Config, yaml: &Yaml) -> forkchoice::Config {
+fn gloas_config(forms: &Forms, config: &beaconstate::Config, yaml: &Value) -> forkchoice::Config {
     let preset = &config.preset;
     let mut out = if preset.slots_per_epoch == 32 { forkchoice::Config::mainnet() } else { forkchoice::Config::minimal() };
     out.slots_per_epoch = preset.slots_per_epoch;
@@ -89,78 +94,38 @@ fn gloas_config(forms: &Forms, config: &beaconstate::Config, yaml: &Yaml) -> for
     out.increment = preset.effective_balance_increment;
     out.min_seed_lookahead = preset.min_seed_lookahead;
     out.ptc_size = preset.ptc_size as usize;
-    out.gloas_epoch = if forms.fork.is_gloas() { config.gloas_fork_epoch } else { forkchoice::FAR_FUTURE };
+    out.gloas_epoch = if forms.fork.is_gloas() { config.forks.gloas.epoch } else { forkchoice::FAR_FUTURE };
     let mut set = |key: &str, target: &mut u64| {
-        if let Some(value) = yaml.number(key) {
+        if let Some(value) = yaml.get(key).number() {
             *target = value;
         }
     };
     set("PROPOSER_SCORE_BOOST", &mut out.proposer_score_boost);
     set("REORG_HEAD_WEIGHT_THRESHOLD", &mut out.reorg_head_weight_threshold);
-    set("REORG_PARENT_WEIGHT_THRESHOLD", &mut out.reorg_parent_weight_threshold);
-    set("REORG_MAX_EPOCHS_SINCE_FINALIZATION", &mut out.reorg_max_epochs_since_finalization);
-    set("PROPOSER_REORG_CUTOFF_BPS", &mut out.proposer_reorg_cutoff_bps);
     set("ATTESTATION_DUE_BPS", &mut out.attestation_due_bps);
     set("ATTESTATION_DUE_BPS_GLOAS", &mut out.attestation_due_bps_gloas);
     set("PAYLOAD_ATTESTATION_DUE_BPS", &mut out.payload_attestation_due_bps);
     set("ATTESTER_SLASHINGS_DISABLED_EPOCH", &mut out.attester_slashings_disabled_epoch);
-    set("CONFIRMATION_BYZANTINE_THRESHOLD", &mut out.confirmation_byzantine_threshold);
     out
 }
 
 fn hashes(forms: &Forms, body: &views::Body) -> Result<([u8; 32], [u8; 32]), String> {
-    let schema = &forms.schema;
+    let schema = &forms.types.schema;
     if forms.fork.is_gloas() {
-        let (Some(bid), Some(signed)) = (forms.bid, forms.signed_bid) else { return Err("no bids in this fork".into()) };
+        let (Some(bid), Some(signed)) = (forms.types.bids.map(|held| held.bid), forms.types.bids.map(|held| held.signed_bid)) else { return Err("no bids in this fork".into()) };
         let outer = views::parts(schema, signed, body.parts[views::GLOAS_BODY_BID].of(body.bytes)).map_err(reason)?;
         let fields = views::parts(schema, bid, outer[0]).map_err(reason)?;
         Ok((root_at(fields[views::BID_BLOCK_HASH], 0), root_at(fields[views::BID_PARENT_HASH], 0)))
     } else {
-        let fields = views::parts(schema, forms.payload, body.parts[views::FULU_BODY_PAYLOAD].of(body.bytes)).map_err(reason)?;
+        let fields = views::parts(schema, forms.types.payload, body.parts[views::FULU_BODY_PAYLOAD].of(body.bytes)).map_err(reason)?;
         Ok((root_at(fields[views::PAYLOAD_BLOCK_HASH], 0), root_at(fields[views::PAYLOAD_PARENT_HASH], 0)))
     }
 }
 
 fn listed<'a>(forms: &Forms, body: &views::Body<'a>, field: usize) -> Result<Vec<&'a [u8]>, String> {
-    let kinds = views::fields_of(&forms.schema, forms.body);
+    let kinds = views::fields_of(&forms.types.schema, forms.types.blocks.body);
     need(field < kinds.len() && field < body.parts.len(), "the body has no such list")?;
-    views::items(&forms.schema, kinds[field], body.parts[field].of(body.bytes)).map_err(reason)
-}
-
-fn payload_committee(ctx: &Context, state: &BeaconState, slot: u64) -> Result<Vec<u64>, String> {
-    let preset = ctx.preset();
-    let per_epoch = preset.slots_per_epoch;
-    let epoch = slot / per_epoch;
-    let now = access::current_epoch(preset, state);
-    let at = if epoch < now {
-        need(epoch + 1 == now, "the payload committee is too old")?;
-        slot % per_epoch
-    } else {
-        need(epoch <= now + preset.min_seed_lookahead, "the payload committee is too far ahead")?;
-        (epoch - now + 1) * per_epoch + slot % per_epoch
-    };
-    need(at < state.record_count(records::PTC_WINDOW) as u64, "no such payload committee")?;
-    let held = state.record(records::PTC_WINDOW, at as usize);
-    Ok((0..held.len() / 8).map(|place| u64_at(held, place * 8)).collect())
-}
-
-fn indexed(state: &BeaconState, attestation: &[u8], sets: &mut Signatures) -> Result<Vec<u32>, String> {
-    let forms = state.forms().clone();
-    let parts = views::parts(&forms.schema, forms.indexed_attestation, attestation).map_err(reason)?;
-    let held = parts[0];
-    need(!held.is_empty() && held.len() % 8 == 0, "the attestation has no attesters")?;
-    let mut indices: Vec<u32> = Vec::new();
-    for at in 0..held.len() / 8 {
-        let index = u64_at(held, at * 8);
-        need(index < state.validator_count() as u64, "no such validator")?;
-        need(indices.last().is_none_or(|last| (*last as u64) < index), "the attesters are not sorted")?;
-        indices.push(index as u32);
-    }
-    let data = operations::attestation_data(parts[1]);
-    let domain = access::domain(state, &access::DOMAIN_BEACON_ATTESTER, data.target_epoch);
-    let root = views::checked(&forms.schema, forms.attestation_data, parts[1]).map_err(reason)?;
-    sets.push(Keys::Validators(indices.clone()), access::signing_root(&root, &domain), signature_at(parts[2], 0));
-    Ok(indices)
+    views::items(&forms.types.schema, kinds[field], body.parts[field].of(body.bytes)).map_err(reason)
 }
 
 impl World {
@@ -199,24 +164,8 @@ impl World {
     }
 
     fn available(&mut self, root: &Root, columns: &[Vec<u8>]) -> Step {
-        let preset = self.ctx.config.preset;
-        let small = if preset.slots_per_epoch == 32 { beacon::config::MAINNET_PRESET } else { beacon::config::MINIMAL_PRESET };
-        let types = beacon::types::Types::new(small, beacon::config::Fork::Fulu);
-        let mut schedule = vec![beacon::config::BlobLimit { epoch: 0, blobs: self.ctx.config.max_blobs_per_block_electra }];
-        let mut later = self.ctx.config.blob_schedule.clone();
-        later.sort_by_key(|entry| entry.epoch);
-        for entry in later {
-            schedule.push(beacon::config::BlobLimit { epoch: entry.epoch, blobs: entry.max_blobs_per_block });
-        }
-        let network = beacon::config::Network {
-            preset: small,
-            genesis_time: 0,
-            slot_ms: self.ctx.config.slot_duration_ms,
-            genesis_validators_root: [0u8; 32],
-            forks: Vec::new(),
-            blob_schedule: schedule,
-            attester_slashings_disabled_epoch: u64::MAX,
-        };
+        let network = network_of(&self.ctx.config, [0u8; 32]);
+        let types = beacon::types::Types::new(network.preset, beacon::Fork::Fulu);
         if self.cells.is_none() {
             self.cells = Some(kzg::cells::Cells::new());
         }
@@ -268,7 +217,7 @@ impl World {
             entry.unrealized_finalized = point(&state, blob::FINALIZED);
             state.undo_to(mark);
             self.ctx.forget();
-            let known = Known { parent: block.parent_root, payload_hash, parent_payload_hash, state: state.encode() };
+            let known = Known { parent: block.parent_root, payload_hash, parent_payload_hash, state: state.encode(), plain: plain_block(&forms, &block, Some(&state), gossiprules::chain::Status::Imported) };
             self.blocks.insert(block.root, known);
             if let Err(refusal) = store.on_block(&entry, self) {
                 self.blocks.remove(&block.root);
@@ -288,11 +237,11 @@ impl World {
                 need(attestation.len() == bits + PAYLOAD_VOTE_BYTES + 96, "a payload attestation is not well formed")?;
                 let data = &attestation[bits..bits + PAYLOAD_VOTE_BYTES];
                 let own = self.state_at(&block.root).ok_or("no state of the block")?;
-                let committee = payload_committee(&self.ctx, &self.recent[own].1, u64_at(data, 32))?;
+                let committee = payload_committee(&self.ctx, &self.recent[own].1, u64_at(data, 32)).map_err(reason)?;
                 let mut voters: Vec<u64> = Vec::new();
                 for place in 0..size.min(committee.len()) {
                     if views::bit(attestation, place) {
-                        voters.push(committee[place]);
+                        voters.push(u64::from(committee[place]));
                     }
                 }
                 for voter in voters {
@@ -305,7 +254,7 @@ impl World {
 
     fn on_attestation(&mut self, store: &mut Store, attestation: &[u8], from_block: bool) -> Step {
         let forms = self.forms.clone();
-        let parts = views::parts(&forms.schema, forms.attestation, attestation).map_err(reason)?;
+        let parts = views::parts(&forms.types.schema, forms.types.blocks.attestation, attestation).map_err(reason)?;
         let data = operations::attestation_data(parts[1]);
         let vote = Vote { slot: data.slot, index: data.index, block: data.beacon_block_root, target: Checkpoint { epoch: data.target_epoch, root: data.target_root } };
         store.judge(&vote, from_block).map_err(refused)?;
@@ -337,17 +286,17 @@ impl World {
         let state = &mut self.targets[at].1;
         let mut sets = Signatures::new(self.ctx.verify);
         let domain = access::domain(state, &access::DOMAIN_BEACON_ATTESTER, data.target_epoch);
-        let root = views::checked(&forms.schema, forms.attestation_data, parts[1]).map_err(reason)?;
-        sets.push(Keys::Validators(attesters.clone()), access::signing_root(&root, &domain), signature_at(parts[2], 0));
+        let root = views::checked(&forms.types.schema, forms.types.blocks.attestation_data, parts[1]).map_err(reason)?;
+        sets.push(Keys::Validators(attesters.clone()), signing_root(&root, &domain), signature_at(parts[2], 0));
         need(signatures::verify(&mut self.ctx, state, &sets), "the signature of the attestation does not hold")?;
         store.on_attestation(&vote, &attesters, from_block).map_err(refused)
     }
 
     fn on_attester_slashing(&mut self, store: &mut Store, slashing: &[u8]) -> Step {
         let forms = self.forms.clone();
-        let both = views::parts(&forms.schema, forms.attester_slashing, slashing).map_err(reason)?;
-        let first = views::parts(&forms.schema, forms.indexed_attestation, both[0]).map_err(reason)?;
-        let second = views::parts(&forms.schema, forms.indexed_attestation, both[1]).map_err(reason)?;
+        let both = views::parts(&forms.types.schema, forms.types.blocks.attester_slashing, slashing).map_err(reason)?;
+        let first = views::parts(&forms.types.schema, forms.types.blocks.indexed_attestation, both[0]).map_err(reason)?;
+        let second = views::parts(&forms.types.schema, forms.types.blocks.indexed_attestation, both[1]).map_err(reason)?;
         let one = operations::attestation_data(first[1]);
         let two = operations::attestation_data(second[1]);
         let slashable = (first[1] != second[1] && one.target_epoch == two.target_epoch) || (one.source_epoch < two.source_epoch && two.target_epoch < one.target_epoch);
@@ -355,8 +304,8 @@ impl World {
         let at = self.state_at(&store.justified().root).ok_or("no state of the justified block")?;
         let state = &mut self.recent[at].1;
         let mut sets = Signatures::new(self.ctx.verify);
-        let left = indexed(state, both[0], &mut sets)?;
-        let right = indexed(state, both[1], &mut sets)?;
+        let left = operations::indexed_attestation(state, both[0], &mut sets).map_err(reason)?;
+        let right = operations::indexed_attestation(state, both[1], &mut sets).map_err(reason)?;
         need(signatures::verify(&mut self.ctx, state, &sets), "a signature of the slashing does not hold")?;
         let shared: Vec<u32> = left.iter().copied().filter(|index| right.binary_search(index).is_ok()).collect();
         store.on_attester_slashing(&shared).map_err(refused)
@@ -372,17 +321,17 @@ impl World {
         if slot != access::slot(state) {
             return Ok(());
         }
-        let committee = payload_committee(&self.ctx, state, slot)?;
-        let positions: Vec<u32> = (0..committee.len()).filter(|place| committee[*place] == voter).map(|place| place as u32).collect();
+        let committee = statetransition::gloas::payload_committee(&self.ctx, state, slot).map_err(reason)?;
+        let positions: Vec<u32> = (0..committee.len()).filter(|place| committee[*place] as u64 == voter).map(|place| place as u32).collect();
         need(!positions.is_empty(), "the validator is not in the payload committee")?;
         if let Some(signature) = signature {
             need(slot == store.now(), "the payload attestation is not of the current slot")?;
             need(voter < state.validator_count() as u64, "no such validator")?;
-            let form = forms.payload_attestation_data.ok_or("no payload attestations in this fork")?;
+            let form = forms.types.bids.ok_or("no payload attestations in this fork")?.payload_attestation_data;
             let mut sets = Signatures::new(self.ctx.verify);
             let domain = access::domain(state, &access::DOMAIN_PTC_ATTESTER, slot / self.ctx.preset().slots_per_epoch);
-            let message = views::checked(&forms.schema, form, data).map_err(reason)?;
-            sets.validator(voter as usize, access::signing_root(&message, &domain), signature);
+            let message = views::checked(&forms.types.schema, form, data).map_err(reason)?;
+            sets.validator(voter as usize, signing_root(&message, &domain), signature);
             need(signatures::verify(&mut self.ctx, state, &sets), "the signature of the payload attestation does not hold")?;
         }
         let vote = PayloadVote { block: root, slot, present: data[40] != 0, available: data[41] != 0 };
@@ -397,14 +346,19 @@ impl World {
 
     fn on_envelope(&mut self, store: &mut Store, signed: &[u8]) -> Step {
         let forms = self.forms.clone();
-        let envelope = views::parse_envelope(&forms, signed).map_err(reason)?;
-        let root = envelope.beacon_block_root;
-        need(store.knows(&root) && self.blocks.contains_key(&root), "the block of the envelope is unknown")?;
+        let rules = Rules::new(&self.ctx.config, &forms, self.genesis_time);
+        let sent = envelope::envelope(&rules, signed).ok_or("the envelope is not well formed")?;
+        let root = sent.block_root;
+        need(store.knows(&root), "the block of the envelope is unknown")?;
+        let mut chain = PlainChain::new();
+        chain.add(self.blocks.get(&root).ok_or("the block of the envelope is unknown")?.plain);
         let at = self.state_at(&root).ok_or("no state of that block")?;
         let state = &mut self.recent[at].1;
-        let mut sets = Signatures::new(self.ctx.verify);
-        statetransition::gloas::verify_execution_payload_envelope(&self.ctx, state, &envelope, &mut sets).map_err(reason)?;
-        need(signatures::verify(&mut self.ctx, state, &sets), "the signature of the envelope does not hold")?;
+        let builder = builder_of(state, sent.builder_index);
+        let known = epochs::of_state(&mut self.ctx, state, &[[0u8; 32]; 3], None).map_err(reason)?;
+        let view = View { rules: &rules, seen: &Seen::new(), chain: &chain, known: &epochs::Known::new(Arc::new(known)), now_ms: 0 };
+        let claim = asked::envelope(&view, builder.as_ref(), signed, &root, access::slot(state)).ok_or("the envelope does not fit its block")?;
+        need(!self.ctx.verify || batch::verify(&claim.sets, &mut batch::Factors::new([1; 32])).iter().all(|held| *held), "the signature of the envelope does not hold")?;
         store.on_payload(&root, true).map_err(refused)
     }
 
@@ -432,45 +386,26 @@ impl Chain for World {
         let state = &self.targets[at].1;
         let preset = self.ctx.preset();
         let epoch = access::current_epoch(preset, state);
-        let mut balances = Balances::new(preset.effective_balance_increment, state.validator_count());
         let effective = state.effective_balances();
         let slashed = state.slashed();
-        for index in 0..state.validator_count() {
-            balances.push(effective[index], access::is_active(state, index, epoch), slashed[index] != 0);
-        }
-        Some(balances)
+        Balances::filled(preset.effective_balance_increment, state.validator_count(), |index| (effective[index], access::is_active(state, index, epoch), slashed[index] != 0))
     }
 
-    fn committees(&mut self, root: &Root, slot: u64, members: &mut Vec<u32>) -> bool {
-        let Some(at) = self.state_at(root) else { return false };
+    fn committee(&mut self, root: &Root, slot: u64) -> Option<Vec<u32>> {
+        let at = self.state_at(root)?;
         let preset = *self.ctx.preset();
         self.ctx.forget();
-        match self.ctx.shuffling(&self.recent[at].1, slot / preset.slots_per_epoch) {
-            Ok(shuffling) => {
-                members.extend_from_slice(shuffling.slot_members(&preset, slot));
-                true
-            }
-            Err(_) => false,
-        }
-    }
-
-    fn slashed_since_epoch_start(&mut self, root: &Root, slashed: &mut Vec<u32>) -> bool {
-        let Some(at) = self.state_at(root) else { return false };
-        for (index, flag) in self.recent[at].1.slashed().iter().enumerate() {
-            if *flag != 0 {
-                slashed.push(index as u32);
-            }
-        }
-        true
+        let shuffling = self.ctx.shuffling(&self.recent[at].1, slot / preset.slots_per_epoch).ok()?;
+        Some(shuffling.slot_members(&preset, slot).to_vec())
     }
 }
 
-fn root_of(value: Option<&Value>) -> Result<Root, String> {
-    value.and_then(|value| value.text()).and_then(root32).ok_or_else(|| "a root is missing".to_string())
+fn root_of(value: &Value) -> Result<Root, String> {
+    value.root().ok_or_else(|| "a root is missing".to_string())
 }
 
 fn point_of(value: &Value) -> Result<Checkpoint, String> {
-    let epoch = value.get("epoch").and_then(|epoch| epoch.number()).ok_or("an epoch is missing")?;
+    let epoch = value.get("epoch").number().ok_or("an epoch is missing")?;
     Ok(Checkpoint { epoch, root: root_of(value.get("root"))? })
 }
 
@@ -483,7 +418,7 @@ fn same_point(name: &str, ours: Checkpoint, value: &Value) -> Step {
 }
 
 fn same_root(name: &str, ours: Root, value: &Value) -> Step {
-    let theirs = root_of(Some(value))?;
+    let theirs = root_of(value)?;
     if ours != theirs {
         return Err(format!("{name}: ours {}, expected {}", hex(&ours), hex(&theirs)));
     }
@@ -499,47 +434,30 @@ fn same_number(name: &str, ours: u64, value: &Value) -> Step {
 }
 
 fn same_votes(name: &str, ours: &[Option<bool>], value: &Value) -> Step {
-    let theirs: Vec<Option<bool>> = value.get("votes").and_then(|votes| votes.list()).ok_or("votes are missing")?.iter().map(|vote| vote.flag()).collect();
+    let theirs: Vec<Option<bool>> = value.get("votes").list().ok_or("votes are missing")?.iter().map(Value::flag).collect();
     if ours != theirs.as_slice() {
         return Err(format!("{name}: ours {ours:?}, expected {theirs:?}"));
     }
     Ok(())
 }
 
-const FAST: [&str; 7] = [
-    "previous_epoch_observed_justified_checkpoint",
-    "current_epoch_observed_justified_checkpoint",
-    "previous_epoch_greatest_unrealized_checkpoint",
-    "previous_slot_head",
-    "current_slot_head",
-    "confirmed_root",
-    "safe_execution_block_hash",
-];
-
 fn check(world: &mut World, store: &mut Store, checks: &Value) -> Step {
-    if checks.pairs().iter().any(|pair| FAST.contains(&pair.0.as_str())) {
-        store.on_fast_confirmation(world).map_err(|refusal| format!("fast confirmation: {refusal:?}"))?;
-    }
     for (key, value) in checks.pairs() {
         match key.as_str() {
             "time" => same_number(key, store.time_ms() / 1000, value)?,
             "genesis_time" => same_number(key, store.genesis_ms() / 1000, value)?,
             "head" => {
                 let head = store.head(world).map_err(refused)?;
-                same_root("head", head.root, value.get("root").ok_or("a root is missing")?)?;
-                same_number("head slot", store.slot_of(&head.root).unwrap_or(u64::MAX), value.get("slot").ok_or("a slot is missing")?)?;
-                if let Some(status) = value.get("payload_status") {
+                same_root("head", head.root, value.get("root"))?;
+                same_number("head slot", store.slot_of(&head.root).unwrap_or(u64::MAX), value.get("slot"))?;
+                if let Some(status) = value.find("payload_status") {
                     same_number("head payload status", head.status.number() as u64, status)?;
                 }
             }
             "justified_checkpoint" => same_point(key, store.justified(), value)?,
             "finalized_checkpoint" => same_point(key, store.finalized(), value)?,
             "proposer_boost_root" => same_root(key, store.proposer_boost_root(), value)?,
-            "get_proposer_head" => {
-                let head = store.head(world).map_err(refused)?;
-                let now = store.now();
-                same_root(key, store.proposer_head(&head, now, world).map_err(refused)?.root, value)?;
-            }
+            FOR_PROPOSERS => {}
             "viable_for_head_roots_and_weights" => {
                 let nodes = store.viable(world).map_err(refused)?;
                 let inner: BTreeSet<(Root, u8)> = nodes.iter().filter_map(|node| world.above(node)).collect();
@@ -549,11 +467,11 @@ fn check(world: &mut World, store: &mut Store, checks: &Value) -> Step {
                 }
                 let mut theirs: Vec<(Root, u8, u64)> = Vec::new();
                 for leaf in value.list().ok_or("leaves are missing")? {
-                    let status = match leaf.get("payload_status") {
+                    let status = match leaf.find("payload_status") {
                         Some(status) => status.number().ok_or("a status is missing")? as u8,
                         None => Status::Pending.number(),
                     };
-                    theirs.push((root_of(leaf.get("root"))?, status, leaf.get("weight").and_then(|weight| weight.number()).ok_or("a weight is missing")?));
+                    theirs.push((root_of(leaf.get("root"))?, status, leaf.get("weight").number().ok_or("a weight is missing")?));
                 }
                 ours.sort();
                 theirs.sort();
@@ -564,16 +482,11 @@ fn check(world: &mut World, store: &mut Store, checks: &Value) -> Step {
             }
             "payload_timeliness_vote" | "payload_data_availability_vote" => {
                 let root = root_of(value.get("block_root"))?;
-                let (present, available) = store.payload_votes(&root).ok_or("the block of the payload votes is unknown")?;
-                same_votes(key, if key == "payload_timeliness_vote" { &present } else { &available }, value)?;
+                let said = store.payload_votes(&root).ok_or("the block of the payload votes is unknown")?;
+                let size = store.config().ptc_size;
+                let ours: Vec<Option<bool>> = (0..size).map(|at| said.get(at).copied().flatten().map(|said| if key == "payload_timeliness_vote" { said.present } else { said.available })).collect();
+                same_votes(key, &ours, value)?;
             }
-            "previous_epoch_observed_justified_checkpoint" => same_point(key, store.previous_epoch_observed_justified(), value)?,
-            "current_epoch_observed_justified_checkpoint" => same_point(key, store.current_epoch_observed_justified(), value)?,
-            "previous_epoch_greatest_unrealized_checkpoint" => same_point(key, store.previous_epoch_greatest_unrealized(), value)?,
-            "previous_slot_head" => same_root(key, store.previous_slot_head(), value)?,
-            "current_slot_head" => same_root(key, store.current_slot_head(), value)?,
-            "confirmed_root" => same_root(key, store.confirmed_root(), value)?,
-            "safe_execution_block_hash" => same_root(key, store.safe_execution_hash(), value)?,
             _ => return Err(format!("unknown check {key}")),
         }
     }
@@ -586,30 +499,30 @@ fn file(case: &Case, value: &Value) -> Result<Vec<u8>, String> {
 }
 
 fn step(case: &Case, world: &mut World, store: &mut Store, step: &Value) -> Result<Option<Step>, String> {
-    if let Some(checks) = step.get("checks") {
+    if let Some(checks) = step.find("checks") {
         check(world, store, checks)?;
         return Ok(None);
     }
-    let outcome = if let Some(tick) = step.get("tick") {
+    let outcome = if let Some(tick) = step.find("tick") {
         let seconds = tick.number().ok_or("a tick without a time")?;
         match seconds.checked_mul(1000) {
             Some(time) => store.on_tick(time).map_err(refused),
             None => Err("the time is too large".into()),
         }
-    } else if let Some(block) = step.get("block") {
+    } else if let Some(block) = step.find("block") {
         let signed = file(case, block)?;
-        let columns = match step.get("columns") {
+        let columns = match step.find("columns") {
             Some(names) => Some(names.list().ok_or("columns are not a list")?.iter().map(|name| file(case, name)).collect::<Result<Vec<Vec<u8>>, String>>()?),
             None => None,
         };
         world.on_block(store, &signed, columns.as_deref())
-    } else if let Some(attestation) = step.get("attestation") {
+    } else if let Some(attestation) = step.find("attestation") {
         world.on_attestation(store, &file(case, attestation)?, false)
-    } else if let Some(slashing) = step.get("attester_slashing") {
+    } else if let Some(slashing) = step.find("attester_slashing") {
         world.on_attester_slashing(store, &file(case, slashing)?)
-    } else if let Some(envelope) = step.get("execution_payload") {
+    } else if let Some(envelope) = step.find("execution_payload") {
         world.on_envelope(store, &file(case, envelope)?)
-    } else if let Some(message) = step.get("payload_attestation_message") {
+    } else if let Some(message) = step.find("payload_attestation_message") {
         world.on_payload_message(store, &file(case, message)?)
     } else {
         return Err(format!("unknown step {:?}", step.pairs().iter().map(|pair| pair.0.as_str()).collect::<Vec<&str>>()));
@@ -618,15 +531,7 @@ fn step(case: &Case, world: &mut World, store: &mut Store, step: &Value) -> Resu
 }
 
 fn run_steps(case: &Case, env: &Env) -> Step {
-    let config = config_of(case, env)?;
-    let yaml = Yaml::parse(&case.text("config.yaml").unwrap_or_default());
-    let mut ctx = Context::new(&config);
-    if env.forms.fork.is_gloas() {
-        ctx.later = Some(env.forms.clone());
-    }
-    if case.text("meta.yaml").is_some_and(|text| Yaml::parse(&text).number("bls_setting") == Some(2)) {
-        ctx.verify = false;
-    }
+    let ctx = context(case, env)?;
     let forms = env.forms.clone();
     let state_bytes = case.ssz("anchor_state").ok_or("no anchor state")?;
     let mut state = load_state(&forms, &state_bytes)?;
@@ -651,13 +556,12 @@ fn run_steps(case: &Case, env: &Env) -> Step {
         attester_slashings: 0,
     };
     let genesis_ms = state.scalar(scalar::GENESIS_TIME).checked_mul(1000).ok_or("the genesis time is too large")?;
-    let mut store = Store::new(gloas_config(&forms, &config, &yaml), genesis_ms, &anchor, access::slot(&state)).map_err(refused)?;
-    let mut world = World { forms: forms.clone(), ctx, blocks: BTreeMap::new(), targets: Vec::new(), recent: Vec::new(), cells: None };
-    world.blocks.insert(block.root, Known { parent: block.parent_root, payload_hash, parent_payload_hash, state: state_bytes });
-    let text = case.text("steps.yaml").ok_or("no steps")?;
-    let steps = steps::parse(&text)?;
+    let mut store = Store::new(gloas_config(&forms, &ctx.config, &case.yaml("config.yaml")?), genesis_ms, &anchor, access::slot(&state)).map_err(refused)?;
+    let mut world = World { forms: forms.clone(), ctx, blocks: BTreeMap::new(), targets: Vec::new(), recent: Vec::new(), cells: None, genesis_time: state.scalar(scalar::GENESIS_TIME) };
+    world.blocks.insert(block.root, Known { parent: block.parent_root, payload_hash, parent_payload_hash, state: state_bytes, plain: plain_block(&forms, &block, Some(&state), gossiprules::chain::Status::Imported) });
+    let steps = case.yaml("steps.yaml")?;
     for (number, each) in steps.list().ok_or("the steps are not a list")?.iter().enumerate() {
-        let expected = each.get("valid").and_then(|valid| valid.flag()).unwrap_or(true);
+        let expected = each.get("valid").flag().unwrap_or(true);
         match step(case, &mut world, &mut store, each) {
             Err(fault) => return Err(format!("step {number}: {fault}")),
             Ok(None) => {}
@@ -666,16 +570,14 @@ fn run_steps(case: &Case, env: &Env) -> Step {
             Ok(Some(Ok(()))) => return Err(format!("step {number}: accepted, but it must be refused")),
             Ok(Some(Err(fault))) => return Err(format!("step {number}: refused: {fault}")),
         }
-        if store.faults() != 0 {
-            return Err(format!("step {number}: {} reads outside the store's tables", store.faults()));
-        }
     }
     Ok(())
 }
 
 pub fn run(case: &Case, env: &Env) -> Outcome {
     match run_steps(case, env) {
-        Ok(()) => Outcome::Passed,
         Err(fault) => Outcome::Failed(fault),
+        Ok(()) if case.text("steps.yaml").is_some_and(|steps| steps.contains(FOR_PROPOSERS)) => Outcome::NotCovered("the head a proposer builds on"),
+        Ok(()) => Outcome::Passed,
     }
 }

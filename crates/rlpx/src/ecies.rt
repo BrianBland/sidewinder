@@ -2,7 +2,6 @@ use crate::Error;
 use aes::Aes128Ctr;
 use hmac::HmacSha256;
 use keyops::KeyOps;
-use keyops::Native;
 
 pub const PUBLIC_KEY_BYTES: usize = 65;
 pub const IV_BYTES: usize = 16;
@@ -35,19 +34,6 @@ fn tag(keys: &Keys, iv_and_ciphertext: &[u8], shared_mac_data: &[u8]) -> [u8; 32
     running.finalize()
 }
 
-pub fn encrypt(
-    remote_key: &[u8; 64],
-    ephemeral_secret: &[u8; 32],
-    iv: &[u8; 16],
-    plaintext: &[u8],
-    shared_mac_data: &[u8],
-    out: &mut Vec<u8>,
-) -> Result<(), Error>
-    panics_only_if { specs.Unmarked }
-{
-    encrypt_by::<Native>(remote_key, ephemeral_secret, iv, plaintext, shared_mac_data, out)
-}
-
 pub fn encrypt_by<K: KeyOps>(
     remote_key: &[u8; 64],
     ephemeral_secret: &[u8; 32],
@@ -56,14 +42,8 @@ pub fn encrypt_by<K: KeyOps>(
     shared_mac_data: &[u8],
     out: &mut Vec<u8>,
 ) -> Result<(), Error> {
-    let ephemeral_key = match K::public_key(ephemeral_secret) {
-        Some(key) => key,
-        None => return Err(Error::InvalidSecret),
-    };
-    let shared = match K::ecdh_x(ephemeral_secret, remote_key) {
-        Some(shared) => shared,
-        None => return Err(Error::InvalidKey),
-    };
+    let ephemeral_key = K::public_key(ephemeral_secret).ok_or(Error::InvalidSecret)?;
+    let shared = K::ecdh_x(ephemeral_secret, remote_key).ok_or(Error::InvalidKey)?;
     let keys = derive_keys(&shared);
     out.push(4);
     out.extend_from_slice(&ephemeral_key);
@@ -78,22 +58,13 @@ pub fn encrypt_by<K: KeyOps>(
     Ok(())
 }
 
-pub fn decrypt(secret: &[u8; 32], message: &[u8], shared_mac_data: &[u8], out: &mut Vec<u8>) -> Result<(), Error>
-    panics_only_if { specs.Unmarked }
-{
-    decrypt_by::<Native>(secret, message, shared_mac_data, out)
-}
-
 pub fn decrypt_by<K: KeyOps>(secret: &[u8; 32], message: &[u8], shared_mac_data: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
     if message.len() < OVERHEAD_BYTES || message[0] != 4 {
         return Err(Error::MalformedCiphertext);
     }
     let mut remote_key = [0u8; 64];
     remote_key.copy_from_slice(&message[1..PUBLIC_KEY_BYTES]);
-    let shared = match K::ecdh_x(secret, &remote_key) {
-        Some(shared) => shared,
-        None => return Err(Error::InvalidKey),
-    };
+    let shared = K::ecdh_x(secret, &remote_key).ok_or(Error::InvalidKey)?;
     let keys = derive_keys(&shared);
     let tag_start = message.len() - TAG_BYTES;
     let expected = tag(&keys, &message[PUBLIC_KEY_BYTES..tag_start], shared_mac_data);

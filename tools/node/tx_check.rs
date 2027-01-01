@@ -2,12 +2,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use elnet::{Config, Node};
+use ethwire::message::transaction_hash;
 use evm::B256;
 use keyed::HashMap;
+use txpool::{Arrival, Fault, Note};
 
 use crate::halt;
 use crate::run::now_ns;
-use crate::tx_gossip::{hash_of, Arrival, Fault, Gossip, Note, Pool};
+use crate::tx_gossip::{Gossip, Pool};
 
 const BLOB_BYTES: usize = 131_072;
 
@@ -27,8 +29,8 @@ struct TestPool {
 }
 
 fn note_of(raw: &[u8], origin: u64) -> Option<Note> {
-    let (hash, kind) = hash_of(raw)?;
-    Some(Note { hash, kind, size: raw.len() as u32, slim: raw.len() as u32, columns: u128::MAX, origin, local: origin == 0 })
+    let (hash, kind) = transaction_hash(raw)?;
+    Some(Note { hash, kind, size: raw.len() as u32, origin, local: origin == 0 })
 }
 
 impl TestPool {
@@ -74,7 +76,7 @@ impl Pool for TestPool {
         hashes.iter().map(|hash| !shelf.held.contains_key(hash)).collect()
     }
 
-    fn write(&self, hash: &B256, _slim: bool, out: &mut Vec<u8>) -> bool {
+    fn write(&self, hash: &B256, out: &mut Vec<u8>) -> bool {
         let shelf = self.shelf.lock().expect("a shelf");
         match shelf.held.get(hash) {
             Some(raw) => {
@@ -83,10 +85,6 @@ impl Pool for TestPool {
             }
             None => false,
         }
-    }
-
-    fn cells(&self, _hash: &B256, _mask: u128) -> Option<(u128, Vec<u8>)> {
-        None
     }
 
     fn known(&self, most: usize) -> Vec<Note> {
@@ -180,7 +178,7 @@ fn turn(members: &mut [Member]) {
         for reply in member.node.take_replies() {
             member.gossip.reply(&mut member.node, reply.peer, reply.code, &reply.data);
         }
-        let ready: Vec<(u64, u64)> = member.node.peers().iter().filter(|peer| peer.ready).map(|peer| (peer.id, peer.version)).collect();
+        let ready: Vec<u64> = member.node.peers().iter().filter(|peer| peer.ready).map(|peer| peer.id).collect();
         member.gossip.step(&mut member.node, &ready, now_ns() / 1_000_000);
     }
 }
@@ -228,7 +226,7 @@ pub fn main(_args: Vec<String>) {
     for (at, member) in members.iter().enumerate() {
         let shelf = member.pool.shelf.lock().expect("a shelf");
         for raw in made.iter() {
-            let (hash, _) = hash_of(raw).expect("a hash");
+            let (hash, _) = transaction_hash(raw).expect("a hash");
             if shelf.held.get(&hash) != Some(raw) {
                 halt::stop(&format!("tx_check: node {} holds other bytes than were sent", at));
             }
@@ -274,7 +272,7 @@ pub fn main(_args: Vec<String>) {
     println!("TX\tlate_joiner\ttransactions={}\tasked={}\tdelivered={}\tfrom_three_announcers_each", total + 50, counts.asked, counts.delivered);
 
     let lie = transaction(&mut rng, 2, 9_000);
-    let (lie_hash, _) = hash_of(&lie).expect("a hash");
+    let (lie_hash, _) = transaction_hash(&lie).expect("a hash");
     let before: Vec<u64> = members.iter().map(|member| member.gossip.tally.liars).collect();
     members[2].pool.shelf.lock().expect("a shelf").lie = Some(lie_hash);
     members[2].pool.add(vec![(lie, 0)], 100);
@@ -290,7 +288,7 @@ pub fn main(_args: Vec<String>) {
     let _ = members[4].node.add_peer(&key, [127, 0, 0, 1], port);
     until(&mut members, "a fifth node being connected", |members| ready(&members[4]) == 1);
     let blob = blob_transaction(&mut rng, 1);
-    let (blob_hash, _) = hash_of(&blob).expect("a hash");
+    let (blob_hash, _) = transaction_hash(&blob).expect("a hash");
     let mut whole = Vec::new();
     ethwire::message::encode_transactions(&[blob.as_slice()], &mut whole);
     let (to, before) = (members[4].node.peers()[0].id, members[0].gossip.tally.liars);

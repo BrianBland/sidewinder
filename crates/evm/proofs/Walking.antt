@@ -4,7 +4,7 @@ mod Walking ⦃this_target : ThisTarget⦄ where
 from Rattle.evm.crate.needs use
     walk-walk-turn-requires-goal, walk-walk-loop-op-init-goal, walk-walk-loop-op-preserved-goal, walk-walk-returns-in-None-2-clause-next_bound-goal, walk-walk-returns-in-None-2-goal, walk-walk-returns-in-None-goal,
     walk-walk-returns-then-once-clause-next_bound-goal, walk-walk-returns-then-once-goal,
-    walk-act-returns-goal, walk-leap-returns-2-goal, walk-leap-returns-then-compiled-goal, walk-leap-returns-then-warm-goal, walk-open-returns-goal
+    walk-act-returns-goal, walk-leap-returns-goal, walk-leap-returns-then-compiled-goal, walk-open-returns-goal
 from Rattle.evm.specs.Lemmas.Walking use between-blocks, entering, less_or, nothing-taken
 from Rattle.evm.specs.Lemmas.Runs use in-list
 from Rattle.evm.specs.Lemmas.Acting use
@@ -91,20 +91,14 @@ walk-open-returns known is64 code size rules table so =
                 | Err _ ↦ Broken (take size code) table a.pc a.sp a.gas ]) way.in-Err.is found)
       ])
 
-pub walk-leap-returns-then-warm {𝓁} : walk-leap-returns-then-warm-goal {𝓁}
-walk-leap-returns-then-warm known is64 code size rules table so _ =
-    let (same, there, _) = subst (Landed (take size code) table (value known.args.target)) known.in-Some.is
-          (known.land.ensures.value is64 (take size code) table (omega (length-take size code, so.small)) so.analysed) in
-    (there, refl, same, refl)
-
 pub walk-leap-returns-then-compiled {𝓁} : walk-leap-returns-then-compiled-goal {𝓁}
 walk-leap-returns-then-compiled known is64 code size rules table so _ =
     let (same, there, _) = subst (Landed (take size code) table (value known.args.target)) known.in-Some.is
           (known.land.ensures.value is64 (take size code) table (omega (length-take size code, so.small)) so.analysed) in
     (there, refl, same, refl)
 
-pub walk-leap-returns-2 {𝓁} : walk-leap-returns-2-goal {𝓁}
-walk-leap-returns-2 known is64 code size rules table so low = 
+pub walk-leap-returns {𝓁} : walk-leap-returns-goal {𝓁}
+walk-leap-returns known is64 code size rules table so low = 
     let a = known.args in elim known.match-land.branch [
     inl way ↦
       let at = way.in-Some.field-0.0 in let word = way.in-Some.field-0.1 in
@@ -155,11 +149,11 @@ not-stop op not_in = not_in.35
 not-mark : (op : ℕ) → Single op → op ≢ 0x5b
 not-mark op not_in = not_in.39
 
-no-case : (a b c m : Bool) (op : ℕ) → m ≡ false → Single op → (op < 97) ⊎ (103 < op) → (op < 104) ⊎ (127 < op) → (op < 128) ⊎ (143 < op) → (op < 144) ⊎ (159 < op)
+no-case : (a b c m : Bool) (op : ℕ) → m ≡ false → Single op → (op < 97) ⊎ (127 < op) → (op < 128) ⊎ (143 < op) → (op < 144) ⊎ (159 < op)
     → (op < 48) ⊎ (74 < op) → (op < 160) ⊎ (164 < op) → (op < 240) ⊎ (245 < op) → op ≢ 32 → op ≢ 84 → op ≢ 92 → op ≢ 93 → op ≢ 250 → op ≢ 253 → op ≢ 255
     → exists a b c m op ≡ false
-no-case a b c m op early n p1 p2 p3 p4 p5 p6 p7 q1 q2 q3 q4 q5 q6 q7 =
-    grind only (early, n, p1, p2, p3, p4, p5, p6, p7, q1, q2, q3, q4, q5, q6, q7)
+no-case a b c m op early n p1 p2 p3 p4 p5 p6 q1 q2 q3 q4 q5 q6 q7 =
+    grind only (early, n, p1, p2, p3, p4, p5, p6, q1, q2, q3, q4, q5, q6, q7)
 
 -- What the groups of instructions have in common.
 ranged : (op : ℕ) → 97 ≤ op → op ≤ 159 → (plain op ≡ true) × ((clz : Bool) → exists true true clz false op ≡ true)
@@ -273,10 +267,10 @@ walk-act-returns generics known is64 size rules table rest setting early stands 
   | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))))))))))))))))))))))))))))))) ↦
       elim way.if-is_zero.branch [
           inl none ↦ passes-claim so compiled none.open.result way.peek-condition.result none.wrapping_sub-then-is_zero.result way.in_87.is way.peek-condition.ensures.value
-              (sym way.is_zero-in_87.ensures.value ∙ none.if-is_zero.is) none.wrapping_sub-then-is_zero.ensures.exact (none.open.ensures.value is64 code size rules table ground).1
+              (sym way.is_zero.ensures.value ∙ none.if-is_zero.is) none.wrapping_sub-then-is_zero.ensures.exact (none.open.ensures.value is64 code size rules table ground).1
               none.settle-then-is_zero.ensures.value way.end-outside way.end-stack way.end-memory (way.value-is ∙ none.value-is)
         | inr some ↦ branch-claim so compiled some.leap-else-is_zero.result way.peek-target.result way.peek-condition.result some.wrapping_sub-else-is_zero.result way.in_87.is
-              way.peek-target.ensures.value way.peek-condition.ensures.value (sym way.is_zero-in_87.ensures.value ∙ some.if-is_zero.is) some.wrapping_sub-else-is_zero.ensures.exact
+              way.peek-target.ensures.value way.peek-condition.ensures.value (sym way.is_zero.ensures.value ∙ some.if-is_zero.is) some.wrapping_sub-else-is_zero.ensures.exact
               (some.leap-else-is_zero.ensures.value is64 code size rules table ground)
               some.settle-else-is_zero.ensures.value way.end-outside way.end-stack way.end-memory (way.value-is ∙ some.value-is)
         ]
@@ -294,18 +288,15 @@ walk-act-returns generics known is64 size rules table rest setting early stands 
               (subst (λ turn. Settled a.end.old a.end.new turn off.settle-else-reach.result) off.told.ensures.value off.settle-else-reach.ensures.value) (way.value-is ∙ off.value-is)
         ]
   | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))))))))))))))))))))))))))))))))))) ↦
-      let (plain_, known_) = ranged a.op (omega way.if-op-ge97.is) (omega way.if-op-le103.is) in
-      plain-claim so compiled a.op refl plain_ (omega way.if-op-ge97.is) (omega way.if-op-ge97.is) (known_ rules.eip7939_clz) (way.step-then-op-le103.ensures.value is64 plain_ (deep (omega way.if-op-ge97.is))) way.end-end way.end-outside way.value-is
+      let (plain_, known_) = ranged a.op (omega way.if-op-ge97.is) (omega way.if-op-le127.is) in
+      plain-claim so compiled a.op refl plain_ (omega way.if-op-ge97.is) (omega way.if-op-ge97.is) (known_ rules.eip7939_clz) (way.step-then-op-le127.ensures.value is64 plain_ (deep (omega way.if-op-ge97.is))) way.end-end way.end-outside way.value-is
   | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))))))))))))))))))))))))))))))))))))) ↦
-      let (plain_, known_) = ranged a.op (omega way.if-op-ge104.is) (omega way.if-op-le127.is) in
-      plain-claim so compiled a.op refl plain_ (omega way.if-op-ge104.is) (omega way.if-op-ge104.is) (known_ rules.eip7939_clz) (way.step-then-op-le127.ensures.value is64 plain_ (deep (omega way.if-op-ge104.is))) way.end-end way.end-outside way.value-is
-  | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))))))))))))))))))))))))))))))))))))) ↦
       let (plain_, known_) = ranged a.op (omega way.if-op-ge128.is) (omega way.if-op-le143.is) in
       plain-claim so compiled a.op refl plain_ (omega way.if-op-ge128.is) (omega way.if-op-ge128.is) (known_ rules.eip7939_clz) (way.step-then-op-le143.ensures.value is64 plain_ (deep (omega way.if-op-ge128.is))) way.end-end way.end-outside way.value-is
-  | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))))))))))))))))))))))))))))))))))))))) ↦
+  | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))))))))))))))))))))))))))))))))))))) ↦
       let (plain_, known_) = ranged a.op (omega way.if-op-ge144.is) (omega way.if-op-le159.is) in
       plain-claim so compiled a.op refl plain_ (omega way.if-op-ge144.is) (omega way.if-op-ge144.is) (known_ rules.eip7939_clz) (way.step-then-op-le159.ensures.value is64 plain_ (deep (omega way.if-op-ge144.is))) way.end-end way.end-outside way.value-is
-  | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))))))))))))))))))))))))))))))))))))))) ↦
+  | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))))))))))))))))))))))))))))))))))))))) ↦
       let (outer, known_, not_store) : Out a.op = elim way.after-if-op-eq32.branch [
           inl o ↦ one-out a.op 32 o.if-op-eq32.is refl (λ _. refl) omega
         | inr (inl o) ↦ some-out-48 a.op o.if-op-ge48.is o.if-op-le74.is
@@ -320,9 +311,9 @@ walk-act-returns generics known is64 size rules table rest setting early stands 
         ] in
       reach-claim so compiled way.reach-reached.result.0 way.reach-reached.result.1 way.reach-reached.result.2 (way.reach-reached.ensures.value is64) (known_ rules.eip7939_clz) outer not_store
         (subst (λ turn. Settled a.end.old a.end.new turn way.settle-then-op-eq255.result) way.told-then-op-eq255.ensures.value way.settle-then-op-eq255.ensures.value) way.value-is
-  | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr way)))))))))))))))))))))))))))))))))))))))))))))) ↦
+  | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr way))))))))))))))))))))))))))))))))))))))))))))) ↦
       let not_in : Single a.op = (way.in_default-op.is.0, way.in_default-op.is.1.0, way.in_default-op.is.1.1.0, way.in_default-op.is.1.1.1.0, way.in_default-op.is.1.1.1.1.0, way.in_default-op.is.1.1.1.1.1.0, way.in_default-op.is.1.1.1.1.1.1.0, way.in_default-op.is.1.1.1.1.1.1.1.0, way.in_default-op.is.1.1.1.1.1.1.1.1.0, way.in_default-op.is.1.1.1.1.1.1.1.1.1.0, way.in_default-op.is.1.1.1.1.1.1.1.1.1.1.0, way.in_default-op.is.1.1.1.1.1.1.1.1.1.1.1.0, way.in_default-op.is.1.1.1.1.1.1.1.1.1.1.1.1.0, way.in_default-op.is.1.1.1.1.1.1.1.1.1.1.1.1.1.0, way.in_default-op.is.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0, way.in_default-op.is.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0, way.in_default-op.is.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0, way.in_default-op.is.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0, way.in_default-op.is.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0, way.in_default-op.is.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0, way.in_default-op.is.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0, way.in_default-op.is.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0, way.in_default-op.is.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0, way.in_default-op.is.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0, way.in_default-op.is.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0, way.in_default-op.is.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0, way.in_default-op.is.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0, way.in_default-op.is.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0, way.in_default-op.is.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0, way.in_default-op.is.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0, way.in_default-op.is.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0, way.in_default-op.is.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0, way.in_default-op.is.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0, way.in_default-op.is.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0, way.in_default-op.is.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0, way.in_default-op.is.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0, way.in_default-op.is.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0, way.in_default-op.is.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0, way.in_default-op.is.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0, way.in_default-op.is.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0, way.in_default-op.is.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0) in
-      let unknown = no-case (has_shanghai rules.fork) (has_cancun rules.fork) rules.eip7939_clz (has_amsterdam rules.fork) a.op setting.ground.early not_in (elim way.not-then-op-ge97.branch [ inl o ↦ inl o.if-op-ge97.is | inr o ↦ inr o.if-op-le103.is ]) (elim way.not-then-op-ge104.branch [ inl o ↦ inl o.if-op-ge104.is | inr o ↦ inr o.if-op-le127.is ]) (elim way.not-then-op-ge128.branch [ inl o ↦ inl o.if-op-ge128.is | inr o ↦ inr o.if-op-le143.is ]) (elim way.not-then-op-ge144.branch [ inl o ↦ inl o.if-op-ge144.is | inr o ↦ inr o.if-op-le159.is ]) (elim way.not-then-op-ge48.branch [ inl o ↦ inl o.if-op-ge48.is | inr o ↦ inr o.if-op-le74.is ]) (elim way.not-then-op-ge160.branch [ inl o ↦ inl o.if-op-ge160.is | inr o ↦ inr o.if-op-le164.is ]) (elim way.not-then-op-ge240.branch [ inl o ↦ inl o.if-op-ge240.is | inr o ↦ inr o.if-op-le245.is ])
+      let unknown = no-case (has_shanghai rules.fork) (has_cancun rules.fork) rules.eip7939_clz (has_amsterdam rules.fork) a.op setting.ground.early not_in (elim way.not-then-op-ge97.branch [ inl o ↦ inl o.if-op-ge97.is | inr o ↦ inr o.if-op-le127.is ]) (elim way.not-then-op-ge128.branch [ inl o ↦ inl o.if-op-ge128.is | inr o ↦ inr o.if-op-le143.is ]) (elim way.not-then-op-ge144.branch [ inl o ↦ inl o.if-op-ge144.is | inr o ↦ inr o.if-op-le159.is ]) (elim way.not-then-op-ge48.branch [ inl o ↦ inl o.if-op-ge48.is | inr o ↦ inr o.if-op-le74.is ]) (elim way.not-then-op-ge160.branch [ inl o ↦ inl o.if-op-ge160.is | inr o ↦ inr o.if-op-le164.is ]) (elim way.not-then-op-ge240.branch [ inl o ↦ inl o.if-op-ge240.is | inr o ↦ inr o.if-op-le245.is ])
             way.if-op-eq32.is way.if-op-eq84.is way.if-op-eq92.is way.if-op-eq93.is way.if-op-eq250.is way.if-op-eq253.is way.if-op-eq255.is in
       unknown-claim so compiled InvalidOpcode (not-stop a.op not_in) (not-mark a.op not_in) unknown (way.later.ensures.halts early) (way.later.ensures.stays early).0 (way.later.ensures.stays early).1 (way.later.ensures.stays early).2 way.value-is
   ]
@@ -345,8 +336,6 @@ walk-walk-returns-in-None generics known is64 size rules table rest setting earl
 settled-on : (old new : Ended) (t : Turn) (r : Option (ℕ × ℕ × ℕ)) (h n g : ℕ) → Settled old new t r → r ≡ Some (h, n, g) → t ≡ Turn.On h n g
 settled-on old new (Turn.On a b c) r h n g (_, is) some = grind only (is, some)
 settled-on old new (Turn.Open _ _ _) r h n g (_, is) some = absurd (grind only (is, some))
-settled-on old new (Turn.Warm _ _ _) r h n g (_, is) some = absurd (grind only (is, some))
-settled-on old new (Turn.Pause _ _ _) r h n g (_, is) some = absurd (grind only (is, some))
 settled-on old new (Turn.Halt _) r h n g (_, is) some = absurd (grind only (is, some))
 settled-on old new (Turn.Stop _ _ _) r h n g (_, is) some = absurd (grind only (is, some))
 settled-on old new (Turn.Leave _ _ _) r h n g (_, is) some = absurd (grind only (is, some))
@@ -410,8 +399,8 @@ walk-walk-returns-in-None-2 generics known is64 size rules table rest setting ea
         (l.invariant.5 is64 size rules table rest setting early stands held fresh dark low)
         (λ more stands held fresh low out. known.turn.ensures.value is64 size rules table more setting early stands l.pc next (sym (held-at a.code.now l.pc known.element-code.is)) held fresh low out) in
   let led-to : (r : Triple) → known.turn.result ≡ r
-        → Acted code rules table a.blocks.now.starts a.base o.does o.way from a.outside.old a.compiled known.borrow-turn-5.new known.borrow-turn-4.new known.borrow-turn-2.new l.end known.borrow-turn.new r
-        = λ r is. subst (Acted code rules table a.blocks.now.starts a.base o.does o.way from a.outside.old a.compiled known.borrow-turn-5.new known.borrow-turn-4.new known.borrow-turn-2.new l.end known.borrow-turn.new) is acted in
+        → Acted code rules table a.blocks.now.starts a.base o.does o.way from a.outside.old a.compiled known.borrow-turn-4.new known.borrow-turn-3.new known.borrow-turn-2.new l.end known.borrow-turn.new r
+        = λ r is. subst (Acted code rules table a.blocks.now.starts a.base o.does o.way from a.outside.old a.compiled known.borrow-turn-4.new known.borrow-turn-3.new known.borrow-turn-2.new l.end known.borrow-turn.new) is acted in
   well-at o.does o.way o.obeys o.floor o.led from a.outside.old a.memory.old known.borrow-turn.new known.end-memory known.end-stack known.end-outside
     (led-to None known.in-None-turn.is, stands_, led_, below)
 
@@ -424,8 +413,8 @@ walk-walk-returns-then-once generics known is64 size rules table rest setting ea
         (l.invariant.5 is64 size rules table rest setting early stands held fresh dark low)
         (λ more stands held fresh low out. known.turn.ensures.value is64 size rules table more setting early stands l.pc next (sym (held-at a.code.now l.pc known.element-code.is)) held fresh low out) in
   let led-to : (r : Triple) → known.turn.result ≡ r
-        → Acted code rules table a.blocks.now.starts a.base o.does o.way from a.outside.old a.compiled known.borrow-turn-5.new known.borrow-turn-4.new known.borrow-turn-2.new l.end known.borrow-turn.new r
-        = λ r is. subst (Acted code rules table a.blocks.now.starts a.base o.does o.way from a.outside.old a.compiled known.borrow-turn-5.new known.borrow-turn-4.new known.borrow-turn-2.new l.end known.borrow-turn.new) is acted in
+        → Acted code rules table a.blocks.now.starts a.base o.does o.way from a.outside.old a.compiled known.borrow-turn-4.new known.borrow-turn-3.new known.borrow-turn-2.new l.end known.borrow-turn.new r
+        = λ r is. subst (Acted code rules table a.blocks.now.starts a.base o.does o.way from a.outside.old a.compiled known.borrow-turn-4.new known.borrow-turn-3.new known.borrow-turn-2.new l.end known.borrow-turn.new) is acted in
   let on = known.in-Some-turn.field-0 in
   let (_, (more, at, fresh_, dark_)) = led-to (Some on) known.in-Some-turn.is in
   well-at o.does o.way o.obeys o.floor o.led from a.outside.old a.memory.old (Ended.Once on.0 on.1 on.2) known.end-memory known.end-stack known.end-outside
@@ -451,8 +440,8 @@ walk-walk-loop-op-preserved generics known =
           (l.invariant.5 is64 size rules table rest setting early stands held fresh dark low)
           (λ more stands held fresh low out. known.turn.ensures.value is64 size rules table more setting early stands l.pc next (sym (held-at a.code.now l.pc known.element-code.is)) held fresh low out) in
     let led-to : (r : Triple) → known.turn.result ≡ r
-          → Acted code rules table a.blocks.now.starts a.base o.does o.way from a.outside.old a.compiled known.borrow-turn-5.new known.borrow-turn-4.new known.borrow-turn-2.new l.end known.borrow-turn.new r
-          = λ r is. subst (Acted code rules table a.blocks.now.starts a.base o.does o.way from a.outside.old a.compiled known.borrow-turn-5.new known.borrow-turn-4.new known.borrow-turn-2.new l.end known.borrow-turn.new) is acted in
+          → Acted code rules table a.blocks.now.starts a.base o.does o.way from a.outside.old a.compiled known.borrow-turn-4.new known.borrow-turn-3.new known.borrow-turn-2.new l.end known.borrow-turn.new r
+          = λ r is. subst (Acted code rules table a.blocks.now.starts a.base o.does o.way from a.outside.old a.compiled known.borrow-turn-4.new known.borrow-turn-3.new known.borrow-turn-2.new l.end known.borrow-turn.new) is acted in
     let (kept, (more, at, fresh_, _)) = led-to (Some known.in-Some-turn.field-0) known.in-Some-turn.is in
     (more, at, fresh_, stands_, led_, below, kept ∙ out), end-is)
 

@@ -1,7 +1,6 @@
 #![dialect(Rust)]
 #![never_panics]
 
-pub mod cell;
 pub mod lanes;
 pub mod lookout;
 pub mod memo;

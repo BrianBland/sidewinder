@@ -1,52 +1,29 @@
-use std::cell::Cell;
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use annals::{Annals, Chart, Did, Error, Flaw, Limits, Opened, Settings, Step, Why, Writer};
+use annals::{Annals, Chart, Flaw, Limits, Opened, Settings, Step, Writer};
 use evm::{AccountInfo, B256};
 use u256::U256;
 
-use crate::archive::{explain_errno, sequences, set_aside, CHUNK, KEPT_FREE, LEAST_FREE, NICE, REST_AFTER_TROUBLE, TO_THE_END};
+use crate::archive::{explain, meaning, names_of, sequences, set_aside, Behind, Pressing, Quiet, CHUNK, KEPT_FREE, LEAST_FREE, MOST_WAITING, NICE, REST_AFTER_TROUBLE};
+use crate::metrics::STATE_HISTORY_GAPS;
 
-pub struct Kind {
-    pub name: &'static str,
-    pub what: &'static str,
-    count: fn(u64, u64),
-    gaps: &'static meter::Counter,
-}
-
-pub static STATE: Kind = Kind { name: "state_history", what: "state", count: crate::metrics::state_history, gaps: &crate::metrics::STATE_HISTORY_GAPS };
-pub static PROOFS: Kind = Kind { name: "proof_history", what: "proofs", count: crate::metrics::proof_history, gaps: &crate::metrics::PROOF_HISTORY_GAPS };
-
-const SUFFIX: &str = ".state";
+const SUFFIXES: [&str; 2] = [".state", ".olds"];
 const MOST_READ_BACK: usize = 4096;
-const BYTES_PER_INDEX_BYTE: u64 = 64;
-const MERGING: u64 = 64 << 20;
+const MOST_UNWRITTEN: u64 = 32;
+const BYTES_PER_INDEX_BYTE: u64 = 28;
 
 struct Bell {
     rung: bool,
     closed: bool,
-    asked: u64,
-    wanted: Option<Wanted>,
-    answered: (u64, bool),
-}
-
-#[derive(Clone, Copy)]
-struct Wanted {
-    ticket: u64,
-    number: u64,
-    hash: B256,
 }
 
 pub struct Past {
-    kind: &'static Kind,
     annals: Arc<Annals>,
     bell: Mutex<Bell>,
     rings: Condvar,
-    answers: Condvar,
-    urgent: AtomicBool,
     hurry: AtomicBool,
     lost: AtomicBool,
     lull: Arc<coil::Lull>,
@@ -54,53 +31,13 @@ pub struct Past {
 
 pub struct Keeper {
     writer: Writer,
+    written: u64,
     path: String,
     budget: u64,
 }
 
-struct Quiet<'a> {
-    lull: &'a coil::Lull,
-    hurry: &'a AtomicBool,
-    urgent: &'a AtomicBool,
-    to_the_end: bool,
-    unsent: Cell<u64>,
-}
-
-impl annals::Gate for Quiet<'_> {
-    fn wait(&self) -> bool {
-        self.lull.wait_either(self.hurry, self.urgent);
-        self.to_the_end || !self.hurry.load(Ordering::Acquire)
-    }
-
-    fn written(&self, fd: i32, _offset: u64, len: u64) {
-        self.unsent.set(self.unsent.get() + len);
-        if self.unsent.get() >= CHUNK as u64 && !self.hurry.load(Ordering::Acquire) {
-            let _ = sysraw::file::write_out(fd, 0, TO_THE_END);
-            self.unsent.set(0);
-        }
-    }
-}
-
-fn meaning(flaw: Flaw) -> String {
-    match flaw {
-        Flaw::Foreign => String::from("not a history file of this node"),
-        Flaw::Version(version) => format!("written by another version of the node (format {})", version),
-        Flaw::Chain(chain) => format!("holds the history of chain {}", chain),
-        Flaw::Damaged => String::from("damaged"),
-        Flaw::Io(errno) => format!("cannot be read: Io({})", errno),
-    }
-}
-
-fn explain(error: Error) -> String {
-    match error {
-        Error::Io(errno) => explain_errno(errno),
-        Error::Damaged => String::from("a file is damaged"),
-        Error::Stopped => String::from("stopped"),
-    }
-}
-
 pub fn most_memory(budget: u64) -> u64 {
-    if budget == 0 { 0 } else { 2 * Limits::of(budget).memory + MERGING + budget / BYTES_PER_INDEX_BYTE }
+    if budget == 0 { 0 } else { MOST_WAITING as u64 + Limits::of(budget).memory() + budget / BYTES_PER_INDEX_BYTE }
 }
 
 pub fn account_in(value: &[u8]) -> Option<Option<AccountInfo>> {
@@ -125,29 +62,30 @@ pub fn from_log(store: &mut coil::Store) -> impl FnMut() -> Option<Step> + '_ {
 }
 
 impl Past {
-    pub fn open(kind: &'static Kind, path: &str, chain: u64, budget: u64, flush: u64, head: coil::BlockInfo, lull: Arc<coil::Lull>, older: impl FnMut() -> Option<Step>) -> Result<(Arc<Past>, Keeper), String> {
+    pub fn open(path: &str, chain: u64, budget: u64, head: coil::BlockInfo, lull: Arc<coil::Lull>, older: impl FnMut() -> Option<Step>) -> Result<(Arc<Past>, Keeper), String> {
         std::fs::create_dir_all(path).map_err(|error| error.to_string())?;
-        let present = sequences(path, SUFFIX)?;
-        let settings = Settings { prefix: format!("{}/", path).into_bytes(), chain, limits: Limits { flush_steps: flush, ..Limits::of(budget) } };
-        let Opened { annals, writer, refused, unfinished, unused, recovered } = annals::open(settings, &present, head.number, &head.hash, older).map_err(explain)?;
+        let present = sequences(path, SUFFIXES)?;
+        let settings = Settings { prefix: format!("{}/", path).into_bytes(), chain, limits: Limits::of(budget) };
+        let Opened { annals, writer, refused, recovered } = annals::open(settings, &present, head.number, &head.hash, older);
         for (seq, flaw) in refused {
-            let name = format!("{:010}{}", seq, SUFFIX);
-            match flaw {
-                Flaw::Io(_) => crate::halt::say(&format!("E\t{}\t{}/{}\t{}: left alone", kind.name, path, name, meaning(flaw))),
-                _ => set_aside(kind.name, path, &name, &meaning(flaw)),
+            for name in names_of(path, seq, SUFFIXES) {
+                match flaw {
+                    Flaw::Io(_) => crate::say::alarm(&format!("E\tstate_history\t{}/{}\t{}: left alone", path, name, meaning(flaw))),
+                    Flaw::Foreign | Flaw::Version(_) | Flaw::Chain(_) | Flaw::Damaged => set_aside("state_history", path, &name, &meaning(flaw)),
+                }
             }
         }
-        let chart = annals.chart();
-        println!("I\t{}\tfirst\t{}\tlast\t{}\tmb\t{}\tfrom_log\t{}\tunused\t{}\tunfinished\t{}", kind.name, chart.oldest(), chart.number(), chart.disk_bytes() >> 20, recovered, unused, unfinished);
-        let bell = Bell { rung: true, closed: false, asked: 0, wanted: None, answered: (0, false) };
-        let past = Past { kind, annals, bell: Mutex::new(bell), rings: Condvar::new(), answers: Condvar::new(), urgent: AtomicBool::new(false), hurry: AtomicBool::new(false), lost: AtomicBool::new(false), lull };
+        println!("I\tstate_history\tfirst\t{}\tlast\t{}\tmb\t{}\tfrom_log\t{}", annals.chart().oldest().map_err(explain)?, head.number, annals.disk_bytes() >> 20, recovered);
+        let bell = Bell { rung: true, closed: false };
+        let past = Past { annals, bell: Mutex::new(bell), rings: Condvar::new(), hurry: AtomicBool::new(false), lost: AtomicBool::new(false), lull };
         past.count();
-        Ok((Arc::new(past), Keeper { writer, path: String::from(path), budget }))
+        Ok((Arc::new(past), Keeper { writer, written: head.number, path: String::from(path), budget }))
     }
 
     fn count(&self) {
-        let chart = self.annals.chart();
-        (self.kind.count)(chart.oldest(), chart.disk_bytes());
+        if let Ok(oldest) = self.annals.chart().oldest() {
+            crate::metrics::state_history(oldest, self.annals.disk_bytes());
+        }
     }
 
     pub fn chart(&self) -> Arc<Chart> {
@@ -165,20 +103,19 @@ impl Past {
     pub fn add(&self, step: Option<Step>, number: u64, hash: &B256) {
         let Some(step) = step.filter(|step| step.number == number && step.hash == *hash && !self.lost.load(Ordering::Acquire)) else { return self.restart(number, hash) };
         let follows = self.annals.follows(&step);
-        let empty = self.chart().runs() == 0;
-        if step.skipped > 0 && (empty || !follows) {
+        if (step.skipped > 0 && !follows) || self.annals.waiting() > MOST_WAITING {
             return self.restart(number, hash);
         }
-        if !follows && !empty {
-            self.kind.gaps.add(1);
+        if !follows && !self.annals.is_empty() {
+            STATE_HISTORY_GAPS.add(1);
         }
         self.annals.push(step);
         self.ring(false);
     }
 
     pub fn restart(&self, number: u64, hash: &B256) {
-        if self.chart().runs() > 0 {
-            self.kind.gaps.add(1);
+        if !self.annals.is_empty() {
+            STATE_HISTORY_GAPS.add(1);
         }
         self.annals.restart(number, hash);
         self.ring(false);
@@ -187,6 +124,12 @@ impl Past {
     pub fn rewind(&self, number: u64, hash: &B256) {
         self.annals.rewind(number, hash);
         self.ring(false);
+    }
+
+    pub fn pressing(self: &Arc<Past>) -> Pressing {
+        let (past, presser) = (Arc::clone(self), self.annals.presser());
+        let press = move || if past.is_closed() { None } else { Some(presser.press(&Behind(past.quiet())).map_err(explain)) };
+        Pressing { kind: "state_history", press: Box::new(press), resting: None }
     }
 
     pub fn close(&self) {
@@ -198,47 +141,6 @@ impl Past {
         self.lost.store(true, Ordering::Release);
         let chart = self.chart();
         self.annals.restart(chart.number(), &chart.hash());
-        self.answer(self.wanted(), false);
-    }
-
-    pub fn settle(&self, number: u64, hash: &B256, patience: Duration) -> bool {
-        let until = Instant::now() + patience;
-        let mut bell = self.bell.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if bell.closed || self.lost.load(Ordering::Acquire) {
-            return false;
-        }
-        bell.asked += 1;
-        let ticket = bell.asked;
-        bell.wanted = Some(Wanted { ticket, number, hash: *hash });
-        bell.rung = true;
-        self.urgent.store(true, Ordering::Release);
-        self.rings.notify_one();
-        while bell.answered.0 < ticket {
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                bell.wanted = None;
-                self.urgent.store(false, Ordering::Release);
-                return false;
-            }
-            bell = self.answers.wait_timeout(bell, left).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
-        }
-        bell.answered.1
-    }
-
-    fn answer(&self, wanted: Option<Wanted>, kept: bool) {
-        let mut bell = self.bell.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let (Some(answered), Some(waiting)) = (wanted, bell.wanted) {
-            if answered.ticket == waiting.ticket {
-                bell.wanted = None;
-                bell.answered = (answered.ticket, kept);
-                self.urgent.store(false, Ordering::Release);
-                self.answers.notify_all();
-            }
-        }
-    }
-
-    fn wanted(&self) -> Option<Wanted> {
-        self.bell.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).wanted
     }
 
     fn is_closed(&self) -> bool {
@@ -263,75 +165,63 @@ impl Past {
         bell.rung = false;
     }
 
+    fn quiet(&self) -> Quiet<'_> {
+        Quiet::new(&self.lull, &self.hurry, &self.hurry)
+    }
+
+    fn write(&self, keeper: &mut Keeper) -> Result<(), annals::Error> {
+        let number = self.chart().number();
+        if self.annals.waiting() >= CHUNK || number.abs_diff(keeper.written) >= MOST_UNWRITTEN {
+            keeper.writer.flush(&self.quiet())?;
+            keeper.written = number;
+        }
+        Ok(())
+    }
+
     pub fn run(&self, mut keeper: Keeper) {
         let _ = sysraw::thread::set_nice(0, NICE);
         let mut resting: Option<Instant> = None;
         let mut said = false;
-        let trouble = |reason: String, said: &mut bool| {
-            if !std::mem::replace(said, true) {
-                crate::halt::say(&format!("E\t{}\tnothing is written for now: {}", self.kind.name, reason));
-            }
-            Some(Instant::now() + REST_AFTER_TROUBLE)
-        };
         while !self.is_closed() {
             resting = resting.filter(|until| Instant::now() < *until);
+            if let Some(seq) = self.annals.broken() {
+                self.give_up(&keeper.path, seq);
+            }
+            let mut trouble = None;
             if let Some(free) = std::fs::File::open(&keeper.path).ok().and_then(|directory| sysraw::file::free_bytes(directory.as_raw_fd()).ok()) {
-                keeper.writer.set_budget(keeper.budget.min((self.chart().disk_bytes() + free).saturating_sub(KEPT_FREE)));
-                if free < LEAST_FREE && resting.is_none() {
-                    resting = trouble(format!("less than {} GB are free, and the state of the head needs them", LEAST_FREE >> 30), &mut said);
+                keeper.writer.set_budget(keeper.budget.min((self.annals.disk_bytes() + free).saturating_sub(KEPT_FREE)));
+                if free < LEAST_FREE {
+                    trouble = Some(format!("less than {} GB are free, and the state of the head needs them", LEAST_FREE >> 30));
                 }
             }
-            let gate = Quiet { lull: &self.lull, hurry: &self.hurry, urgent: &self.urgent, to_the_end: false, unsent: Cell::new(0) };
-            if let Some(wanted) = self.wanted() {
-                let chart = self.chart();
-                if resting.is_some() || (chart.number() >= wanted.number && !chart.has(wanted.number)) {
-                    self.answer(Some(wanted), false);
-                } else if chart.hash_of(wanted.number) == Ok(Some(wanted.hash)) {
-                    match keeper.writer.finish(&gate) {
-                        Ok(()) => self.answer(Some(wanted), true),
-                        Err(Error::Stopped) => {}
-                        Err(error) => resting = trouble(explain(error), &mut said),
+            if resting.is_none() {
+                match trouble.or_else(|| self.write(&mut keeper).err().map(explain)) {
+                    Some(reason) => {
+                        if !std::mem::replace(&mut said, true) {
+                            crate::say::alarm(&format!("E\tstate_history\tnothing is written for now: {}", reason));
+                        }
+                        resting = Some(Instant::now() + REST_AFTER_TROUBLE);
                     }
-                    continue;
+                    None => said = false,
                 }
             }
-            match keeper.writer.turn(resting.is_none(), &gate) {
-                Ok(Did::Work) => {}
-                Ok(Did::Nothing) => {
-                    if resting.is_none() {
-                        said = false;
-                    }
-                    self.count();
-                    self.rest(resting.map(|until| until.saturating_duration_since(Instant::now())));
-                }
-                Ok(Did::Shortened(why, upto)) => self.shortened(&keeper.path, why, upto),
-                Err(Error::Stopped) => {}
-                Err(error) => resting = trouble(explain(error), &mut said),
-            }
+            self.count();
+            self.rest(resting.map(|until| until.saturating_duration_since(Instant::now())));
         }
-        let gate = Quiet { lull: &self.lull, hurry: &self.hurry, urgent: &self.urgent, to_the_end: true, unsent: Cell::new(0) };
-        let finished = keeper.writer.finish(&gate);
-        self.answer(self.wanted(), false);
-        if let Err(error) = finished {
-            trouble(explain(error), &mut said);
+        if let Err(error) = keeper.writer.flush(&self.quiet()) {
+            crate::say::alarm(&format!("E\tstate_history\tthe newest blocks are not written: {}", explain(error)));
         }
     }
 
-    fn shortened(&self, path: &str, why: Why, upto: u64) {
-        let reason = match why {
-            Why::Budget => return,
-            Why::Memory => "writing cannot keep up",
-            Why::Damage(seq) => {
-                if let Some(seq) = seq {
-                    set_aside(self.kind.name, path, &format!("{:010}{}", seq, SUFFIX), "cannot be read back");
-                }
-                "a file is damaged"
-            }
-        };
-        if self.kind.gaps.total() < MOST_COMPLAINTS {
-            crate::halt::say(&format!("E\t{}\t{} before block {} is given up: {}", self.kind.name, self.kind.what, upto, reason));
+    fn give_up(&self, path: &str, seq: u64) {
+        for name in names_of(path, seq, SUFFIXES) {
+            set_aside("state_history", path, &name, "cannot be read back");
         }
-        self.kind.gaps.add(1);
+        self.annals.give_up(seq);
+        if STATE_HISTORY_GAPS.total() < MOST_COMPLAINTS {
+            crate::say::alarm("E\tstate_history\tstate of the blocks up to that file is given up");
+        }
+        STATE_HISTORY_GAPS.add(1);
     }
 }
 
@@ -356,7 +246,7 @@ mod tests {
 
     struct Table {
         store: Store,
-        worlds: BTreeMap<u64, (B256, World, bool)>,
+        worlds: BTreeMap<u64, (B256, World)>,
         first: u64,
         dealt: u64,
         wiped: u64,
@@ -374,11 +264,11 @@ mod tests {
             config.undo_blocks = 4096;
             let mut store = Store::create(format!("{}/coil", directory).as_bytes(), config).unwrap();
             store.commit(&BlockInfo { number: 1000, hash: [1; 32], parent_hash: [0; 32] }, &mut ChangeSet::new()).unwrap();
-            Table { store, worlds: BTreeMap::from([(1000, ([1; 32], World::new(), false))]), first: 1000, dealt: 0, wiped: 0, dice: Dice(seed) }
+            Table { store, worlds: BTreeMap::from([(1000, ([1; 32], World::new()))]), first: 1000, dealt: 0, wiped: 0, dice: Dice(seed) }
         }
 
         fn head(&self) -> (u64, B256, World) {
-            let (number, (hash, world, _)) = self.worlds.last_key_value().unwrap();
+            let (number, (hash, world)) = self.worlds.last_key_value().unwrap();
             (*number, *hash, world.clone())
         }
 
@@ -425,12 +315,12 @@ mod tests {
             } else {
                 self.store.commit(&info, &mut changes).unwrap();
             }
-            self.worlds.insert(info.number, (info.hash, world, skipped > 0));
+            self.worlds.insert(info.number, (info.hash, world));
             (info.number, info.hash)
         }
 
         fn undo(&mut self) -> bool {
-            if self.worlds.len() < 2 || self.worlds.last_key_value().unwrap().1.2 {
+            if self.worlds.len() < 2 {
                 return false;
             }
             self.store.unwind().unwrap();
@@ -440,18 +330,17 @@ mod tests {
 
         fn reads(&mut self, chart: &Chart, number: u64) {
             let world = self.worlds[&number].1.clone();
-            let mut scratch = Vec::new();
             for account in 0..6u8 {
                 let address = [account + 1; 20];
                 let trie = keccak::keccak256_20(&address);
-                let info = match chart.find(&annals::ACCOUNTS, &trie, number, &mut scratch).unwrap() {
+                let info = match chart.find(&annals::ACCOUNTS, &trie, number).unwrap() {
                     Some(value) => account_in(&value).unwrap().map(|info| info.balance),
                     None => self.store.account(&address).unwrap().map(|value| value.balance),
                 };
                 let entry = world.get(&account);
                 assert_eq!(info, entry.map(|entry| U256::from_u64(entry.0)), "account {} at {}", account, number);
                 for slot in 0..8u8 {
-                    let word = match chart.find(&trie, &keccak::keccak256(&slot_of(slot)), number, &mut scratch).unwrap() {
+                    let word = match chart.find(&trie, &keccak::keccak256(&slot_of(slot)), number).unwrap() {
                         Some(value) => word_in(&value).unwrap(),
                         None => self.store.storage(&address, &slot_of(slot)).unwrap(),
                     };
@@ -484,12 +373,13 @@ mod tests {
             std::fs::create_dir_all(&directory).unwrap();
             let mut table = Table::new(&directory, seed);
             for _ in 0..8 {
-                let (head, lull, flush) = (table.store.head(), table.store.lull(), 1 + table.dice.roll(24));
-                let (past, keeper) = Past::open(&STATE, &format!("{}/state", directory), 8453, 1 << 30, flush, head, lull, from_log(&mut table.store)).unwrap();
+                let (head, lull) = (table.store.head(), table.store.lull());
+                let (past, keeper) = Past::open(&format!("{}/state", directory), 8453, 1 << 30, head, lull, from_log(&mut table.store)).unwrap();
                 let chart = past.chart();
-                assert!(chart.oldest() <= table.first, "{} {}", chart.oldest(), table.first);
-                from_files += (chart.disk_bytes() > 0) as u64;
-                table.first = chart.oldest();
+                let oldest = chart.oldest().unwrap();
+                assert!(oldest <= table.first, "{} {}", oldest, table.first);
+                from_files += (sequences(&format!("{}/state", directory), SUFFIXES).unwrap().len() > 0) as u64;
+                table.first = oldest;
                 table.check(&past, true);
                 let works = table.dice.roll(4) > 0;
                 std::thread::scope(|scope| {
@@ -506,14 +396,9 @@ mod tests {
                             }
                             1 | 2 => {
                                 let skipped = 1 + table.dice.roll(9);
-                                let empty = past.chart().runs() == 0;
                                 let (number, hash) = table.deal(skipped);
                                 past.add(follow::state_step(table.store.last_record()), number, &hash);
-                                if empty {
-                                    table.first = number;
-                                } else {
-                                    strides += 1;
-                                }
+                                strides += 1;
                             }
                             3 | 4 => {
                                 let wanted = 1 + table.dice.roll(4);
@@ -542,19 +427,6 @@ mod tests {
         assert!(from_files > 20 && holes > 20 && strides > 50 && wiped > 200, "{} {} {} {}", from_files, holes, strides, wiped);
     }
 
-    fn copy_of(directory: &str, copy: &str) {
-        let once = || -> std::io::Result<()> {
-            let _ = std::fs::remove_dir_all(copy);
-            std::fs::create_dir_all(copy)?;
-            for file in std::fs::read_dir(directory)? {
-                let file = file?;
-                std::fs::copy(file.path(), format!("{}/{}", copy, file.file_name().to_string_lossy()))?;
-            }
-            Ok(())
-        };
-        assert!((0..100).any(|_| once().is_ok()));
-    }
-
     struct Closing<'a>(&'a Past);
 
     impl Drop for Closing<'_> {
@@ -564,78 +436,65 @@ mod tests {
     }
 
     #[test]
-    fn a_settled_block_is_on_disk_and_every_question_is_answered() {
-        let long = Duration::from_secs(20);
-        let directory = format!("{}/sw-settle-{}", std::env::temp_dir().display(), std::process::id());
+    fn a_file_that_cannot_be_read_back_is_given_up() {
+        let directory = format!("{}/sw-past-spoiled-{}", std::env::temp_dir().display(), std::process::id());
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
-        let (kept, copy) = (format!("{}/kept", directory), format!("{}/copy", directory));
-        let mut table = Table::new(&directory, 77);
-        let open = |table: &Table, path: &str| Past::open(&PROOFS, path, 8453, 1 << 30, 1 << 20, table.store.head(), table.store.lull(), || None).unwrap();
-        let (past, keeper) = open(&table, &kept);
+        let mut table = Table::new(&directory, 79);
+        let kept = format!("{}/kept", directory);
+        let (past, keeper) = Past::open(&kept, 8453, 1 << 30, table.store.head(), table.store.lull(), || None).unwrap();
         std::thread::scope(|scope| {
             scope.spawn(|| past.run(keeper));
             let _closing = Closing(&past);
-            for round in 0..12 {
-                for _ in 0..table.dice.roll(6) {
-                    let (number, hash) = table.deal(0);
-                    past.add(follow::state_step(table.store.last_record()), number, &hash);
-                }
-                let (number, hash) = table.deal(if round % 4 == 3 { 5 } else { 0 });
-                let step = follow::state_step(table.store.last_record());
-                let asking = scope.spawn({
-                    let past = &past;
-                    move || past.settle(number, &hash, long)
-                });
-                while round % 2 == 0 && past.wanted().is_none() {
-                    std::thread::yield_now();
-                }
-                past.add(step, number, &hash);
-                assert!(asking.join().unwrap());
-                copy_of(&kept, &copy);
-                let (reopened, _) = open(&table, &copy);
-                assert_eq!(reopened.chart().number(), number);
-                assert_eq!(reopened.chart().oldest(), past.chart().oldest());
-                table.check(&reopened, true);
+            for _ in 0..MOST_UNWRITTEN {
+                let (number, hash) = table.deal(0);
+                past.add(follow::state_step(table.store.last_record()), number, &hash);
             }
-            let (number, hash, _) = table.head();
-            let began = Instant::now();
-            assert!(!past.settle(number - 2, &hash, long));
-            assert!(!past.settle(999, &hash, long));
-            assert!(began.elapsed() < long);
-            assert!(!past.settle(number, &[9; 32], Duration::from_millis(30)));
-            assert!(!past.settle(number + 1, &hash, Duration::from_millis(30)));
-            assert!(past.settle(number, &hash, long));
-            let began = Instant::now();
-            scope.spawn(|| {
-                while past.wanted().is_none() {
-                    std::thread::yield_now();
-                }
-                past.close();
-            });
-            assert!(!past.settle(number + 1, &hash, long));
-            assert!(!past.settle(number, &hash, long));
-            assert!(began.elapsed() < long);
+            let (head, until) = (table.head().0, Instant::now() + Duration::from_secs(20));
+            while past.annals.waiting() > 0 && Instant::now() < until {
+                std::thread::yield_now();
+            }
+            assert_eq!(past.annals.waiting(), 0);
+            let name = format!("{}/0000000001{}", kept, SUFFIXES[0]);
+            let len = std::fs::metadata(&name).unwrap().len();
+            std::os::unix::fs::FileExt::write_all_at(&std::fs::File::options().write(true).open(&name).unwrap(), &vec![9; len as usize - 88], 88).unwrap();
+            let chart = past.chart();
+            let found = (0..6u8).map(|account| chart.find(&annals::ACCOUNTS, &keccak::keccak256_20(&[account + 1; 20]), 1000));
+            assert!(found.into_iter().any(|found| found == Err(annals::Error::Damaged)));
+            past.ring(false);
+            while past.annals.broken().is_some() && Instant::now() < until {
+                std::thread::yield_now();
+            }
+            assert_eq!(past.chart().oldest(), Ok(head));
+            assert!(std::path::Path::new(&format!("{}.set-aside", name)).exists());
+            table.first = head;
+            for _ in 0..9 {
+                let (number, hash) = table.deal(0);
+                past.add(follow::state_step(table.store.last_record()), number, &hash);
+                table.check(&past, true);
+            }
         });
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]
-    fn a_block_that_waits_for_its_save_does_not_hold_up_what_the_save_waits_for() {
-        let directory = format!("{}/sw-settle-reading-{}", std::env::temp_dir().display(), std::process::id());
+    fn steps_nobody_writes_do_not_pile_up() {
+        let directory = format!("{}/sw-past-pile-{}", std::env::temp_dir().display(), std::process::id());
         let _ = std::fs::remove_dir_all(&directory);
-        std::fs::create_dir_all(&directory).unwrap();
-        let mut table = Table::new(&directory, 78);
-        let (past, keeper) = Past::open(&PROOFS, &format!("{}/kept", directory), 8453, 1 << 30, 1, table.store.head(), table.store.lull(), || None).unwrap();
-        std::thread::scope(|scope| {
-            scope.spawn(|| past.run(keeper));
-            let _closing = Closing(&past);
-            let _reading = table.store.lull().read();
-            let (number, hash) = table.deal(0);
-            past.add(follow::state_step(table.store.last_record()), number, &hash);
-            std::thread::sleep(Duration::from_millis(50));
-            assert!(past.settle(number, &hash, Duration::from_secs(20)));
-        });
+        let head = coil::BlockInfo { number: 0, hash: [0; 32], parent_hash: [0; 32] };
+        let (past, _keeper) = Past::open(&directory, 8453, 1 << 30, head, coil::Lull::new(), || None).unwrap();
+        let word = |number: u64| keccak::keccak256(&number.to_be_bytes());
+        let mut fullest = 0;
+        for number in 1..200u64 {
+            let mut step = Step::new(number, 0, word(number), if number == 1 { [0; 32] } else { word(number - 1) });
+            for slot in 0..4000u64 {
+                step.keep(&[1; 32], &word(slot), &[7; 255]);
+            }
+            past.add(Some(step), number, &word(number));
+            fullest = fullest.max(past.annals.waiting());
+        }
+        assert!(fullest > MOST_WAITING && fullest < MOST_WAITING + (4 << 20));
+        assert!(past.chart().oldest().unwrap() > 50 && past.chart().has(199));
         std::fs::remove_dir_all(&directory).unwrap();
     }
 }

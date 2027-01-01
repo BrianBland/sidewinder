@@ -14,36 +14,17 @@ import time
 import unittest
 import urllib.request
 
+here = os.path.dirname(os.path.abspath(__file__))
+sys.path[:0] = [here, os.path.dirname(here)]
+import build
+from ethereum import rlp_bytes, rlp_list, rlp_uint
+
 WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 ADDR_A = "aa" * 20
 ADDR_B = "bb" * 20
 SENDER = "10" * 20
 TOPIC_A = "11" * 32
 TOPIC_B = "22" * 32
-
-
-def rlp_bytes(data):
-    if len(data) == 1 and data[0] < 0x80:
-        return data
-    if len(data) < 56:
-        return bytes([0x80 + len(data)]) + data
-    length = len(data).to_bytes((len(data).bit_length() + 7) // 8, "big")
-    return bytes([0xB7 + len(length)]) + length + data
-
-
-def rlp_uint(value):
-    if value == 0:
-        return b"\x80"
-    raw = value.to_bytes((value.bit_length() + 7) // 8, "big")
-    return rlp_bytes(raw)
-
-
-def rlp_list(items):
-    body = b"".join(items)
-    if len(body) < 56:
-        return bytes([0xC0 + len(body)]) + body
-    length = len(body).to_bytes((len(body).bit_length() + 7) // 8, "big")
-    return bytes([0xF7 + len(length)]) + length + body
 
 
 def deposit_tx(source_id, to_hex, log_size):
@@ -99,15 +80,7 @@ def node_binary():
     given = os.environ.get("SW_NODE_BIN", "")
     if given and os.path.isfile(given):
         return given
-    here = os.path.dirname(os.path.abspath(__file__))
-    root = os.path.dirname(os.path.dirname(here))
-    work = os.environ.get("SW_NODE_DIR", "/tmp/sw-node")
-    candidate = os.path.join(work, "build", "target", "release", "node_driver")
-    if os.path.isfile(candidate):
-        return candidate
-    sys.path.insert(0, here)
-    import run
-    return run.build(work)
+    return build.build(os.environ.get("SW_NODE_DIR", "/tmp/sw-node"), ["--cfg", "engine_fixtures"])
 
 
 def http_rpc(port, body_obj, origin=None):
@@ -281,13 +254,13 @@ class NodeProcess:
         self.log = open(self.log_path, "w+")
         cmd = [
             binary,
-            "--replay-chain", chain_file,
+            "run", "--replay-chain", chain_file,
             "--datadir", datadir,
-            "--parallel", "0",
+            "--jobs", "1",
             "--jit", "0",
             "--rpc-listen", "127.0.0.1:0",
             "--rpc-workers", "2",
-            "--metrics-listen", "127.0.0.1:0",
+            "--metrics", "127.0.0.1:0",
         ] + list(extra)
         self.proc = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT)
         self.rpc_port = None
@@ -299,7 +272,7 @@ class NodeProcess:
                 raise RuntimeError(f"node exited early rc={self.proc.returncode}:\n{self.log.read()}")
             self.log.seek(0)
             text = self.log.read()
-            m_rpc = re.search(r"^I\trpc\tport\t(\d+)$", text, re.M)
+            m_rpc = re.search(r"^I\trpc\tlistening\t.*:(\d+)$", text, re.M)
             m_met = re.search(r"^I\tmetrics\tlistening\t[0-9.]+:(\d+)$", text, re.M)
             if m_rpc and m_met:
                 self.rpc_port = int(m_rpc.group(1))

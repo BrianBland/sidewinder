@@ -1,13 +1,9 @@
 #![dialect(Rust)]
 
 pub const DENIM_BLOCK_INTERVAL_MILLIS: u64 = 200;
-pub const DENIM_GAS_PARAMETER_SCALING_FACTOR: u32 = 10;
 pub const DENIM_MAX_SEQUENCER_DRIFT: u64 = 21600;
 pub const BASE_TIME_SET_SELECTOR: [u8; 4] = [0x86, 0xbd, 0xf3, 0x94];
-pub const BASE_TIME_TIMESTAMP_MILLIS_PART_SELECTOR: [u8; 4] = [0x7b, 0x2f, 0xea, 0x99];
-pub const BASE_TIME_TIMESTAMP_MS_SELECTOR: [u8; 4] = [0x57, 0x45, 0xa6, 0x77];
 pub const BASE_TIME_CALLDATA_LEN: usize = 36;
-pub const BASE_TIME_DEPOSIT_SOURCE_DOMAIN: u64 = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct DenimSchedule {
@@ -20,7 +16,6 @@ pub struct DenimSchedule {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DenimTimestampError {
     InvalidTimestamp { expected: u64, actual: u64 },
-    InvalidTimestampMillisPart { expected: u16, actual: u16 },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -48,13 +43,6 @@ impl DenimSchedule {
         } else {
             whole + 1
         }
-    }
-
-    #[total]
-    pub fn activation_block_number(&self) -> u64
-        ensures { result ≡ specs.denim_activation_block_spec self.now }
-    {
-        self.genesis_block_number.saturating_add(self.activation_block_offset())
     }
 
     #[total]
@@ -105,31 +93,6 @@ impl DenimSchedule {
         let (expected, _) = self.timestamp_parts_for_block(block_number);
         if timestamp != expected {
             return Err(DenimTimestampError::InvalidTimestamp { expected: expected, actual: timestamp });
-        }
-        Ok(())
-    }
-
-    #[total]
-    pub fn validate_block_timestamp(
-        &self,
-        block_number: u64,
-        timestamp: u64,
-        timestamp_millis_part: u16,
-    ) -> Result<(), DenimTimestampError>
-        ensures { result ≡ specs.denim_validate_block_ts_spec self.now block_number timestamp timestamp_millis_part }
-    {
-        if !self.is_subsecond_active_at_block(block_number) {
-            return Ok(());
-        }
-        let (expected, expected_millis_part) = self.timestamp_parts_for_block(block_number);
-        if timestamp != expected {
-            return Err(DenimTimestampError::InvalidTimestamp { expected: expected, actual: timestamp });
-        }
-        if timestamp_millis_part != expected_millis_part {
-            return Err(DenimTimestampError::InvalidTimestampMillisPart {
-                expected: expected_millis_part,
-                actual: timestamp_millis_part,
-            });
         }
         Ok(())
     }
@@ -202,32 +165,4 @@ pub fn base_time_source_hash_preimage(block_number: u64) -> [u8; 32]
         index += 1;
     }
     preimage
-}
-
-#[total]
-pub fn base_time_source_hash_domain_preimage(deposit_id_hash: &[u8; 32]) -> [u8; 64]
-    ensures { result ≡ specs.base_time_domain_preimage_spec deposit_id_hash.now }
-{
-    let mut preimage = [0u8; 64];
-    preimage[31] = BASE_TIME_DEPOSIT_SOURCE_DOMAIN as u8;
-    let mut index = 0;
-    while index < 32 {
-        preimage[32 + index] = deposit_id_hash[index];
-        index += 1;
-    }
-    preimage
-}
-
-#[total]
-pub fn denim_scaled_gas_limit(gas_limit: u64) -> u64
-    ensures { result ≡ gas_limit / 10 }
-{
-    gas_limit / (DENIM_GAS_PARAMETER_SCALING_FACTOR as u64)
-}
-
-#[total]
-pub fn denim_scaled_denominator(denominator: u32) -> u32
-    ensures { result ≡ specs.sat32 (denominator * 10) }
-{
-    denominator.saturating_mul(DENIM_GAS_PARAMETER_SCALING_FACTOR)
 }

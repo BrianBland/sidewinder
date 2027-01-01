@@ -17,7 +17,6 @@ pub struct Touches {
 }
 
 impl Touches {
-    #[never_panics]
     pub(crate) fn new(on: bool) -> Touches
         ensures { (result.accounts ≡ []) × (result.slots ≡ []) × (result.doomed ≡ []) }
     {
@@ -33,7 +32,6 @@ impl Touches {
 }
 
 impl Default for Touches {
-    #[never_panics]
     fn default() -> Touches {
         Touches::new(false)
     }

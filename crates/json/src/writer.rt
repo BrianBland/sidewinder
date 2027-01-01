@@ -1,0 +1,211 @@
+#![dialect(Rust)]
+const DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+enum Radix {
+    Ten,
+    Sixteen,
+}
+
+pub struct Writer {
+    pub buf: Vec<u8>,
+    needs_comma: bool,
+}
+
+impl Writer {
+    pub fn new() -> Writer {
+        Writer { buf: Vec::new(), needs_comma: false }
+    }
+
+    pub fn with_capacity(capacity: usize) -> Writer {
+        Writer { buf: Vec::with_capacity(capacity), needs_comma: false }
+    }
+
+    pub fn clear(&mut self) {
+        self.buf.clear();
+        self.needs_comma = false;
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        self.buf.as_slice()
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.buf
+    }
+
+    fn before_value(&mut self) {
+        if self.needs_comma {
+            self.buf.push(b',');
+        }
+        self.needs_comma = true;
+    }
+
+    fn quoted(&mut self, text: &[u8]) {
+        self.buf.reserve(text.len() + 2);
+        self.buf.push(b'"');
+        let mut rest = text;
+        while let Some(at) = rest.iter().position(|byte| matches!(*byte, 0..=0x1f | b'"' | b'\\')) {
+            let byte = rest[at];
+            let letter = match byte {
+                0x08 => b'b',
+                0x0c => b'f',
+                b'\n' => b'n',
+                b'\r' => b'r',
+                b'\t' => b't',
+                0..=0x1f => b'u',
+                _ => byte,
+            };
+            self.buf.extend_from_slice(&rest[..at]);
+            self.buf.extend_from_slice(&[b'\\', letter]);
+            if letter == b'u' {
+                self.buf.extend_from_slice(&[b'0', b'0', DIGITS[(byte >> 4) as usize], DIGITS[(byte & 0x0f) as usize]]);
+            }
+            rest = &rest[at + 1..];
+        }
+        self.buf.extend_from_slice(rest);
+        self.buf.push(b'"');
+    }
+
+    #[inline]
+    fn put_digits(&mut self, value: u64, radix: Radix) {
+        let base: u64 = match radix {
+            Radix::Ten => 10,
+            Radix::Sixteen => 16,
+        };
+        let mut digits = [b'0'; 20];
+        let mut first = digits.len();
+        let mut rest = value;
+        while first > 0 && (rest > 0 || first == digits.len()) {
+            first -= 1;
+            digits[first] = DIGITS[(rest % base) as usize];
+            rest /= base;
+        }
+        self.buf.extend_from_slice(&digits[first..]);
+    }
+
+    pub fn begin_object(&mut self) {
+        self.before_value();
+        self.buf.push(b'{');
+        self.needs_comma = false;
+    }
+
+    pub fn end_object(&mut self) {
+        self.buf.push(b'}');
+        self.needs_comma = true;
+    }
+
+    pub fn begin_array(&mut self) {
+        self.before_value();
+        self.buf.push(b'[');
+        self.needs_comma = false;
+    }
+
+    pub fn end_array(&mut self) {
+        self.buf.push(b']');
+        self.needs_comma = true;
+    }
+
+    pub fn key(&mut self, name: &[u8]) {
+        if self.needs_comma {
+            self.buf.push(b',');
+        }
+        self.quoted(name);
+        self.buf.push(b':');
+        self.needs_comma = false;
+    }
+
+    pub fn string(&mut self, text: &[u8]) {
+        self.before_value();
+        self.quoted(text);
+    }
+
+    pub fn raw(&mut self, value: &[u8]) {
+        self.before_value();
+        self.buf.extend_from_slice(value);
+    }
+
+    pub fn boolean(&mut self, value: bool) {
+        self.before_value();
+        self.buf.extend_from_slice(if value { b"true".as_slice() } else { b"false" });
+    }
+
+    pub fn null(&mut self) {
+        self.before_value();
+        self.buf.extend_from_slice(b"null");
+    }
+
+    pub fn hex_bytes(&mut self, bytes: &[u8]) {
+        self.before_value();
+        self.buf.reserve(bytes.len().saturating_mul(2).saturating_add(4));
+        self.buf.push(b'"');
+        hex::encode_prefixed(bytes, &mut self.buf);
+        self.buf.push(b'"');
+    }
+
+    pub fn quantity_u64(&mut self, value: u64) {
+        self.before_value();
+        self.buf.extend_from_slice(b"\"0x");
+        self.put_digits(value, Radix::Sixteen);
+        self.buf.push(b'"');
+    }
+
+    pub fn number_u64(&mut self, value: u64) {
+        self.before_value();
+        self.put_digits(value, Radix::Ten);
+    }
+
+    pub fn quantity_word(&mut self, word: &[u8; 32]) {
+        self.before_value();
+        let mut digits = [0u8; 64];
+        let _ = hex::encode_to_slice(word.as_slice(), &mut digits);
+        let mut first = 0;
+        while first < 63 && digits[first] == b'0' {
+            first += 1;
+        }
+        self.buf.extend_from_slice(b"\"0x");
+        self.buf.extend_from_slice(&digits[first..]);
+        self.buf.push(b'"');
+    }
+
+    pub fn hex_field(&mut self, name: &[u8], bytes: &[u8]) {
+        self.key(name);
+        self.hex_bytes(bytes);
+    }
+
+    pub fn quantity_field(&mut self, name: &[u8], value: u64) {
+        self.key(name);
+        self.quantity_u64(value);
+    }
+
+    pub fn word_field(&mut self, name: &[u8], word: &[u8; 32]) {
+        self.key(name);
+        self.quantity_word(word);
+    }
+
+    pub fn quantity_if(&mut self, name: &[u8], value: Option<u64>) {
+        if let Some(value) = value {
+            self.quantity_field(name, value);
+        }
+    }
+
+    pub fn word_if(&mut self, name: &[u8], word: Option<[u8; 32]>) {
+        if let Some(word) = word {
+            self.word_field(name, &word);
+        }
+    }
+
+    pub fn hash_if(&mut self, name: &[u8], hash: Option<[u8; 32]>) {
+        if let Some(hash) = hash {
+            self.hex_field(name, &hash);
+        }
+    }
+
+    pub fn number_i64(&mut self, value: i64) {
+        if value < 0 {
+            self.before_value();
+            self.buf.push(b'-');
+            self.needs_comma = false;
+        }
+        self.number_u64(value.unsigned_abs());
+    }
+}

@@ -8,7 +8,6 @@ ghost { from Rattle.evm.specs.Walking use Acted, Fresh, Held, Setting, Stands, e
 ghost { from Rattle.step.specs.Memory use priceless };
 ghost { from Rattle.step.specs.Opcodes use adds, takes };
 
-use step::stack::peek;
 use u256::U256;
 
 use crate::analysis::Analysis;
@@ -17,32 +16,18 @@ use crate::host::STACK_LIMIT;
 use crate::raw::{body_gas, body_jump, body_jumpdest, body_jumpi, listed, straight, Action, Hops, State, Visit};
 use crate::walk::{act, settle, Ended, Outside, Turn};
 
-const WARM_BACK_JUMPS: u32 = 512;
-
-pub struct PlainHops<'a> {
+pub struct PlainHops {
     pub compiled: bool,
-    pub warm: bool,
-    pub from: usize,
-    pub jumps: &'a mut u32,
 }
 
-impl Hops for PlainHops<'_> {
+impl Hops for PlainHops {
     ghost compiled = { λ s. s.compiled };
     ghost flies = { λ _. ⊥ };
-    ghost settles = { λ s index. index < s.from };
+    ghost settles = { λ _ _. ⊥ };
 
     #[inline(always)]
-    fn visit(&mut self, _cell: u64, state: State) -> Visit {
-        if self.compiled {
-            return Visit::Open;
-        }
-        if self.warm && state.at.index() < self.from {
-            *self.jumps = self.jumps.wrapping_add(1);
-            if *self.jumps == WARM_BACK_JUMPS {
-                return Visit::Settle;
-            }
-        }
-        Visit::Stay
+    fn visit(&mut self, _cell: u64, _state: State) -> Visit {
+        if self.compiled { Visit::Open } else { Visit::Stay }
     }
 }
 
@@ -63,8 +48,7 @@ fn told(board: &mut Board, compiled: bool, action: Action) -> Option<Turn>
             (s, Turn::On(bare::height_of(board, s.top), bare::index_of(board, s.at), s.gas))
         }
         Action::Past(s) if !compiled => (s, Turn::On(bare::height_of(board, s.top), bare::index_of(board, s.at), s.gas)),
-        Action::Open(s) | Action::Past(s) => (s, Turn::Open(bare::height_of(board, s.top), bare::index_of(board, s.at), s.gas)),
-        Action::Settle(s) => (s, Turn::Warm(bare::height_of(board, s.top), bare::index_of(board, s.at), s.gas)),
+        Action::Open(s) | Action::Past(s) | Action::Settle(s) => (s, Turn::Open(bare::height_of(board, s.top), bare::index_of(board, s.at), s.gas)),
         Action::Hop(_, s) => (s, Turn::Astray),
         Action::Halt(reason) => return Some(Turn::Halt(reason)),
         Action::Step => return None,
@@ -79,8 +63,6 @@ fn run(
     code: &[u8],
     blocks: &Analysis,
     compiled: bool,
-    warm: bool,
-    jumps: &mut u32,
     stack: &mut [U256; STACK_LIMIT],
     memory: &mut Vec<u8>,
     base: usize,
@@ -104,7 +86,7 @@ fn run(
     let top = bare::top_of(sp);
     let tos = bare::cell(&board, top, 0);
     let state = State { at: bare::at_of(&board, pc), top, gas, tos };
-    let mut hops = PlainHops { compiled, warm, from: pc, jumps };
+    let mut hops = PlainHops { compiled };
     let action = match op {
         0x56 => body_jump(&mut board, &mut hops, state),
         0x57 => body_jumpi(&mut board, &mut hops, state),
@@ -116,7 +98,7 @@ fn run(
 }
 
 #[inline(always)]
-pub(crate) fn turn<O: Outside, const LEARN: bool, const FAST: bool>(
+pub(crate) fn turn<O: Outside>(
     op: u8,
     end: &mut Ended,
     outside: &mut O,
@@ -125,7 +107,6 @@ pub(crate) fn turn<O: Outside, const LEARN: bool, const FAST: bool>(
     clz: bool,
     amsterdam: bool,
     compiled: bool,
-    jumps: &mut u32,
     stack: &mut [U256; 1024],
     memory: &mut Vec<u8>,
     base: usize,
@@ -133,7 +114,7 @@ pub(crate) fn turn<O: Outside, const LEARN: bool, const FAST: bool>(
     next: usize,
     gas: u64,
 ) -> Option<(usize, usize, u64)>
-    spec { λ run. partial (λ call _ _ _ _ _ _ _ _ _ _ _ _ _ _ _. panics_only_if (bounds-panic call)) requires run ensures }
+    spec { λ run. partial (λ call _ _ _ _ _ _ _ _ _ _ _ _ _ _. panics_only_if (bounds-panic call)) requires run ensures }
     requires {
         O-Outside.input_fits outside.old × (O-Outside.floor outside.old ≡ base) × (base ≤ length memory.old) × ((length memory.old - base) % 32 ≡ 0)
             × (0 < next) × (op ≢ 0 → next + 32 ≤ length code.now) × (blocks.now.span + 33 ≤ length code.now)
@@ -166,18 +147,15 @@ pub(crate) fn turn<O: Outside, const LEARN: bool, const FAST: bool>(
             if next / 64 >= blocks.parts().0.len() || sp < takes || sp > STACK_LIMIT || sp - takes + adds > STACK_LIMIT {
                 Some(Turn::Astray)
             } else {
-                if LEARN && op == 0x57 {
-                    outside.learn(next - 1, !peek(stack, sp, 2).is_zero());
-                }
-                run(op, code, blocks, compiled, FAST && !LEARN, jumps, stack, memory, base, sp, next - 1, gas)
+                run(op, code, blocks, compiled, stack, memory, base, sp, next - 1, gas)
             }
         }
         _ => None,
     };
     match ran {
         Some(turn) => settle(end, turn),
-        None => act::<O, LEARN, FAST>(
-            op, end, outside, code, blocks, clz, amsterdam, compiled, jumps, stack, memory, base, sp, next, gas,
+        None => act(
+            op, end, outside, code, blocks, clz, amsterdam, compiled, stack, memory, base, sp, next, gas,
         ),
     }
 }

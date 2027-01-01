@@ -156,17 +156,11 @@ pub(crate) fn terms_of(spec: &Spec, chain_id: u64, base_fee: U256, gas_left: u64
     if spec.eip7825_tx_gas_cap && tx.gas_limit > TX_GAS_LIMIT_CAP {
         return Err(TxError::GasLimitAboveCap);
     }
-    let gas_price = match tx.effective_gas_price(base_fee) {
-        Some(price) => price,
-        None => return Err(TxError::FeeCapBelowBaseFee),
-    };
+    let gas_price = tx.effective_gas_price(base_fee).ok_or(TxError::FeeCapBelowBaseFee)?;
     if tx.uses_fee_market() && tx.max_fee_per_gas.lt(tx.max_priority_fee_per_gas) {
         return Err(TxError::TipAboveFeeCap);
     }
-    let intrinsic = match intrinsic_of(spec, tx, input) {
-        Some(intrinsic) => intrinsic,
-        None => return Err(TxError::IntrinsicGasAboveLimit),
-    };
+    let intrinsic = intrinsic_of(spec, tx, input).ok_or(TxError::IntrinsicGasAboveLimit)?;
     if spec.eip3860_initcode && tx.is_create() && input.len() > spec.max_initcode_size {
         return Err(TxError::InitcodeTooLarge);
     }

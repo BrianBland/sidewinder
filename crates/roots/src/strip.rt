@@ -1,4 +1,3 @@
-use crate::cell::CellRef;
 use crate::memo::{shared_nibbles, Leaf, LeafValue};
 use crate::subtrie::nibble_at;
 use keccak::{keccak256_many_padded, pad, RATE};
@@ -14,9 +13,17 @@ const LEVELS: usize = 64;
 const KNOT: u32 = 1 << 31;
 
 #[derive(Clone, Copy)]
+pub struct CellRef {
+    pub node: NodeRef,
+    pub branch: bool,
+}
+
+#[derive(Clone, Copy)]
 struct Kid {
     nibble: u8,
     at: u32,
+    last: u32,
+    clean: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -24,21 +31,19 @@ struct Knot {
     depth: u8,
     hang: u8,
     count: u8,
-    leaf: u32,
+    owner: u32,
     kids: u32,
+    node: NodeRef,
 }
 
-pub struct Strip<V> {
-    keys: Vec<[u8; 32]>,
-    values: Vec<V>,
-    hangs: Vec<u8>,
+pub struct Strip<V: LeafValue> {
+    leaves: Vec<Leaf<V>>,
+    stale: Vec<u32>,
     rows: Vec<u8>,
-    refs: Vec<NodeRef>,
     open: Vec<(usize, usize)>,
     pending: Vec<Kid>,
     kids: Vec<Kid>,
     knots: Vec<Knot>,
-    knot_refs: Vec<NodeRef>,
     levels: Vec<Vec<u32>>,
     nodes: Vec<u8>,
     ties: Vec<u8>,
@@ -169,6 +174,15 @@ fn hash_rows(rows: &mut [u8], width: usize, spans: &[(usize, usize)], out: &mut 
     Some(lanes as u64)
 }
 
+#[inline]
+fn find<V: LeafValue>(leaves: &[Leaf<V>], knots: &[Knot], at: u32) -> Option<NodeRef> {
+    if at & KNOT != 0 {
+        knots.get((at ^ KNOT) as usize).map(|knot| knot.node)
+    } else {
+        leaves.get(at as usize).map(|leaf| leaf.node)
+    }
+}
+
 impl<V: LeafValue> Strip<V> {
     pub fn new() -> Strip<V> {
         let mut levels = Vec::with_capacity(LEVELS);
@@ -182,16 +196,13 @@ impl<V: LeafValue> Strip<V> {
         let mut ties = Vec::new();
         ties.resize(LANES * TIE_ROW, 0u8);
         Strip {
-            keys: Vec::new(),
-            values: Vec::new(),
-            hangs: Vec::new(),
+            leaves: Vec::new(),
+            stale: Vec::new(),
             rows,
-            refs: Vec::new(),
             open: Vec::new(),
             pending: Vec::new(),
             kids: Vec::new(),
             knots: Vec::new(),
-            knot_refs: Vec::new(),
             levels,
             nodes,
             ties,
@@ -212,9 +223,8 @@ impl<V: LeafValue> Strip<V> {
     }
 
     pub fn clear(&mut self) {
-        self.keys.clear();
-        self.values.clear();
-        self.hangs.clear();
+        self.leaves.clear();
+        self.stale.clear();
         self.kids.clear();
         self.knots.clear();
         self.ranges.clear();
@@ -225,15 +235,31 @@ impl<V: LeafValue> Strip<V> {
     }
 
     #[inline]
-    pub fn push(&mut self, key: &[u8; 32], value: V) {
-        self.keys.push(*key);
-        self.values.push(value);
+    pub fn push(&mut self, leaf: Leaf<V>) {
+        self.leaves.push(leaf);
+    }
+
+    #[inline]
+    pub fn taint(&mut self) {
+        let open = self.leaves.len();
+        if open > self.sealed {
+            self.leaves[open - 1].clean = false;
+        }
     }
 
     #[inline]
     pub fn drop_open(&mut self) {
-        self.keys.truncate(self.sealed);
-        self.values.truncate(self.sealed);
+        self.leaves.truncate(self.sealed);
+    }
+
+    #[inline]
+    pub fn open(&self) -> usize {
+        self.leaves.len()
+    }
+
+    #[inline]
+    pub fn fail(&mut self) {
+        self.broken = true;
     }
 
     #[inline]
@@ -243,26 +269,36 @@ impl<V: LeafValue> Strip<V> {
 
     #[inline]
     pub fn close(&mut self, base: usize) -> usize {
-        if base > 64 || self.sealed > self.keys.len() {
+        if base > 64 || self.sealed > self.leaves.len() {
             self.broken = true;
             return 0;
         }
         let low = self.sealed;
-        let high = self.keys.len();
+        let high = self.leaves.len();
         let mut root = (low, high, 0u32, false);
         self.open.clear();
         self.pending.clear();
         let mut left = base;
         let mut at = low;
         while at < high {
-            let right = if at + 1 < high {
-                let s = shared_nibbles(&self.keys[at], &self.keys[at + 1]);
-                if s < 64 { s + 1 } else { 64 }
-            } else {
-                base
+            let Some(leaf) = self.leaves.get(at) else {
+                self.broken = true;
+                break;
+            };
+            let (key, clean, hung) = (leaf.key, leaf.clean, leaf.hang as usize);
+            let right = match self.leaves.get(at + 1) {
+                Some(next) => {
+                    let shared = shared_nibbles(&key, &next.key);
+                    if shared < base || shared >= 64 {
+                        self.broken = true;
+                        64
+                    } else {
+                        shared + 1
+                    }
+                }
+                None => base,
             };
             let hang = if left > right { left } else { right };
-            self.hangs.push(hang as u8);
             self.sealed = at + 1;
             if hang > 64 || right > 64 {
                 self.broken = true;
@@ -270,11 +306,17 @@ impl<V: LeafValue> Strip<V> {
                 at += 1;
                 continue;
             }
+            if hung != hang {
+                if let Some(leaf) = self.leaves.get_mut(at) {
+                    leaf.hang = hang as u8;
+                }
+                self.stale.push(at as u32);
+            }
             if right > left {
                 self.open.push((right, self.pending.len()));
             }
             if hang > base {
-                self.pending.push(Kid { nibble: nibble_at(&self.keys[at], hang - 1), at: at as u32 });
+                self.pending.push(Kid { nibble: nibble_at(&key, hang - 1), at: at as u32, last: at as u32, clean });
             } else {
                 root.2 = at as u32;
             }
@@ -288,26 +330,20 @@ impl<V: LeafValue> Strip<V> {
                     None => base,
                 };
                 let hang = if outer > right { outer } else { right };
-                if below == 0 || below > 64 || hang > 64 || first > self.pending.len() {
+                if below == 0 || below > 64 || hang > 64 {
                     self.broken = true;
                     break;
                 }
                 let depth = below - 1;
-                let count = self.pending.len() - first;
-                if count > 16 || depth >= self.levels.len() {
+                let Some((knot, clean)) = self.knot(first, depth, hang) else {
                     self.broken = true;
                     break;
-                }
-                let knot = self.knots.len() as u32;
-                self.levels[depth].push(knot);
-                self.knots.push(Knot { depth: depth as u8, hang: hang as u8, count: count as u8, leaf: at as u32, kids: self.kids.len() as u32 });
-                self.kids.extend_from_slice(&self.pending[first..]);
-                self.pending.truncate(first);
+                };
                 if hang > outer {
                     self.open.push((hang, first));
                 }
                 if hang > base {
-                    self.pending.push(Kid { nibble: nibble_at(&self.keys[at], hang - 1), at: KNOT | knot });
+                    self.pending.push(Kid { nibble: nibble_at(&key, hang - 1), at: KNOT | knot, last: at as u32, clean });
                 } else {
                     root.2 = KNOT | knot;
                     root.3 = depth == base;
@@ -320,54 +356,90 @@ impl<V: LeafValue> Strip<V> {
         high - low
     }
 
-    #[inline]
-    fn find(&self, at: u32) -> Option<NodeRef> {
-        if at & KNOT != 0 {
-            self.knot_refs.get((at ^ KNOT) as usize).copied()
-        } else {
-            self.refs.get(at as usize).copied()
+    fn knot(&mut self, first: usize, depth: usize, hang: usize) -> Option<(u32, bool)>
+        requires { depth < 64 }
+        requires { hang ≤ 64 }
+        ensures { self.new.leaves ≡ self.old.leaves }
+    {
+        let kids = self.pending.get(first..)?;
+        let owner = kids.first()?.last;
+        if kids.len() > 16 || depth >= self.levels.len() {
+            return None;
         }
+        let mut clean = true;
+        for kid in kids.iter() {
+            clean &= kid.clean;
+        }
+        let at = self.knots.len() as u32;
+        let leaf = self.leaves.get(owner as usize)?;
+        let mut knot = Knot { depth: depth as u8, hang: hang as u8, count: kids.len() as u8, owner, kids: self.kids.len() as u32, node: NodeRef::empty() };
+        if clean && leaf.split_hang as usize == hang {
+            knot.node = leaf.split;
+        } else {
+            self.levels[depth].push(at);
+            self.kids.extend_from_slice(kids);
+        }
+        self.knots.push(knot);
+        self.pending.truncate(first);
+        Some((at, clean))
     }
 
-    fn hash_leaves(&mut self)
-        ensures { self.new.broken ≡ false → length self.new.refs ≡ self.new.sealed }
-    {
-        let count = self.sealed;
-        if count > self.keys.len() || count > self.values.len() || count > self.hangs.len() || self.rows.len() < LANES * ROW {
+    fn hash_leaves(&mut self) {
+        let count = self.stale.len();
+        if self.rows.len() < LANES * ROW {
             self.broken = true;
             return;
         }
-        self.refs.resize(count, NodeRef::empty());
         let rows = self.rows.as_mut_slice();
-        let refs = self.refs.as_mut_slice();
         let mut at = 0usize;
-        while at < count && !self.broken {
+        while at < count {
             let end = if count - at < LANES { count } else { at + LANES };
-            let batch = end - at;
+            let batch = &self.stale[at..end];
             let mut spans = [(0usize, 0usize); LANES];
-            let mut i = 0usize;
-            while i < batch {
-                let hang = self.hangs[at + i] as usize;
-                if hang > 64 {
+            let mut found = [NodeRef::empty(); LANES];
+            let mut lane = 0usize;
+            while lane < batch.len() {
+                let Some(leaf) = self.leaves.get(batch[lane] as usize) else {
+                    self.broken = true;
+                    return;
+                };
+                if leaf.hang > 64 {
                     self.broken = true;
                     return;
                 }
-                let row_start = i * ROW;
-                spans[i] = encode_node(&mut rows[row_start..row_start + ROW], &self.keys[at + i], hang, &self.values[at + i]);
-                i += 1;
+                let start = lane * ROW;
+                spans[lane] = encode_node(&mut rows[start..start + ROW], &leaf.key, leaf.hang as usize, &leaf.value);
+                lane += 1;
             }
-            match hash_rows(rows, ROW, &spans[0..batch], &mut refs[at..end]) {
-                Some(hashed) => self.leaves_hashed = self.leaves_hashed.saturating_add(hashed),
-                None => {
-                    self.broken = true;
-                    return;
+            let Some(hashed) = hash_rows(rows, ROW, &spans[0..batch.len()], &mut found[0..batch.len()]) else {
+                self.broken = true;
+                return;
+            };
+            self.leaves_hashed = self.leaves_hashed.saturating_add(hashed);
+            lane = 0;
+            while lane < batch.len() {
+                if let Some(leaf) = self.leaves.get_mut(batch[lane] as usize) {
+                    leaf.node = found[lane];
                 }
+                lane += 1;
             }
             at = end;
         }
-        if self.refs.len() != self.sealed {
+        self.stale.clear();
+    }
+
+    fn settle_knot(&mut self, index: u32, node: &NodeRef) {
+        let Some(knot) = self.knots.get_mut(index as usize) else {
             self.broken = true;
-        }
+            return;
+        };
+        knot.node = *node;
+        let Some(leaf) = self.leaves.get_mut(knot.owner as usize) else {
+            self.broken = true;
+            return;
+        };
+        leaf.split = *node;
+        leaf.split_hang = knot.hang;
     }
 
     fn encode_knot(&mut self, knot: Knot, at: usize) -> bool
@@ -416,12 +488,7 @@ impl<V: LeafValue> Strip<V> {
         let mut index = 0usize;
         while index < kids.len() {
             let kid = kids[index];
-            let found = if kid.at & KNOT != 0 {
-                self.knot_refs.get((kid.at ^ KNOT) as usize).copied()
-            } else {
-                self.refs.get(kid.at as usize).copied()
-            };
-            let Some(found) = found else {
+            let Some(found) = find(&self.leaves, &self.knots, kid.at) else {
                 self.broken = true;
                 return false;
             };
@@ -429,12 +496,7 @@ impl<V: LeafValue> Strip<V> {
                 let mut refs = [NodeRef::empty(); 16];
                 for kid in kids.iter() {
                     let nib = (kid.nibble & 0x0f) as usize;
-                    let item = if kid.at & KNOT != 0 {
-                        self.knot_refs.get((kid.at ^ KNOT) as usize).copied()
-                    } else {
-                        self.refs.get(kid.at as usize).copied()
-                    };
-                    let Some(item) = item else {
+                    let Some(item) = find(&self.leaves, &self.knots, kid.at) else {
                         self.broken = true;
                         return false;
                     };
@@ -467,7 +529,7 @@ impl<V: LeafValue> Strip<V> {
     }
 
     fn tie(&mut self, knot: Knot, index: u32, node: &NodeRef) {
-        let Some(key) = self.keys.get(knot.leaf as usize) else {
+        let Some(leaf) = self.leaves.get(knot.owner as usize) else {
             self.broken = true;
             return;
         };
@@ -479,7 +541,7 @@ impl<V: LeafValue> Strip<V> {
         let count = (knot.depth - knot.hang) as usize;
         let mut at = 0usize;
         while at < count {
-            path[at] = nibble_at(key, knot.hang as usize + at);
+            path[at] = nibble_at(&leaf.key, knot.hang as usize + at);
             at += 1;
         }
         self.encoded.clear();
@@ -526,14 +588,11 @@ impl<V: LeafValue> Strip<V> {
                 return;
             }
         }
-        for ((index, _), node) in self.tied.iter().zip(found[0..count].iter()) {
-            let Some(slot) = self.knot_refs.get_mut(*index as usize) else {
-                self.broken = true;
-                self.tied.clear();
-                return;
-            };
-            *slot = *node;
+        let tied = std::mem::take(&mut self.tied);
+        for ((index, _), node) in tied.iter().zip(found[0..count].iter()) {
+            self.settle_knot(*index, node);
         }
+        self.tied = tied;
         self.tied.clear();
     }
 
@@ -582,11 +641,7 @@ impl<V: LeafValue> Strip<V> {
                     break;
                 };
                 if knot.hang == knot.depth {
-                    let Some(out) = self.knot_refs.get_mut(index as usize) else {
-                        self.broken = true;
-                        break;
-                    };
-                    *out = *node;
+                    self.settle_knot(index, node);
                 } else {
                     self.tie(knot, index, node);
                     if !self.broken && self.tied.len() == LANES {
@@ -609,27 +664,16 @@ impl<V: LeafValue> Strip<V> {
         }
     }
 
-    pub fn hash(&mut self) -> bool
-        ensures { result ≡ true → length self.new.refs ≡ self.new.sealed }
-    {
-        if self.broken {
-            return false;
+    pub fn hash(&mut self) -> bool {
+        if !self.broken {
+            self.hash_leaves();
         }
-        self.hash_leaves();
-        if self.broken {
-            return false;
-        }
-        self.knot_refs.clear();
-        self.knot_refs.resize(self.knots.len(), NodeRef::empty());
         let mut depth = self.levels.len();
         while depth > 0 && !self.broken {
             depth -= 1;
             if depth < self.levels.len() && !self.levels[depth].is_empty() {
                 self.hash_level(depth);
             }
-        }
-        if self.refs.len() != self.sealed {
-            self.broken = true;
         }
         !self.broken
     }
@@ -640,10 +684,7 @@ impl<V: LeafValue> Strip<V> {
             return None;
         }
         let &(low, high, at, branch) = self.ranges.get(range)?;
-        if low == high {
-            return Some(CellRef { node: NodeRef::empty(), branch });
-        }
-        let node = self.find(at)?;
+        let node = if low == high { NodeRef::empty() } else { find(&self.leaves, &self.knots, at)? };
         Some(CellRef { node, branch })
     }
 
@@ -653,18 +694,9 @@ impl<V: LeafValue> Strip<V> {
             return None;
         }
         let &(low, high, _, _) = self.ranges.get(range)?;
-        if low > high || high > self.keys.len() || high > self.values.len() || high > self.refs.len() || high > self.hangs.len() {
-            return None;
-        }
-        let mut out = Vec::with_capacity(high - low);
-        let mut at = low;
-        while at < high {
-            let mut leaf = Leaf::fresh(self.keys[at], self.values[at]);
-            leaf.node = self.refs[at];
-            leaf.hang = self.hangs[at];
+        let mut out = self.leaves.get(low..high)?.to_vec();
+        for leaf in out.iter_mut() {
             leaf.clean = true;
-            out.push(leaf);
-            at += 1;
         }
         Some(out)
     }

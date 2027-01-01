@@ -6,12 +6,8 @@ multiple of MILESTONE_EVERY from the genesis block up to the finalized block.
   SW_BASE_RPC           JSON-RPC of a Base mainnet node that has every block; a node that
                         pruned its history does not do, https://mainnet.base.org does
   SW_BASE_SEPOLIA_RPC   the same for Base Sepolia
-  SW_BASE_SEPOLIA_VOTES instead of it, a file with the output of
-                          elnet_driver --sepolia --bootnode ENODE.. --vote-every 131072 --first 0 --last N
-                        (tools/elnet): the hash that peers in at least three address ranges
-                        name for each height, printed only when none of them disagrees.
                         On 22 December 2026 no public JSON-RPC of Base Sepolia had blocks
-                        below 61,500,000, so the table came from here.
+                        below 61,500,000: use a node that has synced the whole chain.
 
 A network whose variable is empty is left as it is. Hashes that are in the file already are
 checked against the answers and never replaced: a difference stops the script.
@@ -50,18 +46,6 @@ def ask(rpc, calls):
             problem = str(error)
         time.sleep(2 ** attempt)
     sys.exit("milestones: no answer: " + problem)
-
-
-def votes(path):
-    found = {}
-    for line in open(path):
-        if line.startswith("M\t"):
-            _, number, value, ranges = line.split()
-            if found.setdefault(int(number), value) != value or int(ranges) < 3:
-                sys.exit("milestones: the votes for %s disagree" % number)
-    if sorted(found) != list(range(0, len(found) * EVERY, EVERY)):
-        sys.exit("milestones: %s has gaps" % path)
-    return [found[number] for number in sorted(found)]
 
 
 def settle(name, hashes, source):
@@ -104,8 +88,6 @@ def main():
             if "localhost" not in rpc and "127.0.0.1" not in rpc:
                 time.sleep(1)
         settle(name, hashes, rpc)
-    if os.environ.get("SW_BASE_SEPOLIA_VOTES"):
-        settle("base_sepolia", votes(os.environ["SW_BASE_SEPOLIA_VOTES"]), "the vote")
 
 
 main()

@@ -1,0 +1,14 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "lsbits",
+    unproved_tests = ["tests"],
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "lsbits_test",
+    size = "small",
+    crate = ":lsbits",
+    proved = False,
+)

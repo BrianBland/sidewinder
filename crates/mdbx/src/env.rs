@@ -1,4 +1,4 @@
-use crate::format::{Error, META_COUNT, META_SIZE, MIN_PAGE_SIZE, Meta, PAGE_HEADER_SIZE, bytes_equal, le32, le64};
+use crate::format::{Error, META_COUNT, META_SIZE, Meta, PAGE_HEADER_SIZE, is_page_size, le32, le64};
 use sys::file;
 use sys::numbers::{AT_FDCWD, EINTR, O_CLOEXEC, O_RDONLY};
 
@@ -34,10 +34,7 @@ impl<'a> Env<'a> {
         let mut path_with_nul: Vec<u8> = Vec::with_capacity(path.len() + 1);
         path_with_nul.extend_from_slice(path);
         path_with_nul.push(0);
-        let fd = match file::openat(AT_FDCWD, &path_with_nul, O_RDONLY | O_CLOEXEC, 0) {
-            Ok(fd) => fd,
-            Err(errno) => return Err(Error::Io(errno.0)),
-        };
+        let fd = file::openat(AT_FDCWD, &path_with_nul, O_RDONLY | O_CLOEXEC, 0).map_err(|errno| Error::Io(errno.0))?;
         let mut env = Env { source: Source::File(fd), page_size: 0 };
         env.page_size = env.probe_page_size()?;
         Ok(env)
@@ -60,7 +57,7 @@ impl<'a> Env<'a> {
             return Err(Error::NotMdbx);
         }
         let page_size = le32(&probe, PAGE_HEADER_SIZE + 44) as usize;
-        if page_size < MIN_PAGE_SIZE || page_size > crate::format::MAX_PAGE_SIZE || page_size & (page_size - 1) != 0 {
+        if !is_page_size(page_size) {
             return Err(Error::UnsupportedPageSize);
         }
         Ok(page_size)
@@ -69,12 +66,8 @@ impl<'a> Env<'a> {
     pub fn read_exact(&self, buffer: &mut [u8], offset: u64) -> Result<(), Error> {
         match self.source {
             Source::Memory(bytes) => {
-                let length = buffer.len();
-                if offset > bytes.len() as u64 || length > bytes.len() - offset as usize {
-                    return Err(Error::ShortRead);
-                }
-                let start = offset as usize;
-                buffer.copy_from_slice(&bytes[start..start + length]);
+                let rest = usize::try_from(offset).ok().and_then(|start| bytes.get(start..)).ok_or(Error::ShortRead)?;
+                buffer.copy_from_slice(rest.get(..buffer.len()).ok_or(Error::ShortRead)?);
                 Ok(())
             }
             Source::File(fd) => {
@@ -83,11 +76,8 @@ impl<'a> Env<'a> {
                     match file::pread(fd, &mut buffer[done..], offset + done as u64) {
                         Ok(0) => return Err(Error::ShortRead),
                         Ok(count) => done += count,
-                        Err(errno) => {
-                            if errno.0 != EINTR {
-                                return Err(Error::Io(errno.0));
-                            }
-                        }
+                        Err(errno) if errno.0 == EINTR => {}
+                        Err(errno) => return Err(Error::Io(errno.0)),
                     }
                 }
                 Ok(())
@@ -111,59 +101,24 @@ impl<'a> Env<'a> {
         if self.read_exact(&mut first, offset).is_err() || self.read_exact(&mut second, offset).is_err() {
             return None;
         }
-        if !bytes_equal(&first, &second) {
+        if first != second {
             return None;
         }
-        match Meta::parse(&first, page) {
-            Ok(meta) => {
-                if meta.page_size == self.page_size {
-                    Some(meta)
-                } else {
-                    None
-                }
-            }
-            Err(_) => None,
-        }
+        Meta::parse(&first, page).ok().filter(|meta| meta.page_size == self.page_size)
     }
 
     fn newest_meta(&self) -> Option<Snapshot> {
-        let mut best: Option<Snapshot> = None;
-        let mut page = 0;
-        while page < META_COUNT {
-            if let Some(meta) = self.read_meta(page) {
-                let better = match best {
-                    None => true,
-                    Some(current) => {
-                        meta.txnid > current.meta.txnid
-                            || (meta.txnid == current.meta.txnid && meta.steady && !current.meta.steady)
-                    }
-                };
-                if better {
-                    best = Some(Snapshot { meta, meta_page: page });
-                }
-            }
-            page += 1;
-        }
-        best
+        let found = (0..META_COUNT).rev().filter_map(|page| self.read_meta(page).map(|meta| Snapshot { meta, meta_page: page }));
+        found.max_by_key(|snapshot| (snapshot.meta.txnid, snapshot.meta.steady))
     }
 
     pub fn snapshot(&self) -> Result<Snapshot, Error> {
-        let mut attempt = 0;
-        while attempt < SNAPSHOT_ATTEMPTS {
-            if let Some(first) = self.newest_meta() {
-                if let Some(second) = self.newest_meta() {
-                    if first == second {
-                        return Ok(first);
-                    }
-                }
+        for _ in 0..SNAPSHOT_ATTEMPTS {
+            let first = self.newest_meta();
+            if let Some(snapshot) = first.filter(|_| first == self.newest_meta()) {
+                return Ok(snapshot);
             }
-            attempt += 1;
         }
         Err(Error::NoValidMeta)
-    }
-
-    pub fn is_current(&self, snapshot: &Snapshot) -> Result<bool, Error> {
-        let newest = self.snapshot()?;
-        Ok(newest.meta.txnid == snapshot.meta.txnid && newest.meta_page == snapshot.meta_page)
     }
 }

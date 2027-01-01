@@ -1,27 +1,27 @@
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
-use std::thread::JoinHandle;
 
 use chainspec::EthereumConfig;
+use elnet::blocks::{Extra, Fate, Floor, Target, Want};
 use elnet::{Config, Event, Node};
 use evm::B256;
 use keyed::HashSet;
 
-use crate::block_fetch::{BlockFetch, Fate, Heard, Seen};
 use crate::chain::Payload;
 use crate::halt;
-use crate::rpc_service::Serving;
-use crate::run::{hex, now_ns, random, unhex32, unix_seconds, write_atomic};
+use crate::network::EthereumNetwork;
+use crate::rpc_service::Shared;
+use crate::run::{hex, now_ns, random, unhex32, unix_seconds, write_atomic, write_secret};
 use crate::serve::{Crew, Sizes};
 use crate::tx_gossip::{Gossip, Pool};
+use crate::worker::Worker;
 
 const MOST_ON_THE_WAY: usize = 64;
 const POLL_MS: i32 = 20;
 const MOST_KNOWN: usize = 128;
 const KNOWN_EVERY_MS: u64 = 60_000;
 const DIALS_AT_FIRST: usize = 64;
-const RETRY_MS: u64 = 31_000;
 
 pub enum Order {
     Fetch { target: B256, known: HashSet<B256>, lowest: u64 },
@@ -37,9 +37,8 @@ pub enum Found {
 
 pub struct Peers {
     orders: Sender<Order>,
-    stopping: Arc<AtomicBool>,
     on_the_way: Arc<AtomicUsize>,
-    thread: Option<JoinHandle<()>>,
+    worker: Worker,
 }
 
 pub struct Settings {
@@ -47,7 +46,7 @@ pub struct Settings {
     pub config: Config,
     pub bootnodes: Vec<discv5::Contact>,
     pub known: Vec<([u8; 64], [u8; 4], u16)>,
-    pub serving: Option<Serving>,
+    pub serving: Option<Arc<Shared>>,
     pub pool: Option<Arc<dyn Pool>>,
     pub serve_mbit: u64,
     pub serve_threads: usize,
@@ -61,8 +60,14 @@ fn kept_secret(datadir: &str) -> B256 {
         }
     }
     let secret = random();
-    write_atomic(&path, format!("{}\n", hex(&secret)).as_bytes()).unwrap_or_else(|error| halt::stop(&format!("{}: {}", path, error)));
+    write_secret(&path, format!("{}\n", hex(&secret)).as_bytes()).unwrap_or_else(|error| halt::stop(&format!("{}: {}", path, error)));
     secret
+}
+
+pub fn print_enode(args: Vec<String>) {
+    let [directory, address] = args.as_slice() else { halt::stop("enode DIRECTORY IP:PORT") };
+    let key = secp256k1::public_key(&kept_secret(directory)).unwrap_or_else(|| halt::stop(&format!("{}/p2p-secret is not a key", directory)));
+    write_line!(std::io::stdout(), "enode://{}@{}", hex(&key), address);
 }
 
 impl Settings {
@@ -73,15 +78,7 @@ impl Settings {
         settings.relay = true;
         settings.target_peers = peers;
         settings.max_peers = peers + DIALS_AT_FIRST;
-        settings.max_dials = DIALS_AT_FIRST;
-        settings.retry_ms = RETRY_MS;
-        let known: &[&[u8]] = match config.chain_id {
-            1 => &elnet::networks::MAINNET_BOOTNODES,
-            11_155_111 => &elnet::networks::SEPOLIA_BOOTNODES,
-            560_048 => &elnet::networks::HOODI_BOOTNODES,
-            _ => &[],
-        };
-        let bootnodes = known.iter().filter_map(|text| discv5::Contact::from_enode(text)).collect();
+        let bootnodes = EthereumNetwork::of_chain(config.chain_id).map_or(Vec::new(), EthereumNetwork::bootnodes);
         Settings { directory: directory.to_string(), config: settings, bootnodes, known: Vec::new(), serving: None, pool: None, serve_mbit: 100, serve_threads: 1 }
     }
 }
@@ -99,7 +96,7 @@ fn line_of((key, [a, b, c, d], port): &Place) -> String {
 }
 
 fn places_in(text: &str) -> Vec<Place> {
-    text.lines().filter_map(|line| elnet::node::parse_enode(line.trim().as_bytes())).take(MOST_KNOWN).collect()
+    text.lines().filter_map(|line| elnet::config::parse_enode(line.trim().as_bytes())).take(MOST_KNOWN).collect()
 }
 
 fn newest_first(here: Vec<Place>, before: &[Place]) -> Vec<Place> {
@@ -128,7 +125,7 @@ impl Known {
             self.places = places;
             let text: String = self.places.iter().map(line_of).collect();
             if let Err(error) = write_atomic(&self.path, text.as_bytes()) {
-                halt::say(&format!("E\tpeers\t{}: {}", self.path, error));
+                crate::say::alarm(&format!("E\tpeers\t{}: {}", self.path, error));
             }
         }
     }
@@ -139,10 +136,9 @@ struct Line {
     known: Known,
     tell: Box<dyn Fn(Found) + Send>,
     on_the_way: Arc<AtomicUsize>,
-    quest: Option<(B256, BlockFetch)>,
-    next_id: u64,
+    quest: Option<B256>,
     ready: usize,
-    serving: Option<Serving>,
+    serving: Option<Arc<Shared>>,
     crew: Option<Crew>,
     gossip: Option<Gossip>,
     mates: keyed::HashMap<u64, Mate>,
@@ -175,26 +171,35 @@ fn reason_of(reason: &elnet::DropReason) -> &'static str {
         elnet::DropReason::Timeout => "timeout",
         elnet::DropReason::Flood => "flood",
         elnet::DropReason::Stalled => "stalled",
-        elnet::DropReason::Useless | elnet::DropReason::Apart => "useless",
+        elnet::DropReason::Useless => "useless",
         elnet::DropReason::Shutdown => "shutdown",
         elnet::DropReason::WrongNetwork | elnet::DropReason::WrongGenesis | elnet::DropReason::BadStatus => "other_chain",
         _ => "fault",
     }
 }
 
+fn payload_of(block: elnet::Block) -> Payload {
+    let list = match block.extra {
+        Extra::AccessList(list) => Some(list),
+        Extra::Nothing | Extra::Receipts(_) => None,
+    };
+    Payload { number: block.number, hash: block.hash, parent: block.parent, header: block.header, body: block.body, list }
+}
+
 impl Line {
     fn obey(&mut self, order: Order) {
         match order {
             Order::Fetch { target, known, lowest } => {
-                if let Some((_, old)) = self.quest.take() {
-                    self.next_id = old.next_id();
+                let mut hashes = keyed::lawful::HashSet::default();
+                for hash in known {
+                    hashes.insert(hash);
                 }
-                self.quest = Some((target, BlockFetch::new(target, known, lowest, self.next_id)));
+                self.node.start_fetch(Target { hash: target, number: None }, Floor::Known { hashes, lowest });
+                self.quest = Some(target);
             }
             Order::Forget => {
-                if let Some((_, old)) = self.quest.take() {
-                    self.next_id = old.next_id();
-                }
+                self.node.abandon();
+                self.quest = None;
             }
             Order::Head { number, hash, time } => {
                 self.node.set_head(number, hash, time);
@@ -214,8 +219,8 @@ impl Line {
                 Some(crew) if ask.ticket != 0 => crew.give(ask),
                 _ if ask.ticket != 0 => {
                     let mut packed = Vec::new();
-                    elnet::serve::pack_literal(crate::serve::nothing(ask.snap, ask.code, ask.version, &ask.data).as_slice(), &mut packed);
-                    let _ = self.node.answer(ask.peer, ask.ticket, ask.snap, ask.code + 1, packed.as_slice(), elnet::Cost { reads: 0, micros: 0 });
+                    elnet::serve::pack_literal(crate::serve::nothing(&ask).as_slice(), &mut packed);
+                    let _ = self.node.answer(ask.peer, ask.ticket, packed.as_slice(), elnet::Cost { reads: 0, micros: 0 });
                 }
                 _ => {}
             }
@@ -225,10 +230,10 @@ impl Line {
         }
         let Some(crew) = &self.crew else { return };
         for done in crew.take() {
-            if let (true, Some(kind)) = (done.empty, done.kind) {
-                crate::metrics::nothing_held(kind);
+            if done.empty {
+                crate::metrics::nothing_held(done.kind);
             }
-            let _ = self.node.answer(done.peer, done.ticket, done.snap, done.code, done.packed.as_slice(), done.cost);
+            let _ = self.node.answer(done.peer, done.ticket, done.packed.as_slice(), done.cost);
         }
         crate::metrics::served(&self.node.served());
     }
@@ -253,9 +258,6 @@ impl Line {
                 }
                 _ => {}
             }
-            if let (Event::Dropped { peer, .. }, Some((_, quest))) = (event, &mut self.quest) {
-                quest.lost(peer);
-            }
         }
         if now >= self.told_at + TOLD_EVERY_MS {
             self.told_at = now;
@@ -269,50 +271,34 @@ impl Line {
             }
         }
         for reply in self.node.take_replies() {
-            if !reply.snap && (reply.code == ethwire::message::POOLED_TRANSACTIONS || reply.code == ethwire::message::CELLS) {
-                if let Some(gossip) = &mut self.gossip {
-                    gossip.reply(&mut self.node, reply.peer, reply.code, &reply.data);
-                }
-                continue;
-            }
-            let Some((_, quest)) = &mut self.quest else { continue };
-            if !reply.snap && quest.hear(reply.peer, reply.code, &reply.data) == Heard::Lie {
-                quest.lost(reply.peer);
-                self.node.drop_peer(reply.peer, true);
+            if let (Some(gossip), false) = (&mut self.gossip, reply.snap) {
+                gossip.reply(&mut self.node, reply.peer, reply.code, &reply.data);
             }
         }
     }
 
     fn step(&mut self) {
         let now = now_ns() / 1_000_000;
-        let seen: Vec<Seen> = self.node.peers().iter().filter(|peer| peer.ready).map(|peer| Seen { id: peer.id, version: peer.version }).collect();
-        if seen.len() != self.ready {
-            self.ready = seen.len();
+        let ready: Vec<u64> = self.node.peers().iter().filter(|peer| peer.ready).map(|peer| peer.id).collect();
+        if ready.len() != self.ready {
+            self.ready = ready.len();
             (self.tell)(Found::Peers(self.ready));
         }
         if let Some(gossip) = &mut self.gossip {
-            let ready: Vec<(u64, u64)> = seen.iter().map(|peer| (peer.id, peer.version)).collect();
             gossip.step(&mut self.node, &ready, now);
         }
-        let Some((target, quest)) = &mut self.quest else { return };
-        for peer in quest.late(now) {
-            quest.lost(peer);
-            self.node.drop_peer(peer, false);
-        }
-        for ask in quest.asks(&seen, now) {
-            if !self.node.request(ask.peer, false, ask.code, &ask.data) {
-                quest.lost(ask.peer);
-            }
-        }
+        let Some(target) = self.quest else { return };
         let room = MOST_ON_THE_WAY.saturating_sub(self.on_the_way.load(Ordering::Acquire));
-        let blocks = quest.take(room);
+        let next = self.node.fetch().and_then(|fetch| fetch.next_number()).unwrap_or(0);
+        self.node.set_emit_ceiling((next + room as u64).saturating_sub(1));
+        let blocks: Vec<Payload> = self.node.take_blocks().into_iter().map(payload_of).collect();
         if !blocks.is_empty() {
             let _ = self.on_the_way.fetch_add(blocks.len(), Ordering::AcqRel);
             (self.tell)(Found::Blocks(blocks));
         }
-        if quest.fate() != Fate::Going {
-            let (target, fate) = (*target, quest.fate());
-            self.next_id = quest.next_id();
+        let fate = self.node.fate();
+        if fate != Fate::Going {
+            self.node.abandon();
             self.quest = None;
             (self.tell)(Found::End(target, fate));
         }
@@ -326,14 +312,15 @@ impl Peers {
             settings.config.serve = Some(limits.shared_by(settings.config.max_peers));
         }
         settings.config.pool = settings.pool.is_some();
+        settings.config.want = Want::AccessLists;
         let seed = u64::from_le_bytes(settings.config.seed[..8].try_into().unwrap_or([0; 8]));
         let mut node = Node::new(settings.config).map_err(|error| format!("--p2p-port: {:?}", error))?;
-        println!("I\tp2p\tlistening\t{}\t{}", hex(node.public_key()), node.tcp_port());
+        news!("I\tp2p\tlistening\t{}\t{}", hex(node.public_key()), node.tcp_port());
         let known = Known::offered(&settings.directory, &mut node);
         let crew = match &settings.serving {
             Some(serving) => {
-                let head = serving.sight();
-                node.set_head(head.number, head.hash, head.time);
+                let head = serving.published();
+                node.set_head(head.number, head.hash, head.time());
                 node.set_range(serving.blocks().earliest().unwrap_or(head.number).min(head.number));
                 Some(Crew::start(serving.clone(), settings.serve_threads, Sizes::usual(), node.waker())?)
             }
@@ -346,30 +333,26 @@ impl Peers {
             let _ = node.add_peer(&key, ip, port);
         }
         let (orders, inbox): (Sender<Order>, Receiver<Order>) = channel();
-        let (stopping, on_the_way) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
-        let told = Arc::clone(&stopping);
-        let mut line = Line { node, known, tell, on_the_way: Arc::clone(&on_the_way), quest: None, next_id: elnet::node::FIRST_RELAYED_ID, ready: 0, serving: settings.serving, crew, gossip: settings.pool.map(|pool| Gossip::new(pool, seed)), mates: keyed::HashMap::default(), held_at: now_ns() / 1_000_000, told_at: 0 };
-        let thread = std::thread::Builder::new()
-            .name(String::from("peers"))
-            .spawn(move || {
-                while !told.load(Ordering::Acquire) {
-                    while let Ok(order) = inbox.try_recv() {
-                        line.obey(order);
-                    }
-                    if line.node.poll(POLL_MS).is_err() {
-                        std::thread::sleep(std::time::Duration::from_millis(POLL_MS as u64));
-                    }
-                    line.hear();
-                    line.serve();
-                    line.step();
-                    line.known.see(&line.node, now_ns() / 1_000_000);
+        let on_the_way = Arc::new(AtomicUsize::new(0));
+        let mut line = Line { node, known, tell, on_the_way: Arc::clone(&on_the_way), quest: None, ready: 0, serving: settings.serving, crew, gossip: settings.pool.map(|pool| Gossip::new(pool, seed)), mates: keyed::HashMap::default(), held_at: now_ns() / 1_000_000, told_at: 0 };
+        let worker = Worker::start("peers", move |stopping| {
+            while !stopping.load(Ordering::Acquire) {
+                while let Ok(order) = inbox.try_recv() {
+                    line.obey(order);
                 }
-                if let Some(crew) = &mut line.crew {
-                    crew.stop();
+                if line.node.poll(POLL_MS).is_err() {
+                    std::thread::sleep(std::time::Duration::from_millis(POLL_MS as u64));
                 }
-            })
-            .map_err(|error| format!("peers thread {}", error))?;
-        Ok(Peers { orders, stopping, on_the_way, thread: Some(thread) })
+                line.hear();
+                line.serve();
+                line.step();
+                line.known.see(&line.node, now_ns() / 1_000_000);
+            }
+            if let Some(crew) = line.crew {
+                crew.stop();
+            }
+        })?;
+        Ok(Peers { orders, on_the_way, worker })
     }
 
     pub fn order(&self, order: Order) {
@@ -381,10 +364,7 @@ impl Peers {
     }
 
     pub fn stop(&mut self) {
-        self.stopping.store(true, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.worker.stop();
     }
 }
 
@@ -394,7 +374,7 @@ mod tests {
 
     #[test]
     fn peers_that_are_here_come_first_and_the_list_survives_its_file() {
-        let keys: Vec<[u8; 64]> = elnet::networks::MAINNET_BOOTNODES.iter().filter_map(|text| discv5::Contact::from_enode(text)).map(|contact| contact.public_key).collect();
+        let keys: Vec<[u8; 64]> = elnet::networks::MAINNET_BOOTNODES.iter().filter_map(|text| discv5::Contact::from_enode_by::<keyops::Native>(text)).map(|contact| contact.public_key).collect();
         let [a, b, c, ..] = keys.as_slice() else { panic!("three bootnodes") };
         let (a, b, c) = ((*a, [10, 0, 0, 1], 30_303), (*b, [10, 0, 0, 2], 30_304), (*c, [10, 0, 0, 3], 1));
         let moved = (b.0, [10, 9, 9, 9], 7);

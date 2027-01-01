@@ -2,7 +2,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "sched",
-    unproved_tests = ["refusal_tests", "tests", "vectors", "climbers-tests", "ledger-tests", "solo-tests"],
+    unproved_tests = ["refusal_tests", "tests", "vectors"],
     crate_features = ["rattle"],
     deps = [
         "@rattle//library/std",

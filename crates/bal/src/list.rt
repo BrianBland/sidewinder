@@ -18,7 +18,6 @@ use crate::layered::Layered;
 use crate::parse::parse;
 use crate::parse::BalError;
 
-const BUCKETS: usize = 65_536;
 pub(crate) const NO_CODE: B256 = [
     0xc5, 0xd2, 0x46, 0x01, 0x86, 0xf7, 0x23, 0x3c, 0x92, 0x7e, 0x7d, 0xb2, 0xdc, 0xc7, 0x03, 0xc0, 0xe5, 0x00, 0xb6, 0x53, 0xca, 0x82,
     0x27, 0x3b, 0x7b, 0xfa, 0xd8, 0x04, 0x5d, 0x85, 0xa4, 0x70,
@@ -107,11 +106,10 @@ pub struct Bal<'a> {
     pub(crate) nonces: Vec<(u32, u64)>,
     pub(crate) codes: Vec<Code<'a>>,
     pub(crate) weights: Vec<u32>,
-    pub(crate) starts: Vec<u32>,
     pub(crate) by_hash: HashMap<B256, u32>,
     ghost settled: {
         specs.Settled last accounts
-            (record { slots = slots; values = values; reads = reads; balances = balances; nonces = nonces; codes = codes }) weights starts
+            (record { slots = slots; values = values; reads = reads; balances = balances; nonces = nonces; codes = codes }) weights
     },
 }
 
@@ -199,34 +197,6 @@ pub(crate) fn code_at(codes: &[Code], index: u32) -> Option<B256>
 {
     let at = first_code(codes, index);
     if at < codes.len() && codes[at].index == index { Some(codes[at].hash) } else { None }
-}
-
-#[total]
-fn bucket_of(address: &Address) -> usize
-    ensures { result ≡ specs.bucket address.now }
-    ensures within { result < 65536 }
-{
-    address[0] as usize * 256 + address[1] as usize
-}
-
-pub(crate) fn starts_of(accounts: &[AccountEntry]) -> Vec<u32>
-    ensures { specs.Starts accounts.now result }
-    total_if { length accounts.now < 2 ^ 32 }
-    panics_only_if { 2 ^ 32 ≤ length accounts.now }
-{
-    let mut starts = vec![0u32; BUCKETS + 1];
-    let mut at: usize = 0;
-    while at < accounts.len() {
-        let bucket = bucket_of(&accounts[at].address);
-        starts[bucket + 1] += 1;
-        at += 1;
-    }
-    let mut bucket: usize = 0;
-    while bucket < BUCKETS {
-        starts[bucket + 1] += starts[bucket];
-        bucket += 1;
-    }
-    starts
 }
 
 #[total]
@@ -374,9 +344,8 @@ impl<'a> Bal<'a> {
         }
         ensures inside { (at : ℕ) → result ≡ Some at → at < length self.now.accounts }
     {
-        let bucket = bucket_of(address);
-        let mut low = self.starts[bucket] as usize;
-        let mut high = self.starts[bucket + 1] as usize;
+        let mut low: usize = 0;
+        let mut high = self.accounts.len();
         while low < high {
             let middle = (low + high) / 2;
             if comes_before(&self.accounts[middle].address, address) {

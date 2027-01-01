@@ -12,8 +12,6 @@ use crate::Error;
 use crate::HashBuilder;
 use crate::Nibbles;
 use crate::NodeRef;
-use crate::ProofNodes;
-use crate::SparseTrie;
 use crate::EMPTY_ROOT;
 use keccak::keccak256;
 
@@ -78,39 +76,11 @@ fn build_root(pairs: &[(&str, &str)]) -> [u8; 32] {
     builder.root()
 }
 
-struct Shuffle {
-    state: u64,
-}
-
-impl Shuffle {
-    fn next(&mut self, bound: usize) -> usize {
-        self.state = self.state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        ((self.state >> 33) as usize) % bound
-    }
-
-    fn order(&mut self, count: usize) -> Vec<usize> {
-        let mut out: Vec<usize> = Vec::new();
-        let mut i: usize = 0;
-        while i < count {
-            out.push(i);
-            i += 1;
-        }
-        i = count;
-        while i > 1 {
-            let j = self.next(i);
-            out.swap(i - 1, j);
-            i -= 1;
-        }
-        out
-    }
-}
-
 #[test]
 fn empty_root_is_hash_of_empty_string() {
     assert_eq!(EMPTY_ROOT, unhex32(vectors::EMPTY_ROOT));
     assert_eq!(EMPTY_ROOT, keccak256(&[0x80]));
     assert_eq!(HashBuilder::new().root(), EMPTY_ROOT);
-    assert_eq!(SparseTrie::new().root(), EMPTY_ROOT);
     assert_eq!(ordered_trie_root(&[]), EMPTY_ROOT);
 }
 
@@ -171,7 +141,7 @@ fn node_decoder_rejects_malformed_nodes() {
 
 #[test]
 fn hash_builder_matches_reference_roots() {
-    for (_, pairs, root) in vectors::TRIES {
+    for (pairs, root) in vectors::TRIES {
         assert_eq!(build_root(pairs), unhex32(root));
     }
 }
@@ -179,7 +149,7 @@ fn hash_builder_matches_reference_roots() {
 #[test]
 fn hash_builder_is_reusable_after_root() {
     let mut builder = HashBuilder::new();
-    for (_, pairs, root) in vectors::TRIES {
+    for (pairs, root) in vectors::TRIES {
         for (key, value) in *pairs {
             builder.add_leaf(unhex(key).as_slice(), unhex(value).as_slice()).unwrap();
         }
@@ -189,7 +159,7 @@ fn hash_builder_is_reusable_after_root() {
 
 #[test]
 fn hash_builder_rejects_unsorted_and_duplicate_keys() {
-    for (_, pairs, _) in vectors::TRIES {
+    for (pairs, _) in vectors::TRIES {
         if pairs.len() < 2 {
             continue;
         }
@@ -207,7 +177,7 @@ fn hash_builder_rejects_unsorted_and_duplicate_keys() {
 #[test]
 fn subtrie_references_compose_into_the_root() {
     let mut composed: usize = 0;
-    for (_, pairs, root) in vectors::TRIES {
+    for (pairs, root) in vectors::TRIES {
         let mut groups: usize = 0;
         let mut children = [NodeRef::empty(); 16];
         let mut builder = HashBuilder::new();
@@ -258,93 +228,11 @@ fn ordered_roots_match_mainnet_blocks() {
 }
 
 #[test]
-fn sparse_trie_matches_reference_roots_in_any_insertion_order() {
-    let mut shuffle = Shuffle { state: 7 };
-    for (prefix_free, pairs, root) in vectors::TRIES {
-        if !*prefix_free {
-            continue;
-        }
-        let mut round: usize = 0;
-        while round < 3 {
-            let order = shuffle.order(pairs.len());
-            let mut trie = SparseTrie::new();
-            let mut step: usize = 0;
-            for index in order {
-                let (key, value) = pairs[index];
-                trie.insert(unhex(key).as_slice(), unhex(value).as_slice()).unwrap();
-                if round == 1 && step % 7 == 0 {
-                    trie.root();
-                }
-                step += 1;
-            }
-            assert_eq!(trie.root(), unhex32(root));
-            for (key, value) in *pairs {
-                assert_eq!(trie.get(unhex(key).as_slice()).unwrap().unwrap(), unhex(value).as_slice());
-            }
-            round += 1;
-        }
-    }
-}
-
-#[test]
-fn sparse_trie_rejects_keys_that_prefix_each_other() {
-    let mut trie = SparseTrie::new();
-    trie.insert(&[0x12, 0x34], &[1]).unwrap();
-    trie.insert(&[0x12, 0x35], &[2]).unwrap();
-    let before = trie.root();
-    assert_eq!(trie.insert(&[0x12], &[3]), Err(Error::KeyPrefix));
-    assert_eq!(trie.insert(&[0x12, 0x34, 0x56], &[3]), Err(Error::KeyPrefix));
-    assert_eq!(trie.insert(&[], &[3]), Err(Error::KeyPrefix));
-    assert_eq!(trie.insert(&[0u8; 33], &[3]), Err(Error::KeyTooLong));
-    assert_eq!(trie.root(), before);
-    assert_eq!(build_root(&[("1234", "01"), ("1235", "02")]), before);
-}
-
-fn apply(trie: &mut SparseTrie, ops: &[(u8, &str, &str, &str)], root_every: usize) {
-    let mut step: usize = 0;
-    for (op, key, value, root) in ops {
-        let key = unhex(key);
-        if *op == 1 {
-            trie.insert(key.as_slice(), unhex(value).as_slice()).unwrap();
-        } else {
-            assert_eq!(trie.remove(key.as_slice()).unwrap(), value.len() != 0);
-        }
-        step += 1;
-        if step % root_every == 0 || step == ops.len() {
-            assert_eq!(trie.root(), unhex32(root), "step {}", step);
-        }
-    }
-}
-
-#[test]
-fn sparse_trie_tracks_reference_through_inserts_and_removes() {
-    for ops in vectors::SEQUENCES {
-        for root_every in [1usize, 5, 1000] {
-            let mut trie = SparseTrie::new();
-            apply(&mut trie, ops, root_every);
-            assert!(trie.is_empty());
-            assert_eq!(trie.live_nodes(), 0);
-        }
-    }
-}
-
-#[test]
-fn sparse_trie_treats_empty_value_as_removal() {
-    let ops = vectors::SEQUENCES[0];
-    let mut trie = SparseTrie::new();
-    for (op, key, value, root) in ops {
-        let stored = if *op == 1 { unhex(value) } else { Vec::new() };
-        trie.insert(unhex(key).as_slice(), stored.as_slice()).unwrap();
-        assert_eq!(trie.root(), unhex32(root));
-    }
-}
-
-#[test]
 fn proofs_verify_and_match_reference_and_ignore_leaf_hints() {
     let pool = unhex_all(vectors::PROOF_NODES);
     let mut checked: usize = 0;
     let mut index: usize = 0;
-    for (prefix_free, pairs, root) in vectors::TRIES {
+    for (pairs, root) in vectors::TRIES {
         let root = unhex32(root);
         let mut keys: Vec<Vec<u8>> = Vec::new();
         let mut cases: Vec<usize> = Vec::new();
@@ -371,14 +259,6 @@ fn proofs_verify_and_match_reference_and_ignore_leaf_hints() {
             hinted.add_leaf_hinted(&path, unhex(value).as_slice(), &stale).unwrap();
         }
         assert_eq!(hinted.root(), root);
-        let mut sparse_proof = ProofNodes::new();
-        if *prefix_free {
-            let mut trie = SparseTrie::new();
-            for (key, value) in *pairs {
-                trie.insert(unhex(key).as_slice(), unhex(value).as_slice()).unwrap();
-            }
-            trie.prove(targets.as_slice(), &mut sparse_proof).unwrap();
-        }
         let mut c: usize = 0;
         while c < cases.len() {
             let (_, _, node_indices, present, value) = vectors::PROOFS[cases[c]];
@@ -396,11 +276,6 @@ fn proofs_verify_and_match_reference_and_ignore_leaf_hints() {
             let mut retained: Vec<&[u8]> = Vec::new();
             assert!(hinted.proof().proof_for(key, &mut retained));
             assert_eq!(retained, expected);
-            if *prefix_free {
-                let mut retained: Vec<&[u8]> = Vec::new();
-                assert!(sparse_proof.proof_for(key, &mut retained));
-                assert_eq!(retained, expected);
-            }
             if expected.len() > 0 {
                 assert!(verify_proof(&root, key, &expected[..expected.len() - 1]).is_err());
                 let mut extended = expected.clone();
@@ -462,69 +337,4 @@ fn mainnet_account_and_storage_proofs_verify() {
     }
     assert!(present >= 2);
     assert!(absent >= 1);
-}
-
-#[test]
-fn revealed_sparse_trie_tracks_reference() {
-    for (base_root, nodes, keys, ops) in vectors::REVEALS {
-        let base_root = unhex32(base_root);
-        let owned = unhex_all(nodes);
-        let proof = slices(&owned);
-        let mut trie = SparseTrie::from_root(&base_root);
-        assert_eq!(trie.root(), base_root);
-        for key in *keys {
-            trie.reveal(unhex(key).as_slice(), proof.as_slice()).unwrap();
-            assert_eq!(trie.root(), base_root);
-        }
-        apply(&mut trie, ops, 1);
-        let mut trie = SparseTrie::from_root(&base_root);
-        let mut half: usize = 0;
-        for key in *keys {
-            if half % 2 == 0 {
-                trie.reveal(unhex(key).as_slice(), proof.as_slice()).unwrap();
-            }
-            half += 1;
-        }
-        let mut step: usize = 0;
-        for (op, key, value, root) in *ops {
-            let key = unhex(key);
-            trie.reveal(key.as_slice(), proof.as_slice()).unwrap();
-            for near in *keys {
-                trie.reveal(unhex(near).as_slice(), proof.as_slice()).unwrap();
-            }
-            if *op == 1 {
-                trie.insert(key.as_slice(), unhex(value).as_slice()).unwrap();
-            } else {
-                assert_eq!(trie.remove(key.as_slice()).unwrap(), value.len() != 0);
-            }
-            step += 1;
-            if step % 9 == 0 || step == ops.len() {
-                assert_eq!(trie.root(), unhex32(root));
-            }
-        }
-    }
-}
-
-#[test]
-fn blinded_sibling_blocks_collapse_without_changing_the_trie() {
-    let (root, key, proof) = vectors::BLINDED_COLLAPSE;
-    let root = unhex32(root);
-    let key = unhex(key);
-    let owned = unhex_all(proof);
-    let nodes = slices(&owned);
-    let mut trie = SparseTrie::from_root(&root);
-    assert_eq!(trie.get(key.as_slice()), Err(Error::Blinded));
-    assert_eq!(trie.insert(key.as_slice(), &[1]), Err(Error::Blinded));
-    assert_eq!(trie.reveal(key.as_slice(), &nodes[..nodes.len() - 1]), Err(Error::ProofIncomplete));
-    trie.reveal(key.as_slice(), nodes.as_slice()).unwrap();
-    let stored = trie.get(key.as_slice()).unwrap().unwrap().to_vec();
-    assert_eq!(verify_proof(&root, key.as_slice(), nodes.as_slice()), Ok(Some(stored.as_slice())));
-    assert_eq!(trie.remove(key.as_slice()), Err(Error::Blinded));
-    assert_eq!(trie.root(), root);
-    assert_eq!(trie.get(key.as_slice()).unwrap().unwrap(), stored.as_slice());
-    let mut proof = ProofNodes::new();
-    trie.prove(&[key.as_slice()], &mut proof).unwrap();
-    let mut retained: Vec<&[u8]> = Vec::new();
-    assert!(proof.proof_for(key.as_slice(), &mut retained));
-    assert_eq!(retained, nodes);
 }

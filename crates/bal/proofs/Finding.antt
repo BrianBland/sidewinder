@@ -10,13 +10,11 @@ from Rattle.bal.crate.needs use
     address-front-returns-goal,
     address-middle-returns-goal,
     list-before-returns-goal,
-    list-bucket_of-returns-goal,
     list-exactly-returns-goal,
     list-first_from-loop-low-init-goal,
     list-first_from-loop-low-preserved-goal,
     list-first_from-loop-step-init-goal,
     list-first_from-loop-step-preserved-goal,
-    list-impl-Bal-a-place-loop-low-init-goal,
     list-impl-Bal-a-place-loop-low-preserved-goal,
     list-impl-Bal-a-place-returns-clause-found-goal,
     list-impl-Bal-a-place-returns-clause-missing-goal,
@@ -27,20 +25,14 @@ from Rattle.bal.crate.needs use
     list-impl-Bal-a-slot_place-returns-clause-found-goal,
     list-impl-Bal-a-slot_place-returns-clause-missing-goal,
     list-impl-Range-within-returns-goal,
-    list-impl-Range-inside-returns-goal,
-    list-starts_of-add-deref_mut-2-allowed-goal,
-    list-starts_of-add-deref_mut-allowed-goal,
-    list-starts_of-loop-at-preserved-goal,
-    list-starts_of-loop-bucket-init-goal,
-    list-starts_of-loop-bucket-preserved-goal
-from Rattle.bal.specs use before, bucket, get_elem?, latest, of_big_endian, place
+    list-impl-Range-inside-returns-goal
+from Rattle.bal.specs use before, get_elem?, latest, of_big_endian, place
 from Rattle.bal.specs.Lemmas.Addresses use back-last, eight-bytes, four-bytes, front-first, middle-next, same-number
-from Rattle.bal.specs.Lemmas.Bucketing use Counts, Sums, counted, counts-next, hits, hits-most, sums-init, sums-next, under-most, under-suc
 from Rattle.bal.specs.Lemmas.Getting use got, got-in, take-next
 from Rattle.bal.specs.Lemmas.Kinds use bytes-apart, bytes-same, no-bits, some-bits
 from Rattle.bal.specs.Lemmas.Meeting use at-inside
 from Rattle.bal.specs.Lemmas.Order use at_least, before-none, before-take, exactly-at, exactly-none, first-there, kept-early, kept-late, latest-take
-from Rattle.bal.specs.Lemmas.Placing use named, place-start, reads-sorted, slots-sorted, sorted-all
+from Rattle.bal.specs.Lemmas.Placing use named, reads-sorted, slots-sorted, sorted-all
 from Rattle.bal.specs.Lemmas.Searching use Early, Late, between, early-next, late-next, nowhere
 from Rattle.bal.specs.Lemmas.Tests use below-or, false-less, false-same, true-less, true-same
 from Rattle.bal.types use list-AccountEntry as AccountEntry, list-SlotEntry as SlotEntry
@@ -162,95 +154,6 @@ list-exactly-returns generics known rises =
             ]))
       ]
 
--- Where the accounts of a bucket start.
-pub list-bucket_of-returns {𝓁} : list-bucket_of-returns-goal {𝓁}
-list-bucket_of-returns known =
-    let xs = known.args.address.now in
-    let one : get_or xs 0 0 ≡ known.element-address.value = sym (got xs 0 known.element-address.value 0 known.element-address.is) in
-    let two : get_or xs 1 0 ≡ known.element-address-2.value = sym (got xs 1 known.element-address-2.value 0 known.element-address-2.is) in
-    omega (one, two)
-
-counted-most : (b : ℕ) (accounts : _) → counted b accounts ≤ length accounts
-counted-most b accounts = by b
-  where
-    by : (b : ℕ) → counted b accounts ≤ length accounts
-    by zero = omega
-    by (suc b) = hits-most b accounts
-
-pub list-starts_of-loop-at-preserved {𝓁} : list-starts_of-loop-at-preserved-goal {𝓁}
-list-starts_of-loop-at-preserved known =
-    let inv = known.loop-at.invariant in
-    let xs = known.args.accounts.now in
-    let entry = known.element-accounts.value in
-    let old = known.loop-at.starts in
-    let b : known.bucket_of-bucket.result ≡ bucket entry.address = known.bucket_of-bucket.ensures.value in
-    let small : bucket entry.address < 65536 = omega (b, known.bucket_of-bucket.ensures.within) in
-    let was : known.element-value.value ≡ get_or old (bucket entry.address + 1) 0 =
-        got-in old known.deref_mut.result.old (known.bucket_of-bucket.result + 1) known.element-value.value 0 known.deref_mut.ensures.before
-            known.element-value.is
-        ∙ ap (λ n. get_or old (n + 1) 0) b in
-    let now : known.borrow-deref_mut.new ≡ set old (bucket entry.address + 1) (get_or old (bucket entry.address + 1) 0 + 1) =
-        grind only (known.end-value, known.deref_mut.ensures.before, known.deref_mut.ensures.after, b, was) in
-    (grind,
-     subst (Counts (take known.at.result xs)) (sym now)
-         (subst (λ ys. Counts ys (set old (bucket entry.address + 1) (get_or old (bucket entry.address + 1) 0 + 1)))
-             (take-next xs known.loop-at.at entry known.element-accounts.is
-             ∙ ap (λ n. take n xs) (let e : suc known.loop-at.at ≡ known.at.result = omega known.at.is in e))
-             (counts-next (take known.loop-at.at xs) old entry small inv.1)))
-
-pub list-starts_of-loop-bucket-init {𝓁} : list-starts_of-loop-bucket-init-goal {𝓁}
-list-starts_of-loop-bucket-init known =
-    let inv = known.loop-at.invariant in
-    let xs = known.args.accounts.now in
-    let whole : take known.loop-at.at xs ≡ xs = take_of_length-le xs (omega (known.loop-at-test.is, known.len.ensures.value)) in
-    (omega, sums-init xs known.loop-at.starts (subst (λ ys. Counts ys known.loop-at.starts) whole inv.1))
-
-pub list-starts_of-loop-bucket-preserved {𝓁} : list-starts_of-loop-bucket-preserved-goal {𝓁}
-list-starts_of-loop-bucket-preserved known =
-    let inv = known.loop-bucket.invariant in
-    let xs = known.args.accounts.now in
-    let old = known.loop-bucket.starts in
-    let b = known.loop-bucket.bucket in
-    let one : known.element-value.value ≡ get_or old b 0 =
-        got-in old known.deref.result.now b known.element-value.value 0 known.deref.ensures.value known.element-value.is in
-    let two : known.element-value-2.value ≡ get_or old (b + 1) 0 =
-        got-in old known.deref_mut-2.result.old (b + 1) known.element-value-2.value 0 known.deref_mut-2.ensures.before known.element-value-2.is in
-    let now : known.borrow-deref_mut-2.new ≡ set old (b + 1) (get_or old (b + 1) 0 + get_or old b 0) =
-        grind only (known.end-value, known.deref_mut-2.ensures.before, known.deref_mut-2.ensures.after, one, two) in
-    (omega (known.bucket.is, known.loop-bucket-test.is),
-     subst (λ n. Sums xs n known.borrow-deref_mut-2.new) (sym known.bucket.is)
-         (subst (Sums xs (b + 1)) (sym now) (sums-next xs b old known.loop-bucket-test.is inv.1)))
-
-pub list-starts_of-add-deref_mut-allowed {𝓁} : list-starts_of-add-deref_mut-allowed-goal {𝓁}
-list-starts_of-add-deref_mut-allowed known full =
-    let inv = known.loop-at.invariant in
-    let xs = known.args.accounts.now in
-    let at = known.bucket_of-bucket.result + 1 in
-    let was : known.element-value.value ≡ get_or known.loop-at.starts at 0 =
-        got-in known.loop-at.starts known.deref_mut.result.old at known.element-value.value 0 known.deref_mut.ensures.before known.element-value.is in
-    let is = inv.1.1 at (omega known.bucket_of-bucket.ensures.within) in
-    let most = counted-most at (take known.loop-at.at xs) in
-    let few : length (take known.loop-at.at xs) ≡ known.loop-at.at = grind only (with_lists, inv.0) in
-    omega (full, was, is, most, few, known.loop-at-test.is, known.len.ensures.value)
-
-pub list-starts_of-add-deref_mut-2-allowed {𝓁} : list-starts_of-add-deref_mut-2-allowed-goal {𝓁}
-list-starts_of-add-deref_mut-2-allowed known full =
-    let inv = known.loop-bucket.invariant in
-    let xs = known.args.accounts.now in
-    let old = known.loop-bucket.starts in
-    let b = known.loop-bucket.bucket in
-    let less = known.loop-bucket-test.is in
-    let one : known.element-value.value ≡ get_or old b 0 =
-        got-in old known.deref.result.now b known.element-value.value 0 known.deref.ensures.value known.element-value.is in
-    let two : known.element-value-2.value ≡ get_or old (b + 1) 0 =
-        got-in old known.deref_mut-2.result.old (b + 1) known.element-value-2.value 0 known.deref_mut-2.ensures.before known.element-value-2.is in
-    let first = inv.1.1 b omega in
-    let second : get_or old (b + 1) 0 ≡ counted (suc b) xs = inv.1.2 (b + 1) omega (omega less) ∙ ap (λ n. counted n xs) (let e : b + 1 ≡ suc b = omega in e) in
-    let next = under-suc b xs in
-    let most = under-most (suc b) xs in
-    let count : counted (suc b) xs ≡ hits b xs = refl in
-    omega (full, one, two, first, second, next, most, count)
-
 -- Addresses are compared by words.
 pub address-front-returns {𝓁} : address-front-returns-goal {𝓁}
 address-front-returns known =
@@ -312,30 +215,14 @@ address-comes_before-returns known =
         (sym known.middle.ensures.value ∙ (known.if-middle-middle.is ∙ known.middle-2.ensures.value)))
 
 -- The search for an account.
-pub list-impl-Bal-a-place-loop-low-init {𝓁} : list-impl-Bal-a-place-loop-low-init-goal {𝓁}
-list-impl-Bal-a-place-loop-low-init known =
-    let bal = known.args.self.now in
-    let address = known.args.address.now in
-    let b = known.bucket_of-bucket.ensures.value in
-    let low : known.low.result ≡ get_or bal.starts (bucket address) 0 =
-        known.low.is ∙ (got-in bal.starts known.deref.result.now known.bucket_of-bucket.result known.element-value.value 0 known.deref.ensures.value
-            known.element-value.is
-        ∙ ap (λ n. get_or bal.starts n 0) b) in
-    let high : known.high.result ≡ get_or bal.starts (bucket address + 1) 0 =
-        known.high.is ∙ (got-in bal.starts known.deref-2.result.now (known.bucket_of-bucket.result + 1) known.element-value-2.value 0
-            known.deref-2.ensures.value known.element-value-2.is
-        ∙ ap (λ n. get_or bal.starts (n + 1) 0) b) in
-    place-start bal.last bal.accounts _ bal.weights bal.starts known.ranges.self-invariant.settled address known.low.result known.high.result
-        (each_byte address known.ranges.address-items) known.ranges.address-length (omega (b, known.bucket_of-bucket.ensures.within)) low high
-
 pub list-impl-Bal-a-place-loop-low-preserved {𝓁} : list-impl-Bal-a-place-loop-low-preserved-goal {𝓁}
 list-impl-Bal-a-place-loop-low-preserved known =
     let inv = known.loop-low.invariant in
     let xs = known.args.self.now.accounts in
     let target = of_big_endian known.args.address.now in
     let middle = known.middle.result in
-    let entry = known.element-value-3.value in
-    let here : get_elem? xs middle ≡ Some entry = grind only (known.element-value-3.is, known.deref-3.ensures.value) in
+    let entry = known.element-value.value in
+    let here : get_elem? xs middle ≡ Some entry = grind only (known.element-value.is, known.deref.ensures.value) in
     let inside : (known.loop-low.low ≤ middle) × (middle < known.loop-low.high) = omega (known.middle.is, known.loop-low-test.is) in
     let sorted = sorted-all place xs target known.ranges.self-invariant.settled.order in
     elim known.if-comes_before.branch [
@@ -414,9 +301,9 @@ list-impl-Bal-a-place-returns-clause-found known at is =
     elim known.after-if-low-len.branch [
         inl way ↦
           (let same : known.loop-low.low ≡ at = grind only (way.value-is, is) in
-           (way.element-value-3.value,
-            subst (λ i. get_elem? known.args.self.now.accounts i ≡ Some way.element-value-3.value) same
-                 (grind only (way.element-value-3.is, way.deref-then-low-len.ensures.value)),
+           (way.element-value.value,
+            subst (λ i. get_elem? known.args.self.now.accounts i ≡ Some way.element-value.value) same
+                 (grind only (way.element-value.is, way.deref-then-low-len.ensures.value)),
             bytes-same _ _ (sym way.same_address.ensures.value ∙ way.if-same_address.is)))
       | inr way ↦ absurd (grind only (way.value-is, is))
       ]
@@ -429,7 +316,7 @@ list-impl-Bal-a-place-returns-clause-missing known is i entry at same =
     let low = known.loop-low.low in
     let target = of_big_endian known.args.address.now in
     let settled = known.ranges.self-invariant.settled in
-    let names = named bal.last xs _ bal.weights bal.starts settled in
+    let names = named bal.last xs _ bal.weights settled in
     let level : known.loop-low.high ≡ low = omega (inv.0, known.loop-low-test.is) in
     let there : i < length xs = at-inside xs i entry at in
     elim known.after-if-low-len.branch [
@@ -439,8 +326,8 @@ list-impl-Bal-a-place-returns-clause-missing known is i entry at same =
               (λ other less here equal. elim way.not-then-low-len.branch [
                   inl beyond ↦ omega (less, beyond.if-low-len.is, known.len.ensures.value)
                 | inr tested ↦
-                    (let e : tested.element-value-3.value ≡ other =
-                         grind only (tested.element-value-3.is, tested.deref-then-low-len.ensures.value, here) in
+                    (let e : tested.element-value.value ≡ other =
+                         grind only (tested.element-value.is, tested.deref-then-low-len.ensures.value, here) in
                      let is = names low other here in
                      bytes-apart _ _ (sym tested.same_address.ensures.value ∙ tested.if-same_address.is)
                          (ap (λ (x : AccountEntry). x.address) e
@@ -471,7 +358,7 @@ list-impl-Bal-a-slot_place-returns-clause-missing known place at is i slot after
     let low = known.loop-low.low in
     let entry = known.args.entry.now in
     let target = value known.args.key.now in
-    let sorted = slots-sorted bal.last bal.accounts _ bal.weights bal.starts known.ranges.self-invariant.settled place entry target at in
+    let sorted = slots-sorted bal.last bal.accounts _ bal.weights known.ranges.self-invariant.settled place entry target at in
     let sides = inv.4 sorted in
     let level : known.loop-low.high ≡ low = omega (inv.1 omega, known.loop-low-test.is) in
     elim known.after-if-low-end.branch [
@@ -511,7 +398,7 @@ list-impl-Bal-a-read_place-returns-clause-missing known place at is i read after
     let low = known.loop-low.low in
     let entry = known.args.entry.now in
     let target = value known.args.key.now in
-    let sorted = reads-sorted bal.last bal.accounts _ bal.weights bal.starts known.ranges.self-invariant.settled place entry target at in
+    let sorted = reads-sorted bal.last bal.accounts _ bal.weights known.ranges.self-invariant.settled place entry target at in
     let sides = inv.4 sorted in
     let level : known.loop-low.high ≡ low = omega (inv.1 omega, known.loop-low-test.is) in
     elim known.after-if-low-end.branch [

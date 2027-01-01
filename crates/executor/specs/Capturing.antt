@@ -146,7 +146,7 @@ Trimmed store = (hash : List ℕ) → store hash ≡ coded (text (store hash))
 -- storage is, no code is missing, and each code is that of its hash.
 pub record Faithful (base : Base) (w : World) (codes : List (List ℕ × List ℕ)) (credits : List (List ℕ × U256)) (writes : List AccountWrite)
     : Type 0 where
-  pub committed : (coinbase : List ℕ) → leave (all_left writes [] credits coinbase None) (books base new_world) ≡ books base w
+  pub committed : (coinbase : List ℕ) → leave (all_left writes credits coinbase None) (books base new_world) ≡ books base w
   pub told : changed_by base w.accounts ≡ books base w
   pub once : Once writes
   pub opens : (now : Books) → now ≡ books base new_world → Opens writes now

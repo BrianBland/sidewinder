@@ -1,5 +1,8 @@
+#[path = "tests/rule_vectors.rs"]
+mod rule_vectors;
+
 use crate::header::parse_header;
-use crate::rule_vectors::HEADERS;
+use rule_vectors::HEADERS;
 use crate::rules::header_fault;
 use crate::rules::HeaderFault;
 use crate::ExecHeader;

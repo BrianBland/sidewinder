@@ -7,11 +7,9 @@ use crate::head::Limits;
 use crate::head::Span;
 use crate::head::Version;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Response {
-    pub version: Version,
     pub status: u16,
-    pub reason: Span,
     pub headers: Headers,
     pub keep_alive: bool,
     pub body: Span,
@@ -20,7 +18,6 @@ pub struct Response {
 
 pub fn reason_phrase(status: u16) -> &'static [u8] {
     match status {
-        101 => b"Switching Protocols",
         200 => b"OK",
         204 => b"No Content",
         400 => b"Bad Request",
@@ -51,33 +48,16 @@ pub fn status_for_error(error: Error) -> u16 {
     }
 }
 
-pub fn write_response_head_with_headers(
-    out: &mut Vec<u8>,
-    status: u16,
-    content_type: &[u8],
-    extra_headers: &[(&[u8], &[u8])],
-    content_length: usize,
-    keep_alive: bool,
-) {
+pub fn write_head(out: &mut Vec<u8>, status: u16, content_type: &[u8], headers: &[(&[u8], &[u8])], content_length: usize, keep_alive: bool) {
     out.extend_from_slice(b"HTTP/1.1 ");
     head::put_decimal(out, status as usize);
     out.push(b' ');
     out.extend_from_slice(reason_phrase(status));
     out.extend_from_slice(b"\r\n");
-    if content_type.len() > 0 {
-        out.extend_from_slice(b"Content-Type: ");
-        out.extend_from_slice(content_type);
-        out.extend_from_slice(b"\r\n");
+    if !content_type.is_empty() {
+        head::put_headers(out, &[(b"Content-Type", content_type)]);
     }
-    let mut index: usize = 0;
-    while index < extra_headers.len() {
-        let (name, value) = extra_headers[index];
-        out.extend_from_slice(name);
-        out.extend_from_slice(b": ");
-        out.extend_from_slice(value);
-        out.extend_from_slice(b"\r\n");
-        index += 1;
-    }
+    head::put_headers(out, headers);
     out.extend_from_slice(b"Content-Length: ");
     head::put_decimal(out, content_length);
     out.extend_from_slice(b"\r\n");
@@ -87,33 +67,14 @@ pub fn write_response_head_with_headers(
     out.extend_from_slice(b"\r\n");
 }
 
-pub fn write_response_head(out: &mut Vec<u8>, status: u16, content_type: &[u8], content_length: usize, keep_alive: bool) {
-    write_response_head_with_headers(out, status, content_type, &[], content_length, keep_alive);
-}
-
-pub fn write_response(out: &mut Vec<u8>, status: u16, content_type: &[u8], body: &[u8], keep_alive: bool) {
-    write_response_head(out, status, content_type, body.len(), keep_alive);
+pub fn write_response(out: &mut Vec<u8>, status: u16, content_type: &[u8], headers: &[(&[u8], &[u8])], body: &[u8], keep_alive: bool) {
+    write_head(out, status, content_type, headers, body.len(), keep_alive);
     out.extend_from_slice(body);
-}
-
-pub fn write_upgrade_response(out: &mut Vec<u8>, extra_headers: &[(&[u8], &[u8])]) {
-    out.extend_from_slice(b"HTTP/1.1 101 Switching Protocols\r\n");
-    let mut index: usize = 0;
-    while index < extra_headers.len() {
-        let (name, value) = extra_headers[index];
-        out.extend_from_slice(name);
-        out.extend_from_slice(b": ");
-        out.extend_from_slice(value);
-        out.extend_from_slice(b"\r\n");
-        index += 1;
-    }
-    out.extend_from_slice(b"\r\n");
 }
 
 pub(crate) struct Opening {
     pub version: Version,
     pub status: u16,
-    pub reason: Span,
     pub headers: Headers,
 }
 
@@ -136,15 +97,11 @@ impl Opening {
         }
         let version = head::parse_version(&input[0..8])?;
         let status = digit(input[9])? * 100 + digit(input[10])? * 10 + digit(input[11])?;
-        let mut reason = Span { start: line_end, end: line_end };
-        if line_end > 12 {
-            if input[12] != b' ' {
-                return Err(Error::BadStatusLine);
-            }
-            reason = Span { start: 13, end: line_end };
+        if line_end > 12 && input[12] != b' ' {
+            return Err(Error::BadStatusLine);
         }
         let headers = head::parse_header_lines(input, line_end + 2, head_end, max_headers)?;
-        Ok(Opening { version, status, reason, headers })
+        Ok(Opening { version, status, headers })
     }
 
     pub fn is_bodiless(&self) -> bool {
@@ -172,9 +129,7 @@ pub fn parse_response(input: &[u8], limits: &Limits) -> Result<Option<Response>,
         return Ok(None);
     }
     Ok(Some(Response {
-        version: opening.version,
         status: opening.status,
-        reason: opening.reason,
         headers: opening.headers,
         keep_alive: framing.keep_alive,
         body: Span { start: head_end, end: head_end + content_length },

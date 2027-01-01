@@ -1,5 +1,5 @@
-pub use roots::memo::{Leaf, LeafValue, Memo, MemoKey, Seen, SmallMemo, UNSETTLED, range_id, shared_nibbles};
-use std::sync::{Mutex, MutexGuard};
+pub use roots::memo::{Leaf, LeafValue, Memo, MemoKey, Seen, cell_key, memo_id, shared_nibbles};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 const SHELVES: usize = 16;
 
@@ -9,30 +9,33 @@ pub struct Shelf<V: LeafValue> {
     keeps: bool,
 }
 
+fn locked<V: LeafValue>(shard: &Mutex<Memo<V>>) -> MutexGuard<'_, Memo<V>> {
+    match shard.lock() {
+        Ok(shard) => shard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
 impl<V: LeafValue> Shelf<V> {
     pub fn new(budget: usize) -> Shelf<V> {
         Shelf { shards: (0..SHELVES).map(|_| Mutex::new(Memo::new(budget / SHELVES))).collect(), seen: Seen::new(), keeps: budget > 0 }
     }
 
     pub fn worth_keeping(&self, key: &MemoKey) -> bool {
-        self.keeps && self.seen.again(range_id(key))
+        self.keeps && self.seen.again(memo_id(key))
     }
 
     fn shard(&self, key: &MemoKey) -> Option<MutexGuard<'_, Memo<V>>> {
-        let at = range_id(key).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
-        let lock = self.shards.get(at as usize % SHELVES)?;
-        Some(match lock.lock() {
-            Ok(shard) => shard,
-            Err(poisoned) => poisoned.into_inner(),
-        })
+        let at = memo_id(key).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
+        self.shards.get(at as usize % SHELVES).map(locked)
     }
 
-    pub fn held(&self, key: &MemoKey) -> Option<usize> {
-        self.shard(key)?.held(key)
+    pub fn holds(&self, key: &MemoKey) -> bool {
+        self.shard(key).is_some_and(|shard| shard.holds(key))
     }
 
-    pub fn take(&self, key: &MemoKey) -> Option<Vec<Leaf<V>>> {
-        self.shard(key)?.take(key)
+    pub fn get(&self, key: &MemoKey) -> Option<Arc<Vec<Leaf<V>>>> {
+        self.shard(key)?.get(key)
     }
 
     pub fn put(&self, key: MemoKey, leaves: Vec<Leaf<V>>) {
@@ -47,21 +50,9 @@ impl<V: LeafValue> Shelf<V> {
         }
     }
 
-    pub fn restore(&self, keys: impl Iterator<Item = MemoKey>, lent: impl Iterator<Item = (MemoKey, Vec<Leaf<V>>)>) {
-        for key in keys {
-            self.remove(&key);
-        }
-        for (key, leaves) in lent {
-            self.put(key, leaves);
-        }
-    }
-
     pub fn trim(&self) {
         for shard in self.shards.iter() {
-            match shard.lock() {
-                Ok(mut shard) => shard.trim(),
-                Err(poisoned) => poisoned.into_inner().trim(),
-            }
+            locked(shard).trim();
         }
     }
 }

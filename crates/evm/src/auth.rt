@@ -32,7 +32,6 @@ pub enum AuthOutcome {
 const HALF_ORDER: U256 =
     U256([0xdfe9_2f46_681b_20a0, 0x5d57_6e73_57a4_501d, 0xffff_ffff_ffff_ffff, 0x7fff_ffff_ffff_ffff]);
 
-#[never_panics]
 pub fn authorization_digest(chain_id: U256, address: &Address, nonce: u64) -> B256
     ensures { result ≡ specs.keccak (specs.delegation_message (specs.value chain_id) address.now nonce) }
 {

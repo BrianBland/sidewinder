@@ -9,10 +9,8 @@ from Rattle.snap.crate.needs use
     leaves-check_order-leaves-init-goal, leaves-check_order-leaves-preserved-goal, leaves-check_order-returns-clause-complete-goal,
     leaves-check_order-returns-clause-sound-goal, leaves-check_order-returns-then-below-clause-complete-goal,
     leaves-check_order-returns-then-len-eq0-clause-complete-goal, leaves-check_order-returns-then-not-below-clause-complete-goal,
-    leaves-impl-Leaves-append-loop-index-init-goal, leaves-impl-Leaves-append-loop-index-preserved-goal, leaves-impl-Leaves-append-returns-goal,
-    leaves-impl-Leaves-formed-loop-index-preserved-goal, leaves-impl-Leaves-formed-returns-clause-sound-goal,
-    leaves-impl-Leaves-push-returns-clause-adds-goal, leaves-impl-Leaves-seal-returns-goal, leaves-impl-Leaves-truncate-returns-goal,
-    leaves-impl-Leaves-value-returns-goal
+    leaves-impl-Leaves-formed-loop-index-preserved-goal, leaves-impl-Leaves-formed-returns-clause-sound-goal, leaves-impl-Leaves-push-returns-clause-adds-goal,
+    leaves-impl-Leaves-seal-returns-goal, leaves-impl-Leaves-truncate-returns-goal, leaves-impl-Leaves-value-returns-goal
 from Rattle.snap.specs use Climb, Filled, Formed, Orderly, Rising, last_end, values
 from Rattle.snap.specs.Lemmas.Leaves use
     Ahead, added, climb-next, climb-stops, cut-length, end-in, fill-next, fill-stops, first-climbs, kept, last-take, rising-snoc, sealed, value-at, value-size
@@ -102,43 +100,6 @@ leaves-impl-Leaves-value-returns known formed inside =
     value-at leaves index known.if-index-eq0.start known.element-value.value at start
     ∙ ap Some (ap (λ b. take (known.element-value.value - known.if-index-eq0.start) (drop known.if-index-eq0.start b)) (sym bytes)
       ∙ (sym (drop-take known.if-index-eq0.start known.element-value.value known.deref-2.result.now) ∙ sym known.checked_subslice.ensures.picks))
-
-pub leaves-impl-Leaves-append-loop-index-init {𝓁} : leaves-impl-Leaves-append-loop-index-init-goal {𝓁}
-leaves-impl-Leaves-append-loop-index-init known =
-    (omega, λ formed _ _. (formed, sym (append-nil known.args.self.old.keys), sym (append-nil (values known.args.self.old)), omega))
-
-pub leaves-impl-Leaves-append-loop-index-preserved {𝓁} : leaves-impl-Leaves-append-loop-index-preserved-goal {𝓁}
-leaves-impl-Leaves-append-loop-index-preserved known =
-    let other = known.args.other.now in
-    let first = known.args.self.old in
-    let index = known.loop-index.index in
-    let next : known.index.result ≡ suc index = known.index.is ∙ omega in
-    let inside : index < length other.keys = omega only (known.loop-index-test.is, known.len.ensures.value) in
-    (omega only (next, inside), λ formed good fits.
-      let (now, keys, all, size) = known.loop-index.invariant.1 formed good fits in
-      let here = known.value.ensures.value good inside in
-      let (e, at) = has_some other.ends index (omega (inside, good.0.0)) in
-      let more = value-size other index e known.value.result.now good at here in
-      let high = end-in 0 other.ends (length other.bytes) index e good.0.1 at in
-      let (new, keys-is, values-is) = known.push.ensures.adds now (omega (size, more, high, fits)) in
-      let key : get_elem? other.keys index ≡ Some known.element-value.value = ap (λ l. get_elem? l index) (sym known.deref.ensures.value) ∙ known.element-value.is in
-      (new,
-       keys-is ∙ (ap (λ l. l ++ [ known.element-value.value ]) keys ∙ (append_assoc first.keys (take index other.keys) [ known.element-value.value ]
-         ∙ ap (λ l. first.keys ++ l) (sym (take_next other.keys index key) ∙ ap (λ n. take n other.keys) (sym known.index.is)))),
-       values-is ∙ (ap (λ l. l ++ [ known.value.result.now ]) all ∙ (append_assoc (values first) (take index (values other)) [ known.value.result.now ]
-         ∙ ap (λ l. values first ++ l) (sym (take_next (values other) index here) ∙ ap (λ n. take n (values other)) (sym known.index.is)))),
-       omega only (known.push.ensures.grows, size, more, last-take 0 other.ends index e at, ap (λ n. last_end 0 (take n other.ends)) next)))
-
-pub leaves-impl-Leaves-append-returns {𝓁} : leaves-impl-Leaves-append-returns-goal {𝓁}
-leaves-impl-Leaves-append-returns known formed good fits =
-    let other = known.args.other.now in
-    let first = known.args.self.old in
-    let index = known.loop-index.index in
-    let done : length other.keys ≤ index = omega (known.loop-index-test.is, known.len.ensures.value) in
-    let (now, keys, all, size) = known.loop-index.invariant.1 formed good fits in
-    subst (λ (it : Leaves). Formed it × (it.keys ≡ first.keys ++ other.keys) × (values it ≡ values first ++ values other)) (sym known.end-self)
-      (now, keys ∙ ap (λ l. first.keys ++ l) (take_of_length-le other.keys done),
-       all ∙ ap (λ l. values first ++ l) (take_of_length-le (values other) (omega (done, cut-length other.bytes 0 other.ends, good.0.0))))
 
 pub leaves-check_order-returns-then-below-clause-complete {𝓁} : leaves-check_order-returns-then-below-clause-complete-goal {𝓁}
 leaves-check_order-returns-then-below-clause-complete known formed good =

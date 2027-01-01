@@ -1,12 +1,15 @@
 import argparse
 import http.client
 import json
+import os
 import random
 import sys
 import threading
 import time
 
-MASK = (1 << 64) - 1
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ethereum import keccak
+
 EMPTY_ROOT = bytes.fromhex("56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421")
 EMPTY_CODE = bytes.fromhex("c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470")
 STATE_GONE = -32000
@@ -14,65 +17,6 @@ NOT_FOUND = -32001
 PRUNED = 4444
 INVALID_PARAMS = -32602
 MOST_KEYS = 1024
-
-
-def round_constants():
-    constants, register = [], 1
-    for _ in range(24):
-        constant = 0
-        for bit in range(7):
-            if register & 1:
-                constant ^= 1 << ((1 << bit) - 1)
-            register = (register << 1) ^ (0x171 if register & 0x80 else 0)
-        constants.append(constant)
-    return constants
-
-
-def lane_moves():
-    moves, x, y = [], 1, 0
-    for step in range(24):
-        source = x + 5 * y
-        x, y = y, (2 * x + 3 * y) % 5
-        moves.append((source, x + 5 * y, (step + 1) * (step + 2) // 2 % 64))
-    return moves
-
-
-ROUNDS = round_constants()
-MOVES = lane_moves()
-
-
-def permute(lanes):
-    moved = [0] * 25
-    for constant in ROUNDS:
-        c0, c1, c2, c3, c4 = [lanes[x] ^ lanes[x + 5] ^ lanes[x + 10] ^ lanes[x + 15] ^ lanes[x + 20] for x in range(5)]
-        mix = (
-            c4 ^ (c1 << 1 & MASK | c1 >> 63),
-            c0 ^ (c2 << 1 & MASK | c2 >> 63),
-            c1 ^ (c3 << 1 & MASK | c3 >> 63),
-            c2 ^ (c4 << 1 & MASK | c4 >> 63),
-            c3 ^ (c0 << 1 & MASK | c0 >> 63),
-        )
-        moved[0] = lanes[0] ^ mix[0]
-        for source, target, turn in MOVES:
-            lane = lanes[source] ^ mix[source % 5]
-            moved[target] = lane << turn & MASK | lane >> (64 - turn)
-        for y in range(0, 25, 5):
-            a, b, c, d, e = moved[y : y + 5]
-            lanes[y : y + 5] = a ^ (~b & c), b ^ (~c & d), c ^ (~d & e), d ^ (~e & a), e ^ (~a & b)
-        lanes[0] ^= constant
-
-
-def keccak(data):
-    padded = bytearray(data)
-    padded += bytes(136 - len(data) % 136)
-    padded[len(data)] ^= 1
-    padded[-1] ^= 0x80
-    lanes = [0] * 25
-    for start in range(0, len(padded), 136):
-        for index in range(17):
-            lanes[index] ^= int.from_bytes(padded[start + 8 * index : start + 8 * index + 8], "little")
-        permute(lanes)
-    return b"".join(lane.to_bytes(8, "little") for lane in lanes[:4])
 
 
 class Wrong(Exception):

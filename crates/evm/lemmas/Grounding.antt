@@ -10,7 +10,7 @@ from Rattle.evm.specs.Lemmas.Grown use Every, Grown, every_adjust, every_append,
 from Rattle.evm.specs.Lemmas.NoTrace use Fit, fits_on, leave_back, leave_small, leave_stamped, revert_alike, run_back, step_fits
 from Rattle.evm.specs.Lemmas.Recording use adjust_same, map_append
 from Rattle.evm.specs.Op use
-    create, destroy, emit, load_account, load_code, load_slot, load_transient, set_balance, set_code, set_nonce, set_tag, store, store_transient, touch, warm_account, warm_slot
+    create, destroy, emit, load_account, load_code, load_slot, load_transient, set_balance, set_code, set_nonce, store, store_transient, touch, warm_account, warm_slot
 from Rattle.evm.types use journal-Fleeting as Fleeting, journal-Slot as Slot, types-AccountInfo as AccountInfo
 from Rattle.evm.types.journal-Undo use
     AccountWarmed, Balance, Code, Created, Destroyed, Nonce, SlotWarmed, Storage, Touched, Transient
@@ -70,7 +70,7 @@ mod _ (base : Base) where
   step_based (warm_account i) w _ = every_adjust Based i _ w.accounts (λ _ _ it. record { info = it.info; slots = it.slots; wiped = it.wiped })
   step_based (warm_slot i j) w _ =
       every_adjust Based i _ w.accounts (λ a _. one_slot j (warmed (u32 w.tx)) a (warm_based a.address a.storage_cleared (u32 w.tx)))
-  step_based (store i j _ _) w _ = every_adjust Based i _ w.accounts (λ a _. one_slot j _ a (λ _ was. was))
+  step_based (store i j _) w _ = every_adjust Based i _ w.accounts (λ a _. one_slot j _ a (λ _ was. was))
   step_based (store_transient _ _) _ _ = λ all. all
   step_based (create i) w _ =
       every_adjust Based i _ w.accounts
@@ -100,7 +100,6 @@ mod _ (base : Base) where
           wiped = it.wiped
         })
   step_based (load_transient _ _) _ _ = λ all. all
-  step_based (set_tag i j _) w _ = every_adjust Based i _ w.accounts (λ a _. one_slot j _ a (λ _ was. was))
 
   slot_carried : (address : List ℕ) (cleared : Bool) (now : ℕ) (s t : Slot) → SlotAlike now s t → From address cleared s → From address cleared t
   slot_carried address cleared now s t look was =
@@ -222,7 +221,7 @@ Went _ (AccountWarmed _) = ⊤
 Went _ (SlotWarmed _ _) = ⊤
 Went _ (Balance _ _) = ⊤
 Went _ (Nonce _ _) = ⊤
-Went _ (Storage _ _ _ _) = ⊤
+Went _ (Storage _ _ _) = ⊤
 Went _ (Transient _ _) = ⊤
 Went _ (Touched _) = ⊤
 Went _ (Created _ _ _ _) = ⊤
@@ -243,7 +242,7 @@ undone_loads (SlotWarmed i _) w = adjust_same _ _ (λ _. refl) i w.accounts
 undone_loads (Balance i _) w = adjust_same _ _ (λ _. refl) i w.accounts
 undone_loads (Nonce i _) w = adjust_same _ _ (λ _. refl) i w.accounts
 undone_loads (Code i _) w = adjust_same _ _ (λ _. refl) i w.accounts
-undone_loads (Storage i _ _ _) w = adjust_same _ _ (λ _. refl) i w.accounts
+undone_loads (Storage i _ _) w = adjust_same _ _ (λ _. refl) i w.accounts
 undone_loads (Transient _ _) _ = refl
 undone_loads (Touched i) w = adjust_same _ _ (λ _. refl) i w.accounts
 undone_loads (Created i _ _ _) w = adjust_same _ _ (λ _. refl) i w.accounts
@@ -260,7 +259,7 @@ undone_codeless (Code i before) w went =
         let it = went none in
         subst (λ o. (before.0 ≡ (info_or_empty o).code_hash) ⊎ (before.0 ≡ empty_code_hash))
           (some-injective _ _ (sym it.1 ∙ at_load w.accounts i a found)) it.2)
-undone_codeless (Storage i _ _ _) w _ = every_adjust Codeless i _ w.accounts (λ _ _ it. it)
+undone_codeless (Storage i _ _) w _ = every_adjust Codeless i _ w.accounts (λ _ _ it. it)
 undone_codeless (Transient _ _) _ _ = λ all. all
 undone_codeless (Touched i) w _ = every_adjust Codeless i _ w.accounts (λ _ _ it. it)
 undone_codeless (Created i _ _ _) w _ = every_adjust Codeless i _ w.accounts (λ _ _ it. it)
@@ -327,7 +326,7 @@ more_loads loads more (entry ∷ rest) all = (one entry all.0, more_loads loads 
     one (SlotWarmed _ _) _ = tt
     one (Balance _ _) _ = tt
     one (Nonce _ _) _ = tt
-    one (Storage _ _ _ _) _ = tt
+    one (Storage _ _ _) _ = tt
     one (Transient _ _) _ = tt
     one (Touched _) _ = tt
     one (Created _ _ _ _) _ = tt
@@ -346,7 +345,7 @@ step_told _ (set_code i _ _) w fit =
 step_told _ (warm_account i) w _ = one_told i _ _ w (λ _. refl) (λ _ it. it) (λ _ _ _. maybe _ _ _ tt)
 step_told _ (warm_slot i j) w _ =
     one_told i _ _ w (λ _. refl) (λ _ it. it) (λ a _ _. maybe_slot _ _ (λ _. maybe _ _ _ tt) (get_elem? a.slots j))
-step_told _ (store i j _ _) w _ =
+step_told _ (store i j _) w _ =
     one_told i _ _ w (λ _. refl) (λ _ it. it) (λ a _ _. maybe_slot _ _ (λ _. maybe _ _ _ tt) (get_elem? a.slots j))
 step_told _ (store_transient p v) w _ = λ it. record {
     accounts = it.accounts;
@@ -368,7 +367,6 @@ step_told _ (load_account address loaded read) w _ = λ it. record {
 step_told _ (load_code i _) w _ = quiet_told i _ w (λ _. refl) (λ _ _ none. absurd (grind only none))
 step_told _ (load_slot i _ _ _) w _ = quiet_told i _ w (λ _. refl) (λ _ it. it)
 step_told _ (load_transient _ _) _ _ = λ it. record { accounts = it.accounts; undo = it.undo }
-step_told _ (set_tag i _ _) w _ = quiet_told i _ w (λ _. refl) (λ _ it. it)
 
 run_told : (base : Base) (acts : Acts) (w : World) → Fit w → Possible base acts w → Told w → Told (run acts w)
 run_told _ done _ _ _ it = it

@@ -137,7 +137,9 @@ impl Path {
         true
     }
 
-    pub fn as_slice(&self) -> &[u8] {
+    pub fn as_slice(&self) -> &[u8]
+        ensures { length result.now ≤ 64 }
+    {
         let len = if self.len <= MAX_DEPTH { self.len } else { MAX_DEPTH };
         &self.bytes[0..len]
     }

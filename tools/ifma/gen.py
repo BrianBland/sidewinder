@@ -1,6 +1,5 @@
 import argparse
 import random
-import sys
 
 P = 2**256 - 2**32 - 977
 K = 0x1000003D1

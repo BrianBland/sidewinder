@@ -39,18 +39,6 @@ impl U256 {
 
     #[inline]
     #[total]
-    pub fn from_bool(value: bool) -> U256
-        ensures { specs.value result ≡ cond value 1 0 }
-    {
-        if value {
-            U256::ONE
-        } else {
-            U256::ZERO
-        }
-    }
-
-    #[inline]
-    #[total]
     pub fn from_be_bytes(bytes: &[u8; 32]) -> U256
         ensures { specs.value result ≡ specs.of_big_endian bytes.now }
     {
@@ -121,14 +109,6 @@ impl U256 {
         U256([first, second, third, fourth])
     }
 
-    pub fn try_from_be_slice(bytes: &[u8]) -> Option<U256> {
-        if bytes.len() > 32 {
-            None
-        } else {
-            Some(U256::from_be_slice(bytes))
-        }
-    }
-
     #[inline]
     #[total]
     pub fn low_u64(self) -> u64
@@ -163,14 +143,6 @@ impl U256 {
 
     #[inline]
     #[total]
-    pub fn fits_usize(self) -> bool
-        ensures { result ≡ ltb (specs.value self) (2 ^ 64) }
-    {
-        self.fits_u64()
-    }
-
-    #[inline]
-    #[total]
     pub fn as_u64_saturating(self) -> u64
         ensures { result ≡ min (specs.value self) (2 ^ 64 - 1) }
     {
@@ -179,14 +151,6 @@ impl U256 {
         } else {
             0xffff_ffff_ffff_ffff
         }
-    }
-
-    #[inline]
-    #[total]
-    pub fn as_usize_saturating(self) -> usize
-        ensures { result ≡ min (specs.value self) (2 ^ 64 - 1) % 2 ^ usize_bits }
-    {
-        self.as_u64_saturating() as usize
     }
 
     #[inline]
@@ -213,14 +177,6 @@ impl U512 {
         ensures { specs.value result ≡ specs.wide self % 2 ^ 256 }
     {
         U256([self.0[0], self.0[1], self.0[2], self.0[3]])
-    }
-
-    #[inline]
-    #[total]
-    pub fn high_u256(self) -> U256
-        ensures { specs.value result ≡ specs.wide self / 2 ^ 256 }
-    {
-        U256([self.0[4], self.0[5], self.0[6], self.0[7]])
     }
 
     #[inline]

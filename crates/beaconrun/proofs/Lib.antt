@@ -2,6 +2,9 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Rattle.beaconrun.crate.needs use
+    runner-impl-Runner-D-C-O-settled-is_broken-allowed-goal,
+    runner-impl-Runner-D-C-O-replay-oldest-allowed-goal,
+    runner-impl-Runner-D-C-O-replay-oldest-2-allowed-goal,
     runner-impl-Runner-D-C-O-advance-is_some_and-allowed-goal,
     runner-impl-Runner-D-C-O-advance-map-judged-allowed-goal,
     runner-impl-Runner-D-C-O-advance-now_ms-now-allowed-goal,
@@ -24,32 +27,34 @@ from Rattle.beaconrun.crate.needs use
     runner-impl-Runner-D-C-O-blocks-nanos-started-allowed-goal,
     runner-impl-Runner-D-C-O-checked-feed-allowed-goal,
     runner-impl-Runner-D-C-O-checked-hand_out-allowed-goal,
-    runner-impl-Runner-D-C-O-checked-map-rooted-allowed-goal,
     runner-impl-Runner-D-C-O-checked-now_ms-now-allowed-goal,
     runner-impl-Runner-D-C-O-checked-park-allowed-goal,
-    runner-impl-Runner-D-C-O-checked-position-allowed-goal,
     runner-impl-Runner-D-C-O-checked-tell-allowed-goal,
     runner-impl-Runner-D-C-O-checked-then-block-allowed-goal,
-    runner-impl-Runner-D-C-O-column-any-allowed-goal,
+    runner-impl-Runner-D-C-O-column-lacks-allowed-goal,
     runner-impl-Runner-D-C-O-column-body-body-allowed-goal,
     runner-impl-Runner-D-C-O-column-filter-halted-allowed-goal,
     runner-impl-Runner-D-C-O-column-keep_column-allowed-goal,
     runner-impl-Runner-D-C-O-column-nanos-started-allowed-goal,
     runner-impl-Runner-D-C-O-column-retain-allowed-goal,
     runner-impl-Runner-D-C-O-envelope-feed-allowed-goal,
-    runner-impl-Runner-D-C-O-envelope-filter-halted-allowed-goal,
-    runner-impl-Runner-D-C-O-envelope-hold-allowed-goal,
-    runner-impl-Runner-D-C-O-envelope-payload_here-allowed-goal,
-    runner-impl-Runner-D-C-O-envelope-shelf_mut-allowed-goal,
+    runner-impl-Runner-D-C-O-payload-filter-halted-allowed-goal,
+    runner-impl-Runner-D-C-O-payload-hold-allowed-goal,
+    runner-impl-Runner-D-C-O-piece-lacks-allowed-goal,
+    runner-impl-Runner-D-C-O-payload-now_ms-allowed-goal,
+    runner-impl-Runner-D-C-O-payload-lack-allowed-goal,
+    runner-impl-Runner-D-C-O-payload-is_some_and-allowed-goal,
+    runner-impl-Runner-D-C-O-payload-facts-allowed-goal,
+    runner-impl-Runner-D-C-O-payload-payload_here-allowed-goal,
+    runner-impl-Runner-D-C-O-payload-shelf_mut-allowed-goal,
     runner-impl-Runner-D-C-O-hear-now-slot-allowed-goal,
-    runner-impl-Runner-D-C-O-hear-map_err-allowed-goal,
     runner-impl-Runner-D-C-O-hear-near-allowed-goal,
     runner-impl-Runner-D-C-O-hear-now_ms-now-allowed-goal,
     runner-impl-Runner-D-C-O-hear-park-allowed-goal,
-    runner-impl-Runner-D-C-O-hear-study_head-allowed-goal,
     runner-impl-Runner-D-C-O-hear-tell-allowed-goal,
+    runner-impl-Runner-D-C-O-hear-tell-in-Ignore-allowed-goal,
     runner-impl-Runner-D-C-O-hear-tell-in-Some-allowed-goal,
-    runner-impl-Runner-D-C-O-hear-tell-in_default-allowed-goal,
+    runner-impl-Runner-D-C-O-hear-tell-in-Reject-allowed-goal,
     runner-impl-Runner-D-C-O-judged-is_some_and-allowed-goal,
     runner-impl-Runner-D-C-O-judged-judged-allowed-goal,
     runner-impl-Runner-D-C-O-judged-map_err-gone-allowed-goal,
@@ -85,7 +90,6 @@ from Rattle.beaconrun.crate.needs use
     runner-impl-Runner-D-C-O-look-is_some_and-reorg-allowed-goal,
     runner-impl-Runner-D-C-O-look-map_err-head-allowed-goal,
     runner-impl-Runner-D-C-O-look-note-allowed-goal,
-    runner-impl-Runner-D-C-O-look-show-allowed-goal,
     runner-impl-Runner-D-C-O-look-spent-allowed-goal,
     runner-impl-Runner-D-C-O-look-tell-allowed-goal,
     runner-impl-Runner-D-C-O-look-tidy-allowed-goal,
@@ -130,12 +134,9 @@ from Rattle.beaconrun.crate.needs use
     runner-impl-Runner-D-C-O-replay-shelf_mut-allowed-goal,
     runner-impl-Runner-D-C-O-replay-spent-allowed-goal,
     runner-impl-Runner-D-C-O-replay-states-saved-allowed-goal,
-    runner-impl-Runner-D-C-O-replay-store-2-allowed-goal,
-    runner-impl-Runner-D-C-O-replay-store-allowed-goal,
     runner-impl-Runner-D-C-O-replay-take_unsummed-allowed-goal,
     runner-impl-Runner-D-C-O-replay-walker-allowed-goal,
     runner-impl-Runner-D-C-O-restart-again-disk-allowed-goal,
-    runner-impl-Runner-D-C-O-restart-clear-5-allowed-goal,
     runner-impl-Runner-D-C-O-restart-disk_holds-allowed-goal,
     runner-impl-Runner-D-C-O-restart-disk_holds-in-Ok-allowed-goal,
     runner-impl-Runner-D-C-O-restart-drop-disk-allowed-goal,
@@ -159,15 +160,11 @@ from Rattle.beaconrun.crate.needs use
     runner-impl-Runner-D-C-O-save-spent-allowed-goal,
     runner-impl-Runner-D-C-O-settled-disk_holds-allowed-goal,
     runner-impl-Runner-D-C-O-settled-drop-done-allowed-2-goal,
-    runner-impl-Runner-D-C-O-settled-faults-allowed-goal,
-    runner-impl-Runner-D-C-O-settled-faults-then-faults-gt0-allowed-goal,
     runner-impl-Runner-D-C-O-settled-map-allowed-goal,
     runner-impl-Runner-D-C-O-settled-map-in-Lost-allowed-goal,
     runner-impl-Runner-D-C-O-standing-map-allowed-goal,
     runner-impl-Runner-D-C-O-standing-nanos-started-allowed-goal,
-    runner-impl-Runner-D-C-O-step-answer-allowed-goal,
     runner-impl-Runner-D-C-O-step-disk_holds-allowed-goal,
-    runner-impl-Runner-D-C-O-step-drop-event-allowed-goal,
     runner-impl-Runner-D-C-O-step-map-allowed-goal,
     runner-impl-Runner-D-C-O-step-map-done-allowed-goal,
     runner-impl-Runner-D-C-O-step-now_ms-allowed-goal,
@@ -175,11 +172,7 @@ from Rattle.beaconrun.crate.needs use
     runner-impl-Runner-D-C-O-step-sync-allowed-goal,
     runner-impl-Runner-D-C-O-take-body-allowed-goal,
     runner-impl-Runner-D-C-O-take-close-allowed-goal,
-    runner-impl-Runner-D-C-O-take-compare-allowed-goal,
     runner-impl-Runner-D-C-O-take-contradicted-allowed-goal,
-    runner-impl-Runner-D-C-O-take-drop-event-allowed-2-goal,
-    runner-impl-Runner-D-C-O-take-drop-event-allowed-goal,
-    runner-impl-Runner-D-C-O-take-drop-job-allowed-goal,
     runner-impl-Runner-D-C-O-take-facts-allowed-goal,
     runner-impl-Runner-D-C-O-take-feed_asked-allowed-goal,
     runner-impl-Runner-D-C-O-take-payload_here-allowed-goal,
@@ -197,7 +190,6 @@ from Rattle.beaconrun.crate.needs use
     runner-impl-Runner-D-C-O-turn-nanos-started-allowed-goal,
     runner-impl-Runner-D-C-O-turn-near-allowed-goal,
     runner-impl-Runner-D-C-O-turn-note-allowed-goal,
-    runner-impl-Runner-D-C-O-turn-note-in-Err-allowed-goal,
     runner-impl-Runner-D-C-O-turn-now-slot-allowed-goal,
     runner-impl-Runner-D-C-O-turn-retain-allowed-goal,
     runner-impl-Runner-D-C-O-turn-shelf_mut-allowed-goal,
@@ -291,8 +283,8 @@ runner-impl-Runner-D-C-O-checked-tell-allowed known = λ _ _. unmarked
 pub runner-impl-Runner-D-C-O-checked-then-block-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-checked-then-block-allowed-goal {𝓁}
 runner-impl-Runner-D-C-O-checked-then-block-allowed known = λ _ _. unmarked
 
-pub runner-impl-Runner-D-C-O-column-any-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-column-any-allowed-goal {𝓁}
-runner-impl-Runner-D-C-O-column-any-allowed known = λ _ _. unmarked
+pub runner-impl-Runner-D-C-O-column-lacks-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-column-lacks-allowed-goal {𝓁}
+runner-impl-Runner-D-C-O-column-lacks-allowed known = λ _ _. unmarked
 
 pub runner-impl-Runner-D-C-O-column-body-body-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-column-body-body-allowed-goal {𝓁}
 runner-impl-Runner-D-C-O-column-body-body-allowed known = λ _ _. unmarked
@@ -312,20 +304,32 @@ runner-impl-Runner-D-C-O-column-retain-allowed known = λ _ _. unmarked
 pub runner-impl-Runner-D-C-O-envelope-feed-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-envelope-feed-allowed-goal {𝓁}
 runner-impl-Runner-D-C-O-envelope-feed-allowed known = λ _ _. unmarked
 
-pub runner-impl-Runner-D-C-O-envelope-filter-halted-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-envelope-filter-halted-allowed-goal {𝓁}
-runner-impl-Runner-D-C-O-envelope-filter-halted-allowed known = λ _ _. unmarked
+pub runner-impl-Runner-D-C-O-payload-filter-halted-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-payload-filter-halted-allowed-goal {𝓁}
+runner-impl-Runner-D-C-O-payload-filter-halted-allowed known = λ _ _. unmarked
 
-pub runner-impl-Runner-D-C-O-envelope-hold-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-envelope-hold-allowed-goal {𝓁}
-runner-impl-Runner-D-C-O-envelope-hold-allowed known = λ _ _. unmarked
+pub runner-impl-Runner-D-C-O-payload-hold-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-payload-hold-allowed-goal {𝓁}
+runner-impl-Runner-D-C-O-payload-hold-allowed known = λ _ _. unmarked
 
-pub runner-impl-Runner-D-C-O-envelope-payload_here-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-envelope-payload_here-allowed-goal {𝓁}
-runner-impl-Runner-D-C-O-envelope-payload_here-allowed known = λ _ _. unmarked
+pub runner-impl-Runner-D-C-O-piece-lacks-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-piece-lacks-allowed-goal {𝓁}
+runner-impl-Runner-D-C-O-piece-lacks-allowed known = λ _ _. unmarked
 
-pub runner-impl-Runner-D-C-O-envelope-shelf_mut-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-envelope-shelf_mut-allowed-goal {𝓁}
-runner-impl-Runner-D-C-O-envelope-shelf_mut-allowed known = λ _ _. unmarked
+pub runner-impl-Runner-D-C-O-payload-now_ms-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-payload-now_ms-allowed-goal {𝓁}
+runner-impl-Runner-D-C-O-payload-now_ms-allowed known = λ _ _. unmarked
 
-pub runner-impl-Runner-D-C-O-hear-map_err-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-hear-map_err-allowed-goal {𝓁}
-runner-impl-Runner-D-C-O-hear-map_err-allowed known = λ _ _. unmarked
+pub runner-impl-Runner-D-C-O-payload-lack-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-payload-lack-allowed-goal {𝓁}
+runner-impl-Runner-D-C-O-payload-lack-allowed known = λ _ _. unmarked
+
+pub runner-impl-Runner-D-C-O-payload-is_some_and-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-payload-is_some_and-allowed-goal {𝓁}
+runner-impl-Runner-D-C-O-payload-is_some_and-allowed known = λ _ _. unmarked
+
+pub runner-impl-Runner-D-C-O-payload-facts-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-payload-facts-allowed-goal {𝓁}
+runner-impl-Runner-D-C-O-payload-facts-allowed known = λ _ _. unmarked
+
+pub runner-impl-Runner-D-C-O-payload-payload_here-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-payload-payload_here-allowed-goal {𝓁}
+runner-impl-Runner-D-C-O-payload-payload_here-allowed known = λ _ _. unmarked
+
+pub runner-impl-Runner-D-C-O-payload-shelf_mut-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-payload-shelf_mut-allowed-goal {𝓁}
+runner-impl-Runner-D-C-O-payload-shelf_mut-allowed known = λ _ _. unmarked
 
 pub runner-impl-Runner-D-C-O-hear-near-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-hear-near-allowed-goal {𝓁}
 runner-impl-Runner-D-C-O-hear-near-allowed known = λ _ _. unmarked
@@ -336,17 +340,17 @@ runner-impl-Runner-D-C-O-hear-now_ms-now-allowed known = λ _ _. unmarked
 pub runner-impl-Runner-D-C-O-hear-park-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-hear-park-allowed-goal {𝓁}
 runner-impl-Runner-D-C-O-hear-park-allowed known = λ _ _. unmarked
 
-pub runner-impl-Runner-D-C-O-hear-study_head-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-hear-study_head-allowed-goal {𝓁}
-runner-impl-Runner-D-C-O-hear-study_head-allowed known = λ _ _. unmarked
-
 pub runner-impl-Runner-D-C-O-hear-tell-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-hear-tell-allowed-goal {𝓁}
 runner-impl-Runner-D-C-O-hear-tell-allowed known = λ _ _. unmarked
+
+pub runner-impl-Runner-D-C-O-hear-tell-in-Ignore-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-hear-tell-in-Ignore-allowed-goal {𝓁}
+runner-impl-Runner-D-C-O-hear-tell-in-Ignore-allowed known = λ _ _. unmarked
 
 pub runner-impl-Runner-D-C-O-hear-tell-in-Some-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-hear-tell-in-Some-allowed-goal {𝓁}
 runner-impl-Runner-D-C-O-hear-tell-in-Some-allowed known = λ _ _. unmarked
 
-pub runner-impl-Runner-D-C-O-hear-tell-in_default-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-hear-tell-in_default-allowed-goal {𝓁}
-runner-impl-Runner-D-C-O-hear-tell-in_default-allowed known = λ _ _. unmarked
+pub runner-impl-Runner-D-C-O-hear-tell-in-Reject-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-hear-tell-in-Reject-allowed-goal {𝓁}
+runner-impl-Runner-D-C-O-hear-tell-in-Reject-allowed known = λ _ _. unmarked
 
 pub runner-impl-Runner-D-C-O-judged-is_some_and-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-judged-is_some_and-allowed-goal {𝓁}
 runner-impl-Runner-D-C-O-judged-is_some_and-allowed known = λ _ _. unmarked
@@ -452,9 +456,6 @@ runner-impl-Runner-D-C-O-look-map_err-head-allowed known = λ _ _. unmarked
 
 pub runner-impl-Runner-D-C-O-look-note-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-look-note-allowed-goal {𝓁}
 runner-impl-Runner-D-C-O-look-note-allowed known = λ _ _. unmarked
-
-pub runner-impl-Runner-D-C-O-look-show-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-look-show-allowed-goal {𝓁}
-runner-impl-Runner-D-C-O-look-show-allowed known = λ _ _. unmarked
 
 pub runner-impl-Runner-D-C-O-look-spent-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-look-spent-allowed-goal {𝓁}
 runner-impl-Runner-D-C-O-look-spent-allowed known = λ _ _. unmarked
@@ -588,12 +589,6 @@ runner-impl-Runner-D-C-O-replay-spent-allowed known = λ _ _. unmarked
 pub runner-impl-Runner-D-C-O-replay-states-saved-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-replay-states-saved-allowed-goal {𝓁}
 runner-impl-Runner-D-C-O-replay-states-saved-allowed known = λ _ _. unmarked
 
-pub runner-impl-Runner-D-C-O-replay-store-2-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-replay-store-2-allowed-goal {𝓁}
-runner-impl-Runner-D-C-O-replay-store-2-allowed known = λ _ _. unmarked
-
-pub runner-impl-Runner-D-C-O-replay-store-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-replay-store-allowed-goal {𝓁}
-runner-impl-Runner-D-C-O-replay-store-allowed known = λ _ _. unmarked
-
 pub runner-impl-Runner-D-C-O-replay-take_unsummed-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-replay-take_unsummed-allowed-goal {𝓁}
 runner-impl-Runner-D-C-O-replay-take_unsummed-allowed known = λ _ _. unmarked
 
@@ -602,9 +597,6 @@ runner-impl-Runner-D-C-O-replay-walker-allowed known = λ _ _. unmarked
 
 pub runner-impl-Runner-D-C-O-restart-again-disk-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-restart-again-disk-allowed-goal {𝓁}
 runner-impl-Runner-D-C-O-restart-again-disk-allowed known = λ _ _. unmarked
-
-pub runner-impl-Runner-D-C-O-restart-clear-5-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-restart-clear-5-allowed-goal {𝓁}
-runner-impl-Runner-D-C-O-restart-clear-5-allowed known = λ _ _. unmarked
 
 pub runner-impl-Runner-D-C-O-restart-disk_holds-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-restart-disk_holds-allowed-goal {𝓁}
 runner-impl-Runner-D-C-O-restart-disk_holds-allowed known = λ _ _. unmarked
@@ -672,12 +664,6 @@ runner-impl-Runner-D-C-O-settled-disk_holds-allowed known = λ _ _. unmarked
 pub runner-impl-Runner-D-C-O-settled-drop-done-allowed-2 {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-settled-drop-done-allowed-2-goal {𝓁}
 runner-impl-Runner-D-C-O-settled-drop-done-allowed-2 known = λ _ _. unmarked
 
-pub runner-impl-Runner-D-C-O-settled-faults-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-settled-faults-allowed-goal {𝓁}
-runner-impl-Runner-D-C-O-settled-faults-allowed known = λ _ _. unmarked
-
-pub runner-impl-Runner-D-C-O-settled-faults-then-faults-gt0-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-settled-faults-then-faults-gt0-allowed-goal {𝓁}
-runner-impl-Runner-D-C-O-settled-faults-then-faults-gt0-allowed known = λ _ _. unmarked
-
 pub runner-impl-Runner-D-C-O-settled-map-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-settled-map-allowed-goal {𝓁}
 runner-impl-Runner-D-C-O-settled-map-allowed known = λ _ _. unmarked
 
@@ -690,14 +676,8 @@ runner-impl-Runner-D-C-O-standing-map-allowed known = λ _ _. unmarked
 pub runner-impl-Runner-D-C-O-standing-nanos-started-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-standing-nanos-started-allowed-goal {𝓁}
 runner-impl-Runner-D-C-O-standing-nanos-started-allowed known = λ _ _. unmarked
 
-pub runner-impl-Runner-D-C-O-step-answer-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-step-answer-allowed-goal {𝓁}
-runner-impl-Runner-D-C-O-step-answer-allowed known = λ _ _. unmarked
-
 pub runner-impl-Runner-D-C-O-step-disk_holds-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-step-disk_holds-allowed-goal {𝓁}
 runner-impl-Runner-D-C-O-step-disk_holds-allowed known = λ _ _. unmarked
-
-pub runner-impl-Runner-D-C-O-step-drop-event-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-step-drop-event-allowed-goal {𝓁}
-runner-impl-Runner-D-C-O-step-drop-event-allowed known = λ _ _. unmarked
 
 pub runner-impl-Runner-D-C-O-step-map-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-step-map-allowed-goal {𝓁}
 runner-impl-Runner-D-C-O-step-map-allowed known = λ _ _. unmarked
@@ -720,20 +700,8 @@ runner-impl-Runner-D-C-O-take-body-allowed known = λ _ _. unmarked
 pub runner-impl-Runner-D-C-O-take-close-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-take-close-allowed-goal {𝓁}
 runner-impl-Runner-D-C-O-take-close-allowed known = λ _ _. unmarked
 
-pub runner-impl-Runner-D-C-O-take-compare-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-take-compare-allowed-goal {𝓁}
-runner-impl-Runner-D-C-O-take-compare-allowed known = λ _ _. unmarked
-
 pub runner-impl-Runner-D-C-O-take-contradicted-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-take-contradicted-allowed-goal {𝓁}
 runner-impl-Runner-D-C-O-take-contradicted-allowed known = λ _ _. unmarked
-
-pub runner-impl-Runner-D-C-O-take-drop-event-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-take-drop-event-allowed-goal {𝓁}
-runner-impl-Runner-D-C-O-take-drop-event-allowed known = λ _ _. unmarked
-
-pub runner-impl-Runner-D-C-O-take-drop-event-allowed-2 {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-take-drop-event-allowed-2-goal {𝓁}
-runner-impl-Runner-D-C-O-take-drop-event-allowed-2 known = λ _ _. unmarked
-
-pub runner-impl-Runner-D-C-O-take-drop-job-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-take-drop-job-allowed-goal {𝓁}
-runner-impl-Runner-D-C-O-take-drop-job-allowed known = λ _ _. unmarked
 
 pub runner-impl-Runner-D-C-O-take-facts-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-take-facts-allowed-goal {𝓁}
 runner-impl-Runner-D-C-O-take-facts-allowed known = λ _ _. unmarked
@@ -786,9 +754,6 @@ runner-impl-Runner-D-C-O-turn-near-allowed known = λ _ _. unmarked
 pub runner-impl-Runner-D-C-O-turn-note-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-turn-note-allowed-goal {𝓁}
 runner-impl-Runner-D-C-O-turn-note-allowed known = λ _ _. unmarked
 
-pub runner-impl-Runner-D-C-O-turn-note-in-Err-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-turn-note-in-Err-allowed-goal {𝓁}
-runner-impl-Runner-D-C-O-turn-note-in-Err-allowed known = λ _ _. unmarked
-
 pub runner-impl-Runner-D-C-O-turn-now-slot-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-turn-now-slot-allowed-goal {𝓁}
 runner-impl-Runner-D-C-O-turn-now-slot-allowed known = λ _ _. unmarked
 
@@ -810,14 +775,17 @@ runner-impl-Runner-D-C-O-turn-want-allowed known = λ _ _. unmarked
 pub runner-impl-Runner-D-C-O-turn-want-in-Envelopes-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-turn-want-in-Envelopes-allowed-goal {𝓁}
 runner-impl-Runner-D-C-O-turn-want-in-Envelopes-allowed known = λ _ _. unmarked
 
-pub runner-impl-Runner-D-C-O-checked-map-rooted-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-checked-map-rooted-allowed-goal {𝓁}
-runner-impl-Runner-D-C-O-checked-map-rooted-allowed known = λ _ _. unmarked
-
-pub runner-impl-Runner-D-C-O-checked-position-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-checked-position-allowed-goal {𝓁}
-runner-impl-Runner-D-C-O-checked-position-allowed known = λ _ _. unmarked
-
 pub runner-impl-Runner-D-C-O-rooted_block-nanos-started-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-rooted_block-nanos-started-allowed-goal {𝓁}
 runner-impl-Runner-D-C-O-rooted_block-nanos-started-allowed known = λ _ _. unmarked
 
 pub runner-impl-Runner-D-C-O-hear-now-slot-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-hear-now-slot-allowed-goal {𝓁}
 runner-impl-Runner-D-C-O-hear-now-slot-allowed known = λ _ _. unmarked
+
+pub runner-impl-Runner-D-C-O-replay-oldest-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-replay-oldest-allowed-goal {𝓁}
+runner-impl-Runner-D-C-O-replay-oldest-allowed known = λ _ _. unmarked
+
+pub runner-impl-Runner-D-C-O-replay-oldest-2-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-replay-oldest-2-allowed-goal {𝓁}
+runner-impl-Runner-D-C-O-replay-oldest-2-allowed known = λ _ _. unmarked
+
+pub runner-impl-Runner-D-C-O-settled-is_broken-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-settled-is_broken-allowed-goal {𝓁}
+runner-impl-Runner-D-C-O-settled-is_broken-allowed known = λ _ _. unmarked

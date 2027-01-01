@@ -46,10 +46,6 @@ pub fn significant(value: &[u64]) -> usize
     count
 }
 
-pub fn is_zero(value: &[u64]) -> bool {
-    significant(value) == 0
-}
-
 pub fn is_one(value: &[u64]) -> bool {
     significant(value) == 1 && value[0] == 1
 }

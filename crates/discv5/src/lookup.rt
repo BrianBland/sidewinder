@@ -1,11 +1,12 @@
 #![dialect(Rust)]
-use crate::util::closer;
+use crate::util::distance;
+use enr::Enr;
 
 pub const LOOKUP_PARALLELISM: usize = 3;
 pub const LOOKUP_RESULT_SIZE: usize = 16;
 pub const LOOKUP_MAX_QUERIES: usize = 64;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     Fresh,
     Waiting,
@@ -13,14 +14,15 @@ enum State {
     Failed,
 }
 
-#[derive(Clone, Copy)]
 struct Candidate {
-    id: [u8; 32],
+    far: [u8; 32],
+    record: Enr,
     state: State,
 }
 
 pub struct Lookup {
-    target: [u8; 32],
+    pub id: u64,
+    pub target: [u8; 32],
     local_id: [u8; 32],
     candidates: Vec<Candidate>,
     in_flight: usize,
@@ -28,93 +30,71 @@ pub struct Lookup {
 }
 
 impl Lookup {
-    pub fn new(target: &[u8; 32], local_id: &[u8; 32]) -> Lookup {
-        Lookup { target: *target, local_id: *local_id, candidates: Vec::new(), in_flight: 0, issued: 0 }
+    pub fn new(id: u64, target: &[u8; 32], local_id: &[u8; 32], seeds: &[Enr]) -> Lookup {
+        let mut lookup = Lookup { id, target: *target, local_id: *local_id, candidates: Vec::new(), in_flight: 0, issued: 0 };
+        for seed in seeds.iter() {
+            lookup.add(seed);
+        }
+        lookup
     }
 
-    pub fn target(&self) -> &[u8; 32] {
-        &self.target
+    fn add(&mut self, record: &Enr) {
+        if *record.node_id() == self.local_id {
+            return;
+        }
+        let far = distance(&self.target, record.node_id());
+        match self.candidates.iter_mut().find(|held| held.far == far) {
+            Some(held) => {
+                if record.seq() >= held.record.seq() {
+                    held.record = record.clone();
+                }
+            }
+            None => {
+                let slot = self.candidates.iter().position(|held| far < held.far).unwrap_or(self.candidates.len());
+                self.candidates.insert(slot, Candidate { far, record: record.clone(), state: State::Fresh });
+            }
+        }
     }
 
-    pub fn add_candidate(&mut self, id: &[u8; 32]) -> bool {
-        if *id == self.local_id {
-            return false;
-        }
-        let mut slot: usize = 0;
-        while slot < self.candidates.len() {
-            if self.candidates[slot].id == *id {
-                return false;
-            }
-            if closer(&self.target, id, &self.candidates[slot].id) {
-                break;
-            }
-            slot += 1;
-        }
-        let mut later = slot;
-        while later < self.candidates.len() {
-            if self.candidates[later].id == *id {
-                return false;
-            }
-            later += 1;
-        }
-        self.candidates.insert(slot, Candidate { id: *id, state: State::Fresh });
-        true
-    }
-
-    fn first_fresh_in_window(&self) -> Option<usize>
-    ensures { (found : _) → result ≡ Some found → found < length self.now.candidates }
-    {
+    fn first_fresh(&self) -> Option<usize> {
         let mut usable: usize = 0;
-        let mut index: usize = 0;
-        while index < self.candidates.len() && usable < LOOKUP_RESULT_SIZE {
-            let state = self.candidates[index].state;
-            if state == State::Fresh {
-                return Some(index);
+        for (at, candidate) in self.candidates.iter().enumerate() {
+            match candidate.state {
+                State::Fresh => return Some(at),
+                State::Waiting | State::Succeeded => usable = usable.saturating_add(1),
+                State::Failed => {}
             }
-            if state != State::Failed {
-                usable += 1;
+            if usable >= LOOKUP_RESULT_SIZE {
+                return None;
             }
-            index += 1;
         }
         None
     }
 
-    pub fn next_query(&mut self) -> Option<[u8; 32]> {
+    pub fn next_query(&mut self) -> Option<Enr> {
         if self.in_flight >= LOOKUP_PARALLELISM || self.issued >= LOOKUP_MAX_QUERIES {
             return None;
         }
-        match self.first_fresh_in_window() {
-            Some(index) => {
-                self.candidates[index].state = State::Waiting;
-                self.in_flight += 1;
-                self.issued += 1;
-                Some(self.candidates[index].id)
-            }
-            None => None,
+        let at = self.first_fresh()?;
+        let candidate = self.candidates.get_mut(at)?;
+        candidate.state = State::Waiting;
+        self.in_flight += 1;
+        self.issued += 1;
+        Some(candidate.record.clone())
+    }
+
+    fn settle(&mut self, peer: &[u8; 32], outcome: State) {
+        let far = distance(&self.target, peer);
+        if let Some(asked) = self.candidates.iter_mut().find(|held| held.far == far && held.state == State::Waiting) {
+            asked.state = outcome;
+            self.in_flight = self.in_flight.saturating_sub(1);
         }
     }
 
-    fn settle(&mut self, peer: &[u8; 32], outcome: State) -> bool {
-        let mut index: usize = 0;
-        while index < self.candidates.len() {
-            if self.candidates[index].id == *peer && self.candidates[index].state == State::Waiting {
-                self.candidates[index].state = outcome;
-                self.in_flight = self.in_flight.saturating_sub(1);
-                return true;
-            }
-            index += 1;
-        }
-        false
-    }
-
-    pub fn on_success(&mut self, peer: &[u8; 32], discovered: &[[u8; 32]]) {
-        if !self.settle(peer, State::Succeeded) {
-            return;
-        }
-        let mut index: usize = 0;
-        while index < discovered.len() {
-            self.add_candidate(&discovered[index]);
-            index += 1;
+    pub fn on_success(&mut self, peer: &[u8; 32], discovered: &[Enr]) {
+        self.settle(peer, State::Succeeded);
+        for record in discovered.iter() {
+            self.add(record);
         }
     }
 
@@ -123,27 +103,10 @@ impl Lookup {
     }
 
     pub fn is_finished(&self) -> bool {
-        if self.in_flight > 0 {
-            return false;
-        }
-        if self.issued >= LOOKUP_MAX_QUERIES {
-            return true;
-        }
-        match self.first_fresh_in_window() {
-            Some(_) => false,
-            None => true,
-        }
+        self.in_flight == 0 && (self.issued >= LOOKUP_MAX_QUERIES || self.first_fresh().is_none())
     }
 
-    pub fn closest(&self) -> Vec<[u8; 32]> {
-        let mut out: Vec<[u8; 32]> = Vec::with_capacity(LOOKUP_RESULT_SIZE);
-        let mut index: usize = 0;
-        while index < self.candidates.len() && out.len() < LOOKUP_RESULT_SIZE {
-            if self.candidates[index].state == State::Succeeded {
-                out.push(self.candidates[index].id);
-            }
-            index += 1;
-        }
-        out
+    pub fn closest(&self) -> Vec<Enr> {
+        self.candidates.iter().filter(|held| held.state == State::Succeeded).take(LOOKUP_RESULT_SIZE).map(|held| held.record.clone()).collect()
     }
 }

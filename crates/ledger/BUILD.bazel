@@ -2,13 +2,14 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "ledger",
-    crate_features = ["rattle"],
     unproved_tests = ["tests"],
     deps = [
         "@rattle//library/std",
         "//crates/evm",
-        "//crates/keyed",
+        "//crates/keccak",
+        "//crates/seglog",
         "//crates/sys",
+        "//crates/zstd",
     ],
 )
 
@@ -17,6 +18,5 @@ rattle_test(
     size = "medium",
     args = ["300"],
     crate = ":ledger",
-    crate_features = ["rattle"],
     proved = False,
 )

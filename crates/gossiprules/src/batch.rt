@@ -2,7 +2,6 @@
 
 use beacon::signature::hash_to_curve;
 use bls12_381::g1::G1_GENERATOR;
-use bls12_381::g1::G1_INFINITY;
 use bls12_381::g1::G1Affine;
 use bls12_381::g1::G1Projective;
 use bls12_381::g1::g1_add;
@@ -28,21 +27,22 @@ use sha256::sha256;
 
 use crate::claim::CellClaim;
 use crate::claim::Claim;
-use crate::claim::MOST_SETS;
 use crate::claim::Outcome;
 use crate::claim::SignatureSet;
 use crate::wire::CELL_BYTES;
 use crate::wire::KEY_BYTES;
 
+struct Signed {
+    plain_key: G1Projective,
+    key: G1Projective,
+    factor: u64,
+    signature: G2Affine,
+    message: usize,
+}
+
 pub struct Batch {
-    pub keys: Vec<G1Projective>,
-    pub plain_keys: Vec<G1Projective>,
-    pub factors: Vec<u64>,
-    pub plain_signed: Vec<G2Affine>,
-    pub message: Vec<usize>,
-    pub hashed: Vec<G2Affine>,
-    pub sound: Vec<bool>,
-    pub checks: usize,
+    signed: Vec<Option<Signed>>,
+    hashed: Vec<G2Affine>,
 }
 
 pub fn signature_point(bytes: &[u8; 96]) -> Option<G2Affine>
@@ -87,57 +87,23 @@ impl Factors {
 pub fn prepare(sets: &[SignatureSet], factors: &mut Factors) -> Batch
     panics_only_if { specs.Unmarked }
 {
-    let drawn = factors.draw(sets.len());
-    weighted(sets, drawn.as_slice())
-}
-
-fn weighted(sets: &[SignatureSet], drawn: &[u64]) -> Batch
-    panics_only_if { specs.Unmarked }
-{
-    let count = sets.len();
-    let mut batch = Batch {
-        keys: Vec::with_capacity(count),
-        plain_keys: Vec::with_capacity(count),
-        factors: Vec::with_capacity(count),
-        plain_signed: Vec::with_capacity(count),
-        message: Vec::with_capacity(count),
-        hashed: Vec::new(),
-        sound: Vec::with_capacity(count),
-        checks: 0,
-    };
+    let mut batch = Batch { signed: Vec::with_capacity(sets.len()), hashed: Vec::new() };
     let mut places: HashMap<[u8; 32], usize> = HashMap::default();
-    let mut at: usize = 0;
-    while at < count {
-        let set = &sets[at];
+    for (set, factor) in sets.iter().zip(factors.draw(sets.len())) {
         let point = if g1_is_infinity(&set.key) { None } else { signature_point(&set.signature) };
-        match point {
-            Some(signed) => {
-                let place = match places.get(&set.message) {
-                    Some(place) => *place,
-                    None => {
-                        batch.hashed.push(hash_to_curve(set.message.as_slice()));
-                        places.insert(set.message, batch.hashed.len() - 1);
-                        batch.hashed.len() - 1
-                    }
-                };
-                let by = if at < drawn.len() { drawn[at] } else { 1 };
-                batch.keys.push(g1_mul_u64(&set.key, by));
-                batch.plain_keys.push(set.key);
-                batch.factors.push(by);
-                batch.plain_signed.push(signed);
-                batch.message.push(place);
-                batch.sound.push(true);
-            }
+        let Some(signature) = point else {
+            batch.signed.push(None);
+            continue;
+        };
+        let message = match places.get(&set.message) {
+            Some(place) => *place,
             None => {
-                batch.keys.push(G1_INFINITY);
-                batch.plain_keys.push(G1_INFINITY);
-                batch.factors.push(0);
-                batch.plain_signed.push(G2Affine { x: bls12_381::fp2::FP2_ZERO, y: bls12_381::fp2::FP2_ZERO, infinity: true });
-                batch.message.push(0);
-                batch.sound.push(false);
+                places.insert(set.message, batch.hashed.len());
+                batch.hashed.push(hash_to_curve(set.message.as_slice()));
+                batch.hashed.len() - 1
             }
-        }
-        at += 1;
+        };
+        batch.signed.push(Some(Signed { plain_key: set.key, key: g1_mul_u64(&set.key, factor), factor, signature, message }));
     }
     batch
 }
@@ -167,298 +133,205 @@ fn weighed(points: &[G2Affine], weights: &[u64]) -> G2Projective
     g2_msm(points, scalars.as_slice())
 }
 
+fn product_is_one(mut keys: Vec<G1Affine>, mut points: Vec<G2Affine>, signature: G2Affine) -> bool
+    panics_only_if { specs.Unmarked }
+{
+    keys.push(g1_affine_neg(&G1_GENERATOR));
+    points.push(signature);
+    pairing_product_is_one(keys.as_slice(), points.as_slice())
+}
+
+enum Checked<'a> {
+    Signatures(Batch),
+    Cells(Grid<'a>),
+}
+
+fn hold(checked: &Checked, picked: &[usize]) -> bool
+    panics_only_if { specs.Unmarked }
+{
+    match checked {
+        Checked::Signatures(batch) => batch.holds(picked),
+        Checked::Cells(grid) => grid.holds(picked),
+    }
+}
+
+fn failures(checked: &Checked, picked: &[usize], known_bad: bool, sound: &mut Vec<bool>)
+    panics_only_if { specs.Unmarked }
+{
+    if picked.is_empty() || (!known_bad && hold(checked, picked)) {
+        return;
+    }
+    if picked.len() == 1 {
+        if let Some(place) = sound.get_mut(picked[0]) {
+            *place = false;
+        }
+        return;
+    }
+    let (first, second) = picked.split_at(picked.len() / 2);
+    let first_holds = hold(checked, first);
+    if !first_holds {
+        failures(checked, first, true, sound);
+    }
+    failures(checked, second, first_holds, sound);
+}
+
+fn judged(checked: &Checked, mut sound: Vec<bool>) -> Vec<bool>
+    panics_only_if { specs.Unmarked }
+{
+    let picked: Vec<usize> = sound.iter().enumerate().filter(|(_, good)| **good).map(|(at, _)| at).collect();
+    failures(checked, picked.as_slice(), false, &mut sound);
+    sound
+}
+
 impl Batch {
-    fn one(&self, at: usize) -> Option<(G1Projective, G2Affine, G2Affine)> {
-        if !*self.sound.get(at)? {
-            return None;
-        }
-        Some((*self.plain_keys.get(at)?, *self.hashed.get(*self.message.get(at)?)?, *self.plain_signed.get(at)?))
-    }
-
-    pub fn one_holds(&mut self, at: usize) -> bool
+    pub fn one_holds(&self, at: usize) -> bool
         panics_only_if { specs.Unmarked }
     {
-        let (key, hashed, signed) = match self.one(at) {
-            Some(found) => found,
-            None => return false,
-        };
-        self.checks = self.checks.saturating_add(1);
-        let left = [g1_to_affine(&key), g1_affine_neg(&G1_GENERATOR)];
-        let right = [hashed, signed];
-        pairing_product_is_one(left.as_slice(), right.as_slice())
+        let Some(Some(one)) = self.signed.get(at) else { return false };
+        let Some(hashed) = self.hashed.get(one.message) else { return false };
+        product_is_one(vec![g1_to_affine(&one.plain_key)], vec![*hashed], one.signature)
     }
 
-    pub fn holds(&mut self, picked: &[usize]) -> bool
+    pub(crate) fn holds(&self, picked: &[usize]) -> bool
         panics_only_if { specs.Unmarked }
     {
-        if picked.is_empty() {
-            return true;
-        }
         if picked.len() == 1 {
             return self.one_holds(picked[0]);
         }
-        let mut sums: Vec<G1Projective> = Vec::new();
-        let mut which: Vec<usize> = Vec::new();
-        let mut places: HashMap<usize, usize> = HashMap::default();
+        let mut sums: Vec<Option<G1Projective>> = vec![None; self.hashed.len()];
         let mut points: Vec<G2Affine> = Vec::with_capacity(picked.len());
         let mut weights: Vec<u64> = Vec::with_capacity(picked.len());
-        let mut at: usize = 0;
-        while at < picked.len() {
-            let index = picked[at];
-            let (message, key) = match (self.sound.get(index), self.message.get(index), self.keys.get(index), self.plain_signed.get(index), self.factors.get(index)) {
-                (Some(true), Some(message), Some(key), Some(signed), Some(by)) => {
-                    points.push(*signed);
-                    weights.push(*by);
-                    (*message, key)
-                }
-                _ => return false,
-            };
-            match places.get(&message) {
-                Some(place) => match sums.get_mut(*place) {
-                    Some(sum) => *sum = g1_add(sum, key),
-                    None => return false,
-                },
-                None => {
-                    places.insert(message, sums.len());
-                    sums.push(*key);
-                    which.push(message);
-                }
-            }
-            at += 1;
+        for at in picked.iter() {
+            let Some(Some(one)) = self.signed.get(*at) else { return false };
+            let Some(sum) = sums.get_mut(one.message) else { return false };
+            *sum = Some(match *sum {
+                Some(before) => g1_add(&before, &one.key),
+                None => one.key,
+            });
+            points.push(one.signature);
+            weights.push(one.factor);
         }
         let total = weighed(points.as_slice(), weights.as_slice());
-        let mut plain = g2_is_infinity(&total);
-        at = 0;
-        while at < sums.len() {
-            if g1_is_infinity(&sums[at]) {
-                plain = true;
+        let mut keys: Vec<G1Affine> = Vec::with_capacity(sums.len().saturating_add(1));
+        let mut messages: Vec<G2Affine> = Vec::with_capacity(sums.len().saturating_add(1));
+        let mut degenerate = g2_is_infinity(&total);
+        for (sum, hashed) in sums.iter().zip(self.hashed.iter()) {
+            if let Some(sum) = sum {
+                degenerate = degenerate || g1_is_infinity(sum);
+                keys.push(g1_to_affine(sum));
+                messages.push(*hashed);
             }
-            at += 1;
         }
-        if plain {
-            at = 0;
-            while at < picked.len() {
-                if !self.one_holds(picked[at]) {
+        if degenerate {
+            for at in picked.iter() {
+                if !self.one_holds(*at) {
                     return false;
                 }
-                at += 1;
             }
             return true;
         }
-        self.checks = self.checks.saturating_add(1);
-        let mut left: Vec<G1Affine> = Vec::with_capacity(sums.len() + 1);
-        let mut right: Vec<G2Affine> = Vec::with_capacity(sums.len() + 1);
-        at = 0;
-        while at < sums.len() && at < which.len() {
-            left.push(g1_to_affine(&sums[at]));
-            match self.hashed.get(which[at]) {
-                Some(hashed) => right.push(*hashed),
-                None => return false,
-            }
-            at += 1;
-        }
-        left.push(g1_affine_neg(&G1_GENERATOR));
-        right.push(g2_to_affine(&total));
-        pairing_product_is_one(left.as_slice(), right.as_slice())
-    }
-
-    fn split(&mut self, picked: &[usize], known_bad: bool, out: &mut Vec<bool>)
-        panics_only_if { specs.Unmarked }
-    {
-        if picked.is_empty() {
-            return;
-        }
-        if !known_bad && self.holds(picked) {
-            return;
-        }
-        if picked.len() == 1 {
-            if let Some(place) = out.get_mut(picked[0]) {
-                *place = false;
-            }
-            return;
-        }
-        let middle = picked.len() / 2;
-        let first_fine = self.holds(&picked[0..middle]);
-        if first_fine {
-            self.split(&picked[middle..], true, out);
-        } else {
-            self.split(&picked[0..middle], true, out);
-            self.split(&picked[middle..], false, out);
-        }
-    }
-
-    pub fn judge(&mut self) -> Vec<bool>
-        panics_only_if { specs.Unmarked }
-    {
-        let count = self.sound.len();
-        let mut out: Vec<bool> = Vec::with_capacity(count);
-        let mut picked: Vec<usize> = Vec::with_capacity(count);
-        let mut at: usize = 0;
-        while at < count {
-            out.push(self.sound[at]);
-            if self.sound[at] {
-                picked.push(at);
-            }
-            at += 1;
-        }
-        self.split(picked.as_slice(), false, &mut out);
-        out
+        product_is_one(keys, messages, g2_to_affine(&total))
     }
 }
 
 pub fn verify(sets: &[SignatureSet], factors: &mut Factors) -> Vec<bool>
     panics_only_if { specs.Unmarked }
 {
-    prepare(sets, factors).judge()
-}
-
-pub fn verify_one(set: &SignatureSet) -> bool
-    panics_only_if { specs.Unmarked }
-{
-    let one = [1u64; 1];
-    let mut batch = weighted(std::slice::from_ref(set), one.as_slice());
-    batch.one_holds(0)
+    let batch = prepare(sets, factors);
+    let sound = batch.signed.iter().map(|one| one.is_some()).collect();
+    judged(&Checked::Signatures(batch), sound)
 }
 
 pub fn outcomes(claims: &[Claim], messages: &[&[u8]], kernel: Option<&Cells>, factors: &mut Factors) -> Vec<Outcome>
     panics_only_if { specs.Unmarked }
 {
     let mut sets: Vec<SignatureSet> = Vec::new();
-    let mut at: usize = 0;
-    while at < claims.len() {
-        let mut index: usize = 0;
-        while index < claims[at].sets.len() && index < MOST_SETS {
-            sets.push(claims[at].sets[index]);
-            index += 1;
-        }
-        at += 1;
+    for claim in claims.iter() {
+        sets.extend_from_slice(claim.sets.as_slice());
     }
-    let held = verify(sets.as_slice(), factors);
+    let mut held = verify(sets.as_slice(), factors).into_iter();
     let mut out: Vec<Outcome> = Vec::with_capacity(claims.len());
-    let mut next: usize = 0;
-    at = 0;
-    while at < claims.len() {
-        let mut outcome = Outcome::all();
-        let mut fine = true;
-        let mut index: usize = 0;
-        while index < claims[at].sets.len() && index < MOST_SETS {
-            let holds = match held.get(next) {
-                Some(holds) => *holds,
-                None => false,
-            };
-            outcome.signatures[index] = holds;
-            fine = fine && holds;
-            next = next.saturating_add(1);
-            index += 1;
+    let mut places: Vec<usize> = Vec::new();
+    let mut shown: Vec<(&CellClaim, &[u8])> = Vec::new();
+    for (at, claim) in claims.iter().enumerate() {
+        let mut outcome: Outcome = Ok(());
+        for set in claim.sets.iter() {
+            if held.next() != Some(true) && outcome.is_ok() {
+                outcome = Err(set.reason);
+            }
         }
-        if let Some(cells) = &claims[at].cells {
-            outcome.cells = match kernel {
-                Some(kernel) => fine && at < messages.len() && claims[at].after_signatures.is_accept() && cells.holds(messages[at], kernel),
-                None => false,
-            };
+        if let (Ok(()), Some(cells)) = (outcome, &claim.cells) {
+            outcome = Err(CELLS);
+            if let Some(message) = messages.get(at) {
+                places.push(at);
+                shown.push((cells, *message));
+            }
         }
         out.push(outcome);
-        at += 1;
+    }
+    if let Some(kernel) = kernel {
+        for (at, holds) in places.iter().zip(cells(shown.as_slice(), kernel)) {
+            if let (true, Some(outcome)) = (holds, out.get_mut(*at)) {
+                *outcome = Ok(());
+            }
+        }
     }
     out
 }
 
+const CELLS: &str = "invalid sidecar kzg proofs";
+
 struct Shown<'a> {
     column: usize,
-    cells: &'a [u8],
-    commitments: &'a [u8],
-    proofs: &'a [u8],
+    cells: &'a [[u8; CELL_BYTES]],
+    commitments: &'a [[u8; KEY_BYTES]],
+    proofs: &'a [[u8; KEY_BYTES]],
+}
+
+fn all<'a, T>((rows, rest): (&'a [T], &[u8])) -> Option<&'a [T]> {
+    if rest.is_empty() { Some(rows) } else { None }
 }
 
 fn shown<'a>(claim: &'a CellClaim, bytes: &'a [u8]) -> Option<Shown<'a>> {
-    let cells = claim.cells.within(bytes)?;
-    let proofs = claim.proofs.within(bytes)?;
-    let rows = cells.len() / CELL_BYTES;
-    if rows == 0 || cells.len() != rows * CELL_BYTES || proofs.len() != rows * KEY_BYTES || claim.commitments.len() != rows * KEY_BYTES {
+    let cells = all(claim.cells.within(bytes)?.as_chunks::<CELL_BYTES>())?;
+    let proofs = all(claim.proofs.within(bytes)?.as_chunks::<KEY_BYTES>())?;
+    let commitments = all(claim.commitments.as_slice().as_chunks::<KEY_BYTES>())?;
+    if cells.is_empty() || proofs.len() != cells.len() || commitments.len() != cells.len() {
         return None;
     }
-    if claim.column > usize::MAX as u64 {
-        return None;
-    }
-    Some(Shown { column: claim.column as usize, cells: cells, commitments: claim.commitments.as_slice(), proofs: proofs })
+    Some(Shown { column: usize::try_from(claim.column).ok()?, cells, commitments, proofs })
 }
 
-fn piece(bytes: &[u8], row: usize, size: usize) -> Option<&[u8]> {
-    let start = row.checked_mul(size)?;
-    bytes.get(start..start.checked_add(size)?)
+struct Grid<'a> {
+    read: Vec<Option<Shown<'a>>>,
+    kernel: &'a Cells,
 }
 
-fn grid(read: &[Option<Shown>], picked: &[usize], kernel: &Cells) -> bool
-    panics_only_if { specs.Unmarked }
-{
-    let mut commitments: Vec<&[u8]> = Vec::new();
-    let mut places: Vec<(usize, usize)> = Vec::new();
-    let mut cells: Vec<&[u8]> = Vec::new();
-    let mut proofs: Vec<&[u8]> = Vec::new();
-    let mut at: usize = 0;
-    while at < picked.len() {
-        if let Some(Some(one)) = read.get(picked[at]) {
-            let rows = one.cells.len() / CELL_BYTES;
-            let mut row: usize = 0;
-            while row < rows {
-                match (piece(one.commitments, row, KEY_BYTES), piece(one.cells, row, CELL_BYTES), piece(one.proofs, row, KEY_BYTES)) {
-                    (Some(commitment), Some(cell), Some(proof)) => {
-                        places.push((commitments.len(), one.column));
-                        commitments.push(commitment);
-                        cells.push(cell);
-                        proofs.push(proof);
-                    }
-                    _ => return false,
-                }
-                row += 1;
+impl<'a> Grid<'a> {
+    fn holds(&self, picked: &[usize]) -> bool
+        panics_only_if { specs.Unmarked }
+    {
+        let mut commitments: Vec<&[u8]> = Vec::new();
+        let mut places: Vec<(usize, usize)> = Vec::new();
+        let mut cells: Vec<&[u8]> = Vec::new();
+        let mut proofs: Vec<&[u8]> = Vec::new();
+        for at in picked.iter() {
+            let Some(Some(one)) = self.read.get(*at) else { return false };
+            for ((commitment, cell), proof) in one.commitments.iter().zip(one.cells.iter()).zip(one.proofs.iter()) {
+                places.push((commitments.len(), one.column));
+                commitments.push(commitment.as_slice());
+                cells.push(cell.as_slice());
+                proofs.push(proof.as_slice());
             }
         }
-        at += 1;
-    }
-    kernel.grid_holds(commitments.as_slice(), places.as_slice(), cells.as_slice(), proofs.as_slice())
-}
-
-fn halves(read: &[Option<Shown>], picked: &[usize], kernel: &Cells, known_bad: bool, out: &mut Vec<bool>)
-    panics_only_if { specs.Unmarked }
-{
-    if picked.is_empty() {
-        return;
-    }
-    if !known_bad && grid(read, picked, kernel) {
-        return;
-    }
-    if picked.len() == 1 {
-        if let Some(place) = out.get_mut(picked[0]) {
-            *place = false;
-        }
-        return;
-    }
-    let middle = picked.len() / 2;
-    let left_holds = grid(read, &picked[..middle], kernel);
-    if left_holds {
-        halves(read, &picked[middle..], kernel, true, out);
-    } else {
-        halves(read, &picked[..middle], kernel, true, out);
-        halves(read, &picked[middle..], kernel, false, out);
+        self.kernel.grid_holds(commitments.as_slice(), places.as_slice(), cells.as_slice(), proofs.as_slice())
     }
 }
 
 pub fn cells(claims: &[(&CellClaim, &[u8])], kernel: &Cells) -> Vec<bool>
     panics_only_if { specs.Unmarked }
 {
-    let mut read: Vec<Option<Shown>> = Vec::with_capacity(claims.len());
-    let mut out: Vec<bool> = Vec::with_capacity(claims.len());
-    let mut picked: Vec<usize> = Vec::with_capacity(claims.len());
-    let mut at: usize = 0;
-    while at < claims.len() {
-        let one = shown(claims[at].0, claims[at].1);
-        out.push(one.is_some());
-        if one.is_some() {
-            picked.push(at);
-        }
-        read.push(one);
-        at += 1;
-    }
-    halves(read.as_slice(), picked.as_slice(), kernel, false, &mut out);
-    out
+    let read: Vec<Option<Shown>> = claims.iter().map(|(claim, bytes)| shown(claim, bytes)).collect();
+    let sound = read.iter().map(|one| one.is_some()).collect();
+    judged(&Checked::Cells(Grid { read, kernel }), sound)
 }

@@ -10,10 +10,10 @@ use bls12_381::g2::g2_mul_u64;
 use bls12_381::g2::g2_to_affine;
 
 use crate::config::BlobLimit;
-use crate::config::Fork;
 use crate::config::Network;
+use crate::config::Forks;
 use crate::config::Scheduled;
-use crate::config::MINIMAL_PRESET;
+use crate::preset::MINIMAL;
 use crate::hash::hash_pair;
 use crate::light::beacon_of;
 use crate::schema::Kind;
@@ -22,22 +22,21 @@ use crate::schema::TypeId;
 use crate::signature::compressed;
 use crate::signature::hash_to_curve;
 use crate::types::Types;
-use crate::votes::PARTS;
 
 pub const SIZE: usize = 32;
 
 pub fn network() -> Network {
     Network {
-        preset: MINIMAL_PRESET,
+        preset: MINIMAL,
         genesis_time: 1_000,
         slot_ms: 12_000,
         genesis_validators_root: [7; 32],
-        forks: vec![
-            Scheduled { fork: Fork::Phase0, epoch: 0, version: [0, 0, 0, 9] },
-            Scheduled { fork: Fork::Fulu, epoch: 0, version: [6, 0, 0, 9] },
-            Scheduled { fork: Fork::Gloas, epoch: 0, version: [7, 0, 0, 9] },
-            Scheduled { fork: Fork::Gloas, epoch: 40, version: [8, 0, 0, 9] },
-        ],
+        forks: Forks {
+            genesis: [0, 0, 0, 9],
+            capella: [3, 0, 0, 9],
+            fulu: Scheduled { epoch: 0, version: [6, 0, 0, 9] },
+            gloas: Scheduled { epoch: 0, version: [7, 0, 0, 9] },
+        },
         blob_schedule: vec![BlobLimit { epoch: 0, blobs: 6 }],
         attester_slashings_disabled_epoch: u64::MAX,
     }
@@ -103,15 +102,9 @@ pub fn committee(tag: u64) -> Vec<u8>
 pub fn sign(tag: u64, count: usize, message: &[u8; 32]) -> (Vec<u8>, [u8; 96])
     panics_only_if { specs.Unmarked }
 {
-    sign_as(tag, 0..count, message)
-}
-
-fn sign_as(tag: u64, signers: core::ops::Range<usize>, message: &[u8; 32]) -> (Vec<u8>, [u8; 96])
-    panics_only_if { specs.Unmarked }
-{
     let mut bits = vec![0u8; SIZE / 8];
     let mut secret: u64 = 0;
-    for index in signers {
+    for index in 0..count {
         if let Some(byte) = bits.get_mut(index / 8) {
             *byte |= 1 << (index % 8);
         }
@@ -119,38 +112,6 @@ fn sign_as(tag: u64, signers: core::ops::Range<usize>, message: &[u8; 32]) -> (V
     }
     let point = g2_to_affine(&g2_mul_u64(&g2_from_affine(&hash_to_curve(message)), secret));
     (bits, compressed(&point))
-}
-
-pub fn vote(network: &Network, slot: u64, root: &[u8; 32], part: usize, count: usize) -> Vec<u8>
-    panics_only_if { specs.Unmarked }
-{
-    let version = network.version_at(network.epoch_of(slot));
-    let message = hash_pair(root, &network.domain([7, 0, 0, 0], version));
-    let each = SIZE / PARTS;
-    let base = part.wrapping_mul(each);
-    let (bits, signature) = sign_as(1u64.wrapping_add(slot.wrapping_add(1) / 64), base..base.wrapping_add(count), &message);
-    let mut out = vec![9u8; 8];
-    out.extend_from_slice(&slot.to_le_bytes());
-    out.extend_from_slice(root);
-    out.extend_from_slice(&(part as u64).to_le_bytes());
-    if let Some(slice) = bits.get(base / 8..part.wrapping_add(1).wrapping_mul(each) / 8) {
-        out.extend_from_slice(slice);
-    }
-    out.extend_from_slice(&signature);
-    out.extend_from_slice(&[0; 192]);
-    out
-}
-
-pub fn single(network: &Network, slot: u64, root: &[u8; 32], seat: usize, validator: u64) -> Vec<u8>
-    panics_only_if { specs.Unmarked }
-{
-    let version = network.version_at(network.epoch_of(slot));
-    let message = hash_pair(root, &network.domain([7, 0, 0, 0], version));
-    let mut out = slot.to_le_bytes().to_vec();
-    out.extend_from_slice(root);
-    out.extend_from_slice(&validator.to_le_bytes());
-    out.extend_from_slice(&sign_as(1u64.wrapping_add(slot.wrapping_add(1) / 64), seat..seat.wrapping_add(1), &message).1);
-    out
 }
 
 pub fn blank(schema: &Schema, id: TypeId) -> Vec<u8> {
@@ -192,7 +153,7 @@ pub struct Plan {
     pub next: Option<u64>,
     pub salt: u8,
     pub final_salt: u8,
-    pub version_slot: u64,
+    pub version: [u8; 4],
 }
 
 pub fn plan(attested: u64, finalized: u64) -> Plan {
@@ -206,7 +167,7 @@ pub fn plan(attested: u64, finalized: u64) -> Plan {
         next: Some(2u64.wrapping_add(period)),
         salt: 1,
         final_salt: 1,
-        version_slot: attested,
+        version: [7, 0, 0, 9],
     }
 }
 
@@ -283,8 +244,7 @@ pub fn update(network: &Network, types: &Types, plan: &Plan) -> Bytes
 {
     let finalized = header(types, plan.finalized, plan.final_salt, None);
     let attested = header(types, plan.attested, plan.salt, Some(finalized.root));
-    let version = network.version_at(network.epoch_of(plan.version_slot));
-    let message = hash_pair(&attested.root, &network.domain([7, 0, 0, 0], version));
+    let message = hash_pair(&attested.root, &network.domain([7, 0, 0, 0], plan.version));
     let (bits, signature) = sign(plan.tag, plan.signers, &message);
     let mut tail: Vec<u8> = bits;
     tail.extend_from_slice(&signature);

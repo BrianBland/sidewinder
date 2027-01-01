@@ -55,7 +55,7 @@ class Traces(unittest.TestCase):
         cls.chain = CHAIN or os.path.join(cls.home, "chain.txt")
         if not CHAIN:
             state_test.made_chain(cls.chain, BLOCKS + 1)
-        cls.node = cls.started("node", "--rpc-max-response-mb", "512")
+        cls.node = cls.started("node", "--rpc-max-response-mb", "512", "--memory-mb", "16384")
         cls.addClassCleanup(cls.node.close)
         cls.node.finished()
         link = http.client.HTTPConnection("127.0.0.1", cls.node.port, timeout=120)
@@ -147,32 +147,6 @@ class Traces(unittest.TestCase):
                     checked += 1
         self.assertGreater(checked, 5 * BLOCKS // 3)
 
-    def test_frames_by_block_transaction_path_and_range(self):
-        everything = []
-        for number, block in self.blocks():
-            frames = self.result("trace_block", hex(number))
-            everything += frames
-            if number % 5:
-                continue
-            each = [frame for name in block["transactions"] for frame in self.result("trace_transaction", name)]
-            self.assertEqual(frames, each)
-            for frame in frames[:: max(1, len(frames) // 6)]:
-                self.assertEqual(self.result("trace_get", frame["transactionHash"], [hex(step) for step in frame["traceAddress"]]), frame)
-            replayed = self.result("trace_replayBlockTransactions", hex(number), ["trace", "stateDiff"] + ([] if CHAIN else ["vmTrace"]))
-            self.assertEqual([one["transactionHash"] for one in replayed], block["transactions"])
-            bare = [{name: value for name, value in frame.items() if name not in ("blockHash", "blockNumber", "transactionHash", "transactionPosition")} for frame in frames]
-            self.assertEqual([frame for one in replayed for frame in one["trace"]], bare)
-        found = []
-        for first in range(self.first, self.last + 1, 100):
-            found += self.result("trace_filter", {"fromBlock": hex(first), "toBlock": hex(min(self.last, first + 99))})
-        self.assertEqual(found, everything)
-        last = [frame for frame in everything if frame["blockNumber"] > self.last - 50]
-        span = {"fromBlock": hex(self.last - 49), "toBlock": hex(self.last)}
-        self.assertEqual(self.result("trace_filter", dict(span, after=3, count=9)), last[3:12])
-        callers = [frame["action"]["from"] for frame in last if "from" in frame["action"]]
-        wanted = max(set(callers), key=callers.count)
-        self.assertEqual(self.result("trace_filter", dict(span, fromAddress=[wanted])), [frame for frame in last if (frame["action"].get("from") or frame["action"].get("address")) == wanted])
-
     def test_calls_traced_and_untraced_give_the_same(self):
         for asked in state_test.probes():
             for number in (self.first, self.last):
@@ -181,12 +155,9 @@ class Traces(unittest.TestCase):
                     self.assertEqual(self.error("debug_traceCall", asked, hex(number), {"tracer": "callTracer"})[0], PRUNED)
                     continue
                 traced = self.result("debug_traceCall", asked, hex(number), {"tracer": "callTracer"})
-                many = self.result("trace_callMany", [[asked, ["trace"]], [asked, ["trace", "vmTrace"]]], hex(number))
-                self.assertEqual(self.result("trace_call", asked, ["trace"], hex(number)), many[0])
-                self.assertEqual(len(many), 2)
                 self.assertEqual(int(self.result("eth_createAccessList", asked, hex(number))["gasUsed"], 16) > 0, True)
                 if "result" in plain:
-                    self.assertEqual((traced.get("output", "0x"), many[0]["output"]), (plain["result"], plain["result"]))
+                    self.assertEqual(traced.get("output", "0x"), plain["result"])
                 else:
                     self.assertIn("error", traced)
 
@@ -197,9 +168,6 @@ class Traces(unittest.TestCase):
         self.assertEqual(self.error("debug_traceTransaction", name, {"tracer": "sizeTracer"}), (REFUSED, "tracer not found: sizeTracer"))
         self.assertEqual(self.error("debug_traceTransaction", name, {"timeout": "1ns"}), (REFUSED, "execution timeout"))
         self.assertEqual(self.error("debug_traceTransaction", nowhere)[0], REFUSED)
-        self.assertIsNone(self.result("trace_transaction", nowhere))
-        self.assertIsNone(self.result("trace_get", name, ["0x7"]))
-        self.assertEqual(self.error("trace_filter", {"fromBlock": hex(self.last - 200 if BLOCKS > 200 else 0), "toBlock": hex(self.last)})[0], TOO_LARGE)
         self.assertEqual(self.error("debug_traceCall", {}, hex(self.last), {"stateOverrides": {"0x" + "11" * 20: {"balance": "0x1"}}}), (REFUSED, "state and block overrides are not supported"))
         self.assertIn(self.error("debug_traceBlockByNumber", hex(self.first - 1000 if CHAIN else 0))[0], (PRUNED, REFUSED))
 
@@ -211,7 +179,6 @@ class Traces(unittest.TestCase):
         self.addCleanup(link.close)
         loop = {"data": "0x5b5f5f52600056", "gas": hex(20_000_000)}
         self.assertEqual(self.error("debug_traceCall", loop, "latest", {"enableMemory": True}, node=node, link=link)[0], TOO_LARGE)
-        self.assertEqual(self.error("trace_call", loop, ["vmTrace"], "latest", node=node, link=link)[0], TOO_LARGE)
         self.assertEqual(self.answer("eth_blockNumber", node=node, link=link)["result"], hex(self.last))
 
     def test_right_while_the_head_moves(self):
@@ -245,9 +212,9 @@ class Traces(unittest.TestCase):
     @unittest.skipUnless(KNOWN, "SW_TRACES_KNOWN names a directory of answers of another node")
     def test_answers_of_another_node(self):
         questions = {
-            "frames": ("trace_block",), "calls": ("debug_traceBlockByNumber", CALLS), "diff": ("debug_traceBlockByNumber", DIFFERENCE),
+            "calls": ("debug_traceBlockByNumber", CALLS), "diff": ("debug_traceBlockByNumber", DIFFERENCE),
             "before": ("debug_traceBlockByNumber", {"tracer": "prestateTracer"}), "flat": ("debug_traceBlockByNumber", {"tracer": "flatCallTracer"}),
-            "selectors": ("debug_traceBlockByNumber", {"tracer": "4byteTracer"}), "replay": ("trace_replayBlockTransactions", ["trace", "stateDiff"]),
+            "selectors": ("debug_traceBlockByNumber", {"tracer": "4byteTracer"}),
         }
         compared, told, bodies = 0, [], 0
         for number in sorted(int(name) for name in os.listdir(KNOWN) if name.isdigit()):
@@ -294,7 +261,6 @@ class TracesOfEthereum(unittest.TestCase):
                         call = one["result"]
                         self.assertEqual((call["gasUsed"], "error" not in call, call["from"]), (receipt["gasUsed"], receipt["status"] == "0x1", receipt["from"]), (title, name))
                         self.assertEqual(sum(len(frame.get("logs", [])) for frame in folded(call, [])), len(receipt["logs"]))
-                    self.assertEqual(result("trace_block", number), [frame for one in block["transactions"] for frame in result("trace_transaction", one)])
                     last = {}
                     for one in traced[json.dumps(DIFFERENCE)]:
                         for address, held in one["result"]["post"].items():

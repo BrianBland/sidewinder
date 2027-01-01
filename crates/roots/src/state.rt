@@ -1,16 +1,11 @@
-use keccak::keccak256_batch;
 
 use crate::subtrie::MAX_DEPTH;
 
-pub const SIDECAR_MAGIC: u64 = 0x3144_544f_4f52_5753;
-pub const SIDECAR2_MAGIC: u64 = 0x3244_544f_4f52_5753;
-pub const SIDECAR3_MAGIC: u64 = 0x3344_544f_4f52_5753;
-pub const SIDECAR4_MAGIC: u64 = 0x3444_544f_4f52_5753;
-pub const JOURNAL_MAGIC: u64 = 0x4c4e_524a_4454_4f52;
+pub const WHOLE_MAGIC: u64 = 0x3344_544f_4f52_5753;
+pub const PATCHED_MAGIC: u64 = 0x3444_544f_4f52_5753;
 pub const SIDECAR_FIXED: usize = 120;
 pub const SIDECAR_TAIL: usize = 32;
 pub const PATCH_TAIL: usize = 16;
-pub const JOURNAL_HEADER: usize = 40;
 pub const TABLE_ENTRY: usize = 48;
 pub const FREE_ENTRY: usize = 8;
 pub const PAGE: usize = 4096;
@@ -54,12 +49,6 @@ pub fn swap_remove_at<T>(list: &mut Vec<T>, at: usize) -> Option<T> {
         Some(std::mem::replace(&mut list[at], last))
     } else {
         Some(last)
-    }
-}
-
-pub fn rotate_left_one<T>(list: &mut Vec<T>) {
-    if list.len() > 1 {
-        list.rotate_left(1);
     }
 }
 
@@ -121,40 +110,47 @@ pub fn sidecar_meta_tail(fixed: &[u8; SIDECAR_FIXED]) -> [u8; 16] {
     out
 }
 
-pub fn tail_bytes_of(magic: u64) -> usize {
-    if magic == SIDECAR4_MAGIC {
-        SIDECAR_TAIL + PATCH_TAIL
-    } else if magic == SIDECAR3_MAGIC {
-        SIDECAR_TAIL
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Form {
+    Whole { pages: usize },
+    Patched { base_pages: usize, end: u64 },
+}
+
+impl Form {
+    pub fn magic(&self) -> u64 {
+        match self {
+            Form::Whole { .. } => WHOLE_MAGIC,
+            Form::Patched { .. } => PATCHED_MAGIC,
+        }
+    }
+
+    pub fn base_pages(&self) -> usize {
+        match *self {
+            Form::Whole { pages } => pages,
+            Form::Patched { base_pages, .. } => base_pages,
+        }
+    }
+
+    pub fn end(&self) -> u64 {
+        match *self {
+            Form::Whole { .. } => 0,
+            Form::Patched { end, .. } => end,
+        }
+    }
+
+    pub fn patched(&self) -> Form {
+        Form::Patched { base_pages: self.base_pages(), end: self.end() }
+    }
+}
+
+pub fn tail_bytes_of(magic: u64) -> Option<usize> {
+    if magic == PATCHED_MAGIC {
+        Some(SIDECAR_TAIL + PATCH_TAIL)
+    } else if magic == WHOLE_MAGIC {
+        Some(SIDECAR_TAIL)
     } else {
-        16
+        None
     }
-}
-
-pub struct JournalLayout {
-    pub count: usize,
-    pub data_at: usize,
-    pub side_at: usize,
-    pub side_len: usize,
-    pub expected_sum: u64,
-}
-
-pub fn parse_journal_layout(bytes: &[u8]) -> Option<JournalLayout> {
-    if bytes.len() < JOURNAL_HEADER || read_u64(bytes, 0)? != JOURNAL_MAGIC {
-        return None;
-    }
-    let count = usize::try_from(read_u64(bytes, 16)?).ok()?;
-    let side_len = usize::try_from(read_u64(bytes, 24)?).ok()?;
-    let expected_sum = read_u64(bytes, 32)?;
-    let indices_bytes = count.checked_mul(8)?;
-    let data_at = JOURNAL_HEADER.checked_add(indices_bytes)?;
-    let pages_bytes = count.checked_mul(PAGE)?;
-    let side_at = data_at.checked_add(pages_bytes)?;
-    let total = side_at.checked_add(side_len)?;
-    if total != bytes.len() {
-        return None;
-    }
-    Some(JournalLayout { count, data_at, side_at, side_len, expected_sum })
 }
 
 pub struct ResumeLayout {
@@ -163,16 +159,11 @@ pub struct ResumeLayout {
     pub slots_at: usize,
     pub slots_end: usize,
     pub frontier_sum: u64,
-    pub base_pages: usize,
-    pub patch_end: u64,
+    pub form: Form,
 }
 
 pub fn parse_resume_layout(bytes: &[u8]) -> Option<ResumeLayout> {
-    if bytes.len() < SIDECAR_FIXED + 16 {
-        return None;
-    }
-    let magic = read_u64(bytes, 0)?;
-    let tail = tail_bytes_of(magic);
+    let tail = tail_bytes_of(read_u64(bytes, 0)?)?;
     if bytes.len() < SIDECAR_FIXED.checked_add(tail)? {
         return None;
     }
@@ -183,11 +174,7 @@ pub fn parse_resume_layout(bytes: &[u8]) -> Option<ResumeLayout> {
     let free_bytes = free_count.checked_mul(FREE_ENTRY)?;
     let meta_at = SIDECAR_FIXED.checked_add(table_bytes)?.checked_add(free_bytes)?;
     let meta_len = tries.checked_mul(16)?.checked_add(16)?;
-    let words = if tail >= SIDECAR_TAIL {
-        usize::try_from(read_u64(bytes, bytes.len() - 24)?).ok()?
-    } else {
-        0
-    };
+    let words = usize::try_from(read_u64(bytes, bytes.len() - 24)?).ok()?;
     let slot_bytes = words.checked_mul(8)?;
     let slots_at = meta_at.checked_add(meta_len)?;
     let slots_end = slots_at.checked_add(slot_bytes)?;
@@ -195,35 +182,19 @@ pub fn parse_resume_layout(bytes: &[u8]) -> Option<ResumeLayout> {
         return None;
     }
     let frontier_sum = read_u64(bytes, bytes.len() - 16)?;
-    let (base_pages, patch_end) = if tail > SIDECAR_TAIL {
+    let form = if tail > SIDECAR_TAIL {
         let base_at = (bytes.len() - tail).checked_add(8)?;
-        let base = usize::try_from(read_u64(bytes, base_at)?).ok()?;
-        let end = read_u64(bytes, bytes.len() - tail)?;
-        (base, end)
+        let base_pages = usize::try_from(read_u64(bytes, base_at)?).ok()?;
+        Form::Patched { base_pages, end: read_u64(bytes, bytes.len() - tail)? }
     } else {
         let used = usize::try_from(read_u64(bytes, 104)?).ok()?;
-        let pages = used.checked_add(PAGE - 1)? / PAGE;
-        (pages, 0)
+        Form::Whole { pages: used.checked_add(PAGE - 1)? / PAGE }
     };
-    if patch_end > SAVE_JOURNAL_BYTES as u64 || patch_end % PAGE as u64 != 0 {
+    let end = form.end();
+    if end > SAVE_JOURNAL_BYTES as u64 || end % PAGE as u64 != 0 {
         return None;
     }
-    Some(ResumeLayout { meta_at, meta_len, slots_at, slots_end, frontier_sum, base_pages, patch_end })
-}
-
-pub fn parse_sidecar_len(fixed: &[u8; SIDECAR_FIXED], file_size: u64) -> Option<usize> {
-    if read_u64(fixed.as_slice(), 0)? != SIDECAR_MAGIC {
-        return None;
-    }
-    let table_count = usize::try_from(read_u64(fixed.as_slice(), 88)?).ok()?;
-    let free_count = usize::try_from(read_u64(fixed.as_slice(), 96)?).ok()?;
-    let table_bytes = table_count.checked_mul(TABLE_ENTRY)?;
-    let free_bytes = free_count.checked_mul(FREE_ENTRY)?;
-    let len = SIDECAR_FIXED.checked_add(table_bytes)?.checked_add(free_bytes)?.checked_add(8)?;
-    if len as u64 != file_size {
-        return None;
-    }
-    Some(len)
+    Some(ResumeLayout { meta_at, meta_len, slots_at, slots_end, frontier_sum, form })
 }
 
 pub struct Growth {
@@ -336,54 +307,4 @@ impl Growth {
     pub fn copied(&self) -> bool {
         self.level > self.depth
     }
-}
-
-#[derive(Clone, Copy)]
-pub struct HashJob {
-    pub index: usize,
-    pub tag: u8,
-    pub start: usize,
-    pub len: usize,
-}
-
-pub fn hash_job_batch(nodes: &[u8], jobs: &[HashJob], out: &mut Vec<(usize, u8, [u8; 32], usize)>) -> bool {
-    out.clear();
-    let nothing: &[u8] = &[];
-    let mut at = 0usize;
-    while at < jobs.len() {
-        let rem = jobs.len() - at;
-        let count = if rem < HASH_LANES { rem } else { HASH_LANES };
-        let mut inputs: [&[u8]; HASH_LANES] = [nothing; HASH_LANES];
-        let mut hashes = [[0u8; 32]; HASH_LANES];
-        let mut lane = 0usize;
-        while lane < count {
-            let job = jobs[at + lane];
-            if job.start > nodes.len() || job.len > nodes.len() - job.start {
-                return false;
-            }
-            inputs[lane] = &nodes[job.start..job.start + job.len];
-            lane += 1;
-        }
-        keccak256_batch(&inputs[0..count], &mut hashes[0..count]);
-        lane = 0;
-        while lane < count {
-            let job = jobs[at + lane];
-            if job.len < 32 {
-                let mut bytes = [0u8; 32];
-                let src = inputs[lane];
-                let len = if job.len <= src.len() { job.len } else { src.len() };
-                let mut b = 0usize;
-                while b < len {
-                    bytes[b] = src[b];
-                    b += 1;
-                }
-                out.push((job.index, len as u8, bytes, len));
-            } else {
-                out.push((job.index, job.tag, hashes[lane], 32));
-            }
-            lane += 1;
-        }
-        at += count;
-    }
-    true
 }

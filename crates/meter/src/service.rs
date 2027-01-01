@@ -1,9 +1,10 @@
-use rpc::Chunk;
-use rpc::Desk;
-use rpc::Policy;
-use rpc::Scope;
-use rpc::Submitted;
-use rpcserver::Server;
+use http::Chunk;
+use http::Desk;
+use http::Policy;
+use http::Scope;
+use http::Submitted;
+use http::Server;
+use http::Transport;
 use sys::Errno;
 
 const PATH: &[u8] = b"/metrics";
@@ -22,7 +23,7 @@ struct Reader<'a, S> {
 }
 
 impl<'a, S: Source> Desk for Reader<'a, S> {
-    fn submit(&mut self, _client: u64, _scope: Scope, _body: &[u8]) -> Submitted {
+    fn submit(&mut self, _client: u64, _scope: Scope, _transport: Transport, _body: &[u8]) -> Submitted {
         let mut chunks: Vec<Chunk> = Vec::with_capacity(1);
         chunks.push(Chunk::Owned(self.source.page()));
         Submitted::Now(chunks)
@@ -36,14 +37,9 @@ pub struct Service {
 
 impl Service {
     pub fn open(ip: [u8; 4], port: u16) -> Result<Service, Errno> {
-        let mut server = Server::new(MOST_CONNECTIONS);
-        server.set_memory_limit(MOST_MEMORY);
-        let endpoint = server.listen(ip, port, Policy::page(PATH, CONTENT_TYPE, LIMITS))?;
-        server.set_patience(endpoint, PATIENCE_MILLIS);
-        let port = match server.port(endpoint) {
-            Some(bound) => bound,
-            None => port,
-        };
+        let mut server = Server::new(MOST_CONNECTIONS, MOST_MEMORY);
+        let service = http::Service::Page { path: PATH, content_type: CONTENT_TYPE };
+        let port = server.listen(ip, port, Policy { service, max_response_bytes: usize::MAX, patience_millis: PATIENCE_MILLIS, ..Policy::public(LIMITS) })?;
         Ok(Service { server, port })
     }
 
@@ -52,7 +48,7 @@ impl Service {
     }
 
     pub fn poll<S: Source>(&mut self, source: &mut S, timeout_millis: i32) -> Result<usize, Errno> {
-        self.server.poll_desk(&mut Reader { source }, timeout_millis)
+        self.server.poll(&mut Reader { source }, timeout_millis)
     }
 
     pub fn close(&mut self) {

@@ -2,93 +2,16 @@ import argparse
 import collections
 import concurrent.futures
 import os
-import re
 import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import clauses
+import workspace
 
 here = os.path.dirname(os.path.abspath(__file__))
-root = os.environ.get("SW_REPO_ROOT", os.path.dirname(os.path.dirname(here)))
-crates_dir = os.path.join(root, "crates")
 default_fixtures = os.environ.get("EEST_FIXTURES", "")
 default_work = os.environ.get("SW_EEST_DIR", "/tmp/sw-eest")
 default_out = os.environ.get("SW_EEST_OUT", "/tmp/sw-eest-out")
-
-
-def deps_of(name):
-    text = open(os.path.join(crates_dir, name, "BUILD.bazel")).read()
-    return sorted(set(re.findall(r'"//crates/([a-z0-9_]+)"', text)))
-
-
-def closure(name, seen):
-    if name in seen:
-        return
-    seen.add(name)
-    for dep in deps_of(name):
-        closure(dep, seen)
-
-
-def build(work, driver=os.path.join(here, "driver.rs"), uses=("eest", "evm", "forge"), label="eest_driver", profile=("overflow-checks = true",)):
-    names = set()
-    for name in uses:
-        closure(name, names)
-    os.makedirs(work, exist_ok=True)
-    for name in sorted(names):
-        d = os.path.join(work, name)
-        os.makedirs(d, exist_ok=True)
-        lines = [
-            "[package]",
-            f'name = "{name}"',
-            'version = "0.0.0"',
-            'edition = "2024"',
-            "",
-            "[lib]",
-            f'path = "{clauses.root(name, work, crates_dir)}"',
-            "",
-            "[dependencies]",
-        ]
-        for dep in deps_of(name):
-            lines.append(f'{dep} = {{ path = "../{dep}" }}')
-        lines += ["", "[lints.rust]", 'unexpected_cfgs = "allow"']
-        open(os.path.join(d, "Cargo.toml"), "w").write("\n".join(lines) + "\n")
-    d = os.path.join(work, label)
-    os.makedirs(d, exist_ok=True)
-    lines = [
-        "[package]",
-        f'name = "{label}"',
-        'version = "0.0.0"',
-        'edition = "2024"',
-        "",
-        "[[bin]]",
-        f'name = "{label}"',
-        f'path = "{driver}"',
-        "",
-        "[dependencies]",
-    ]
-    lines += [f'{name} = {{ path = "../{name}" }}' for name in uses]
-    open(os.path.join(d, "Cargo.toml"), "w").write("\n".join(lines) + "\n")
-    members = sorted(names) + [label]
-    ws = [
-        "[workspace]",
-        'resolver = "2"',
-        "members = [" + ", ".join(f'"{m}"' for m in members) + "]",
-        "",
-        "[profile.release]",
-        "opt-level = 3",
-        *profile,
-        "debug = 1",
-        "",
-    ]
-    open(os.path.join(work, "Cargo.toml"), "w").write("\n".join(ws))
-    env = dict(os.environ)
-    env.setdefault("RUSTUP_TOOLCHAIN", "stable")
-    env["PATH"] = os.path.expanduser("~/.cargo/bin") + os.pathsep + env.get("PATH", "")
-    r = subprocess.run(["cargo", "build", "-q", "--release", "-p", label], cwd=work, env=env)
-    if r.returncode != 0:
-        sys.exit(f"{label}: driver build failed")
-    return os.path.join(work, "target", "release", label)
 
 
 def run_file(driver, path, extra, timeout):
@@ -126,13 +49,12 @@ def main():
     parser.add_argument("--fork", default="")
     parser.add_argument("--only", default="")
     parser.add_argument("--explain", action="store_true")
-    parser.add_argument("--haze", type=int, default=0)
     parser.add_argument("--way", choices=("direct", "absolute", "committed", "traced"), default="direct")
     parser.add_argument("--jit", type=int, default=0)
     parser.add_argument("--timeout", type=int, default=900)
     parser.add_argument("--depth", type=int, default=3)
     args = parser.parse_args()
-    driver = build(args.work)
+    driver, = workspace.build(args.work, {"eest_driver": os.path.join(here, "driver.rs")})
     files = []
     for d, _, names in os.walk(args.fixtures):
         for name in names:
@@ -147,8 +69,6 @@ def main():
         extra += ["--jit", str(args.jit)]
     if args.way != "direct":
         extra += ["--way", args.way]
-    if args.haze:
-        extra += ["--haze", str(args.haze)]
     if args.fork:
         extra += ["--fork", args.fork]
     if args.only:

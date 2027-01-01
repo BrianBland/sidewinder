@@ -106,7 +106,7 @@ fn class(status: &str) -> &str {
 
 pub fn traced_apart(case: &Case, reference: &Obs) -> Option<String> {
     let mut steps = Recorder::<true>::default();
-    let mut got = run_watched(case, Choice::Plain, 0, &mut steps);
+    let mut got = run_watched(case, Choice::Plain, &mut steps);
     if class(&got.status) == class(&reference.status) {
         got.status = reference.status.clone();
     }
@@ -121,7 +121,7 @@ pub fn traced_apart(case: &Case, reference: &Obs) -> Option<String> {
         told.push_str(wrong);
     }
     let mut frames = Recorder::<false>::default();
-    let whole = run_watched(case, Choice::Natural, 0, &mut frames);
+    let whole = run_watched(case, Choice::Natural, &mut frames);
     if whole != *reference {
         told.push_str("frames alone: ");
         told.push_str(&crate::chosen::contest::first_diff(reference, &whole));

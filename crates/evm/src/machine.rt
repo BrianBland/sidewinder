@@ -5,19 +5,17 @@ use u256::U256;
 
 use crate::amsterdam::{overflows, transfer_log};
 use crate::auth::{apply_authorization, authorization_digest, well_formed, AuthOutcome, Authorization, RecoverAuthority};
-use crate::chosen::slots::{room, slot, words, Slot};
-use crate::errand::Errand;
+use crate::chosen::slots::{room, slot, Slot};
 use crate::gas::{
     call_cap, Meter, Reserve, ACCOUNT_WRITE, CODE_BYTE_STATE, CODE_DEPOSIT_BYTE, COLD_ACCOUNT, DELEGATION_STATE, KECCAK_WORD,
     NEW_ACCOUNT_STATE, WARM_ACCESS,
 };
-use crate::host::{access_account, CallKind, CallRequest, CreateRequest, Frame, Step, Surveyed, CALL_DEPTH_LIMIT, STACK_LIMIT};
+use crate::host::{access_account, CallKind, CallRequest, CreateRequest, Frame, Step, CALL_DEPTH_LIMIT, STACK_LIMIT};
 use crate::interpreter::run;
 use crate::journal::{Checkpoint, Journal};
 use crate::opcode::{build_table, OpInfo};
 use crate::precompile::{NativeCall, NativeSet, PrecompileResult, PrecompileSet, PrecompileStatus};
-use crate::runahead::{Backdrop, Ghost};
-use crate::traced::{create_target, run_traced};
+use crate::traced::run_traced;
 use crate::types::{address_to_word, Address, Bytecode, Database, Env, ExitStatus, HaltReason, Spec, B256};
 use crate::watch::{Entered, Fault, FrameKind, Left, Unwatched, Watch};
 
@@ -45,12 +43,53 @@ pub struct FrameResult {
     pub impossible: bool,
 }
 
+impl Message<'_> {
+    fn parent(&self, account: usize, state_gas: u64) -> Parent {
+        Parent {
+            address: self.caller,
+            account,
+            caller: [0u8; 20],
+            value: U256::ZERO,
+            is_static: false,
+            child_depth: 0,
+            child_stack_base: 1,
+            state_gas,
+        }
+    }
+
+    fn call(&self, target: Address, code_address: Address, gas_limit: u64) -> CallRequest {
+        CallRequest {
+            kind: CallKind::Call,
+            gas_limit,
+            target,
+            code_address,
+            value: self.value,
+            input_offset: 0,
+            input_len: self.input.len(),
+            return_offset: 0,
+            return_len: 0,
+            founds: false,
+        }
+    }
+
+    fn creation(&self, gas_limit: u64) -> CreateRequest {
+        CreateRequest { gas_limit, value: self.value, initcode_offset: 0, initcode_len: self.input.len(), salt: None }
+    }
+}
+
 struct Outcome {
     status: ExitStatus,
     gas_left: u64,
     reserve: Reserve,
     refund: i64,
     created: Option<Address>,
+}
+
+impl Outcome {
+    #[inline(always)]
+    fn of(status: ExitStatus, gas_left: u64, reserve: Reserve) -> Outcome {
+        Outcome { status, gas_left, reserve, refund: 0, created: None }
+    }
 }
 
 struct Parent {
@@ -67,14 +106,17 @@ struct Parent {
 enum Begin {
     Started,
     Broke,
-    Astray,
     Finished(Outcome),
 }
 
-enum Empower {
-    Ok,
-    OutOfGas,
+enum Refusal {
+    Halt(HaltReason),
     Astray,
+}
+
+enum Pace {
+    On,
+    Over(Outcome),
 }
 
 pub struct Machine {
@@ -85,11 +127,9 @@ pub struct Machine {
     return_data: Vec<u8>,
     frames: Vec<Frame>,
     open: usize,
-    shadow: Ghost,
     astray: bool,
 }
 
-#[never_panics]
 pub fn create_address(sender: &Address, nonce: u64) -> Address {
     let mut encoded = [0u8; 32];
     encoded[1] = 0x94;
@@ -113,7 +153,6 @@ pub fn create_address(sender: &Address, nonce: u64) -> Address {
     digest_to_address(&digest)
 }
 
-#[never_panics]
 pub fn create2_address(sender: &Address, salt: U256, initcode_hash: &B256) -> Address {
     let mut preimage = [0u8; 85];
     preimage[0] = 0xff;
@@ -124,33 +163,56 @@ pub fn create2_address(sender: &Address, salt: U256, initcode_hash: &B256) -> Ad
     digest_to_address(&digest)
 }
 
-#[never_panics]
+pub fn birthplace(creator: &Address, nonce: u64, salt: Option<U256>, initcode: &[u8]) -> Address {
+    match salt {
+        Some(salt) => create2_address(creator, salt, &keccak::keccak256(initcode)),
+        None => create_address(creator, nonce),
+    }
+}
+
 fn digest_to_address(digest: &B256) -> Address {
     let mut address = [0u8; 20];
     address.copy_from_slice(&digest[12..32]);
     address
 }
 
-#[never_panics]
-fn soft_failure(gas_limit: u64, state_gas: u64, reason: HaltReason) -> Begin {
-    Begin::Finished(Outcome {
-        status: ExitStatus::Halt(reason),
-        gas_left: gas_limit,
-        reserve: Reserve::of(state_gas),
-        refund: 0,
-        created: None,
-    })
+#[inline(always)]
+pub fn piece(memory: &[u8], offset: usize, len: usize) -> Option<&[u8]> {
+    memory.get(offset..offset.checked_add(len)?)
 }
 
-#[never_panics]
+fn soft_failure(gas_limit: u64, state_gas: u64, reason: HaltReason) -> Begin {
+    Begin::Finished(Outcome::of(ExitStatus::Halt(reason), gas_limit, Reserve::of(state_gas)))
+}
+
 fn dropped() -> Outcome {
-    Outcome { status: ExitStatus::Halt(HaltReason::OutOfGas), gas_left: 0, reserve: Reserve::of(0), refund: 0, created: None }
+    Outcome::of(ExitStatus::Halt(HaltReason::OutOfGas), 0, Reserve::of(0))
+}
+
+fn deployed<D: Database>(journal: &mut Journal<D>, outcome: &Outcome) -> Option<Rc<Bytecode>> {
+    let account = journal.seat(&outcome.created?)?;
+    Some(journal.code(account))
+}
+
+#[inline(always)]
+fn may_create<D: Database>(journal: &mut Journal<D>, parent: &Parent, value: U256) -> Result<(u64, u64), HaltReason>
+    panics_only_if { length journal.old.world.accounts ≤ parent.now.account }
+    ensures world { journal.new.world ≡ journal.old.world }
+{
+    if parent.child_depth > CALL_DEPTH_LIMIT {
+        return Err(HaltReason::CallDepth);
+    }
+    if !journal.covers(parent.account, value) {
+        return Err(HaltReason::InsufficientBalance);
+    }
+    let nonce = journal.nonce(parent.account);
+    let next = nonce.checked_add(1).ok_or(HaltReason::NonceOverflow)?;
+    Ok((nonce, next))
 }
 
 struct Known(Option<Address>);
 
 impl RecoverAuthority for Known {
-    #[never_panics]
     fn recover(&self, _digest: &B256, _y_parity: u8, _r: &U256, _s: &U256) -> Option<Address> {
         self.0
     }
@@ -163,34 +225,15 @@ struct Authority {
 }
 
 #[inline(always)]
-#[never_panics]
-fn try_load_account<D: Database>(journal: &mut Journal<D>, address: &Address) -> Option<usize>
-    ensures there { (a : _) → result ≡ Some a → a < length journal.new.world.accounts }
-    ensures grew { length journal.old.world.accounts ≤ length journal.new.world.accounts }
-{
-    match journal.held_account(address) {
-        Some(account) => Some(account),
-        None => {
-            if journal.account_count() >= u32::MAX as usize {
-                return None;
-            }
-            Some(journal.fetch_account(address))
-        }
-    }
-}
-
-#[inline(always)]
-#[never_panics]
 fn try_warm_address<D: Database>(journal: &mut Journal<D>, address: &Address) -> Option<(usize, bool)>
     ensures there { (a : _) (cold : _) → result ≡ Some (a, cold) → a < length journal.new.world.accounts }
     ensures grew { length journal.old.world.accounts ≤ length journal.new.world.accounts }
 {
-    let account = try_load_account(journal, address)?;
+    let account = journal.seat(address)?;
     let cold = journal.warm_account(account);
     Some((account, cold))
 }
 
-#[never_panics]
 fn empower<D: Database, R: RecoverAuthority>(
     journal: &mut Journal<D>,
     env: &Env,
@@ -198,7 +241,7 @@ fn empower<D: Database, R: RecoverAuthority>(
     authorizations: &[Authorization],
     recoverer: &R,
     meter: &mut Meter,
-) -> Empower {
+) -> Result<(), Refusal> {
     let mut met: Vec<Authority> = Vec::new();
     for authorization in authorizations {
         if !well_formed(env.chain_id, authorization) {
@@ -208,31 +251,20 @@ fn empower<D: Database, R: RecoverAuthority>(
         let Some(address) = recoverer.recover(&digest, authorization.y_parity, &authorization.r, &authorization.s) else {
             continue;
         };
-        let Some((account, _)) = try_warm_address(journal, &address) else {
-            return Empower::Astray;
-        };
+        let (account, _) = try_warm_address(journal, &address).ok_or(Refusal::Astray)?;
         journal.note_account(account);
-        let mut found: Option<usize> = None;
-        let mut i: usize = 0;
-        while i < met.len() {
-            if met[i].address == address {
-                found = Some(i);
-                break;
-            }
-            i += 1;
-        }
-        let place = match found {
+        let place = match met.iter().position(|authority| authority.address == address) {
             Some(place) => place,
             None => {
                 let delegated = journal.code(account).delegation_target().is_some();
                 let paid = address == message.caller || (message.to == Some(address) && !message.value.is_zero());
-                let idx = met.len();
+                let place = met.len();
                 met.push(Authority { address, delegated, paid });
-                idx
+                place
             }
         };
         if journal.account_count() >= u32::MAX as usize {
-            return Empower::Astray;
+            return Err(Refusal::Astray);
         }
         let AuthOutcome::Applied { refund, .. } = apply_authorization(journal, env.chain_id, authorization, &Known(Some(address))) else {
             continue;
@@ -247,19 +279,12 @@ fn empower<D: Database, R: RecoverAuthority>(
         }
         let execution = if authority.paid { 0 } else { ACCOUNT_WRITE };
         authority.paid = true;
-        if meter.gas < execution {
-            return Empower::OutOfGas;
-        }
-        meter.gas -= execution;
-        match meter.charge_state(state) {
-            Some(after) => *meter = after,
-            None => return Empower::OutOfGas,
-        }
+        meter.gas = meter.gas.checked_sub(execution).ok_or(Refusal::Halt(HaltReason::OutOfGas))?;
+        *meter = meter.charge_state(state).ok_or(Refusal::Halt(HaltReason::OutOfGas))?;
     }
-    Empower::Ok
+    Ok(())
 }
 
-#[never_panics]
 fn parent_of(frame: &Frame) -> Option<Parent> {
     let child_depth = frame.depth.checked_add(1)?;
     let child_stack_base = frame.stack_base.checked_add(frame.sp)?.checked_add(1)?;
@@ -285,17 +310,14 @@ impl Machine {
             return_data: Vec::new(),
             frames: Vec::new(),
             open: 0,
-            shadow: Ghost::new(),
             astray: false,
         }
     }
 
-    #[never_panics]
     pub fn spec(&self) -> &Spec {
         &self.spec
     }
 
-    #[never_panics]
     fn enter(&mut self, code: Rc<Bytecode>) -> Option<&mut Frame> {
         let at = self.open;
         if at > self.frames.len() {
@@ -311,17 +333,18 @@ impl Machine {
         self.frames.get_mut(at)
     }
 
-    #[never_panics]
     fn set_return_data(&mut self, offset: usize, len: usize) {
         self.return_data.clear();
-        if let Some(end) = offset.checked_add(len) {
-            if let Some(slice) = self.memory.get(offset..end) {
-                self.return_data.extend_from_slice(slice);
-            }
+        if let Some(slice) = piece(&self.memory, offset, len) {
+            self.return_data.extend_from_slice(slice);
         }
     }
 
-    #[never_panics]
+    fn lost(&mut self) -> Outcome {
+        self.astray = true;
+        dropped()
+    }
+
     fn finish_precompile<D: Database>(
         &mut self,
         journal: &mut Journal<D>,
@@ -330,41 +353,27 @@ impl Machine {
         gas_limit: u64,
         state_gas: u64,
     ) -> Outcome {
-        let reserve = Reserve::of(state_gas);
-        match result.status {
+        let (status, gas_left) = match result.status {
             PrecompileStatus::Success if result.gas_used <= gas_limit => {
-                self.return_data.extend_from_slice(result.output.as_slice());
-                Outcome {
-                    status: ExitStatus::Success,
-                    gas_left: gas_limit - result.gas_used,
-                    reserve,
-                    refund: 0,
-                    created: None,
-                }
+                (ExitStatus::Success, gas_limit - result.gas_used)
             }
             PrecompileStatus::Revert if result.gas_used <= gas_limit => {
-                journal.revert(checkpoint);
-                self.return_data.extend_from_slice(result.output.as_slice());
-                Outcome { status: ExitStatus::Revert, gas_left: gas_limit - result.gas_used, reserve, refund: 0, created: None }
+                (ExitStatus::Revert, gas_limit - result.gas_used)
             }
             PrecompileStatus::Success | PrecompileStatus::Revert | PrecompileStatus::OutOfGas => {
-                journal.revert(checkpoint);
-                Outcome { status: ExitStatus::Halt(HaltReason::OutOfGas), gas_left: 0, reserve, refund: 0, created: None }
+                (ExitStatus::Halt(HaltReason::OutOfGas), 0)
             }
-            PrecompileStatus::Failure => {
-                journal.revert(checkpoint);
-                Outcome {
-                    status: ExitStatus::Halt(HaltReason::PrecompileFailure),
-                    gas_left: 0,
-                    reserve,
-                    refund: 0,
-                    created: None,
-                }
-            }
+            PrecompileStatus::Failure => (ExitStatus::Halt(HaltReason::PrecompileFailure), 0),
+        };
+        if status != ExitStatus::Success {
+            journal.revert(checkpoint);
         }
+        if matches!(status, ExitStatus::Success | ExitStatus::Revert) {
+            self.return_data.extend_from_slice(result.output.as_slice());
+        }
+        Outcome::of(status, gas_left, Reserve::of(state_gas))
     }
 
-    #[never_panics]
     fn begin_call<D: Database, P: PrecompileSet, N: NativeSet>(
         &mut self,
         journal: &mut Journal<D>,
@@ -373,24 +382,20 @@ impl Machine {
         natives: &N,
         parent: &Parent,
         request: &CallRequest,
-    ) -> Begin {
+    ) -> Option<Begin> {
         self.return_data.clear();
         if parent.child_depth > CALL_DEPTH_LIMIT {
-            return soft_failure(request.gas_limit, parent.state_gas, HaltReason::CallDepth);
+            return Some(soft_failure(request.gas_limit, parent.state_gas, HaltReason::CallDepth));
         }
         if parent.account >= journal.account_count() {
-            return Begin::Astray;
+            return None;
         }
         let moves_value = matches!(request.kind, CallKind::Call | CallKind::CallCode);
-        if moves_value && !request.value.is_zero() {
-            if !journal.covers(parent.account, request.value) {
-                return soft_failure(request.gas_limit, parent.state_gas, HaltReason::InsufficientBalance);
-            }
+        if moves_value && !request.value.is_zero() && !journal.covers(parent.account, request.value) {
+            return Some(soft_failure(request.gas_limit, parent.state_gas, HaltReason::InsufficientBalance));
         }
         let checkpoint = journal.checkpoint();
-        let Some(target_account) = try_load_account(journal, &request.target) else {
-            return Begin::Astray;
-        };
+        let target_account = journal.seat(&request.target)?;
         let mut address = parent.address;
         let mut account = parent.account;
         let mut caller = parent.address;
@@ -402,7 +407,7 @@ impl Machine {
                 account = target_account;
                 if self.spec.amsterdam && !request.value.is_zero() && target_account != parent.account {
                     if overflows(journal, target_account, request.value) {
-                        return Begin::Astray;
+                        return None;
                     }
                     journal.log(transfer_log(&parent.address, &request.target, request.value));
                 }
@@ -421,50 +426,31 @@ impl Machine {
                 value = parent.value;
             }
         }
-        let Some(input_end) = request.input_offset.checked_add(request.input_len) else {
-            return Begin::Astray;
-        };
-        if input_end > self.memory.len() {
-            return Begin::Astray;
-        }
+        let input = piece(&self.memory, request.input_offset, request.input_len)?;
         if precompiles.contains(&request.target) {
-            let result = precompiles.run(
-                &request.target,
-                &self.memory[request.input_offset..input_end],
-                request.gas_limit,
-                &self.spec,
-            );
-            return Begin::Finished(self.finish_precompile(journal, checkpoint, result, request.gas_limit, parent.state_gas));
+            let result = precompiles.run(&request.target, input, request.gas_limit, &self.spec);
+            let outcome = self.finish_precompile(journal, checkpoint, result, request.gas_limit, parent.state_gas);
+            return Some(Begin::Finished(outcome));
         }
         if !self.spec.amsterdam && natives.contains(&request.target) {
             let call = NativeCall { target: request.target, address, caller, value, is_static, gas_limit: request.gas_limit };
-            let native =
-                natives.run_native(journal, env, &self.spec, &call, &self.memory[request.input_offset..input_end]);
+            let native = natives.run(journal, env, &self.spec, &call, input);
             let refund = native.gas_refund;
             let result = PrecompileResult { status: native.status, gas_used: native.gas_used, output: native.output };
             let mut outcome = self.finish_precompile(journal, checkpoint, result, request.gas_limit, parent.state_gas);
             if outcome.status == ExitStatus::Success {
                 outcome.refund = refund;
             }
-            return Begin::Finished(outcome);
+            return Some(Begin::Finished(outcome));
         }
-        let Some(code_account) = try_load_account(journal, &request.code_address) else {
-            return Begin::Astray;
-        };
+        let code_account = journal.seat(&request.code_address)?;
         let code = journal.code(code_account);
         if code.is_empty() {
-            return Begin::Finished(Outcome {
-                status: ExitStatus::Success,
-                gas_left: request.gas_limit,
-                reserve: Reserve::of(parent.state_gas),
-                refund: 0,
-                created: None,
-            });
+            let outcome = Outcome::of(ExitStatus::Success, request.gas_limit, Reserve::of(parent.state_gas));
+            return Some(Begin::Finished(outcome));
         }
         let memory_base = self.memory.len();
-        let Some(frame) = self.enter(code) else {
-            return Begin::Astray;
-        };
+        let frame = self.enter(code)?;
         frame.pc = 0;
         frame.gas = request.gas_limit;
         frame.reserve = Reserve::of(parent.state_gas);
@@ -485,65 +471,33 @@ impl Machine {
         frame.checkpoint = checkpoint;
         frame.return_offset = request.return_offset;
         frame.return_len = request.return_len;
-        frame.surveyed.set(Surveyed::NEVER);
-        Begin::Started
+        Some(Begin::Started)
     }
 
-    #[never_panics]
     fn begin_create<D: Database>(
         &mut self,
         journal: &mut Journal<D>,
         parent: &Parent,
         request: &CreateRequest,
-    ) -> Begin {
+    ) -> Option<Begin> {
         self.return_data.clear();
-        if parent.child_depth > CALL_DEPTH_LIMIT {
-            return soft_failure(request.gas_limit, 0, HaltReason::CallDepth);
-        }
         if parent.account >= journal.account_count() {
-            return Begin::Astray;
+            return None;
         }
-        if !journal.covers(parent.account, request.value) {
-            return soft_failure(request.gas_limit, 0, HaltReason::InsufficientBalance);
-        }
-        let nonce = journal.nonce(parent.account);
-        if nonce == 0xffff_ffff_ffff_ffff {
-            return soft_failure(request.gas_limit, 0, HaltReason::NonceOverflow);
-        }
-        let Some(initcode_end) = request.initcode_offset.checked_add(request.initcode_len) else {
-            return Begin::Astray;
+        let (nonce, next) = match may_create(journal, parent, request.value) {
+            Ok(nonces) => nonces,
+            Err(reason) => return Some(soft_failure(request.gas_limit, 0, reason)),
         };
-        if initcode_end > self.memory.len() {
-            return Begin::Astray;
-        }
-        let initcode = Bytecode::new(&self.memory[request.initcode_offset..initcode_end]);
-        journal.set_nonce(parent.account, nonce + 1);
-        let address = match request.salt {
-            Some(salt) => {
-                let initcode_hash = keccak::keccak256(initcode.bytes());
-                create2_address(&parent.address, salt, &initcode_hash)
-            }
-            None => create_address(&parent.address, nonce),
-        };
-        let Some((account, _)) = try_warm_address(journal, &address) else {
-            return Begin::Astray;
-        };
+        let initcode = Bytecode::new(piece(&self.memory, request.initcode_offset, request.initcode_len)?);
+        journal.set_nonce(parent.account, next);
+        let address = birthplace(&parent.address, nonce, request.salt, initcode.bytes());
+        let (account, _) = try_warm_address(journal, &address)?;
         if journal.has_collision(account, self.spec.eip7610_storage_collision) {
-            return Begin::Finished(Outcome {
-                status: ExitStatus::Halt(HaltReason::CreateCollision),
-                gas_left: 0,
-                reserve: Reserve::of(0),
-                refund: 0,
-                created: None,
-            });
+            return Some(soft_failure(0, 0, HaltReason::CreateCollision));
         }
-        if !self.launch(journal, parent, Rc::new(initcode), address, account, request.value, request.gas_limit, false) {
-            return Begin::Astray;
-        }
-        Begin::Started
+        self.launch(journal, parent, Rc::new(initcode), address, account, request.value, request.gas_limit, false)
     }
 
-    #[never_panics]
     fn launch<D: Database>(
         &mut self,
         journal: &mut Journal<D>,
@@ -554,9 +508,9 @@ impl Machine {
         value: U256,
         gas_limit: u64,
         founds: bool,
-    ) -> bool {
+    ) -> Option<Begin> {
         if parent.account >= journal.account_count() || account >= journal.account_count() {
-            return false;
+            return None;
         }
         let checkpoint = journal.checkpoint();
         journal.mark_created(account);
@@ -565,9 +519,7 @@ impl Machine {
         }
         let _ = journal.transfer(parent.account, account, value);
         let memory_base = self.memory.len();
-        let Some(frame) = self.enter(initcode) else {
-            return false;
-        };
+        let frame = self.enter(initcode)?;
         frame.pc = 0;
         frame.gas = gas_limit;
         frame.reserve = Reserve::of(parent.state_gas);
@@ -588,185 +540,115 @@ impl Machine {
         frame.checkpoint = checkpoint;
         frame.return_offset = 0;
         frame.return_len = 0;
-        frame.surveyed.set(Surveyed::NEVER);
-        true
+        Some(Begin::Started)
     }
 
-    #[never_panics]
-    fn begin_create_amsterdam<D: Database>(&mut self, journal: &mut Journal<D>, at: usize, request: &CreateRequest) -> Begin {
+    fn begin_create_amsterdam<D: Database>(
+        &mut self,
+        journal: &mut Journal<D>,
+        at: usize,
+        mut parent: Parent,
+        request: &CreateRequest,
+    ) -> Option<Begin> {
         self.return_data.clear();
-        if at >= self.frames.len() {
-            return Begin::Astray;
-        }
-        let Some(mut parent) = parent_of(&self.frames[at]) else {
-            return Begin::Astray;
-        };
-        if parent.child_depth > CALL_DEPTH_LIMIT {
-            return soft_failure(0, parent.state_gas, HaltReason::CallDepth);
-        }
         if parent.account >= journal.account_count() {
-            return Begin::Astray;
+            return None;
         }
-        if !journal.covers(parent.account, request.value) {
-            return soft_failure(0, parent.state_gas, HaltReason::InsufficientBalance);
-        }
-        let nonce = journal.nonce(parent.account);
-        if nonce == u64::MAX {
-            return soft_failure(0, parent.state_gas, HaltReason::NonceOverflow);
-        }
-        let Some(initcode_end) = request.initcode_offset.checked_add(request.initcode_len) else {
-            return Begin::Astray;
+        let (nonce, next) = match may_create(journal, &parent, request.value) {
+            Ok(nonces) => nonces,
+            Err(reason) => return Some(soft_failure(0, parent.state_gas, reason)),
         };
-        if initcode_end > self.memory.len() {
-            return Begin::Astray;
-        }
-        let initcode = Bytecode::new(&self.memory[request.initcode_offset..initcode_end]);
-        let address = match request.salt {
-            Some(salt) => create2_address(&parent.address, salt, &keccak::keccak256(initcode.bytes())),
-            None => create_address(&parent.address, nonce),
-        };
-        let Some((account, _)) = try_warm_address(journal, &address) else {
-            return Begin::Astray;
-        };
+        let initcode = Bytecode::new(piece(&self.memory, request.initcode_offset, request.initcode_len)?);
+        let address = birthplace(&parent.address, nonce, request.salt, initcode.bytes());
+        let (account, _) = try_warm_address(journal, &address)?;
         journal.note_account(account);
         let founds = journal.is_empty(account);
-        let creator = &mut self.frames[at];
+        let creator = self.frames.get_mut(at)?;
         if founds && creator.pay_state(NEW_ACCOUNT_STATE).is_err() {
-            return Begin::Broke;
+            return Some(Begin::Broke);
         }
         parent.state_gas = creator.reserve.left;
         let gas_limit = call_cap(creator.gas);
         creator.gas -= gas_limit;
-        journal.set_nonce(parent.account, nonce + 1);
+        journal.set_nonce(parent.account, next);
         if journal.has_collision(account, self.spec.eip7610_storage_collision) {
-            return soft_failure(0, parent.state_gas, HaltReason::CreateCollision);
+            return Some(soft_failure(0, parent.state_gas, HaltReason::CreateCollision));
         }
         if account != parent.account && overflows(journal, account, request.value) {
-            return Begin::Astray;
+            return None;
         }
-        if !self.launch(journal, &parent, Rc::new(initcode), address, account, request.value, gas_limit, founds) {
-            return Begin::Astray;
-        }
-        Begin::Started
+        self.launch(journal, &parent, Rc::new(initcode), address, account, request.value, gas_limit, founds)
     }
 
-    #[never_panics]
-    fn abort<D: Database>(&mut self, journal: &mut Journal<D>, at: usize, reason: HaltReason) -> Outcome {
-        if at >= self.frames.len() {
-            return dropped();
-        }
-        journal.revert(self.frames[at].checkpoint);
+    fn abort<D: Database>(&mut self, journal: &mut Journal<D>, at: usize, reason: HaltReason) -> Option<Outcome> {
+        let frame = self.frames.get(at)?;
+        journal.revert(frame.checkpoint);
         self.return_data.clear();
-        self.memory.truncate(self.frames[at].memory_base);
-        let reserve = Reserve::of(self.frames[at].reserve.base);
-        Outcome { status: ExitStatus::Halt(reason), gas_left: 0, reserve, refund: 0, created: None }
+        self.memory.truncate(frame.memory_base);
+        Some(Outcome::of(ExitStatus::Halt(reason), 0, Reserve::of(frame.reserve.base)))
     }
 
-    #[never_panics]
-    fn finish<D: Database>(&mut self, journal: &mut Journal<D>, at: usize, step: &Step) -> Outcome {
-        if at >= self.frames.len() {
-            return dropped();
-        }
-        let frame = &self.frames[at];
-        let memory_base = frame.memory_base;
-        let gas = frame.gas;
-        let reserve = frame.reserve;
-        let refund = frame.refund;
-        let mut offset = memory_base;
-        let mut len: usize = 0;
-        let mut reverted = false;
-        match step {
-            Step::Stop => {}
-            Step::Return { offset: start, len: size } => {
-                offset = *start;
-                len = *size;
+    fn finish<D: Database>(&mut self, journal: &mut Journal<D>, at: usize, step: &Step) -> Option<Outcome> {
+        let frame = self.frames.get(at)?;
+        let (memory_base, meter, refund, checkpoint) = (frame.memory_base, frame.meter(), frame.refund, frame.checkpoint);
+        let (address, account, is_create) = (frame.address, frame.account, frame.is_create);
+        let (offset, len) = match step {
+            Step::Stop => (memory_base, 0),
+            Step::Return { offset, len } => (*offset, *len),
+            Step::Revert { offset, len } => {
+                journal.revert(checkpoint);
+                self.set_return_data(*offset, *len);
+                self.memory.truncate(memory_base);
+                let Meter { gas, reserve } = meter.undone();
+                return Some(Outcome::of(ExitStatus::Revert, gas, reserve));
             }
-            Step::Revert { offset: start, len: size } => {
-                offset = *start;
-                len = *size;
-                reverted = true;
-            }
-            Step::Halt(reason) => {
-                return self.abort(journal, at, *reason);
-            }
-            Step::Call(_) => {
-                return self.abort(journal, at, HaltReason::InvalidOpcode);
-            }
-            Step::Create(_) | Step::Resume | Step::Astray => {
-                return self.abort(journal, at, HaltReason::InvalidOpcode);
-            }
-        }
-        if reverted {
-            journal.revert(self.frames[at].checkpoint);
+            Step::Halt(reason) => return self.abort(journal, at, *reason),
+            Step::Call(_) | Step::Create(_) | Step::Astray => return self.abort(journal, at, HaltReason::InvalidOpcode),
+        };
+        if !is_create {
             self.set_return_data(offset, len);
             self.memory.truncate(memory_base);
-            let Meter { gas, reserve } = Meter { gas, reserve }.undone();
-            return Outcome { status: ExitStatus::Revert, gas_left: gas, reserve, refund: 0, created: None };
-        }
-        if !self.frames[at].is_create {
-            self.set_return_data(offset, len);
-            self.memory.truncate(memory_base);
-            return Outcome { status: ExitStatus::Success, gas_left: gas, reserve, refund, created: None };
+            return Some(Outcome { refund, ..Outcome::of(ExitStatus::Success, meter.gas, meter.reserve) });
         }
         if len > self.spec.max_code_size {
             return self.abort(journal, at, HaltReason::CodeSizeLimit);
         }
-        if len > 0 {
-            let Some(end) = offset.checked_add(len) else {
-                return self.abort(journal, at, HaltReason::OutOfGas);
-            };
-            if end > self.memory.len() {
-                return self.abort(journal, at, HaltReason::OutOfGas);
-            }
-            if self.memory[offset] == 0xef {
-                return self.abort(journal, at, HaltReason::InvalidCodePrefix);
-            }
+        let code = match piece(&self.memory, offset, len) {
+            Some(code) => code,
+            None if len == 0 => &[],
+            None => return self.abort(journal, at, HaltReason::OutOfGas),
+        };
+        if code.first() == Some(&0xef) {
+            return self.abort(journal, at, HaltReason::InvalidCodePrefix);
         }
         let deposit = if self.spec.amsterdam {
             KECCAK_WORD.saturating_mul((len as u64).div_ceil(32))
         } else {
             CODE_DEPOSIT_BYTE.saturating_mul(len as u64)
         };
-        if gas < deposit {
+        let state = if self.spec.amsterdam { CODE_BYTE_STATE.saturating_mul(len as u64) } else { 0 };
+        let left = meter.gas.checked_sub(deposit).map(|gas| Meter { gas, reserve: meter.reserve });
+        let Some(Meter { gas, reserve }) = left.and_then(|meter| meter.charge_state(state)) else {
             return self.abort(journal, at, HaltReason::OutOfGas);
-        }
-        let mut meter = Meter { gas: gas - deposit, reserve };
-        if self.spec.amsterdam {
-            meter = match meter.charge_state(CODE_BYTE_STATE.saturating_mul(len as u64)) {
-                Some(meter) => meter,
-                None => return self.abort(journal, at, HaltReason::OutOfGas),
-            };
-        }
-        if len > 0 {
-            if let Some(end) = offset.checked_add(len) {
-                if let Some(code_bytes) = self.memory.get(offset..end) {
-                    let code_hash = keccak::keccak256(code_bytes);
-                    let code = Rc::new(Bytecode::new(code_bytes));
-                    if self.frames[at].account < journal.account_count() {
-                        journal.set_code(self.frames[at].account, code_hash, code);
-                    }
-                }
-            }
+        };
+        if len > 0 && account < journal.account_count() {
+            journal.set_code(account, keccak::keccak256(code), Rc::new(Bytecode::new(code)));
         }
         self.return_data.clear();
         self.memory.truncate(memory_base);
-        let created = Some(self.frames[at].address);
-        Outcome { status: ExitStatus::Success, gas_left: meter.gas, reserve: meter.reserve, refund, created }
+        Some(Outcome { status: ExitStatus::Success, gas_left: gas, reserve, refund, created: Some(address) })
     }
 
+    #[inline(always)]
     fn deliver(
         &mut self,
         at: usize,
-        was_create: bool,
         return_offset: usize,
         return_len: usize,
         founds: bool,
         outcome: &Outcome,
-    ) {
-        if at >= self.frames.len() {
-            return;
-        }
-        let parent = &mut self.frames[at];
+    ) -> Option<()> {
+        let parent = self.frames.get_mut(at)?;
         let succeeded = outcome.status == ExitStatus::Success;
         if self.spec.amsterdam {
             parent.reserve.left = 0;
@@ -776,82 +658,36 @@ impl Machine {
             }
             parent.put_meter(meter);
         } else {
-            match parent.gas.checked_add(outcome.gas_left) {
-                Some(gas) => parent.gas = gas,
-                None => {
-                    self.astray = true;
-                    return;
-                }
-            }
+            parent.gas = parent.gas.checked_add(outcome.gas_left)?;
         }
         if succeeded {
             parent.refund = parent.refund.saturating_add(outcome.refund);
         }
-        let mut pushed = U256::ZERO;
-        if was_create {
-            if succeeded {
-                match outcome.created {
-                    Some(address) => {
-                        pushed = address_to_word(&address);
-                    }
-                    None => {}
-                }
-            }
-        } else {
-            if succeeded {
-                pushed = U256::ONE;
-            }
-            if succeeded || outcome.status == ExitStatus::Revert {
-                let available = self.return_data.len();
-                let count = if available < return_len { available } else { return_len };
-                if count > 0 {
-                    if let Some(end) = return_offset.checked_add(count) {
-                        if let Some(dst) = self.memory.get_mut(return_offset..end) {
-                            dst.copy_from_slice(&self.return_data[0..count]);
-                        }
-                    }
-                }
+        let pushed = match &outcome.created {
+            Some(address) => address_to_word(address),
+            None => U256::from_u64(succeeded as u64),
+        };
+        let available = self.return_data.len();
+        let count = if available < return_len { available } else { return_len };
+        if count > 0 && !matches!(outcome.status, ExitStatus::Halt(_)) {
+            if let Some(dst) = self.memory.get_mut(return_offset..return_offset.checked_add(count)?) {
+                dst.copy_from_slice(&self.return_data[0..count]);
             }
         }
-        let Some(next_sp) = parent.sp.checked_add(1) else {
-            self.astray = true;
-            return;
-        };
-        if next_sp > STACK_LIMIT {
-            self.astray = true;
-            return;
+        if parent.sp >= STACK_LIMIT {
+            return None;
         }
-        let Some(idx) = parent.stack_base.checked_add(parent.sp) else {
-            self.astray = true;
-            return;
-        };
-        let Some(cell) = self.stack.get_mut(idx) else {
-            self.astray = true;
-            return;
-        };
+        let cell = self.stack.get_mut(parent.stack_base.checked_add(parent.sp)?)?;
         *cell = slot(pushed);
-        parent.sp = next_sp;
+        parent.sp += 1;
+        Some(())
     }
 
-    #[never_panics]
     fn result<D: Database>(&self, journal: &mut Journal<D>, outcome: Outcome) -> FrameResult {
-        let mut output: Vec<u8> = Vec::new();
-        let mut deployed = false;
-        if outcome.status == ExitStatus::Success {
-            match outcome.created {
-                Some(address) => {
-                    if let Some(account) = try_load_account(journal, &address) {
-                        let code = journal.code(account);
-                        output.extend_from_slice(code.bytes());
-                        deployed = true;
-                    }
-                }
-                None => {}
-            }
-        }
-        if !deployed {
-            output.extend_from_slice(self.return_data.as_slice());
-        }
+        let output = match deployed(journal, &outcome) {
+            Some(code) => code.bytes().to_vec(),
+            None => self.return_data.to_vec(),
+        };
         FrameResult {
             status: outcome.status,
             gas_left: outcome.gas_left,
@@ -891,92 +727,69 @@ impl Machine {
             return result;
         }
         self.clear(message.input);
-        let Some((caller_account, _)) = try_warm_address(journal, &message.caller) else {
-            self.astray = true;
-            return self.result(journal, dropped());
-        };
-        if self.spec.eip3651_warm_coinbase {
-            if try_warm_address(journal, &env.block.coinbase).is_none() {
-                self.astray = true;
-                return self.result(journal, dropped());
-            }
-        }
-        let parent = Parent {
-            address: message.caller,
-            account: caller_account,
-            caller: [0u8; 20],
-            value: U256::ZERO,
-            is_static: false,
-            child_depth: 0,
-            child_stack_base: 1,
-            state_gas: 0,
-        };
-        let begin = match message.to {
-            Some(to) => {
-                let Some((to_account, _)) = try_warm_address(journal, &to) else {
-                    self.astray = true;
-                    return self.result(journal, dropped());
-                };
-                let mut code_address = to;
-                if self.spec.eip7702_delegation {
-                    let code = journal.code(to_account);
-                    match code.delegation_target() {
-                        Some(delegate) => {
-                            if try_warm_address(journal, &delegate).is_none() {
-                                self.astray = true;
-                                return self.result(journal, dropped());
-                            }
-                            code_address = delegate;
-                        }
-                        None => {}
-                    }
-                }
-                let request = CallRequest {
-                    kind: CallKind::Call,
-                    gas_limit: message.gas_limit,
-                    target: to,
-                    code_address,
-                    value: message.value,
-                    input_offset: 0,
-                    input_len: message.input.len(),
-                    return_offset: 0,
-                    return_len: 0,
-                    founds: false,
-                };
-                let logs = if W::FRAMES { journal.logs().len() } else { 0 };
-                let begin = self.begin_call(journal, env, precompiles, natives, &parent, &request);
-                if W::FRAMES {
-                    let native = precompiles.contains(&to) || natives.prewarmed(&to);
-                    self.tell_call(watch, journal, &parent, &request, native, logs, &begin);
-                }
-                begin
-            }
-            None => {
-                let request = CreateRequest {
-                    gas_limit: message.gas_limit,
-                    value: message.value,
-                    initcode_offset: 0,
-                    initcode_len: message.input.len(),
-                    salt: None,
-                };
-                let target = if W::FRAMES { create_address(&message.caller, journal.nonce(caller_account)) } else { [0u8; 20] };
-                let logs = if W::FRAMES { journal.logs().len() } else { 0 };
-                let begin = self.begin_create(journal, &parent, &request);
-                if W::FRAMES {
-                    self.tell_create(watch, journal, &parent, &request, target, message.gas_limit, logs, &begin);
-                }
-                begin
-            }
-        };
-        let outcome = match begin {
-            Begin::Finished(outcome) => outcome,
-            Begin::Started => self.drive(journal, env, precompiles, natives, watch),
-            Begin::Broke | Begin::Astray => {
-                self.astray = true;
-                dropped()
-            }
+        let outcome = match self.embark(journal, env, precompiles, natives, message, watch) {
+            Some(Begin::Finished(outcome)) => outcome,
+            Some(Begin::Started) => self.drive(journal, env, precompiles, natives, watch),
+            Some(Begin::Broke) | None => self.lost(),
         };
         self.result(journal, outcome)
+    }
+
+    fn embark<D: Database, P: PrecompileSet, N: NativeSet, W: Watch>(
+        &mut self,
+        journal: &mut Journal<D>,
+        env: &Env,
+        precompiles: &P,
+        natives: &N,
+        message: &Message,
+        watch: &mut W,
+    ) -> Option<Begin> {
+        let (caller, _) = try_warm_address(journal, &message.caller)?;
+        if self.spec.eip3651_warm_coinbase {
+            let _ = try_warm_address(journal, &env.block.coinbase)?;
+        }
+        let parent = message.parent(caller, 0);
+        let Some(to) = message.to else {
+            let request = message.creation(message.gas_limit);
+            let target = if W::FRAMES { create_address(&message.caller, journal.nonce(caller)) } else { [0u8; 20] };
+            let logs = if W::FRAMES { journal.logs().len() } else { 0 };
+            let begin = self.begin_create(journal, &parent, &request)?;
+            if W::FRAMES {
+                self.tell_create(watch, journal, &parent, &request, target, message.gas_limit, logs, &begin)?;
+            }
+            return Some(begin);
+        };
+        let (account, _) = try_warm_address(journal, &to)?;
+        let mut code_address = to;
+        if self.spec.eip7702_delegation {
+            if let Some(delegate) = journal.code(account).delegation_target() {
+                let _ = try_warm_address(journal, &delegate)?;
+                code_address = delegate;
+            }
+        }
+        let request = message.call(to, code_address, message.gas_limit);
+        self.call(journal, env, precompiles, natives, &parent, &request, watch)
+    }
+
+    #[inline(always)]
+    fn call<D: Database, P: PrecompileSet, N: NativeSet, W: Watch>(
+        &mut self,
+        journal: &mut Journal<D>,
+        env: &Env,
+        precompiles: &P,
+        natives: &N,
+        parent: &Parent,
+        request: &CallRequest,
+        watch: &mut W,
+    ) -> Option<Begin> {
+        let logs = if W::FRAMES { journal.logs().len() } else { 0 };
+        let begin = self.begin_call(journal, env, precompiles, natives, parent, request);
+        if W::FRAMES {
+            let native = precompiles.contains(&request.target)
+                || (!self.spec.amsterdam && natives.prewarmed(&request.target));
+            self.tell_call(watch, journal, parent, request, native, logs, begin.as_ref()?)?;
+        }
+        begin
     }
 
     pub fn open<D: Database, P: PrecompileSet, N: NativeSet, R: RecoverAuthority>(
@@ -1004,39 +817,53 @@ impl Machine {
         watch: &mut W,
     ) -> FrameResult {
         self.clear(message.input);
-        let Some((caller, _)) = try_warm_address(journal, &message.caller) else {
-            self.astray = true;
-            return self.result(journal, dropped());
+        let opened = self.opened(journal, env, precompiles, natives, message, opening, recoverer, watch);
+        let Some((outcome, kept)) = opened else {
+            let lost = self.lost();
+            return self.result(journal, lost);
         };
+        let Reserve { left, spilled, .. } = outcome.reserve;
+        let mut result = self.result(journal, outcome);
+        result.state_gas_left = left;
+        let taken = (opening.state_gas as i64).wrapping_sub(left as i64);
+        result.state_gas_used = taken.wrapping_add(spilled.wrapping_add(kept) as i64);
+        result
+    }
+
+    fn opened<D: Database, P: PrecompileSet, N: NativeSet, R: RecoverAuthority, W: Watch>(
+        &mut self,
+        journal: &mut Journal<D>,
+        env: &Env,
+        precompiles: &P,
+        natives: &N,
+        message: &Message,
+        opening: &Opening,
+        recoverer: &R,
+        watch: &mut W,
+    ) -> Option<(Outcome, u64)> {
+        let (caller, _) = try_warm_address(journal, &message.caller)?;
         let nonce = journal.nonce(caller);
         let target = match message.to {
             Some(to) => to,
-            None => create_address(&message.caller, nonce),
-        };
-        if message.to.is_none() {
-            if nonce == u64::MAX {
-                self.astray = true;
-                return self.result(journal, dropped());
+            None => {
+                journal.set_nonce(caller, nonce.checked_add(1)?);
+                create_address(&message.caller, nonce)
             }
-            journal.set_nonce(caller, nonce + 1);
-        }
+        };
         let start = journal.checkpoint();
         let mut meter = Meter { gas: message.gas_limit, reserve: Reserve::of(opening.state_gas) };
         let mut kept: u64 = 0;
         let begin = match empower(journal, env, message, opening.authorizations, recoverer, &mut meter) {
-            Empower::Ok => {
+            Ok(()) => {
                 kept = meter.reserve.spilled;
                 meter.reserve = Reserve::of(meter.reserve.left);
                 self.dispatch(journal, env, precompiles, natives, message, caller, &target, &mut meter, watch)
             }
-            Empower::OutOfGas => Err(HaltReason::OutOfGas),
-            Empower::Astray => Ok(Begin::Astray),
+            Err(refusal) => Err(refusal),
         };
         let mut outcome = match begin {
             Ok(Begin::Started) => {
-                if let Some(frame) = self.frames.first_mut() {
-                    frame.put_meter(meter);
-                }
+                self.frames.first_mut()?.put_meter(meter);
                 self.drive(journal, env, precompiles, natives, watch)
             }
             Ok(Begin::Finished(outcome)) => {
@@ -1048,30 +875,22 @@ impl Machine {
                 };
                 Outcome { gas_left: after.gas, reserve: after.reserve, ..outcome }
             }
-            Ok(Begin::Broke) | Ok(Begin::Astray) => {
-                self.astray = true;
-                dropped()
-            }
-            Err(reason) => {
+            Ok(Begin::Broke) | Err(Refusal::Astray) => return None,
+            Err(Refusal::Halt(reason)) => {
                 journal.revert(start);
                 kept = 0;
                 if W::FRAMES {
                     self.tell_refused(watch, journal, message, &target, &meter, reason);
                 }
-                Outcome { status: ExitStatus::Halt(reason), reserve: Reserve::of(opening.state_gas), ..dropped() }
+                Outcome::of(ExitStatus::Halt(reason), 0, Reserve::of(opening.state_gas))
             }
         };
         if outcome.status != ExitStatus::Success {
             outcome.refund = 0;
         }
-        let Reserve { left, spilled, .. } = outcome.reserve;
-        let mut result = self.result(journal, outcome);
-        result.state_gas_left = left;
-        result.state_gas_used = (opening.state_gas as i64).wrapping_sub(left as i64).wrapping_add(spilled.wrapping_add(kept) as i64);
-        result
+        Some((outcome, kept))
     }
 
-    #[never_panics]
     fn dispatch<D: Database, P: PrecompileSet, N: NativeSet, W: Watch>(
         &mut self,
         journal: &mut Journal<D>,
@@ -1083,143 +902,50 @@ impl Machine {
         target: &Address,
         meter: &mut Meter,
         watch: &mut W,
-    ) -> Result<Begin, HaltReason> {
+    ) -> Result<Begin, Refusal> {
         if caller >= journal.account_count() {
-            return Ok(Begin::Astray);
+            return Err(Refusal::Astray);
         }
-        if try_warm_address(journal, &env.block.coinbase).is_none() {
-            return Ok(Begin::Astray);
-        }
-        let Some((account, _)) = try_warm_address(journal, target) else {
-            return Ok(Begin::Astray);
-        };
+        let _ = try_warm_address(journal, &env.block.coinbase).ok_or(Refusal::Astray)?;
+        let (account, _) = try_warm_address(journal, target).ok_or(Refusal::Astray)?;
         journal.note_account(account);
         let creates = message.to.is_none();
         if creates && journal.has_collision(account, self.spec.eip7610_storage_collision) {
-            return Err(HaltReason::CreateCollision);
+            return Err(Refusal::Halt(HaltReason::CreateCollision));
         }
         if (creates || !message.value.is_zero()) && journal.is_empty(account) {
-            *meter = meter.charge_state(NEW_ACCOUNT_STATE).ok_or(HaltReason::OutOfGas)?;
+            *meter = meter.charge_state(NEW_ACCOUNT_STATE).ok_or(Refusal::Halt(HaltReason::OutOfGas))?;
         }
-        let mut parent = Parent {
-            address: message.caller,
-            account: caller,
-            caller: [0u8; 20],
-            value: U256::ZERO,
-            is_static: false,
-            child_depth: 0,
-            child_stack_base: 1,
-            state_gas: meter.reserve.left,
-        };
+        let parent = message.parent(caller, meter.reserve.left);
         if creates {
             if !journal.covers(caller, message.value) {
-                return Err(HaltReason::InsufficientBalance);
+                return Err(Refusal::Halt(HaltReason::InsufficientBalance));
             }
             if overflows(journal, account, message.value) {
-                return Ok(Begin::Astray);
+                return Err(Refusal::Astray);
             }
             let initcode = Rc::new(Bytecode::new(message.input));
             let logs = if W::FRAMES { journal.logs().len() } else { 0 };
-            if !self.launch(journal, &parent, initcode, *target, account, message.value, meter.gas, false) {
-                return Ok(Begin::Astray);
-            }
+            let begin = self
+                .launch(journal, &parent, initcode, *target, account, message.value, meter.gas, false)
+                .ok_or(Refusal::Astray)?;
             if W::FRAMES {
-                let request =
-                    CreateRequest { gas_limit: meter.gas, value: message.value, initcode_offset: 0, initcode_len: message.input.len(), salt: None };
-                self.tell_create(watch, journal, &parent, &request, *target, meter.gas, logs, &Begin::Started);
+                let request = message.creation(meter.gas);
+                self.tell_create(watch, journal, &parent, &request, *target, meter.gas, logs, &begin)
+                    .ok_or(Refusal::Astray)?;
             }
-            return Ok(Begin::Started);
+            return Ok(begin);
         }
         let mut code_address = *target;
         if let Some(delegate) = journal.code(account).delegation_target() {
-            let Some((place, cost)) = access_account(journal, precompiles, natives, &delegate) else {
-                return Ok(Begin::Astray);
-            };
+            let (place, cost) = access_account(journal, precompiles, natives, &delegate).ok_or(Refusal::Astray)?;
             let cost = if cost == WARM_ACCESS { WARM_ACCESS } else { COLD_ACCOUNT };
-            meter.gas = meter.gas.checked_sub(cost).ok_or(HaltReason::OutOfGas)?;
+            meter.gas = meter.gas.checked_sub(cost).ok_or(Refusal::Halt(HaltReason::OutOfGas))?;
             journal.note_account(place);
             code_address = delegate;
         }
-        parent.state_gas = meter.reserve.left;
-        let request = CallRequest {
-            kind: CallKind::Call,
-            gas_limit: meter.gas,
-            target: *target,
-            code_address,
-            value: message.value,
-            input_offset: 0,
-            input_len: message.input.len(),
-            return_offset: 0,
-            return_len: 0,
-            founds: false,
-        };
-        let logs = if W::FRAMES { journal.logs().len() } else { 0 };
-        let begin = self.begin_call(journal, env, precompiles, natives, &parent, &request);
-        if W::FRAMES {
-            let native = precompiles.contains(target);
-            self.tell_call(watch, journal, &parent, &request, native, logs, &begin);
-        }
-        Ok(begin)
-    }
-
-    pub fn scout<'e, D: Database, P: PrecompileSet, N: NativeSet>(
-        &mut self,
-        journal: &mut Journal<D>,
-        env: &Env,
-        precompiles: &P,
-        natives: &N,
-        errands: impl Iterator<Item = &'e Errand>,
-    ) -> ExitStatus {
-        let mut last = ExitStatus::Success;
-        for errand in errands {
-            last = self.run_errand(journal, env, precompiles, natives, errand);
-        }
-        last
-    }
-
-    fn run_errand<D: Database, P: PrecompileSet, N: NativeSet>(
-        &mut self,
-        journal: &mut Journal<D>,
-        env: &Env,
-        precompiles: &P,
-        natives: &N,
-        errand: &Errand,
-    ) -> ExitStatus {
-        self.clear(errand.input.as_slice());
-        let Some(account) = try_load_account(journal, &errand.address) else {
-            return dropped().status;
-        };
-        let parent = Parent {
-            address: errand.address,
-            account,
-            caller: errand.caller,
-            value: errand.value,
-            is_static: errand.is_static,
-            child_depth: 0,
-            child_stack_base: 1,
-            state_gas: 0,
-        };
-        let Some(target) = try_load_account(journal, &errand.target) else {
-            return dropped().status;
-        };
-        let delegate = if self.spec.eip7702_delegation { journal.code(target).delegation_target() } else { None };
-        let request = CallRequest {
-            kind: errand.kind,
-            gas_limit: errand.gas_limit,
-            target: errand.target,
-            code_address: delegate.unwrap_or(errand.target),
-            value: errand.amount,
-            input_offset: 0,
-            input_len: errand.input.len(),
-            return_offset: 0,
-            return_len: 0,
-            founds: false,
-        };
-        match self.begin_call(journal, env, precompiles, natives, &parent, &request) {
-            Begin::Finished(outcome) => outcome.status,
-            Begin::Started => self.drive(journal, env, precompiles, natives, &mut Unwatched).status,
-            Begin::Broke | Begin::Astray => dropped().status,
-        }
+        let request = message.call(*target, code_address, meter.gas);
+        self.call(journal, env, precompiles, natives, &parent, &request, watch).ok_or(Refusal::Astray)
     }
 
     fn clear(&mut self, input: &[u8]) {
@@ -1227,13 +953,11 @@ impl Machine {
         self.return_data.clear();
         self.open = 0;
         self.astray = false;
-        self.shadow.renew();
         self.memory.extend_from_slice(input);
     }
 
-    #[never_panics]
     fn tell_call<D: Database, W: Watch>(
-        &mut self,
+        &self,
         watch: &mut W,
         journal: &mut Journal<D>,
         parent: &Parent,
@@ -1241,17 +965,14 @@ impl Machine {
         native: bool,
         logs: usize,
         begin: &Begin,
-    ) {
+    ) -> Option<()> {
         let kind = match request.kind {
             CallKind::Call => FrameKind::Call,
             CallKind::CallCode => FrameKind::CallCode,
             CallKind::DelegateCall => FrameKind::DelegateCall,
             CallKind::StaticCall => FrameKind::StaticCall,
         };
-        let Some(input) = request.input_offset.checked_add(request.input_len).and_then(|end| self.memory.get(request.input_offset..end)) else {
-            self.astray = true;
-            return;
-        };
+        let input = piece(&self.memory, request.input_offset, request.input_len)?;
         let entered = Entered {
             kind,
             depth: parent.child_depth,
@@ -1268,11 +989,11 @@ impl Machine {
         if let Begin::Finished(outcome) = begin {
             self.tell_left(watch, journal, parent.child_depth, outcome, None, false);
         }
+        Some(())
     }
 
-    #[never_panics]
     fn tell_create<D: Database, W: Watch>(
-        &mut self,
+        &self,
         watch: &mut W,
         journal: &mut Journal<D>,
         parent: &Parent,
@@ -1281,11 +1002,8 @@ impl Machine {
         gas: u64,
         logs: usize,
         begin: &Begin,
-    ) {
-        let Some(input) = request.initcode_offset.checked_add(request.initcode_len).and_then(|end| self.memory.get(request.initcode_offset..end)) else {
-            self.astray = true;
-            return;
-        };
+    ) -> Option<()> {
+        let input = piece(&self.memory, request.initcode_offset, request.initcode_len)?;
         let entered = Entered {
             kind: if request.salt.is_some() { FrameKind::Create2 } else { FrameKind::Create },
             depth: parent.child_depth,
@@ -1302,11 +1020,11 @@ impl Machine {
         if let Begin::Finished(outcome) = begin {
             self.tell_left(watch, journal, parent.child_depth, outcome, None, false);
         }
+        Some(())
     }
 
-    #[never_panics]
     fn tell_created<D: Database, W: Watch>(
-        &mut self,
+        &self,
         watch: &mut W,
         journal: &mut Journal<D>,
         at: usize,
@@ -1315,37 +1033,26 @@ impl Machine {
         logs: usize,
         before: &Meter,
         begin: &Begin,
-    ) {
-        let Some(frame) = self.frames.get(at) else {
-            self.astray = true;
-            return;
-        };
-        let Some(parent) = parent_of(frame) else {
-            self.astray = true;
-            return;
-        };
+    ) -> Option<()> {
+        let frame = self.frames.get(at)?;
+        let parent = parent_of(frame)?;
         let mut gas = request.gas_limit;
         if self.spec.amsterdam {
             match begin {
-                Begin::Astray => return,
                 Begin::Finished(Outcome { status: ExitStatus::Halt(HaltReason::CreateCollision), .. }) | Begin::Started => {}
                 Begin::Finished(_) | Begin::Broke => {
                     watch.unfounded(&target);
-                    return;
+                    return Some(());
                 }
             }
             let after = frame.meter();
-            let Some(spent) = before.gas.checked_sub(after.gas) else {
-                self.astray = true;
-                return;
-            };
+            let spent = before.gas.checked_sub(after.gas)?;
             let spilled = after.reserve.spilled.saturating_sub(before.reserve.spilled);
             gas = spent.saturating_sub(spilled);
         }
-        self.tell_create(watch, journal, &parent, request, target, gas, logs, begin);
+        self.tell_create(watch, journal, &parent, request, target, gas, logs, begin)
     }
 
-    #[never_panics]
     fn tell_refused<D: Database, W: Watch>(
         &self,
         watch: &mut W,
@@ -1368,11 +1075,10 @@ impl Machine {
             logs: journal.logs().len(),
         };
         watch.enter(journal, &entered);
-        let outcome = Outcome { status: ExitStatus::Halt(reason), ..dropped() };
+        let outcome = Outcome::of(ExitStatus::Halt(reason), 0, Reserve::of(0));
         self.tell_left(watch, journal, 0, &outcome, None, false);
     }
 
-    #[never_panics]
     fn tell_left<D: Database, W: Watch>(
         &self,
         watch: &mut W,
@@ -1395,13 +1101,7 @@ impl Machine {
             }),
             _ => None,
         };
-        let deployed = match outcome.created {
-            Some(address) => match try_load_account(journal, &address) {
-                Some(account) => Some(journal.code(account)),
-                None => None,
-            },
-            None => None,
-        };
+        let deployed = deployed(journal, outcome);
         let output = match &deployed {
             Some(code) => code.bytes(),
             None => self.return_data.as_slice(),
@@ -1410,7 +1110,6 @@ impl Machine {
         watch.leave(journal, &left);
     }
 
-    #[never_panics]
     fn verdict(&self, at: usize, step: &Step, fault: Option<Fault>) -> Option<Fault> {
         let frame = self.frames.get(at)?;
         let (offset, len) = match step {
@@ -1418,12 +1117,8 @@ impl Machine {
             Step::Return { offset, len } if frame.is_create => (*offset, *len),
             _ => return None,
         };
-        if len > 0 {
-            if let Some(&byte) = self.memory.get(offset) {
-                if byte == 0xef {
-                    return Some(Fault::CodePrefix);
-                }
-            }
+        if len > 0 && self.memory.get(offset) == Some(&0xef) {
+            return Some(Fault::CodePrefix);
         }
         let deposit = if self.spec.amsterdam { 0 } else { CODE_DEPOSIT_BYTE.saturating_mul(len as u64) };
         if len > self.spec.max_code_size && deposit <= frame.gas {
@@ -1439,27 +1134,110 @@ impl Machine {
         step: &Step,
         watch: &mut W,
         fault: Option<Fault>,
-    ) -> Option<Outcome> {
+    ) -> Option<Pace> {
         let verdict = if W::FRAMES { self.verdict(at, step, fault) } else { None };
-        let outcome = self.finish(journal, at, step);
-        if at >= self.frames.len() {
-            return Some(outcome);
-        }
+        let finished = self.finish(journal, at, step);
+        let outcome = finished.as_ref()?;
+        let child = self.frames.get(at)?;
         if W::FRAMES {
-            let frame = &self.frames[at];
             let may_end_itself = matches!(step, Step::Stop)
-                && frame.pc > 0
-                && frame.code.bytes().get(frame.pc - 1) == Some(&0xff);
-            self.tell_left(watch, journal, frame.depth, &outcome, verdict, may_end_itself);
+                && child.pc > 0
+                && child.code.bytes().get(child.pc - 1) == Some(&0xff);
+            self.tell_left(watch, journal, child.depth, outcome, verdict, may_end_itself);
         }
         if at == 0 {
-            return Some(outcome);
+            return finished.map(Pace::Over);
         }
-        let child = &self.frames[at];
-        let (was_create, return_offset, return_len, founds) = (child.is_create, child.return_offset, child.return_len, child.founds);
+        let (return_offset, return_len, founds) = (child.return_offset, child.return_len, child.founds);
         self.open = at;
-        self.deliver(at - 1, was_create, return_offset, return_len, founds, &outcome);
-        None
+        self.deliver(at - 1, return_offset, return_len, founds, outcome)?;
+        Some(Pace::On)
+    }
+
+    fn create<D: Database, W: Watch>(
+        &mut self,
+        journal: &mut Journal<D>,
+        at: usize,
+        request: &CreateRequest,
+        watch: &mut W,
+    ) -> Option<Begin> {
+        let frame = self.frames.get(at)?;
+        let before = frame.meter();
+        let parent = parent_of(frame)?;
+        if parent.account >= journal.account_count() {
+            return None;
+        }
+        let logs = if W::FRAMES { journal.logs().len() } else { 0 };
+        let target = if W::FRAMES {
+            let initcode = piece(&self.memory, request.initcode_offset, request.initcode_len)?;
+            birthplace(&parent.address, journal.nonce(parent.account), request.salt, initcode)
+        } else {
+            [0u8; 20]
+        };
+        let begin = if self.spec.amsterdam {
+            self.begin_create_amsterdam(journal, at, parent, request)
+        } else {
+            self.begin_create(journal, &parent, request)
+        };
+        if W::FRAMES {
+            self.tell_created(watch, journal, at, request, target, logs, &before, begin.as_ref()?)?;
+        }
+        begin
+    }
+
+    #[inline(always)]
+    fn advance<D: Database, P: PrecompileSet, N: NativeSet, W: Watch>(
+        &mut self,
+        journal: &mut Journal<D>,
+        env: &Env,
+        precompiles: &P,
+        natives: &N,
+        watch: &mut W,
+    ) -> Option<Pace> {
+        let at = self.open.checked_sub(1)?;
+        let (current, parents) = self.frames.get_mut(0..self.open)?.split_last_mut()?;
+        let below = current.stack_base.checked_sub(1)?;
+        let needed = current.stack_base.checked_add(STACK_LIMIT)?;
+        if self.stack.len() < needed {
+            self.stack.resize(needed, slot(U256::ZERO));
+        }
+        let room = room(&mut self.stack[below..])?;
+        let (memory, returned) = (&mut self.memory, self.return_data.as_slice());
+        let (spec, table) = (&self.spec, &self.table);
+        let mut fault = None;
+        let step = if W::STEPS {
+            let (step, reason) = run_traced(
+                current, room, memory, returned, journal, env, spec, table, precompiles, natives, parents, watch,
+            )?;
+            fault = reason;
+            step
+        } else {
+            run(current, room, memory, returned, journal, env, spec, table, precompiles, natives)
+        };
+        match &step {
+            Step::Call(request) => {
+                let parent = parent_of(self.frames.get(at)?)?;
+                match &self.call(journal, env, precompiles, natives, &parent, request, watch) {
+                    Some(Begin::Finished(outcome)) => {
+                        self.deliver(at, request.return_offset, request.return_len, request.founds, outcome)?
+                    }
+                    Some(Begin::Started) => {}
+                    Some(Begin::Broke) | None => return None,
+                }
+            }
+            Step::Create(request) => match &self.create(journal, at, request, watch) {
+                Some(Begin::Finished(outcome)) => self.deliver(at, 0, 0, false, outcome)?,
+                Some(Begin::Started) => {}
+                None => return None,
+                Some(Begin::Broke) => {
+                    let broke = Step::Halt(HaltReason::OutOfGas);
+                    return self.close(journal, at, &broke, watch, Some(Fault::OutOfGas));
+                }
+            },
+            Step::Astray => return None,
+            finished => return self.close(journal, at, finished, watch, fault),
+        }
+        Some(Pace::On)
     }
 
     fn drive<D: Database, P: PrecompileSet, N: NativeSet, W: Watch>(
@@ -1470,190 +1248,12 @@ impl Machine {
         natives: &N,
         watch: &mut W,
     ) -> Outcome {
-        let mut learning = false;
-        let mut fault = None;
         loop {
-            if self.open == 0 || self.open > self.frames.len() {
-                self.astray = true;
-                return dropped();
-            }
-            let at = self.open - 1;
-            let (parents, rest) = self.frames.split_at_mut(at);
-            let current = &mut rest[0];
-            let base = current.stack_base;
-            let Some(needed) = base.checked_add(STACK_LIMIT) else {
-                self.astray = true;
-                return dropped();
-            };
-            if base == 0 {
-                self.astray = true;
-                return dropped();
-            }
-            if self.stack.len() < needed {
-                self.stack.resize(needed, slot(U256::ZERO));
-            }
-            let (below, rest) = self.stack.split_at_mut(base - 1);
-            let mut backdrop = Backdrop { parents, below: words(below), shadow: &mut self.shadow, stalled: learning };
-            let step = match room(rest) {
-                Some(room) => {
-                    if W::STEPS {
-                        let (step, reason) = run_traced(
-                            current,
-                            room,
-                            &mut self.memory,
-                            self.return_data.as_slice(),
-                            journal,
-                            env,
-                            &self.spec,
-                            &self.table,
-                            precompiles,
-                            natives,
-                            &mut backdrop,
-                            watch,
-                        );
-                        fault = reason;
-                        step
-                    } else if learning {
-                        run::<D, P, N, true>(
-                            current,
-                            room,
-                            &mut self.memory,
-                            self.return_data.as_slice(),
-                            journal,
-                            env,
-                            &self.spec,
-                            &self.table,
-                            precompiles,
-                            natives,
-                            &mut backdrop,
-                        )
-                    } else {
-                        run::<D, P, N, false>(
-                            current,
-                            room,
-                            &mut self.memory,
-                            self.return_data.as_slice(),
-                            journal,
-                            env,
-                            &self.spec,
-                            &self.table,
-                            precompiles,
-                            natives,
-                            &mut backdrop,
-                        )
-                    }
-                }
-                None => Step::Halt(HaltReason::StackOverflow),
-            };
-            learning = backdrop.stalled;
-            if journal.db.quits() {
-                return dropped();
-            }
-            match &step {
-                Step::Resume => {}
-                Step::Call(request) => {
-                    let Some(parent) = parent_of(&self.frames[at]) else {
-                        self.astray = true;
-                        return dropped();
-                    };
-                    let logs = if W::FRAMES { journal.logs().len() } else { 0 };
-                    let begin = self.begin_call(journal, env, precompiles, natives, &parent, request);
-                    if W::FRAMES {
-                        let native =
-                            precompiles.contains(&request.target) || (!self.spec.amsterdam && natives.prewarmed(&request.target));
-                        self.tell_call(watch, journal, &parent, request, native, logs, &begin);
-                        if self.astray {
-                            return dropped();
-                        }
-                    }
-                    match begin {
-                        Begin::Finished(outcome) => {
-                            self.deliver(at, false, request.return_offset, request.return_len, request.founds, &outcome);
-                            if self.astray {
-                                return dropped();
-                            }
-                        }
-                        Begin::Started => {}
-                        Begin::Broke | Begin::Astray => {
-                            self.astray = true;
-                            return dropped();
-                        }
-                    }
-                }
-                Step::Create(request) => {
-                    let mut told = None;
-                    if W::FRAMES {
-                        let frame = &self.frames[at];
-                        if frame.account < journal.account_count() {
-                            let Some(target) = create_target(&frame.address, journal.nonce(frame.account), request, &self.memory) else {
-                                self.astray = true;
-                                return dropped();
-                            };
-                            told = Some((target, journal.logs().len(), frame.meter()));
-                        }
-                    }
-                    let begin = if self.spec.amsterdam {
-                        self.begin_create_amsterdam(journal, at, request)
-                    } else {
-                        let Some(parent) = parent_of(&self.frames[at]) else {
-                            self.astray = true;
-                            return dropped();
-                        };
-                        self.begin_create(journal, &parent, request)
-                    };
-                    if let Some((target, logs, before)) = told {
-                        self.tell_created(watch, journal, at, request, target, logs, &before, &begin);
-                        if self.astray {
-                            return dropped();
-                        }
-                    }
-                    match begin {
-                        Begin::Finished(outcome) => {
-                            self.deliver(at, true, 0, 0, false, &outcome);
-                            if self.astray {
-                                return dropped();
-                            }
-                        }
-                        Begin::Started => {}
-                        Begin::Broke => {
-                            if let Some(outcome) = self.close(journal, at, &Step::Halt(HaltReason::OutOfGas), watch, Some(Fault::OutOfGas)) {
-                                return outcome;
-                            }
-                            if self.astray {
-                                return dropped();
-                            }
-                        }
-                        Begin::Astray => {
-                            self.astray = true;
-                            return dropped();
-                        }
-                    }
-                }
-                Step::Astray => {
-                    self.astray = true;
-                    return dropped();
-                }
-                finished => {
-                    if let Some(outcome) = self.close(journal, at, finished, watch, fault) {
-                        return outcome;
-                    }
-                    if self.astray {
-                        return dropped();
-                    }
-                }
+            match self.advance(journal, env, precompiles, natives, watch) {
+                Some(Pace::On) => {}
+                Some(Pace::Over(outcome)) => return outcome,
+                None => return self.lost(),
             }
         }
     }
-}
-
-pub fn transact_call<D: Database, P: PrecompileSet, N: NativeSet>(
-    journal: &mut Journal<D>,
-    env: &Env,
-    spec: &Spec,
-    precompiles: &P,
-    natives: &N,
-    message: &Message,
-) -> FrameResult {
-    let mut machine = Machine::new(*spec);
-    machine.transact(journal, env, precompiles, natives, message)
 }

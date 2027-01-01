@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use chainspec::{ChainConfig, Feature, Fork};
 use evm::{Address, B256};
-use txpool::{Account, Code, Law, Limits, Pool, Refusal, Vetted};
+use txpool::{door, Account, Code, Law, Limits, Pool, Refusal, Vetted};
 use u256::U256;
 
 pub const PATIENCE_NS: u64 = 2_000_000_000;
@@ -29,7 +29,7 @@ pub fn account_from(info: &evm::AccountInfo) -> Account {
 
 pub fn law_for(chain: &ChainConfig, timestamp: u64, gas_limit: u64, base_fee: u64) -> Law {
     let spec = executor::evm_spec_for(chain.fork_at(timestamp)).or(executor::evm_spec_for(Fork::Jovian)).unwrap_or_else(|| crate::halt::stop("the rules of this fork are not known"));
-    Law { chain_id: chain.chain_id, spec, most_blobs: 0, cell_proofs: false, gas_limit, base_fee: base_fee as u128, blob_fee: 0, rollup: true }
+    Law { chain_id: chain.chain_id, spec, most_blobs: 0, gas_limit, base_fee: base_fee as u128, blob_fee: 0, rollup: true }
 }
 
 pub type Asker = Option<(u64, usize)>;
@@ -46,46 +46,45 @@ pub enum Offer {
     Waits,
 }
 
+enum Look {
+    Here(Option<Account>),
+    Coming,
+    Broken,
+}
+
 pub struct Rollup {
     pub pool: Pool,
-    pub session: Option<[u8; 8]>,
     pub arrivals: u64,
     pub accepted: u64,
     pub refused: u64,
     pub timed_out: u64,
     pub doubted: Vec<Address>,
+    pub data: builder::DataLimits,
     law: Arc<Mutex<Law>>,
     waiting: VecDeque<Waiting>,
     read_at: u64,
     info: Option<l1fee::L1BlockInfo>,
     fork: Fork,
     started: std::time::Instant,
-    da_tx: Option<u64>,
-    da_block: Option<u64>,
 }
 
 impl Rollup {
     pub fn new(law: Arc<Mutex<Law>>, limits: Limits, fork: Fork) -> Rollup {
         let mut pool = Pool::new(*law.lock().unwrap_or_else(|poisoned| poisoned.into_inner()), limits);
         pool.set_quiet(true);
-        Rollup { pool, session: None, arrivals: 0, accepted: 0, refused: 0, timed_out: 0, doubted: Vec::new(), law, waiting: VecDeque::new(), read_at: 0, info: None, fork, started: std::time::Instant::now(), da_tx: None, da_block: None }
+        Rollup { pool, arrivals: 0, accepted: 0, refused: 0, timed_out: 0, doubted: Vec::new(), data: builder::DataLimits::default(), law, waiting: VecDeque::new(), read_at: 0, info: None, fork, started: std::time::Instant::now() }
     }
 
     pub fn waiting(&self) -> usize {
         self.waiting.len()
     }
 
-    pub fn da(&self) -> (Option<u64>, Option<u64>) {
-        (self.da_tx, self.da_block)
-    }
-
     pub fn set_da(&mut self, most_tx: u64, most_block: u64) {
-        let (tx, block) = (Some(most_tx).filter(|most| *most != 0), Some(most_block).filter(|most| *most != 0));
-        if tx != self.da_tx {
+        let (transaction, block) = (Some(most_tx).filter(|most| *most != 0), Some(most_block).filter(|most| *most != 0));
+        if transaction != self.data.transaction {
             self.pool.let_in();
         }
-        self.da_tx = tx;
-        self.da_block = block;
+        self.data = builder::DataLimits { transaction, block };
     }
 
     pub fn system(&mut self, first: &[u8], fork: Fork) {
@@ -97,20 +96,20 @@ impl Rollup {
     }
 
     fn reserve(&self, tx: &Vetted) -> U256 {
-        let info = match &self.info {
-            Some(info) => info,
-            None => return tx.cost,
+        let more = match &self.info {
+            Some(info) => self.rollup_fee(info, tx),
+            None => U256::ZERO,
         };
-        let mut more = U256::from_be_bytes(&l1fee::l1_data_fee_from_fastlz_size(info, tx.raw.as_slice(), tx.size));
-        if self.fork.has(Feature::OperatorFee) {
-            more = more.add(U256::from_u128(l1fee::operator_fee_charge(info, tx.raw.as_slice(), tx.gas_limit, self.fork)));
-        }
         let (cost, over) = tx.cost.overflowing_add(more);
-        if over {
-            U256::MAX
-        } else {
-            cost
+        if over { U256::MAX } else { cost }
+    }
+
+    fn rollup_fee(&self, info: &l1fee::L1BlockInfo, tx: &Vetted) -> U256 {
+        let data = U256::from_be_bytes(&l1fee::l1_data_fee_from_fastlz_size(info, tx.raw.as_slice(), tx.size));
+        if !self.fork.has(Feature::OperatorFee) {
+            return data;
         }
+        data.add(U256::from_u128(l1fee::operator_fee_charge(info, tx.raw.as_slice(), tx.gas_limit, self.fork)))
     }
 
     fn place(&mut self, tx: Arc<Vetted>, account: Option<Account>) -> Offer {
@@ -128,74 +127,57 @@ impl Rollup {
         }
     }
 
-    pub fn offer(&mut self, store: &mut coil::Store, tx: Arc<Vetted>, asker: Asker, now: u64) -> Offer {
-        if self.pool.sender_of(&tx.sender).is_some() {
-            return self.place(tx, None);
+    fn look(&self, store: &mut coil::Store, sender: &Address) -> Look {
+        if self.pool.sender_of(sender).is_some() {
+            return Look::Here(None);
         }
-        match store.poke_account(&tx.sender) {
-            Ok(Some(value)) => self.place(tx, Some(account_of(value.as_ref()))),
-            Ok(None) if self.waiting.len() < MOST_WAITING => {
+        match store.poke_account(sender).ok() {
+            Some(Some(value)) => Look::Here(Some(account_of(value.as_ref()))),
+            Some(None) => Look::Coming,
+            None => Look::Broken,
+        }
+    }
+
+    pub fn offer(&mut self, store: &mut coil::Store, tx: Arc<Vetted>, asker: Asker, now: u64) -> Offer {
+        match self.look(store, &tx.sender) {
+            Look::Here(account) => self.place(tx, account),
+            Look::Coming if self.waiting.len() < MOST_WAITING => {
                 self.waiting.push_back(Waiting { tx, asker, since: now });
                 Offer::Waits
             }
-            _ => {
+            Look::Coming | Look::Broken => {
                 self.refused += 1;
                 Offer::Refused(Refusal::StateMissing)
             }
         }
     }
 
-    pub fn offer_now(&mut self, store: &mut coil::Store, tx: Arc<Vetted>) -> Result<(), Refusal> {
-        let account = if self.pool.sender_of(&tx.sender).is_some() {
-            None
-        } else {
-            match store.account(&tx.sender) {
-                Ok(value) => Some(account_of(value.as_ref())),
-                Err(_) => return Err(Refusal::StateMissing),
-            }
-        };
-        match self.place(tx, account) {
-            Offer::Refused(refusal) => Err(refusal),
-            _ => Ok(()),
-        }
-    }
-
     pub fn usher(&mut self, store: &mut coil::Store, now: u64, mut tell: impl FnMut(Asker, &B256, Option<Refusal>)) -> usize {
-        if self.waiting.is_empty() {
-            return 0;
-        }
+        let Some(oldest) = self.waiting.front().map(|waiting| waiting.since) else { return 0 };
         let reads = store.reads_completed();
-        let oldest = self.waiting.front().map(|waiting| waiting.since).unwrap_or(now);
         if reads == self.read_at && now.saturating_sub(oldest) < PATIENCE_NS {
             return 0;
         }
         self.read_at = reads;
         let mut entered = 0;
-        let mut left = self.waiting.len();
-        while left > 0 {
-            left -= 1;
-            let Some(waiting) = self.waiting.pop_front() else { break };
-            let account = if self.pool.sender_of(&waiting.tx.sender).is_some() {
-                None
-            } else {
-                match store.poke_account(&waiting.tx.sender) {
-                    Ok(Some(value)) => Some(account_of(value.as_ref())),
-                    Ok(None) if now.saturating_sub(waiting.since) < PATIENCE_NS => {
-                        self.waiting.push_back(waiting);
-                        continue;
-                    }
-                    _ => {
-                        self.refused += 1;
-                        self.timed_out += 1;
-                        tell(waiting.asker, &waiting.tx.hash, Some(Refusal::StateMissing));
-                        continue;
-                    }
+        for waiting in std::mem::take(&mut self.waiting) {
+            let account = match self.look(store, &waiting.tx.sender) {
+                Look::Here(account) => account,
+                Look::Coming if now.saturating_sub(waiting.since) < PATIENCE_NS => {
+                    self.waiting.push_back(waiting);
+                    continue;
+                }
+                Look::Coming | Look::Broken => {
+                    self.refused += 1;
+                    self.timed_out += 1;
+                    tell(waiting.asker, &waiting.tx.hash, Some(Refusal::StateMissing));
+                    continue;
                 }
             };
             let hash = waiting.tx.hash;
             match self.place(waiting.tx, account) {
                 Offer::Refused(refusal) => tell(waiting.asker, &hash, Some(refusal)),
-                _ => {
+                Offer::Taken | Offer::Waits => {
                     entered += 1;
                     tell(waiting.asker, &hash, None);
                 }
@@ -221,49 +203,27 @@ impl Rollup {
         }
         self.set_law(law);
         self.pool.advance(law, height, self.started.elapsed().as_secs(), included, touched.as_slice(), Vec::new());
-        self.session = None;
     }
 
     pub fn unwound(&mut self, store: &mut coil::Store, law: Law, height: u64, block: &types::Bundle) {
-        let mut seen: keyed::HashSet<Address> = keyed::HashSet::default();
-        let mut touched: Vec<(Address, Account)> = Vec::new();
-        let mut returned: Vec<(Arc<Vetted>, Option<Account>)> = Vec::new();
-        let mut fresh = |store: &mut coil::Store, pool: &Pool, address: &Address, always: bool, touched: &mut Vec<(Address, Account)>| -> Option<Account> {
-            if !always && pool.sender_of(address).is_none() {
-                return None;
-            }
-            let account = store.account(address).ok().map(|value| account_of(value.as_ref()))?;
-            if seen.insert(*address) {
-                touched.push((*address, account));
-            }
-            Some(account)
-        };
+        let (mut met, mut back): (Vec<Address>, Vec<Arc<Vetted>>) = (Vec::new(), Vec::new());
         for raw in block.iter() {
-            if raw.first().is_none_or(|kind| *kind == types::DEPOSIT_TX_TYPE) {
-                if let Ok(tx) = types::decode(raw) {
-                    fresh(store, &self.pool, &tx.from, false, &mut touched);
-                    if let Some(to) = tx.to {
-                        fresh(store, &self.pool, &to, false, &mut touched);
-                    }
-                }
-                continue;
+            let Ok(tx) = types::decode(raw) else { continue };
+            met.extend(tx.to);
+            if tx.is_deposit() {
+                met.push(tx.from);
+            } else if let Ok(tx) = txpool::vet_rollup(raw.to_vec(), None, &law) {
+                back.push(Arc::new(tx));
             }
-            let Ok(tx) = txpool::vet_rollup(raw.to_vec(), None, &law) else { continue };
-            if let Ok(decoded) = types::decode(raw) {
-                if let Some(to) = decoded.to {
-                    fresh(store, &self.pool, &to, false, &mut touched);
-                }
-            }
-            let account = fresh(store, &self.pool, &tx.sender, true, &mut touched);
-            returned.push((Arc::new(tx), account));
         }
-        let reserves: Vec<(B256, U256)> = returned.iter().map(|(tx, _)| (tx.hash, self.reserve(tx))).collect();
+        let watched = door::watched(&self.pool, &met, &back);
+        let touched = door::accounts_of(|address| store.account(address).ok().map(|value| account_of(value.as_ref())), &watched);
+        let reserves: Vec<(B256, U256)> = back.iter().map(|tx| (tx.hash, self.reserve(tx))).collect();
         self.set_law(law);
-        self.pool.advance(law, height, self.started.elapsed().as_secs(), &[], touched.as_slice(), returned);
+        self.pool.advance(law, height, self.started.elapsed().as_secs(), &[], &touched, door::returning(&touched, &back));
         for (hash, reserve) in reserves.iter() {
             let _ = self.pool.reserve(hash, *reserve);
         }
-        self.session = None;
     }
 
     pub fn listed(&self, sender: Option<&Address>) -> Vec<(Arc<Vetted>, bool)> {

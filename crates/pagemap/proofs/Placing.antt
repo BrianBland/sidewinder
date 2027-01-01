@@ -2,7 +2,7 @@ from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, leb, length, ltb, not, refl, take, true, ℕ, ◌%◌,
     ◌&&◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
-from Rattle.pagemap.specs use Assigned, Granted, Run, Step, free_at
+from Rattle.pagemap.specs use Assigned, Step, free_at
 from native.List use
     elements, get_elem?, get_or, get_or-append, get_or-append_right, length-append, lengths, set, take-append_of_le,
     take_of_length-le
@@ -61,36 +61,3 @@ pub step-as : (bits : List ℕ) (slots : ℕ) (bitsA : List ℕ) (slotsA : ℕ) 
     → bitsA ≡ bits → slotsA ≡ slots → bits' ≡ bitsB → slots' ≡ slotsB → s ≡ t
     → Step bitsA slotsA bits' slots' s → Step bits slots bitsB slotsB t
 step-as bits slots bitsA slotsA bits' slots' s bitsB slotsB t a b c d e step = rw (← a, ← b, ← c, ← d, ← e) step
-
-pub run-init : (bits : List ℕ) (slots first : ℕ) → Run bits bits slots first first
-run-init bits slots first = (λ s ge lt. absurd omega, λ s out. refl)
-
-pub run-next : (old new new' : List ℕ) (slots first upto : ℕ) → first ≤ upto → Run old new slots first upto
-    → free_at new upto ≡ true → upto < slots → free_at new' upto ≡ false
-    → ((o : ℕ) → o ≢ upto → free_at new' o ≡ free_at new o)
-    → Run old new' slots first (upto + 1)
-run-next old new new' slots first upto le run was below gone rest =
-    ( (λ s ge lt.
-        let cases : (s < upto) ⊎ (s ≡ upto) = omega lt in
-        elim cases
-          [ inl before ↦ let had = run.0 s ge before in (had.0, rest s (omega before) ∙ had.1, had.2)
-          | inr here ↦
-              (grind only (here, was, run.1 upto (inr omega)), grind only (here, gone), omega (here, below))
-          ])
-    , (λ s out.
-        elim out
-          [ inl low ↦ rest s (omega (low, le)) ∙ run.1 s (inl low)
-          | inr high ↦ rest s (omega high) ∙ run.1 s (inr (omega high))
-          ])
-    )
-
-pub run-only : (old new : List ℕ) (slots first upto : ℕ) → Run old new slots first upto
-    → (s : ℕ) → free_at new s ≡ true → free_at old s ≡ true
-run-only old new slots first upto run s held =
-    let low : (s < first) ⊎ (first ≤ s) = omega in
-    elim low
-      [ inl under ↦ sym (run.1 s (inl under)) ∙ held
-      | inr ge ↦
-          let high : (s < upto) ⊎ (upto ≤ s) = omega in
-          elim high [ inl lt ↦ (run.0 s ge lt).0 | inr over ↦ sym (run.1 s (inr over)) ∙ held ]
-      ]

@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use coil::{ChangeSet, Error, LentLeaves, Loan, Store};
+use coil::{ChangeSet, Error, Leaves, LentLeaves, Loan, Store};
 use rootd::RootState;
 
 use crate::tail::BlockChanges;
@@ -32,7 +32,7 @@ impl Beside {
         let _leaving = Leaving(&self.done);
         list(changes);
         let mut leaves = LentLeaves::new(&self.loan, ring);
-        leaves.summon(changes).map_err(rootd::Error::Store)?;
+        leaves.bring_changes(changes).map_err(rootd::Error::Store)?;
         roots.apply(&mut leaves, changes, number)
     }
 
@@ -46,7 +46,7 @@ impl Beside {
         let written = BlockChanges::of_list(list, |_| olds.next().flatten());
         let mut changes = ChangeSet::new();
         written.write_into(&mut changes);
-        leaves.summon(&mut changes).map_err(rootd::Error::Store)?;
+        leaves.bring_changes(&mut changes).map_err(rootd::Error::Store)?;
         let root = roots.apply(&mut leaves, &mut changes, number)?;
         Ok((root, changes, written))
     }
@@ -76,11 +76,7 @@ impl Beside {
     fn start(&self, store: &mut Store, depth: u32) -> Result<(), Error> {
         let mut pages = Vec::new();
         if self.loan.requests(&mut pages, depth.saturating_sub(store.reads_inflight()) as usize) {
-            for page in pages {
-                if !store.start_page(page)? {
-                    break;
-                }
-            }
+            store.ask(pages.as_slice())?;
         }
         let landings = store.landings();
         if self.stirred.load(Ordering::Relaxed) != landings {

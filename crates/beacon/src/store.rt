@@ -31,7 +31,6 @@ pub struct Store {
     pub head: Header,
     pub current: Seated,
     pub next: Option<Seated>,
-    pub best: Option<Update>,
     pub earlier_signers: u64,
     pub recent_signers: u64,
 }
@@ -83,7 +82,6 @@ impl Store {
             head: header.clone(),
             current: current,
             next: None,
-            best: None,
             earlier_signers: 0,
             recent_signers: 0,
         })
@@ -136,7 +134,7 @@ impl Store {
             period_slots: network.slots_per_period(),
             next_known: self.next.is_some(),
             signers: signers,
-            committee: network.preset.committee_size as u64,
+            committee: network.preset.sync_committee_size,
             threshold: most / 2,
             brings_committee: update.committee.is_some(),
             brings_finality: update.finalized.is_some(),
@@ -172,10 +170,6 @@ impl Store {
         facts.signature_holds = self.signature_holds(network, update, signer);
         let step = rules::decide(&facts)?;
         let seated = if step.learn || step.rotate { self.incoming(update)? } else { None };
-        let better = match &self.best {
-            Some(old) => is_better(network, update, old),
-            None => true,
-        };
         if facts.signers > self.recent_signers {
             self.recent_signers = facts.signers;
         }
@@ -184,9 +178,6 @@ impl Store {
         }
         if step.apply {
             self.apply(update, &step, seated);
-            self.best = None;
-        } else if better {
-            self.best = Some(update.clone());
         }
         Ok(step)
     }
@@ -226,70 +217,4 @@ impl Store {
             }
         }
     }
-
-    pub fn force(&mut self, network: &Network, now: u64) -> Result<bool, Fault>
-        panics_only_if { specs.Unmarked }
-    {
-        if now <= self.finalized.beacon.slot.saturating_add(network.slots_per_period()) {
-            return Ok(false);
-        }
-        let mut update = match self.best.take() {
-            Some(update) => update,
-            None => return Ok(false),
-        };
-        if update.finalized_slot() <= self.finalized.beacon.slot {
-            update.finalized = Some(update.attested.clone());
-        }
-        let facts = self.facts(network, &update, now);
-        let step = match rules::application(&facts) {
-            Some(step) => step,
-            None => return Err(Fault::NotApplicable),
-        };
-        let seated = if step.learn || step.rotate { self.incoming(&update)? } else { None };
-        self.apply(&update, &step, seated);
-        Ok(true)
-    }
-}
-
-pub fn is_better(network: &Network, update: &Update, old: &Update) -> bool {
-    let size = network.preset.committee_size as u64;
-    let signers = update.signers();
-    let old_signers = old.signers();
-    let strong = rules::is_strong(signers, size);
-    let old_strong = rules::is_strong(old_signers, size);
-    if strong != old_strong {
-        return strong;
-    }
-    if !strong && signers != old_signers {
-        return signers > old_signers;
-    }
-    let relevant = has_relevant_committee(network, update);
-    if relevant != has_relevant_committee(network, old) {
-        return relevant;
-    }
-    let finality = update.finalized.is_some();
-    if finality != old.finalized.is_some() {
-        return finality;
-    }
-    if finality {
-        let settled = settles_committee(network, update);
-        if settled != settles_committee(network, old) {
-            return settled;
-        }
-    }
-    if signers != old_signers {
-        return signers > old_signers;
-    }
-    if update.attested.beacon.slot != old.attested.beacon.slot {
-        return update.attested.beacon.slot < old.attested.beacon.slot;
-    }
-    update.signature_slot < old.signature_slot
-}
-
-fn has_relevant_committee(network: &Network, update: &Update) -> bool {
-    update.committee.is_some() && network.period_of(update.attested.beacon.slot) == network.period_of(update.signature_slot)
-}
-
-fn settles_committee(network: &Network, update: &Update) -> bool {
-    network.period_of(update.finalized_slot()) == network.period_of(update.attested.beacon.slot)
 }

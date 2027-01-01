@@ -1,15 +1,11 @@
 use crate::ecies;
 use crate::mac::KeccakState;
+use crate::p2p::required;
 use crate::Error;
 use keccak::Keccak256;
 use keyops::KeyOps;
-use keyops::Native;
-use rlp::ListCursor;
-use rlp::Rlp;
 
 pub const AUTH_VERSION: u64 = 4;
-pub const LEGACY_AUTH_BYTES: usize = 307;
-pub const LEGACY_ACK_BYTES: usize = 210;
 pub const MIN_PADDING: usize = 100;
 
 pub struct Random {
@@ -25,8 +21,6 @@ pub struct Auth {
     pub remote_key: [u8; 64],
     pub remote_ephemeral_key: [u8; 64],
     pub remote_nonce: [u8; 32],
-    pub version: u64,
-    pub legacy: bool,
     pub wire_len: usize,
 }
 
@@ -34,8 +28,6 @@ pub struct Auth {
 pub struct Ack {
     pub remote_ephemeral_key: [u8; 64],
     pub remote_nonce: [u8; 32],
-    pub version: u64,
-    pub legacy: bool,
     pub wire_len: usize,
 }
 
@@ -45,18 +37,6 @@ pub struct Secrets {
     pub mac_secret: [u8; 32],
     pub egress_mac: KeccakState,
     pub ingress_mac: KeccakState,
-}
-
-fn rlp_error(error: rlp::Error) -> Error {
-    Error::Rlp(error)
-}
-
-fn required<'a>(cursor: &mut ListCursor<'a>) -> Result<Rlp<'a>, Error> {
-    match cursor.next() {
-        None => Err(Error::MissingField),
-        Some(Err(error)) => Err(Error::Rlp(error)),
-        Some(Ok(item)) => Ok(item),
-    }
 }
 
 fn fixed32(bytes: &[u8]) -> Result<[u8; 32], Error> {
@@ -88,10 +68,7 @@ fn xor32(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
 }
 
 fn static_shared<K: KeyOps>(static_secret: &[u8; 32], remote_key: &[u8; 64]) -> Result<[u8; 32], Error> {
-    match K::ecdh_x(static_secret, remote_key) {
-        Some(shared) => Ok(shared),
-        None => Err(Error::InvalidKey),
-    }
+    K::ecdh_x(static_secret, remote_key).ok_or(Error::InvalidKey)
 }
 
 fn recover_ephemeral<K: KeyOps>(static_secret: &[u8; 32], remote_key: &[u8; 64], nonce: &[u8; 32], signature: &[u8]) -> Result<[u8; 64], Error> {
@@ -102,10 +79,7 @@ fn recover_ephemeral<K: KeyOps>(static_secret: &[u8; 32], remote_key: &[u8; 64],
     let signed = xor32(&shared, nonce);
     let r = fixed32(&signature[0..32])?;
     let s = fixed32(&signature[32..64])?;
-    match K::recover_public_key(&signed, &r, &s, signature[64]) {
-        Some(key) => Ok(key),
-        None => Err(Error::InvalidSignature),
-    }
+    K::recover_public_key(&signed, &r, &s, signature[64]).ok_or(Error::InvalidSignature)
 }
 
 pub fn eip8_packet_len(prefix: &[u8]) -> usize
@@ -117,108 +91,51 @@ pub fn eip8_packet_len(prefix: &[u8]) -> usize
     }
 }
 
-fn open<K: KeyOps>(static_secret: &[u8; 32], received: &[u8], legacy_len: usize, plain: &mut Vec<u8>) -> Result<(bool, usize), Error>
-    ensures fits { (found : _) → result ≡ Ok found → found.1 ≤ length received.now }
+fn open<K: KeyOps>(static_secret: &[u8; 32], received: &[u8], plain: &mut Vec<u8>) -> Result<usize, Error>
+    ensures fits { (found : _) → result ≡ Ok found → found ≤ length received.now }
 {
-    if received.len() < 2 {
-        return Err(Error::NeedMore(2));
-    }
-    if received[0] == 4 {
-        if received.len() < legacy_len {
-            return Err(Error::NeedMore(legacy_len));
-        }
-        if ecies::decrypt_by::<K>(static_secret, &received[0..legacy_len], &[], plain).is_ok() {
-            return Ok((true, legacy_len));
-        }
-        plain.clear();
-    }
     let total = eip8_packet_len(received);
     if received.len() < total {
         return Err(Error::NeedMore(total));
     }
     ecies::decrypt_by::<K>(static_secret, &received[2..total], &received[0..2], plain)?;
-    Ok((false, total))
-}
-
-pub fn read_auth(static_secret: &[u8; 32], received: &[u8]) -> Result<Auth, Error>
-    panics_only_if { specs.Unmarked }
-{
-    read_auth_by::<Native>(static_secret, received)
+    Ok(total)
 }
 
 pub fn read_auth_by<K: KeyOps>(static_secret: &[u8; 32], received: &[u8]) -> Result<Auth, Error>
     ensures fits { (auth : _) → result ≡ Ok auth → auth.wire_len ≤ length received.now }
 {
     let mut plain = Vec::with_capacity(512);
-    let (legacy, wire_len) = open::<K>(static_secret, received, LEGACY_AUTH_BYTES, &mut plain)?;
+    let wire_len = open::<K>(static_secret, received, &mut plain)?;
     let body = plain.as_slice();
-    if legacy {
-        if body.len() != 194 {
-            return Err(Error::MalformedCiphertext);
-        }
-        let remote_key = fixed64(&body[97..161])?;
-        let remote_nonce = fixed32(&body[161..193])?;
-        let remote_ephemeral_key = recover_ephemeral::<K>(static_secret, &remote_key, &remote_nonce, &body[0..65])?;
-        if keccak::keccak256_64(&remote_ephemeral_key).as_slice() != &body[65..97] {
-            return Err(Error::EphemeralKeyMismatch);
-        }
-        return Ok(Auth {
-            remote_key: remote_key,
-            remote_ephemeral_key: remote_ephemeral_key,
-            remote_nonce: remote_nonce,
-            version: AUTH_VERSION,
-            legacy: true,
-            wire_len: wire_len,
-        });
-    }
-    let (list, _) = rlp::decode_prefix(body, 0).map_err(rlp_error)?;
-    let mut fields = list.items().map_err(rlp_error)?;
+    let (list, _) = rlp::decode_prefix(body, 0)?;
+    let mut fields = list.items()?;
     let signature_item = required(&mut fields)?;
-    let signature = signature_item.as_bytes().map_err(rlp_error)?;
-    let remote_key = fixed64(required(&mut fields)?.as_bytes().map_err(rlp_error)?)?;
-    let remote_nonce = fixed32(required(&mut fields)?.as_bytes().map_err(rlp_error)?)?;
-    let version = required(&mut fields)?.as_u64().map_err(rlp_error)?;
+    let signature = signature_item.as_bytes()?;
+    let remote_key = fixed64(required(&mut fields)?.as_bytes()?)?;
+    let remote_nonce = fixed32(required(&mut fields)?.as_bytes()?)?;
+    required(&mut fields)?.as_u64()?;
     let remote_ephemeral_key = recover_ephemeral::<K>(static_secret, &remote_key, &remote_nonce, signature)?;
     Ok(Auth {
         remote_key: remote_key,
         remote_ephemeral_key: remote_ephemeral_key,
         remote_nonce: remote_nonce,
-        version: version,
-        legacy: false,
         wire_len: wire_len,
     })
-}
-
-pub fn read_ack(static_secret: &[u8; 32], received: &[u8]) -> Result<Ack, Error>
-    panics_only_if { specs.Unmarked }
-{
-    read_ack_by::<Native>(static_secret, received)
 }
 
 pub fn read_ack_by<K: KeyOps>(static_secret: &[u8; 32], received: &[u8]) -> Result<Ack, Error>
     ensures fits { (ack : _) → result ≡ Ok ack → ack.wire_len ≤ length received.now }
 {
     let mut plain = Vec::with_capacity(512);
-    let (legacy, wire_len) = open::<K>(static_secret, received, LEGACY_ACK_BYTES, &mut plain)?;
+    let wire_len = open::<K>(static_secret, received, &mut plain)?;
     let body = plain.as_slice();
-    if legacy {
-        if body.len() != 97 {
-            return Err(Error::MalformedCiphertext);
-        }
-        return Ok(Ack {
-            remote_ephemeral_key: fixed64(&body[0..64])?,
-            remote_nonce: fixed32(&body[64..96])?,
-            version: AUTH_VERSION,
-            legacy: true,
-            wire_len: wire_len,
-        });
-    }
-    let (list, _) = rlp::decode_prefix(body, 0).map_err(rlp_error)?;
-    let mut fields = list.items().map_err(rlp_error)?;
-    let remote_ephemeral_key = fixed64(required(&mut fields)?.as_bytes().map_err(rlp_error)?)?;
-    let remote_nonce = fixed32(required(&mut fields)?.as_bytes().map_err(rlp_error)?)?;
-    let version = required(&mut fields)?.as_u64().map_err(rlp_error)?;
-    Ok(Ack { remote_ephemeral_key: remote_ephemeral_key, remote_nonce: remote_nonce, version: version, legacy: false, wire_len: wire_len })
+    let (list, _) = rlp::decode_prefix(body, 0)?;
+    let mut fields = list.items()?;
+    let remote_ephemeral_key = fixed64(required(&mut fields)?.as_bytes()?)?;
+    let remote_nonce = fixed32(required(&mut fields)?.as_bytes()?)?;
+    required(&mut fields)?.as_u64()?;
+    Ok(Ack { remote_ephemeral_key: remote_ephemeral_key, remote_nonce: remote_nonce, wire_len: wire_len })
 }
 
 fn seal<K: KeyOps>(remote_key: &[u8; 64], random: &Random, body: &mut Vec<u8>, out: &mut Vec<u8>) -> Result<(), Error> {
@@ -236,17 +153,8 @@ fn seal<K: KeyOps>(remote_key: &[u8; 64], random: &Random, body: &mut Vec<u8>, o
     ecies::encrypt_by::<K>(remote_key, &random.ecies_secret, &random.ecies_iv, body.as_slice(), &prefix, out)
 }
 
-pub fn write_auth(static_secret: &[u8; 32], remote_key: &[u8; 64], random: &Random, out: &mut Vec<u8>) -> Result<(), Error>
-    panics_only_if { specs.Unmarked }
-{
-    write_auth_by::<Native>(static_secret, remote_key, random, out)
-}
-
 pub fn write_auth_by<K: KeyOps>(static_secret: &[u8; 32], remote_key: &[u8; 64], random: &Random, out: &mut Vec<u8>) -> Result<(), Error> {
-    let local_key = match K::public_key(static_secret) {
-        Some(key) => key,
-        None => return Err(Error::InvalidSecret),
-    };
+    let local_key = K::public_key(static_secret).ok_or(Error::InvalidSecret)?;
     let shared = static_shared::<K>(static_secret, remote_key)?;
     let signed = xor32(&shared, &random.nonce);
     let (signature, recovery_id) = match K::sign_recoverable(&random.ephemeral_secret, &signed) {
@@ -266,17 +174,8 @@ pub fn write_auth_by<K: KeyOps>(static_secret: &[u8; 32], remote_key: &[u8; 64],
     seal::<K>(remote_key, random, &mut body, out)
 }
 
-pub fn write_ack(remote_key: &[u8; 64], random: &Random, out: &mut Vec<u8>) -> Result<(), Error>
-    panics_only_if { specs.Unmarked }
-{
-    write_ack_by::<Native>(remote_key, random, out)
-}
-
 pub fn write_ack_by<K: KeyOps>(remote_key: &[u8; 64], random: &Random, out: &mut Vec<u8>) -> Result<(), Error> {
-    let ephemeral_key = match K::public_key(&random.ephemeral_secret) {
-        Some(key) => key,
-        None => return Err(Error::InvalidSecret),
-    };
+    let ephemeral_key = K::public_key(&random.ephemeral_secret).ok_or(Error::InvalidSecret)?;
     let mut body = Vec::with_capacity(512);
     let marker = rlp::begin_list(&mut body);
     rlp::encode_bytes(&mut body, &ephemeral_key);
@@ -293,20 +192,6 @@ fn keccak_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     hasher.finalize()
 }
 
-pub fn derive_secrets(
-    initiator: bool,
-    ephemeral_secret: &[u8; 32],
-    remote_ephemeral_key: &[u8; 64],
-    initiator_nonce: &[u8; 32],
-    responder_nonce: &[u8; 32],
-    auth_wire: &[u8],
-    ack_wire: &[u8],
-) -> Result<Secrets, Error>
-    panics_only_if { specs.Unmarked }
-{
-    derive_secrets_by::<Native>(initiator, ephemeral_secret, remote_ephemeral_key, initiator_nonce, responder_nonce, auth_wire, ack_wire)
-}
-
 pub fn derive_secrets_by<K: KeyOps>(
     initiator: bool,
     ephemeral_secret: &[u8; 32],
@@ -316,10 +201,7 @@ pub fn derive_secrets_by<K: KeyOps>(
     auth_wire: &[u8],
     ack_wire: &[u8],
 ) -> Result<Secrets, Error> {
-    let ephemeral = match K::ecdh_x(ephemeral_secret, remote_ephemeral_key) {
-        Some(shared) => shared,
-        None => return Err(Error::InvalidKey),
-    };
+    let ephemeral = K::ecdh_x(ephemeral_secret, remote_ephemeral_key).ok_or(Error::InvalidKey)?;
     let nonces = keccak_pair(responder_nonce, initiator_nonce);
     let shared = keccak_pair(&ephemeral, &nonces);
     let aes_secret = keccak_pair(&ephemeral, &shared);

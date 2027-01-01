@@ -13,7 +13,6 @@ use txpool::door::hash_of;
 use txpool::Account;
 use txpool::Accounts;
 use txpool::Arrival;
-use txpool::Cells;
 use txpool::Code;
 use txpool::Fault;
 use txpool::Law;
@@ -27,7 +26,7 @@ use crate::signing::Fields;
 use crate::Door;
 
 fn law() -> Law {
-    Law { chain_id: 1, spec: evm::Spec::osaka(), most_blobs: 6, cell_proofs: true, gas_limit: 60_000_000, base_fee: 100, blob_fee: 10, rollup: false }
+    Law { chain_id: 1, spec: evm::Spec::osaka(), most_blobs: 6, gas_limit: 60_000_000, base_fee: 100, blob_fee: 10, rollup: false }
 }
 
 struct State(HashMap<Address, Account>);
@@ -88,24 +87,18 @@ fn blob_of(seed: u8) -> Vec<u8> {
     word.repeat(4096)
 }
 
-fn blob_tx(who: u8, nonce: u64, seed: u8, cells: bool) -> Made {
-    let kzg = kzg::Cells::new();
+fn blob_tx(who: u8, nonce: u64, seed: u8) -> Made {
     let committer = Committer::new();
     let blob = blob_of(seed);
     let commitment = committer.commit(blob.as_slice()).unwrap();
-    let mut proofs: Vec<[u8; 48]> = Vec::new();
-    if cells {
-        let mut infinity = [0u8; 48];
-        infinity[0] = 0xc0;
-        proofs.resize(128, infinity);
-    } else {
-        proofs.push(kzg.prove_blob(&committer, blob.as_slice(), &commitment).unwrap());
-    }
+    let mut infinity = [0u8; 48];
+    infinity[0] = 0xc0;
+    let proofs = vec![infinity; 128];
     let mut fields = Fields::plain(nonce);
     fields.kind = 3;
     fields.blobs = vec![kzg::kzg_to_versioned_hash(&commitment)];
     let plain = signed(who, &fields);
-    let raw = wrap(plain.as_slice(), if cells { Some(1) } else { None }, &[blob.clone()], &[commitment], proofs.as_slice());
+    let raw = wrap(plain.as_slice(), Some(1), &[blob.clone()], &[commitment], proofs.as_slice());
     Made { raw, plain, blob, commitment, proofs }
 }
 
@@ -125,7 +118,7 @@ fn every_kind_is_vetted_and_comes_out_as_it_went_in() {
         assert!(tx.sender == address(who) && tx.raw == raw && tx.nonce == 4);
         assert!(tx.authorities == if kind == 4 { vec![address(5), address(6)] } else { Vec::new() });
         let mut out = Vec::new();
-        door.raw(&hash).unwrap().write(&mut out);
+        assert!(door.write(&hash, &mut out));
         assert!(out == raw);
         assert!(door.next_nonce(&address(who)) == Some(5));
         assert!(door.submit(&mut state, raw).err() == Some(Refusal::Known));
@@ -152,7 +145,7 @@ fn every_kind_is_vetted_and_comes_out_as_it_went_in() {
     bent.truncate(last);
     assert!(door.submit(&mut state, bent).err() == Some(Refusal::Malformed));
     door.set_follows(false);
-    assert!(door.offer(vec![Arrival { peer: 1, raw: signed(8, &Fields::plain(4)), cells: None }]) == 0);
+    assert!(door.offer(vec![Arrival { peer: 1, raw: signed(8, &Fields::plain(4)) }]) == 0);
     assert!(door.submit(&mut state, signed(7, &Fields::plain(4))).is_ok());
 }
 
@@ -160,7 +153,7 @@ fn every_kind_is_vetted_and_comes_out_as_it_went_in() {
 fn blobs_are_found_by_their_hash_until_the_block_is_final() {
     let door = open(law());
     let mut state = state(0);
-    let made = blob_tx(1, 0, 3, true);
+    let made = blob_tx(1, 0, 3);
     let hash = door.submit(&mut state, made.raw.clone()).unwrap();
     assert!(hash == types::tx_hash(made.plain.as_slice()) && hash_of(made.raw.as_slice()) == Some(hash));
     let versioned = kzg::kzg_to_versioned_hash(&made.commitment);
@@ -169,18 +162,11 @@ fn blobs_are_found_by_their_hash_until_the_block_is_final() {
     let found = found[0].as_ref().unwrap();
     assert!(found.index == 0 && found.sidecar.blob(0) == Some(made.blob.as_slice()) && found.sidecar.proofs_of(0) == made.proofs.concat());
     assert!((0..128).all(|column| found.sidecar.cell(0, column) == Some(&made.blob[..2048])));
-    let packed = door.raw(&hash).unwrap();
     let mut out = Vec::new();
-    packed.write(&mut out);
-    assert!(out == made.raw && packed.len() == out.len() && packed.kind() == 3);
-    let elided = wrap(made.plain.as_slice(), Some(1), &[], &[made.commitment], made.proofs.as_slice());
-    out.clear();
-    packed.write_elided(&mut out);
-    assert!(out == elided && packed.elided_len() == elided.len());
-    let (mask, cells) = door.cells(&hash, 1 << 127 | 5).unwrap();
-    assert!(mask == 1 << 127 | 5 && cells == made.blob[..2048].repeat(3));
+    assert!(door.write(&hash, &mut out) && out == made.raw);
+    assert!(txpool::pooled_len(&door.get(&hash).unwrap()) == out.len());
     state.0.get_mut(&address(1)).unwrap().nonce = 1;
-    let step = |height: u64, finalized: u64, included: Vec<[u8; 32]>, returned: Vec<Vec<u8>>| Step { law: law(), height, head: [height as u8; 32], finalized, included, touched: vec![address(1)], returned };
+    let step = |height: u64, finalized: u64, included: Vec<[u8; 32]>, returned: Vec<Vec<u8>>| Step { law: law(), height, finalized, included, touched: vec![address(1)], returned };
     door.follow(&mut state, step(1, 0, vec![hash], Vec::new()));
     assert!(door.get(&hash).is_none() && door.blobs(&[versioned])[0].is_some() && door.status().included == 1);
     assert!(!door.wants(&[hash])[0]);
@@ -204,8 +190,8 @@ fn a_bent_sidecar_is_refused_and_told() {
     let (complaints, notes) = (told.clone(), heard.clone());
     door.complain(Box::new(move |peer, fault| complaints.lock().unwrap().push((peer, fault))));
     door.listen(Box::new(move |fresh| notes.lock().unwrap().extend(fresh.iter().map(|note| (note.origin, note.kind, note.size)))));
-    let good = blob_tx(1, 0, 3, true);
-    let other = blob_tx(2, 0, 4, true);
+    let good = blob_tx(1, 0, 3);
+    let other = blob_tx(2, 0, 4);
     let swapped = wrap(other.plain.as_slice(), Some(1), &[good.blob.clone()], &[other.commitment], other.proofs.as_slice());
     let foreign = wrap(other.plain.as_slice(), Some(1), &[good.blob.clone()], &[good.commitment], other.proofs.as_slice());
     let mut proofs = other.proofs.clone();
@@ -213,6 +199,7 @@ fn a_bent_sidecar_is_refused_and_told() {
     let unproved = wrap(other.plain.as_slice(), Some(1), &[other.blob.clone()], &[other.commitment], proofs.as_slice());
     let old = wrap(other.plain.as_slice(), None, &[other.blob.clone()], &[other.commitment], &other.proofs[..1]);
     let short = wrap(other.plain.as_slice(), Some(1), &[other.blob.clone()], &[other.commitment], &other.proofs[..127]);
+    let bare = wrap(other.plain.as_slice(), Some(1), &[], &[other.commitment], other.proofs.as_slice());
     let mut padded = wrap(other.plain.as_slice(), Some(1), &[other.blob.clone(), vec![0; 2_097_152]], &[other.commitment], other.proofs.as_slice());
     let mut six = Encoder::new();
     let list = six.begin_list();
@@ -223,10 +210,10 @@ fn a_bent_sidecar_is_refused_and_told() {
     let mut unsigned = signed(3, &Fields::plain(0));
     let last = unsigned.len() - 1;
     unsigned[last] ^= 1;
-    let arrivals = |raws: Vec<(u64, Vec<u8>)>| raws.into_iter().map(|(peer, raw)| Arrival { peer, raw, cells: None }).collect::<Vec<Arrival>>();
+    let arrivals = |raws: Vec<(u64, Vec<u8>)>| raws.into_iter().map(|(peer, raw)| Arrival { peer, raw }).collect::<Vec<Arrival>>();
     assert!(door.offer(arrivals(vec![(1, swapped), (6, good.raw.clone())])) == 2);
     assert!(door.serve_blobs(&mut state, Duration::ZERO) == 2);
-    for (peer, raw) in [(2, foreign), (3, unproved), (4, old), (5, short)] {
+    for (peer, raw) in [(2, foreign), (3, unproved), (4, old), (5, short), (13, bare)] {
         assert!(door.offer(arrivals(vec![(peer, raw)])) == 1 && door.serve_blobs(&mut state, Duration::ZERO) == 1);
     }
     for raw in [six, std::mem::take(&mut padded)] {
@@ -237,85 +224,44 @@ fn a_bent_sidecar_is_refused_and_told() {
     assert!(door.serve_plain(&mut state, Duration::ZERO) == 3);
     assert!(*heard.lock().unwrap() == [(6, 3, good.raw.len() as u32), (9, 2, plain.len() as u32)]);
     let told = told.lock().unwrap().clone();
-    assert!(told[..4] == [(1, Fault::Sidecar), (2, Fault::Malformed), (3, Fault::Sidecar), (5, Fault::Malformed)], "{told:?}");
-    assert!(told[4..6] == [(12, Fault::Malformed); 2] && told[6..].contains(&(8, Fault::Malformed)));
+    assert!(told[..5] == [(1, Fault::Sidecar), (2, Fault::Malformed), (3, Fault::Sidecar), (5, Fault::Malformed), (13, Fault::Malformed)], "{told:?}");
+    assert!(told[5..7] == [(12, Fault::Malformed); 2] && told[7..].contains(&(8, Fault::Malformed)));
     assert!(door.offer(arrivals(vec![(11, other.raw)])) == 1 && door.serve_blobs(&mut state, Duration::ZERO) == 1);
     assert!(door.status().blob_txs == 2);
 }
 
 #[test]
-fn cells_stand_in_for_blobs() {
+fn a_fork_drops_what_its_rules_forbid() {
+    let door = open(Law { spec: evm::Spec::prague(), ..law() });
     let mut state = state(0);
-    let made = blob_tx(1, 0, 3, true);
-    let elided = wrap(made.plain.as_slice(), Some(1), &[], &[made.commitment], made.proofs.as_slice());
-    let versioned = kzg::kzg_to_versioned_hash(&made.commitment);
-    for (mask, whole) in [(0b1011u128 << 60, false), (u128::MAX << 64, true), (u128::MAX, true)] {
-        let door = open(law());
-        let cells = made.blob[..2048].repeat(mask.count_ones() as usize);
-        assert!(door.offer(vec![Arrival { peer: 1, raw: elided.clone(), cells: Some(Cells { mask, cells }) }]) == 1);
-        assert!(door.serve_blobs(&mut state, Duration::ZERO) == 1);
-        let found = door.blobs(&[versioned])[0].clone().unwrap();
-        assert!(found.sidecar.whole() == whole && found.sidecar.blob(0).is_some() == whole);
-        assert!(found.sidecar.columns == if whole { u128::MAX } else { mask });
-        let note = door.known(5)[0];
-        assert!(note.size as usize == made.raw.len() && note.columns == found.sidecar.columns);
-    }
-    let door = open(law());
-    let mut cells = made.blob[..2048].repeat(2);
-    cells[4095] ^= 1;
-    door.offer(vec![Arrival { peer: 1, raw: elided, cells: Some(Cells { mask: 6, cells }) }]);
-    door.serve_blobs(&mut state, Duration::ZERO);
-    assert!(door.blobs(&[versioned])[0].is_none());
-}
-
-#[test]
-fn a_fork_drops_old_sidecars() {
-    let mut before = law();
-    before.spec = evm::Spec::prague();
-    before.cell_proofs = false;
-    let door = open(before);
-    let mut state = state(0);
-    let made = blob_tx(1, 0, 3, false);
-    assert!(door.submit(&mut state, blob_tx(1, 0, 3, true).raw).err() == Some(Refusal::SidecarVersion));
-    let hash = door.submit(&mut state, made.raw.clone()).unwrap();
-    let mut out = Vec::new();
-    door.raw(&hash).unwrap().write(&mut out);
-    assert!(out == made.raw && door.cells(&hash, 1).is_none());
     let mut big = Fields::plain(0);
     big.gas = 20_000_000;
+    assert!(door.submit(&mut state, blob_tx(1, 0, 3).raw).is_ok());
     assert!(door.submit(&mut state, signed(2, &big)).is_ok());
     assert!(door.submit(&mut state, signed(3, &Fields::plain(0))).is_ok());
-    door.follow(&mut state, Step { law: law(), height: 1, head: [1; 32], finalized: 0, included: Vec::new(), touched: Vec::new(), returned: Vec::new() });
-    assert!(door.all().len() == 1 && door.status().blobs == 0 && door.status().dropped == 2);
+    door.follow(&mut state, Step { law: law(), height: 1, finalized: 0, included: Vec::new(), touched: Vec::new(), returned: Vec::new() });
+    assert!(door.all().len() == 2 && door.status().blobs == 1 && door.status().dropped == 1);
 }
 
 #[test]
-fn every_blob_of_a_transaction_is_proved_in_both_forms() {
-    let mut before = law();
-    before.spec = evm::Spec::prague();
-    before.cell_proofs = false;
-    for (rules, cells) in [(before, false), (law(), true)] {
-        let door = open(rules);
-        let mut state = state(0);
-        let parts = [3u8, 4, 5].map(|seed| blob_tx(1, 0, seed, cells));
-        let mut fields = Fields::plain(0);
-        fields.kind = 3;
-        fields.blobs = parts.iter().map(|part| kzg::kzg_to_versioned_hash(&part.commitment)).collect();
-        let plain = signed(1, &fields);
-        let commitments = [0, 1, 2].map(|at| parts[at].commitment);
-        let version = if cells { Some(1) } else { None };
-        let each = parts[0].proofs.len();
-        for bent in 0..3 {
-            let blobs = [0, 1, 2].map(|at| if at == bent { blob_of(9) } else { parts[at].blob.clone() });
-            let proofs: Vec<[u8; 48]> = parts.iter().flat_map(|part| part.proofs.iter().copied()).collect();
-            assert!(door.submit(&mut state, wrap(plain.as_slice(), version, &blobs, &commitments, proofs.as_slice())).err() == Some(Refusal::SidecarProof), "blob {bent}");
-            let blobs = [0, 1, 2].map(|at| parts[at].blob.clone());
-            let mut proofs = proofs;
-            proofs[bent * each + each - 1] = commitments[bent];
-            assert!(door.submit(&mut state, wrap(plain.as_slice(), version, &blobs, &commitments, proofs.as_slice())).err() == Some(Refusal::SidecarProof), "proof {bent}");
-        }
-        let proofs: Vec<[u8; 48]> = parts.iter().flat_map(|part| part.proofs.iter().copied()).collect();
-        let blobs = [0, 1, 2].map(|at| parts[at].blob.clone());
-        assert!(door.submit(&mut state, wrap(plain.as_slice(), version, &blobs, &commitments, proofs.as_slice())).is_ok());
+fn every_blob_of_a_transaction_is_proved() {
+    let door = open(law());
+    let mut state = state(0);
+    let parts = [3u8, 4, 5].map(|seed| blob_tx(1, 0, seed));
+    let mut fields = Fields::plain(0);
+    fields.kind = 3;
+    fields.blobs = parts.iter().map(|part| kzg::kzg_to_versioned_hash(&part.commitment)).collect();
+    let plain = signed(1, &fields);
+    let commitments = [0, 1, 2].map(|at| parts[at].commitment);
+    let good: Vec<[u8; 48]> = parts.iter().flat_map(|part| part.proofs.iter().copied()).collect();
+    let blobs = [0, 1, 2].map(|at| parts[at].blob.clone());
+    for bent in 0..3 {
+        let changed = [0, 1, 2].map(|at| if at == bent { blob_of(9) } else { parts[at].blob.clone() });
+        assert!(door.submit(&mut state, wrap(plain.as_slice(), Some(1), &changed, &commitments, good.as_slice())).err() == Some(Refusal::SidecarProof), "blob {bent}");
+        let mut proofs = good.clone();
+        proofs[bent * 128 + 127] = commitments[bent];
+        assert!(door.submit(&mut state, wrap(plain.as_slice(), Some(1), &blobs, &commitments, proofs.as_slice())).err() == Some(Refusal::SidecarProof), "proof {bent}");
     }
+    assert!(door.submit(&mut state, wrap(plain.as_slice(), None, &blobs, &commitments, &good[..3])).err() == Some(Refusal::SidecarVersion));
+    assert!(door.submit(&mut state, wrap(plain.as_slice(), Some(1), &blobs, &commitments, good.as_slice())).is_ok());
 }

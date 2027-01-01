@@ -1,40 +1,40 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::net::SocketAddrV4;
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use chainspec::{ChainConfig, EthereumConfig};
 use derive::{L1Epoch, L1Header};
-use elnet::tail::{Block as Raw, Tail};
+use elnet::blocks::{Extra, Fate, Floor, Target};
 use ethwire::message as wire;
 use evm::B256;
-use l1rpc::BlockId;
 use lightclient::HeadEvent;
 
-use crate::blob_fetch::{Clock, Lack, Order};
-use crate::consensus::{self, Consensus, Sight, Trust};
-use crate::l1::{too_old_for_blobs, Found, Origin};
+use crate::blob_fetch::{blob_hashes, Clock, Lack, Order};
+use crate::consensus::{Consensus, Sight, Trust};
+use crate::l1::{too_old_for_blobs, Block};
+use crate::network::EthereumNetwork;
 use crate::peers;
 use crate::run::{now_ns, random, unix_seconds};
+use crate::snap_sync::receipts_of;
 
 pub const MOST_MEMORY: u64 = 384 << 20;
 const WINDOW: u64 = 64;
 const BYTES_AT_ONCE: usize = 32 << 20;
 const MOST_BYTES_KEPT: usize = 160 << 20;
-const MOST_FROM_ONE_TAIL: u64 = 4096;
+const MOST_FROM_ONE_FETCH: u64 = 4096;
 const KEPT_BELOW_TIP: u64 = 128;
 const BLOCKS_KEPT_BEHIND: u64 = 2;
 const LINKS_KEPT_BEHIND: u64 = 4096;
 const HEADERS_AT_ONCE: u64 = 512;
 const HEADERS_AT_FIRST: u64 = 8;
 const TIMEOUT_MS: u64 = 5_000;
-const PATIENCE_MS: u64 = 750;
 const AGAIN_MS: u64 = 250;
 const POLL_MS: i32 = 10;
 const PATIENCE: Duration = Duration::from_secs(20);
 const BLOB_PATIENCE: Duration = Duration::from_secs(30);
 const BLOBS_AHEAD: usize = 16;
-const IDS_IN_A_WINDOW: u64 = 1 << 20;
 const FRESH_SECONDS: u64 = 300;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -80,10 +80,6 @@ impl Line {
     fn deepen(&mut self, link: Link) {
         self.links.push_front(link);
         self.base -= 1;
-    }
-
-    fn id(&self, number: u64) -> Option<BlockId> {
-        self.at(number).map(|link| BlockId { number, hash: link.hash, parent_hash: link.parent, timestamp: link.time })
     }
 }
 
@@ -292,6 +288,21 @@ fn link_of(raw: &[u8]) -> Option<(u64, Link)> {
     Some((header.number, Link { hash: keccak::keccak256(raw), parent: header.parent_hash, time: header.timestamp, beacon_parent: header.parent_beacon_block_root }))
 }
 
+struct Raw {
+    number: u64,
+    hash: B256,
+    header: Vec<u8>,
+    body: Vec<u8>,
+    receipts: Vec<u8>,
+}
+
+fn raw_of(block: elnet::Block) -> Option<Raw> {
+    match block.extra {
+        Extra::Receipts(receipts) => Some(Raw { number: block.number, hash: block.hash, header: block.header, body: block.body, receipts }),
+        Extra::Nothing | Extra::AccessList(_) => None,
+    }
+}
+
 struct Asked {
     peer: u64,
     id: u64,
@@ -300,7 +311,6 @@ struct Asked {
 }
 
 struct Window {
-    tail: Tail,
     first: u64,
     last: u64,
     hash: B256,
@@ -327,7 +337,7 @@ impl Courier {
             match self.sights.try_recv() {
                 Ok(Sight::Head(HeadEvent::Confirmed(head))) => self.aim = Some(head.hash),
                 Ok(Sight::Head(HeadEvent::Finalized(last))) => self.shared.lock().finalized = Some(last.hash),
-                Ok(Sight::Head(HeadEvent::Revealed(_) | HeadEvent::Payload { .. }) | Sight::Chosen { .. }) => {}
+                Ok(Sight::Payload { .. } | Sight::Chosen { .. }) => {}
                 Ok(Sight::Peers(count)) => self.shared.lock().consensus_peers = count,
                 Ok(Sight::Contradiction) => self.shared.fail("the light client has stopped: what it was told contradicts itself. Start again with a checkpoint that you trust"),
                 Err(TryRecvError::Disconnected) => return self.shared.fail("the light client has stopped"),
@@ -337,7 +347,7 @@ impl Courier {
     }
 
     fn headers(&mut self, start: &B256, data: &[u8]) -> Result<bool, Lie> {
-        let mut items = wire::decode_receipts(data, wire::ETH69).map_err(|_| Lie)?.blocks;
+        let mut items = wire::decode_response(data).map_err(|_| Lie)?.items;
         let mut board = self.shared.lock();
         if self.walker.next(&board).is_none_or(|(cursor, _)| cursor != *start) {
             return Ok(true);
@@ -352,10 +362,10 @@ impl Courier {
                 break;
             }
         }
-        if let (true, Some(tip)) = (taken, board.line.tip().and_then(|tip| board.line.id(tip))) {
-            if tip.number != self.told {
-                self.told = tip.number;
-                self.node.set_head(tip.number, tip.hash, tip.timestamp);
+        if let (true, Some(tip)) = (taken, board.line.tip()) {
+            if let Some(link) = board.line.at(tip).filter(|_| tip != self.told) {
+                self.told = tip;
+                self.node.set_head(tip, link.hash, link.time);
             }
             self.shared.changed.notify_all();
         }
@@ -364,34 +374,13 @@ impl Courier {
 
     fn hear_peers(&mut self, now: u64) {
         for event in self.node.take_events() {
-            match (event, &mut self.window) {
-                (elnet::Event::Ready { peer }, Some(window)) => {
-                    if let Some(info) = self.node.peers().iter().find(|info| info.id == peer) {
-                        window.tail.peer_ready(peer, info.version);
-                    }
-                }
-                (elnet::Event::Dropped { peer, .. }, window) => {
-                    if self.asked.as_ref().is_some_and(|asked| asked.peer == peer) {
-                        self.asked = None;
-                    }
-                    if let Some(window) = window {
-                        window.tail.peer_gone(peer);
-                    }
-                }
-                _ => {}
+            if let elnet::Event::Dropped { peer, .. } = event {
+                let _ = self.asked.take_if(|asked| asked.peer == peer);
             }
         }
         for reply in self.node.take_replies() {
-            if reply.snap {
-                continue;
-            }
-            let ours = self.asked.take_if(|asked| reply.code == wire::BLOCK_HEADERS && asked.peer == reply.peer && snap::message::request_id_of(&reply.data) == Ok(asked.id));
-            let Some(ours) = ours else {
-                if let Some(window) = &mut self.window {
-                    window.tail.reply(reply.peer, reply.code, &reply.data);
-                }
-                continue;
-            };
+            let ours = self.asked.take_if(|asked| !reply.snap && reply.code == wire::BLOCK_HEADERS && asked.peer == reply.peer && snap::message::request_id_of(&reply.data) == Ok(asked.id));
+            let Some(ours) = ours else { continue };
             match self.headers(&ours.start, &reply.data) {
                 Ok(true) => self.again_at = now,
                 Ok(false) => self.again_at = now + AGAIN_MS,
@@ -400,13 +389,13 @@ impl Courier {
         }
     }
 
-    fn ready(&mut self) -> Vec<(u64, u64)> {
-        let ready: Vec<(u64, u64)> = self.node.peers().iter().filter(|peer| peer.ready).map(|peer| (peer.id, peer.version)).collect();
+    fn ready(&mut self) -> Vec<u64> {
+        let ready: Vec<u64> = self.node.peers().iter().filter(|peer| peer.ready).map(|peer| peer.id).collect();
         self.shared.lock().execution_peers = ready.len();
         ready
     }
 
-    fn walk(&mut self, now: u64, ready: &[(u64, u64)]) {
+    fn walk(&mut self, now: u64, ready: &[u64]) {
         if let Some(late) = self.asked.take_if(|asked| now >= asked.until) {
             self.node.drop_peer(late.peer, false);
         }
@@ -420,7 +409,7 @@ impl Courier {
         let (Some((start, limit)), None, false) = (next, &self.asked, ready.is_empty() || now < self.again_at) else { return };
         self.turn = self.turn.wrapping_add(1);
         self.next_id += 1;
-        let Some(peer) = ready.get(self.turn % ready.len()).map(|ready| ready.0) else { return };
+        let Some(peer) = ready.get(self.turn % ready.len()).copied() else { return };
         let id = self.next_id;
         let mut payload = Vec::new();
         wire::encode_get_block_headers(&wire::GetBlockHeaders { request_id: id, start: wire::BlockId::Hash(start), limit, skip: 0, reverse: true }, &mut payload);
@@ -429,49 +418,34 @@ impl Courier {
         }
     }
 
-    fn fetch(&mut self, now: u64, ready: &[(u64, u64)]) {
-        let come = self.window.as_mut().map(|window| window.tail.take_blocks()).unwrap_or_default();
-        let gap = {
-            let mut board = self.shared.lock();
-            if !come.is_empty() {
-                come.into_iter().for_each(|block| board.keep(block));
-                self.shared.changed.notify_all();
-            }
-            let left_out = |window: &Window| window.tail.done() && (window.last - window.first >= MOST_FROM_ONE_TAIL || board.gap().is_some_and(|(first, _, _)| first <= window.last));
-            let stale = |window: &Window| window.tail.fault().is_some() || !board.line.holds(window.last, &window.hash) || board.wanted.is_none_or(|wanted| wanted > window.last) || board.full() || left_out(window);
-            if self.window.as_ref().is_some_and(stale) {
-                self.window = None;
-            }
-            if let Some(window) = &mut self.window {
-                if let Some((last, hash)) = board.more(window.last, window.tail.done()) {
-                    window.tail.anchor(last, hash);
+    fn fetch(&mut self) {
+        let come = self.node.take_blocks();
+        let mut board = self.shared.lock();
+        if !come.is_empty() {
+            come.into_iter().filter_map(raw_of).for_each(|block| board.keep(block));
+            self.shared.changed.notify_all();
+        }
+        let fate = self.node.fate();
+        let left_out = |window: &Window| fate == Fate::Done && (window.last - window.first >= MOST_FROM_ONE_FETCH || board.gap().is_some_and(|(first, _, _)| first <= window.last));
+        let broken = !matches!(fate, Fate::Going | Fate::Done);
+        let stale = |window: &Window| broken || !board.line.holds(window.last, &window.hash) || board.wanted.is_none_or(|wanted| wanted > window.last) || board.full() || left_out(window);
+        if self.window.as_ref().is_some_and(stale) {
+            self.window = None;
+            self.node.abandon();
+        }
+        match &mut self.window {
+            Some(window) => {
+                if let Some((last, hash)) = board.more(window.last, fate == Fate::Done) {
+                    self.node.reach(last, hash);
                     (window.last, window.hash) = (last, hash);
                 }
             }
-            if self.window.is_some() { None } else { board.gap() }
-        };
-        if let Some((first, last, hash)) = gap {
-            self.next_id += IDS_IN_A_WINDOW;
-            let mut tail = Tail::new(last - first + 1, self.next_id, TIMEOUT_MS);
-            self.next_id += IDS_IN_A_WINDOW;
-            tail.set_held(BYTES_AT_ONCE);
-            tail.set_batches(8, 4);
-            tail.set_patience(PATIENCE_MS);
-            tail.anchor(last, hash);
-            for (peer, version) in ready {
-                tail.peer_ready(*peer, *version);
+            None => {
+                if let Some((first, last, hash)) = board.gap() {
+                    self.node.start_fetch(Target { hash, number: Some(last) }, Floor::Count(last - first + 1));
+                    self.window = Some(Window { first, last, hash });
+                }
             }
-            self.window = Some(Window { tail, first, last, hash });
-        }
-        let Some(window) = &mut self.window else { return };
-        window.tail.poll(now);
-        for ask in window.tail.take_asks() {
-            if !self.node.request(ask.peer, false, ask.code, &ask.payload) {
-                window.tail.peer_gone(ask.peer);
-            }
-        }
-        for dropped in window.tail.take_drops() {
-            self.node.drop_peer(dropped.peer, dropped.lied);
         }
     }
 
@@ -485,7 +459,7 @@ impl Courier {
             self.hear_peers(now);
             let ready = self.ready();
             self.walk(now, &ready);
-            self.fetch(now, &ready);
+            self.fetch();
             self.known.see(&self.node, now);
         }
     }
@@ -497,25 +471,26 @@ impl Drop for Courier {
     }
 }
 
-type Place = ([u8; 64], [u8; 4], u16);
+pub type Place = ([u8; 64], [u8; 4], u16);
 
-pub fn fixed_peer(text: &str) -> Place {
-    elnet::node::parse_enode(text.as_bytes()).unwrap_or_else(|| crate::halt::stop(&format!("--l1-peer {}: it takes enode://KEY@IP:PORT with an IPv4 address", text)))
+pub fn fixed_peer(name: &str, text: &str) -> Place {
+    elnet::config::parse_enode(text.as_bytes()).unwrap_or_else(|| crate::halt::stop(&format!("{} {}: it takes enode://KEY@IP:PORT with an IPv4 address", name, text)))
 }
+
+const PEERS: usize = 12;
+const BEACON_PEERS: usize = 24;
 
 pub struct Settings {
     pub directory: String,
     pub checkpoints: Vec<B256>,
     pub fixed: Vec<Place>,
-    pub peers: usize,
-    pub beacon_peers: usize,
-    pub p2p_port: u16,
-    pub beacon_port: u16,
+    pub fixed_beacon: Vec<SocketAddrV4>,
 }
 
 struct Early {
     number: u64,
     hash: B256,
+    claims: Vec<B256>,
     blobs: Option<Receiver<Result<Vec<Vec<u8>>, Lack>>>,
 }
 
@@ -527,15 +502,11 @@ pub struct Net {
     _consensus: Option<Consensus>,
 }
 
-pub fn l1_of(chain: &ChainConfig) -> Option<EthereumConfig> {
-    [EthereumConfig::mainnet(), EthereumConfig::sepolia(), EthereumConfig::hoodi()].into_iter().find(|config| config.chain_id == chain.l1_chain_id)
-}
-
 impl Net {
     pub fn start(chain: &ChainConfig, asked: &Settings) -> Result<Net, String> {
-        let config = l1_of(chain).ok_or("the L1 of this chain has no public network that is known here")?;
+        let l1 = EthereumNetwork::of_chain(chain.l1_chain_id).ok_or("the L1 of this chain has no public network that is known here")?;
         std::fs::create_dir_all(&asked.directory).map_err(|error| format!("{}: {}", asked.directory, error))?;
-        let (network, _) = consensus::network_of(config.chain_id).ok_or("the beacon chain of this L1 is not known")?;
+        let network = l1.beacon();
         let clock = Clock { genesis_time: network.genesis_time, seconds_per_slot: network.slot_ms / 1000 };
         let (trust, checkpoints) = Trust::read(&asked.directory, &asked.checkpoints, network.preset.slots_per_epoch, network.slot_at(unix_seconds() * 1000))?;
         if checkpoints.is_empty() {
@@ -543,14 +514,15 @@ impl Net {
         }
         let (orders, desk) = channel();
         let (tell, sights) = channel();
-        let light = lightclient::Settings { network, checkpoints, bootnodes: consensus::bootnodes_of(config.chain_id), target_peers: asked.beacon_peers, payloads: false, discovery: true };
-        let consensus = Consensus::start(light, random(), asked.beacon_port, desk, trust, Box::new(move |sight| drop(tell.send(sight))))?;
-        Ok(Net { _consensus: Some(consensus), ..Net::told_by(sights, orders, clock, &config, asked)? })
+        let light = lightclient::Settings { network, checkpoints, bootnodes: l1.beacon_bootnodes(), target_peers: BEACON_PEERS, discovery: true, fixed: asked.fixed_beacon.iter().map(|at| (at.ip().octets(), at.port())).collect() };
+        let consensus = Consensus::start(light, random(), 0, desk, trust, Box::new(move |sight| drop(tell.send(sight))))?;
+        Ok(Net { _consensus: Some(consensus), ..Net::told_by(sights, orders, clock, &l1.config(), asked)? })
     }
 
     pub fn told_by(sights: Receiver<Sight>, orders: Sender<Order>, clock: Clock, config: &EthereumConfig, asked: &Settings) -> Result<Net, String> {
-        let wires = peers::Settings::of(config, &asked.directory, asked.p2p_port, asked.peers);
-        let mut node = elnet::Node::new(wires.config).map_err(|error| format!("the port for L1's peers: {:?}", error))?;
+        let wires = peers::Settings::of(config, &asked.directory, 0, PEERS);
+        let config = elnet::Config { most_held: BYTES_AT_ONCE, ..wires.config };
+        let mut node = elnet::Node::new(config).map_err(|error| format!("the port for L1's peers: {:?}", error))?;
         let known = peers::Known::offered(&wires.directory, &mut node);
         for (key, ip, port) in &asked.fixed {
             node.add_peer(key, *ip, *port);
@@ -571,22 +543,22 @@ impl Net {
             next_id: elnet::node::FIRST_RELAYED_ID,
             told: 0,
         };
-        let _ = std::thread::Builder::new().name(String::from("l1-net")).spawn(move || courier.run()).map_err(|error| format!("l1-net thread {}", error))?;
+        let _ = crate::worker::spawn("l1-net", move || courier.run())?;
         Ok(Net { shared, early: Mutex::default(), orders, clock, _consensus: None })
     }
 
     fn ask(&self, cfg: &ChainConfig, number: u64, raw: &Raw, beacon_root: Option<B256>) -> Result<Option<Early>, String> {
-        let block = block_of(raw).ok_or_else(|| unreadable(number))?;
-        let versioned: Vec<B256> = block.blobs_sent_to(&cfg.batch_inbox_address).iter().map(|claim| claim.versioned_hash).collect();
+        let (header, transactions) = block_of(raw).ok_or_else(|| unreadable(number))?;
+        let claims = blob_hashes(transactions.iter().map(Vec::as_slice), Some(&[cfg.batch_inbox_address])).ok_or_else(|| unreadable(number))?;
         let mut blobs = None;
-        if !versioned.is_empty() {
+        if !claims.is_empty() {
             let Some(beacon_root) = beacon_root else { return Ok(None) };
-            let slot = l1rpc::slot_at(self.clock.genesis_time, self.clock.seconds_per_slot, block.header.timestamp).ok_or_else(|| format!("L1 block {} is on no slot", number))?;
+            let slot = self.clock.slot_at(header.timestamp).ok_or_else(|| format!("L1 block {} is on no slot", number))?;
             let (reply, answer) = sync_channel(1);
-            self.orders.send(Order { slot, beacon_root, versioned, reply }).map_err(|_| String::from("the light client has stopped"))?;
+            self.orders.send(Order { slot, beacon_root, versioned: claims.clone(), reply }).map_err(|_| String::from("the light client has stopped"))?;
             blobs = Some(answer);
         }
-        Ok(Some(Early { number, hash: raw.hash, blobs }))
+        Ok(Some(Early { number, hash: raw.hash, claims, blobs }))
     }
 }
 
@@ -618,29 +590,30 @@ fn ask_ahead(shared: &Shared, early: &mut VecDeque<Early>, number: u64, ask: imp
     Ok(())
 }
 
-impl Origin for Net {
-    fn finalized(&self) -> Result<Option<BlockId>, String> {
+impl Net {
+    pub fn finalized(&self) -> Option<u64> {
         let board = self.shared.lock();
-        Ok(board.finalized.and_then(|hash| board.line.number_of(&hash)).and_then(|number| board.line.id(number)))
+        board.finalized.and_then(|hash| board.line.number_of(&hash))
     }
 
-    fn numbered(&self, number: u64) -> Result<Option<BlockId>, String> {
-        self.shared.wait(number, |board| board.line.id(number))
+    pub fn numbered(&self, number: u64) -> Result<Option<B256>, String> {
+        self.shared.wait(number, |board| board.line.at(number).map(|link| link.hash))
     }
 
-    fn block(&self, cfg: &ChainConfig, number: u64) -> Result<Found, String> {
+    pub fn block(&self, cfg: &ChainConfig, number: u64) -> Result<Option<Block>, String> {
         self.shared.lock().wanted = Some(number);
         let Some(raw) = self.shared.wait(number, |board| board.block(number).map(Arc::clone))? else { return Ok(None) };
         let mut early = self.early.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let asked = ask_ahead(&self.shared, &mut early, number, |at, raw, beacon_root| self.ask(cfg, at, raw, beacon_root));
-        let Some(Early { blobs, .. }) = early.iter().position(|early| early.number == number && early.hash == raw.hash).and_then(|at| early.remove(at)) else { return asked.map(|_| None) };
+        let Some(Early { claims, blobs, .. }) = early.iter().position(|early| early.number == number && early.hash == raw.hash).and_then(|at| early.remove(at)) else { return asked.map(|_| None) };
         drop(early);
-        let block = block_of(&raw).ok_or_else(|| unreadable(number))?;
-        let epoch = epoch_of(cfg, block.header, &raw.receipts).ok_or_else(|| unreadable(number))?;
+        let (header, transactions) = block_of(&raw).ok_or_else(|| unreadable(number))?;
+        let time = header.timestamp;
+        let epoch = epoch_of(cfg, header, &raw.receipts).ok_or_else(|| unreadable(number))?;
         let answer = blobs.map_or(Ok(Ok(Vec::new())), |answer| answer.recv_timeout(BLOB_PATIENCE));
         let lacking = match answer {
-            Ok(Ok(blobs)) => return Ok(Some((block, epoch, blobs))),
-            _ if too_old_for_blobs(&block) => return Err(format!("nobody keeps the blobs of L1 block {} any more", number)),
+            Ok(Ok(blobs)) => return Ok(Some(Block { epoch, transactions, claims, blobs })),
+            _ if too_old_for_blobs(time) => return Err(format!("nobody keeps the blobs of L1 block {} any more", number)),
             Ok(Err(Lack::Unknown)) => String::from("its beacon block does not carry them"),
             Ok(Err(Lack::Late(reason))) => reason,
             Err(_) => String::from("no answer"),
@@ -649,7 +622,7 @@ impl Origin for Net {
     }
 }
 
-pub fn block_of(raw: &Raw) -> Option<l1rpc::Block> {
+fn block_of(raw: &Raw) -> Option<(L1Header, Vec<Vec<u8>>)> {
     let header = types::decode_header(&raw.header).ok()?;
     let body = rlp::decode_exact(&raw.body).ok()?;
     let mut items = wire::decode_block_body(&body).ok()?.transactions;
@@ -657,54 +630,28 @@ pub fn block_of(raw: &Raw) -> Option<l1rpc::Block> {
     while let Some(envelope) = items.next() {
         transactions.push(envelope.ok()?.to_vec());
     }
-    Some(l1rpc::Block {
-        header: L1Header {
+    Some((
+        L1Header {
             number: header.number,
             hash: raw.hash,
             parent_hash: header.parent_hash,
             timestamp: header.timestamp,
             base_fee: header.base_fee.filter(|fee| fee.fits_u64())?.low_u64(),
-            excess_blob_gas: header.excess_blob_gas,
+            excess_blob_gas: header.excess_blob_gas?,
             mix_hash: header.mix_hash,
-            parent_beacon_block_root: header.parent_beacon_block_root,
+            parent_beacon_block_root: header.parent_beacon_block_root?,
         },
-        receipts_root: header.receipts_root,
-        logs_bloom: header.logs_bloom,
         transactions,
-    })
+    ))
 }
 
-struct RawLog<'a> {
-    address: [u8; 20],
-    topics: Vec<B256>,
-    data: &'a [u8],
-}
-
-pub fn epoch_of(chain: &ChainConfig, header: L1Header, raw: &[u8]) -> Option<L1Epoch> {
-    let list = rlp::decode_exact(raw).ok()?;
-    let mut cursor = wire::ReceiptCursor::over(&list, wire::ETH69).ok()?;
-    let mut read = Vec::new();
-    while let Some(receipt) = cursor.next() {
-        let receipt = receipt.ok()?;
-        let mut logs = Vec::new();
-        let mut items = receipt.logs.items().ok()?;
-        while let Some(log) = items.next() {
-            let mut parts = log.ok()?.items().ok()?;
-            let address = parts.next()?.ok()?.as_bytes().ok()?.try_into().ok()?;
-            let mut named = parts.next()?.ok()?.items().ok()?;
-            let mut topics = Vec::new();
-            while let Some(topic) = named.next() {
-                topics.push(topic.ok()?.as_hash().ok()?);
-            }
-            logs.push(RawLog { address, topics, data: parts.next()?.ok()?.as_bytes().ok()? });
-        }
-        read.push((receipt.tx_type, receipt.succeeded(), receipt.cumulative_gas_used, logs));
-    }
-    let logs: Vec<Vec<types::Log>> = read.iter().map(|(.., logs)| logs.iter().map(|log| types::Log { address: log.address, topics: &log.topics, data: log.data }).collect()).collect();
+fn epoch_of(chain: &ChainConfig, header: L1Header, raw: &[u8]) -> Option<L1Epoch> {
+    let read = receipts_of(raw)?;
+    let logs: Vec<Vec<types::Log>> = read.iter().map(|receipt| receipt.logs.iter().map(|log| types::Log { address: log.address, topics: log.topics(), data: &log.data }).collect()).collect();
     let receipts: Vec<types::Receipt> = read
         .iter()
         .zip(&logs)
-        .map(|((type_byte, success, gas, _), logs)| types::Receipt { type_byte: *type_byte, success: *success, cumulative_gas_used: *gas, logs, deposit_nonce: None, deposit_receipt_version: None })
+        .map(|(receipt, logs)| types::Receipt { type_byte: receipt.type_byte, success: receipt.success, cumulative_gas_used: receipt.cumulative_gas_used, logs, deposit_nonce: None, deposit_receipt_version: None })
         .collect();
     Some(L1Epoch::from_receipts(chain, header, &receipts))
 }
@@ -844,7 +791,7 @@ mod tests {
         shared.lock().wanted = Some(19_000);
         let waiting = {
             let shared = Arc::clone(&shared);
-            std::thread::spawn(move || shared.wait(5_990, |board| board.line.id(5_990)))
+            std::thread::spawn(move || shared.wait(5_990, |board| board.line.at(5_990).copied()))
         };
         while shared.lock().waiters.is_empty() {
             std::thread::yield_now();
@@ -856,11 +803,11 @@ mod tests {
             board.keep(raw(19_000, 0));
         }
         shared.changed.notify_all();
-        assert_eq!(waiting.join().unwrap().unwrap().unwrap().number, 5_990);
+        assert_eq!(waiting.join().unwrap().unwrap(), Some(link(5_990, 0, 0)));
         shared.lock().keep(raw(19_001, 0));
         assert_eq!(shared.lock().line.base, 19_000 - BLOCKS_KEPT_BEHIND - LINKS_KEPT_BEHIND);
         shared.fail("over");
-        assert_eq!(shared.wait(5_990, |board| board.line.id(5_990)), Err(String::from("over")));
+        assert_eq!(shared.wait(5_990, |board| board.line.at(5_990).copied()), Err(String::from("over")));
         assert!(shared.lock().waiters.is_empty());
     }
 
@@ -963,7 +910,7 @@ mod tests {
         let ask = |number: u64, raw: &Raw, _: Option<B256>| {
             asked.borrow_mut().push(number);
             let blobs = (number % 3 != 0).then(|| sync_channel(1).1);
-            if number == 128 { Err(String::from("unreadable")) } else { Ok(Some(Early { number, hash: raw.hash, blobs })) }
+            if number == 128 { Err(String::from("unreadable")) } else { Ok(Some(Early { number, hash: raw.hash, claims: Vec::new(), blobs })) }
         };
         let mut read = |early: &mut VecDeque<Early>, number: u64| {
             let result = ask_ahead(&shared, early, number, ask);

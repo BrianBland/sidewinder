@@ -1,8 +1,5 @@
 import argparse
-import base64
 import concurrent.futures
-import hashlib
-import hmac
 import json
 import os
 import secrets
@@ -12,8 +9,9 @@ import sys
 import time
 import urllib.request
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ethereum import token
+
 AGENT = "rpc-client"
 
 
@@ -54,17 +52,6 @@ def fetch_block(url, number):
             raw.append(reply["result"])
     block["raw"] = raw
     return block
-
-
-def b64(data):
-    return base64.urlsafe_b64encode(data).rstrip(b"=")
-
-
-def token(secret):
-    head = b64(b'{"typ":"JWT","alg":"HS256"}')
-    body = b64(json.dumps({"iat": int(time.time())}).encode())
-    signing = head + b"." + body
-    return (signing + b"." + b64(hmac.new(secret, signing, hashlib.sha256).digest())).decode()
 
 
 class Engine:
@@ -246,10 +233,8 @@ def main():
     descriptor = os.open(jwt_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     os.write(descriptor, secret.hex().encode())
     os.close(descriptor)
-    passthrough = [item for item in args.node if item != "--"]
-    command = [sys.executable, "-I", os.path.join(ROOT, "tools", "node", "run.py"), "--work", args.work, "--rpc", args.rpc,
-               "--anchor", str(args.anchor), "--count", "1", "--engine-listen", str(args.port), "--engine-jwt", jwt_path,
-               "--engine-order", "insertion", "--engine-inclusion", "exact"] + passthrough
+    command = [item for item in args.node if item != "--"]
+    command += ["--engine-listen", str(args.port), "--engine-jwt", jwt_path, "--engine-order", "insertion"]
     log = open(args.log, "w")
     process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     try:

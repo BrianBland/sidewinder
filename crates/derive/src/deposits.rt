@@ -1,10 +1,12 @@
 #![dialect(Rust)]
 
+use keyed::same_address;
+use keyed::same_hash;
+
 pub const DEPOSIT_EVENT_SIGNATURE: &[u8] = b"TransactionDeposited(address,address,uint256,bytes)";
 pub const DEPOSIT_TX_TYPE: u8 = 0x7e;
 pub const USER_DEPOSIT_SOURCE_DOMAIN: u8 = 0;
 pub const L1_INFO_DEPOSIT_SOURCE_DOMAIN: u8 = 1;
-pub const UPGRADE_DEPOSIT_SOURCE_DOMAIN: u8 = 2;
 pub const BASE_TIME_DEPOSIT_SOURCE_DOMAIN: u8 = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -110,14 +112,6 @@ pub fn l1_info_deposit_source_hash(l1_block_hash: &[u8; 32], sequence_number: u6
 }
 
 #[total]
-pub fn upgrade_deposit_source_hash(intent: &[u8]) -> [u8; 32]
-    ensures { result ≡ specs.upgrade_deposit_source_hash_spec intent.now }
-{
-    let inner = keccak::keccak256(intent);
-    domain_hash(UPGRADE_DEPOSIT_SOURCE_DOMAIN, &inner)
-}
-
-#[total]
 pub fn base_time_deposit_source_hash(l2_block_number: u64) -> [u8; 32]
     ensures { result ≡ specs.base_time_deposit_source_hash_spec l2_block_number }
 {
@@ -131,36 +125,6 @@ pub fn deposit_event_topic() -> [u8; 32]
     ensures { result ≡ specs.deposit_event_topic_spec }
 {
     keccak::keccak256(DEPOSIT_EVENT_SIGNATURE)
-}
-
-#[inline(always)]
-#[total]
-fn same_bytes32(a: &[u8; 32], b: &[u8; 32]) -> bool
-    ensures { result ≡ specs.nat_list_eq_dep a.now b.now }
-{
-    let mut index = 0;
-    while index < 32 {
-        if a[index] != b[index] {
-            return false;
-        }
-        index += 1;
-    }
-    true
-}
-
-#[inline(always)]
-#[total]
-fn same_bytes20(a: &[u8; 20], b: &[u8; 20]) -> bool
-    ensures { result ≡ specs.nat_list_eq_dep a.now b.now }
-{
-    let mut index = 0;
-    while index < 20 {
-        if a[index] != b[index] {
-            return false;
-        }
-        index += 1;
-    }
-    true
 }
 
 #[total]
@@ -216,7 +180,7 @@ pub fn decode_deposit_log(
     if topics.len() != 4 {
         return Err(DepositError::UnexpectedTopicsLen);
     }
-    if !same_bytes32(&topics[0], event_topic) {
+    if !same_hash(&topics[0], event_topic) {
         return Err(DepositError::InvalidSelector);
     }
     if data.len() < 64 {
@@ -326,10 +290,10 @@ pub fn derive_deposits<'a>(l1_block_hash: &[u8; 32], receipts: &[types::Receipt<
             log_position += 1;
             let current_index = global_index;
             global_index += 1;
-            if log.topics.is_empty() || !same_bytes32(&log.topics[0], &event_topic) {
+            if log.topics.is_empty() || !same_hash(&log.topics[0], &event_topic) {
                 continue;
             }
-            if !same_bytes20(&log.address, deposit_contract) {
+            if !same_address(&log.address, deposit_contract) {
                 continue;
             }
             deposits.push(decode_deposit_log(l1_block_hash, current_index, log.topics, log.data, &event_topic)?);

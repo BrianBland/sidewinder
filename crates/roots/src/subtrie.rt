@@ -1,9 +1,7 @@
 use keccak::keccak256;
 use record::account::AccountValue;
-use trie::{HashBuilder, Nibbles, NodeRef, EMPTY_ROOT};
+use trie::{NodeRef, EMPTY_ROOT};
 use u256::U256;
-
-ghost { use Rattle.trie.specs as trie_specs };
 
 pub const MAX_DEPTH: usize = 8;
 pub const TAG_EMPTY: u8 = 0;
@@ -98,11 +96,6 @@ pub fn prefix_end(prefix: usize, depth: usize) -> Option<[u8; 32]> {
 }
 
 #[inline]
-pub fn small_id(account: &[u8; 32]) -> u64 {
-    u64::from_be_bytes([account[0], account[1], account[2], account[3], account[4], account[5], account[6], account[7]])
-}
-
-#[inline]
 pub fn encode_account_leaf(out: &mut Vec<u8>, value: &AccountValue) {
     let balance = value.balance.to_be_bytes();
     let payload = rlp::encoded_len_u64(value.nonce).saturating_add(rlp::encoded_len_be_trimmed(balance.as_slice())).saturating_add(66);
@@ -139,138 +132,6 @@ pub fn root_of_ref(tag: u8, reference: &[u8; 32]) -> [u8; 32] {
         return *reference;
     }
     keccak256(&reference[0..tag as usize])
-}
-
-#[derive(Clone, Copy)]
-pub struct Sub {
-    pub prefix: usize,
-    pub node: NodeRef,
-    pub branch: bool,
-    pub leaves: u64,
-}
-
-pub struct Fold {
-    builder: HashBuilder,
-    depth: usize,
-    open: bool,
-    prefix: usize,
-    first: u8,
-    branch: bool,
-    leaves: u64,
-    total: u64,
-    error: Option<trie::Error>,
-    ghost ready: { trie_specs.Ready builder },
-    ghost depth_ok: { depth < 64 },
-}
-
-impl Fold {
-    pub fn new() -> Fold {
-        Fold {
-            builder: HashBuilder::new(),
-            depth: 0,
-            open: false,
-            prefix: 0,
-            first: 0,
-            branch: false,
-            leaves: 0,
-            total: 0,
-            error: None,
-        }
-    }
-
-    pub fn begin(&mut self, depth: usize)
-        requires { depth < 64 }
-    {
-        self.builder.reset();
-        self.depth = depth;
-        self.open = false;
-        self.total = 0;
-        self.error = None;
-    }
-
-    pub fn total(&self) -> u64 {
-        self.total
-    }
-
-    pub fn error(&self) -> Option<trie::Error> {
-        self.error
-    }
-
-    pub fn leaf(&mut self, key: &[u8; 32], value: &[u8]) -> Option<Sub> {
-        let done = self.enter(key);
-        if let Err(error) = self.builder.add_leaf(key.as_slice(), value) {
-            self.error = Some(error);
-        }
-        done
-    }
-
-    pub fn leaf_hinted(&mut self, key: &[u8; 32], value: &[u8], node: &NodeRef) -> Option<Sub> {
-        let done = self.enter(key);
-        let result = match Nibbles::from_key(key.as_slice()) {
-            Some(path) => self.builder.add_leaf_hinted(&path, value, node),
-            None => Err(trie::Error::KeyTooLong),
-        };
-        if let Err(error) = result {
-            self.error = Some(error);
-        }
-        done
-    }
-
-    fn enter(&mut self, key: &[u8; 32]) -> Option<Sub> {
-        let prefix = prefix_of(key, self.depth);
-        let nibble = nibble_at(key, self.depth);
-        let mut done = None;
-        if self.open && prefix != self.prefix {
-            done = self.close();
-        }
-        if !self.open {
-            self.open = true;
-            self.prefix = prefix;
-            self.first = nibble;
-            self.branch = false;
-            self.leaves = 0;
-        } else if nibble != self.first {
-            self.branch = true;
-        }
-        self.leaves = self.leaves.saturating_add(1);
-        self.total = self.total.saturating_add(1);
-        done
-    }
-
-    pub fn close(&mut self) -> Option<Sub> {
-        if !self.open {
-            return None;
-        }
-        self.open = false;
-        match self.builder.finish_subtrie(self.depth) {
-            Ok(node) => Some(Sub { prefix: self.prefix, node, branch: self.branch, leaves: self.leaves }),
-            Err(error) => {
-                self.error = Some(error);
-                None
-            }
-        }
-    }
-}
-
-pub fn subtrie_ref(fold: &mut Fold, depth: usize, keys: &[[u8; 32]], values: &[&[u8]]) -> Result<Option<Sub>, trie::Error>
-    requires { depth < 64 }
-{
-    if keys.len() != values.len() {
-        return Err(trie::Error::KeyPrefix);
-    }
-    fold.begin(depth);
-    let mut index = 0usize;
-    while index < keys.len() {
-        if fold.leaf(&keys[index], values[index]).is_some() {
-            return Err(trie::Error::KeyPrefix);
-        }
-        index += 1;
-    }
-    let out = fold.close();
-    match fold.error() {
-        Some(error) => Err(error),
-        None => Ok(out),
-    }
 }
 
 #[inline]

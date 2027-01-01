@@ -1,5 +1,5 @@
 from RattleGenerated.Prelude use
-    Bool, ℕ, cond, ltb, max, min, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+    ℕ, cond, ltb, max, ◌%◌, ◌*◌, ◌+◌, ◌/◌
 
 -- A stake is the 16-bit entry of one validator in a column of balances: its effective balance in increments
 -- (at most 16383) in the low 14 bits, 16384 added for a slashed validator and 32768 for one that is not active
@@ -12,27 +12,8 @@ raw stake = stake % 16384
 abbrev pub voting : ℕ → ℕ
 voting stake = cond (ltb stake 16384) stake 0
 
--- What the validator adds to the total active balance and to the weight of its committee: slashed
--- validators count until they leave.
-abbrev pub active : ℕ → ℕ
-active stake = cond (ltb stake 32768) (stake % 16384) 0
-
--- The latest vote of a validator is one 64-bit word: the slot after the voted one, counted from a base
--- (24 bits), the number of the node voted for (26 bits) and the voting stake (14 bits).
-abbrev pub word : ℕ → ℕ → ℕ → ℕ
-word when ticket stake = when * 2 ^ 40 + ticket * 2 ^ 14 + stake
-
-abbrev pub stake_in : ℕ → ℕ
-stake_in ballot = ballot % 2 ^ 14
-
-abbrev pub ticket_in : ℕ → ℕ
-ticket_in ballot = ballot / 2 ^ 14 % 2 ^ 26
-
-abbrev pub when_in : ℕ → ℕ
-when_in ballot = ballot / 2 ^ 40
-
 -- A percentage of the weight of one slot's committees, in Gwei: the total (in increments, at least one)
--- divided evenly over the slots of an epoch. This is get_proposer_score and the reorg thresholds of the
+-- divided evenly over the slots of an epoch. This is get_proposer_score and the threshold of a weak head of the
 -- fork choice specification, where the total is get_total_active_balance.
 abbrev pub fraction : ℕ → ℕ → ℕ → ℕ → ℕ
 fraction total increment slots percent = max total 1 * increment / slots * percent / 100
@@ -41,9 +22,3 @@ fraction total increment slots percent = max total 1 * increment / slots * perce
 -- (get_slot_component_duration_ms).
 abbrev pub component : ℕ → ℕ → ℕ
 component basis_points slot_ms = (basis_points * slot_ms + 5000) / 10000
-
--- The support a block needs to be confirmed by one slot of votes (is_one_confirmed of the fast
--- confirmation rule): half of the committee weight, the proposer score and twice the adversarial weight,
--- less the discount.
-abbrev pub threshold : ℕ → ℕ → ℕ → ℕ → ℕ
-threshold most proposer adversarial discount = (most + proposer + 2 * adversarial - discount) / 2

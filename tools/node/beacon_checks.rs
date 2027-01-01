@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
-use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, OnceLock};
 
 use beaconchain::asked::{Judge, Told};
 use beaconchain::Root;
@@ -14,20 +14,8 @@ use kzg::Cells;
 
 use crate::beacon_chain::Event;
 use crate::beacon_exec::Feeder;
+use crate::worker::{bench, Bench, Hands};
 pub use beaconrun::{Checked, Heard, Piece, Ready, Sidecars};
-
-struct Alone {
-    judge: Arc<Judge>,
-    feeder: Option<Arc<Feeder>>,
-    events: Sender<Event>,
-    factors: Factors,
-}
-
-pub struct Lanes {
-    jobs: Option<Sender<Task>>,
-    alone: Option<Alone>,
-    count: usize,
-}
 
 fn cells() -> &'static Cells {
     static CELLS: OnceLock<Cells> = OnceLock::new();
@@ -83,7 +71,7 @@ fn sidecar(judge: &Judge, conn: u64, root: Root, block: &[u8], bytes: Vec<u8>) -
 fn heard(job: Vec<(Heard, Claim)>, factors: &mut Factors) -> Checked {
     let (heard, claims): (Vec<Heard>, Vec<Claim>) = job.into_iter().unzip();
     let messages: Vec<&[u8]> = heard.iter().map(|heard| heard.bytes.as_slice()).collect();
-    let kernel = claims.iter().any(Claim::needs_cells).then(cells);
+    let kernel = claims.iter().any(|claim| claim.cells.is_some()).then(cells);
     let outcomes = outcomes(&claims, &messages, kernel, factors);
     Checked { heard, claims, outcomes }
 }
@@ -102,41 +90,9 @@ fn done(judge: &Judge, feeder: Option<&Feeder>, job: Task, factors: &mut Factors
     }
 }
 
-fn work(judge: &Judge, feeder: Option<&Feeder>, jobs: &Mutex<Receiver<Task>>, events: &Sender<Event>) {
-    let mut factors = Factors::new(crate::run::random());
-    loop {
-        let Ok(job) = jobs.lock().map_err(|_| ()).and_then(|jobs| jobs.recv().map_err(|_| ())) else { return };
-        if events.send(done(judge, feeder, job, &mut factors)).is_err() {
-            return;
-        }
-    }
-}
-
-impl Lanes {
-    pub fn start(lanes: usize, judge: &Arc<Judge>, feeder: Option<Arc<Feeder>>, events: &Sender<Event>) -> Result<Lanes, String> {
-        let (sender, jobs) = channel();
-        let jobs = Arc::new(Mutex::new(jobs));
-        for lane in 0..lanes {
-            let (judge, feeder, jobs, events) = (Arc::clone(judge), feeder.clone(), Arc::clone(&jobs), events.clone());
-            std::thread::Builder::new().name(format!("beacon-check-{lane}")).spawn(move || work(&judge, feeder.as_deref(), &jobs, &events)).map_err(|error| error.to_string())?;
-        }
-        Ok(Lanes { jobs: Some(sender), alone: None, count: lanes })
-    }
-
-    pub fn alone(judge: &Arc<Judge>, feeder: Option<Arc<Feeder>>, events: &Sender<Event>) -> Lanes {
-        let alone = Alone { judge: Arc::clone(judge), feeder, events: events.clone(), factors: Factors::new(crate::run::random()) };
-        Lanes { jobs: None, alone: Some(alone), count: 1 }
-    }
-
-    pub fn count(&self) -> usize {
-        self.count
-    }
-
-    pub fn send(&mut self, task: Task) -> bool {
-        match (&self.jobs, &mut self.alone) {
-            (Some(jobs), _) => jobs.send(task).is_ok(),
-            (None, Some(alone)) => alone.events.send(done(&alone.judge, alone.feeder.as_deref(), task, &mut alone.factors)).is_ok(),
-            (None, None) => false,
-        }
-    }
+pub fn checks(hands: Hands, judge: &Arc<Judge>, feeder: Option<&Arc<Feeder>>, events: &Sender<Event>) -> Result<Bench<Task>, String> {
+    bench("beacon-check", hands, events, || {
+        let (judge, feeder, mut factors) = (Arc::clone(judge), feeder.cloned(), Factors::new(crate::run::random()));
+        move |task| done(&judge, feeder.as_deref(), task, &mut factors)
+    })
 }

@@ -88,20 +88,20 @@ compared i j word w v a t has is found there =
           (sym (ap (λ it. it.present) (seen_warmed i j w v a before.0 t is found there before.1)
             ∙ warmed_present (u32 w.tx) before.0))
 
-pub stored_run : (i j : ℕ) (word : U256) (tag : ℕ) (idle : Bool) (w warm touched after : World)
+pub stored_run : (i j : ℕ) (word : U256) (idle : Bool) (w warm touched after : World)
     → unchanged i j word w ≡ idle
     → warm ≡ step (warm_slot i j) w
     → touched ≡ cond idle warm (step (touch i) warm)
-    → after ≡ step (store i j word tag) touched
-    → after ≡ run (sstore i j word tag (unchanged i j word w)) w
-stored_run i j word tag idle w warm touched after same_word first second third =
-    third ∙ ap (step (store i j word tag)) second ∙ shape idle
-      ∙ ap (λ it. run (sstore i j word tag it) w) (sym same_word)
+    → after ≡ step (store i j word) touched
+    → after ≡ run (sstore i j word (unchanged i j word w)) w
+stored_run i j word idle w warm touched after same_word first second third =
+    third ∙ ap (step (store i j word)) second ∙ shape idle
+      ∙ ap (λ it. run (sstore i j word it) w) (sym same_word)
   where
     shape : (idle : Bool)
-        → step (store i j word tag) (cond idle warm (step (touch i) warm)) ≡ run (sstore i j word tag idle) w
-    shape true = ap (step (store i j word tag)) first
-    shape false = ap (λ it. step (store i j word tag) (step (touch i) it)) first
+        → step (store i j word) (cond idle warm (step (touch i) warm)) ≡ run (sstore i j word idle) w
+    shape true = ap (step (store i j word)) first
+    shape false = ap (λ it. step (store i j word) (step (touch i) it)) first
 
 pub mapped_next : {A : Type 0} (f : A → A) (n next : ℕ) (xs before after : List A) (x : A)
     → before ≡ changed_to f n xs

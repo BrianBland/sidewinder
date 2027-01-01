@@ -2,7 +2,7 @@ use crate::vectors::{
     BASE64, BASE64_REJECTED, BASE_BOOTNODES, EIP778_IP, EIP778_NODE_ID, EIP778_PUBLIC_KEY, EIP778_RAW, EIP778_SECRET,
     EIP778_TEXT, EIP778_UDP, MUTATION_BASE, MUTATION_BASE_NODE_ID, REJECTED, SIGNED,
 };
-use crate::{base64url, from_text, sign_record, to_text, Error, Pair, Record, MAX_RECORD_BYTES};
+use crate::{base64, Enr, EnrError, MAX_RECORD_BYTES};
 
 fn hex_digit(digit: u8) -> u8 {
     if digit >= b'0' && digit <= b'9' {
@@ -33,130 +33,65 @@ fn unhex32(text: &str) -> [u8; 32] {
     fixed
 }
 
-fn error_name(error: Error) -> &'static str {
-    match error {
-        Error::TooLarge => "TooLarge",
-        Error::Rlp(_) => "Rlp",
-        Error::MissingSignature => "MissingSignature",
-        Error::SignatureLength => "SignatureLength",
-        Error::MissingSequence => "MissingSequence",
-        Error::KeyWithoutValue => "KeyWithoutValue",
-        Error::KeysNotSorted => "KeysNotSorted",
-        Error::UnknownIdentityScheme => "UnknownIdentityScheme",
-        Error::MissingPublicKey => "MissingPublicKey",
-        Error::InvalidPublicKey => "InvalidPublicKey",
-        Error::InvalidSignature => "InvalidSignature",
-        Error::InvalidSecret => "InvalidSecret",
-        Error::MissingTextPrefix => "MissingTextPrefix",
-        Error::InvalidBase64 => "InvalidBase64",
-    }
-}
-
-fn check(raw: &[u8]) -> Result<[u8; 32], Error> {
-    let record = Record::decode(raw)?;
-    record.node_id()
+fn check(raw: &[u8]) -> Result<[u8; 32], EnrError> {
+    Ok(*Enr::decode_by::<keyops::Native>(raw)?.node_id())
 }
 
 #[test]
 fn eip778_example_record_decodes_and_verifies() {
-    let mut raw = Vec::new();
-    assert!(from_text(EIP778_TEXT.as_bytes(), &mut raw).is_ok());
-    assert!(raw == unhex(EIP778_RAW));
-    let record = Record::decode(raw.as_slice()).unwrap();
-    assert!(record.sequence() == 1);
-    assert!(record.verify().unwrap().as_slice() == unhex(EIP778_PUBLIC_KEY).as_slice());
-    assert!(record.node_id().unwrap() == unhex32(EIP778_NODE_ID));
-    assert!(record.ip4().unwrap().as_slice() == unhex(EIP778_IP).as_slice());
-    assert!(record.udp_port() == Some(EIP778_UDP));
-    assert!(record.tcp_port().is_none());
-    assert!(record.eth_fork_id().is_none());
+    let record = Enr::from_text_by::<keyops::Native>(EIP778_TEXT.as_bytes()).unwrap();
+    assert_eq!(record.raw(), unhex(EIP778_RAW));
+    assert_eq!(record.seq(), 1);
+    assert_eq!(record.public_key().as_slice(), unhex(EIP778_PUBLIC_KEY));
+    assert_eq!(record.node_id(), &unhex32(EIP778_NODE_ID));
+    assert_eq!(record.ip4().unwrap().as_slice(), unhex(EIP778_IP));
+    assert_eq!((record.udp4(), record.tcp4()), (Some(EIP778_UDP), None));
     let mut text = Vec::new();
-    to_text(raw.as_slice(), &mut text);
-    assert!(text.as_slice() == EIP778_TEXT.as_bytes());
+    record.to_text(&mut text);
+    assert_eq!(text, EIP778_TEXT.as_bytes());
 }
 
 #[test]
 fn signing_reproduces_the_eip778_example_record() {
     let ip = [0x84u8, 127, 0, 0, 1];
     let udp = [0x82u8, (EIP778_UDP >> 8) as u8, EIP778_UDP as u8];
-    let pairs = [Pair { key: b"udp", encoded_value: &udp }, Pair { key: b"ip", encoded_value: &ip }];
-    let mut raw = Vec::new();
-    assert!(sign_record(&unhex32(EIP778_SECRET), 1, &pairs, &mut raw).is_ok());
-    assert!(raw == unhex(EIP778_RAW));
+    let record = Enr::sign_by::<keyops::Native>(&unhex32(EIP778_SECRET), 1, &[(b"udp", &udp), (b"ip", &ip)]).unwrap();
+    assert_eq!(record.raw(), unhex(EIP778_RAW));
 }
 
 #[test]
 fn base_mainnet_consensus_bootnodes_verify() {
-    let mut index = 0;
-    while index < BASE_BOOTNODES.len() {
-        let (text, node_id, sequence, ip, tcp, udp, opstack) = BASE_BOOTNODES[index];
-        let mut raw = Vec::new();
-        assert!(from_text(text.as_bytes(), &mut raw).is_ok());
-        let record = Record::decode(raw.as_slice()).unwrap();
-        assert!(record.node_id().unwrap() == unhex32(node_id));
-        assert!(record.sequence() == sequence);
-        assert!(record.ip4().unwrap().as_slice() == unhex(ip).as_slice());
-        assert!(record.tcp_port() == Some(tcp));
-        assert!(record.udp_port() == Some(udp));
-        assert!(record.get(b"opstack").unwrap().raw() == unhex(opstack).as_slice());
+    for &(text, node_id, sequence, ip, tcp, udp, opstack) in BASE_BOOTNODES {
+        let record = Enr::from_text_by::<keyops::Native>(text.as_bytes()).unwrap();
+        assert_eq!(record.node_id(), &unhex32(node_id));
+        assert_eq!(record.seq(), sequence);
+        assert_eq!(record.ip4().unwrap().as_slice(), unhex(ip));
+        assert_eq!((record.tcp4(), record.udp4()), (Some(tcp), Some(udp)));
+        assert_eq!(record.get(b"opstack").unwrap(), unhex(opstack));
         assert!(record.get(b"opstac").is_none());
         assert!(record.get(b"opstack0").is_none());
-        index += 1;
     }
 }
 
 #[test]
 fn signing_matches_the_python_oracle_and_round_trips() {
-    let mut index = 0;
-    while index < SIGNED.len() {
-        let (secret, sequence, extra, expected, node_id, fork_hash, fork_next) = SIGNED[index];
-        let mut keys: Vec<Vec<u8>> = Vec::new();
-        let mut values: Vec<Vec<u8>> = Vec::new();
-        let mut at = 0;
-        while at < extra.len() {
-            keys.push(unhex(extra[at].0));
-            values.push(unhex(extra[at].1));
-            at += 1;
+    for &(secret, sequence, extra, expected, node_id, _, _) in SIGNED {
+        let pairs: Vec<(Vec<u8>, Vec<u8>)> = extra.iter().map(|(key, value)| (unhex(key), unhex(value))).collect();
+        let entries: Vec<(&[u8], &[u8])> = pairs.iter().map(|(key, value)| (key.as_slice(), value.as_slice())).collect();
+        let record = Enr::sign_by::<keyops::Native>(&unhex32(secret), sequence, &entries).unwrap();
+        assert_eq!(record.raw(), unhex(expected));
+        assert_eq!((record.seq(), record.node_id()), (sequence, &unhex32(node_id)));
+        for (key, value) in entries {
+            assert_eq!(record.get(key), Some(value));
         }
-        let mut pairs: Vec<Pair> = Vec::new();
-        at = 0;
-        while at < keys.len() {
-            pairs.push(Pair { key: keys[at].as_slice(), encoded_value: values[at].as_slice() });
-            at += 1;
-        }
-        let mut raw = Vec::new();
-        assert!(sign_record(&unhex32(secret), sequence, pairs.as_slice(), &mut raw).is_ok());
-        assert!(raw == unhex(expected));
-        let record = Record::decode(raw.as_slice()).unwrap();
-        assert!(record.sequence() == sequence);
-        assert!(record.node_id().unwrap() == unhex32(node_id));
-        at = 0;
-        while at < keys.len() {
-            assert!(record.get(keys[at].as_slice()).unwrap().raw() == values[at].as_slice());
-            at += 1;
-        }
-        match record.eth_fork_id() {
-            Some((hash, next)) => {
-                assert!(hash.as_slice() == unhex(fork_hash).as_slice());
-                assert!(next == fork_next);
-            }
-            None => assert!(fork_hash.len() == 0),
-        }
-        index += 1;
     }
 }
 
 #[test]
 fn malformed_and_forged_records_are_rejected() {
-    assert!(check(unhex(MUTATION_BASE).as_slice()).unwrap() == unhex32(MUTATION_BASE_NODE_ID));
-    let mut index = 0;
-    while index < REJECTED.len() {
-        let (expected, raw) = REJECTED[index];
-        match check(unhex(raw).as_slice()) {
-            Ok(_) => panic!("accepted a rejected record"),
-            Err(error) => assert!(error_name(error) == expected),
-        }
-        index += 1;
+    assert_eq!(check(&unhex(MUTATION_BASE)), Ok(unhex32(MUTATION_BASE_NODE_ID)));
+    for &(expected, raw) in REJECTED {
+        assert_eq!(check(&unhex(raw)).map_err(|error| format!("{:?}", error)), Err(expected.to_string()));
     }
 }
 
@@ -191,38 +126,27 @@ fn every_single_bit_flip_breaks_verification_or_changes_identity() {
 }
 
 #[test]
-fn oversized_content_is_refused_when_signing() {
+fn oversized_and_clashing_content_is_refused_when_signing() {
     let mut value = Vec::new();
     rlp::encode_bytes(&mut value, &[7u8; 200]);
-    let pairs = [Pair { key: b"pad", encoded_value: value.as_slice() }];
-    let mut raw = Vec::new();
-    assert!(sign_record(&[1u8; 32], 1, &pairs, &mut raw) == Err(Error::TooLarge));
-    assert!(raw.len() == 0);
-    let clash = [Pair { key: b"id", encoded_value: &[0x80u8] }];
-    assert!(sign_record(&[1u8; 32], 1, &clash, &mut raw) == Err(Error::KeysNotSorted));
-    assert!(MAX_RECORD_BYTES == 300);
+    assert_eq!(Enr::sign_by::<keyops::Native>(&[1; 32], 1, &[(b"pad", &value)]).err(), Some(EnrError::TooLarge));
+    assert_eq!(Enr::sign_by::<keyops::Native>(&[1; 32], 1, &[(b"id", &[0x80])]).err(), Some(EnrError::KeyOrder));
+    assert_eq!(MAX_RECORD_BYTES, 300);
 }
 
 #[test]
 fn base64url_matches_python_and_rejects_bad_text() {
-    let mut index = 0;
-    while index < BASE64.len() {
-        let (data, text) = BASE64[index];
+    for &(data, text) in BASE64 {
         let mut encoded = Vec::new();
-        base64url::encode(unhex(data).as_slice(), &mut encoded);
-        assert!(encoded.as_slice() == text.as_bytes());
+        base64::encode_url(&unhex(data), &mut encoded);
+        assert_eq!(encoded, text.as_bytes());
         let mut decoded = Vec::new();
-        assert!(base64url::decode(text.as_bytes(), &mut decoded).is_ok());
-        assert!(decoded == unhex(data));
-        index += 1;
+        assert!(base64::decode_url(text.as_bytes(), &mut decoded));
+        assert_eq!(decoded, unhex(data));
     }
-    index = 0;
-    while index < BASE64_REJECTED.len() {
-        let mut decoded = Vec::new();
-        assert!(base64url::decode(BASE64_REJECTED[index].as_bytes(), &mut decoded) == Err(Error::InvalidBase64));
-        index += 1;
+    for text in BASE64_REJECTED {
+        assert!(!base64::decode_url(text.as_bytes(), &mut Vec::new()));
     }
-    let mut decoded = Vec::new();
-    assert!(from_text(b"enr", &mut decoded) == Err(Error::MissingTextPrefix));
-    assert!(from_text(b"ENR:AAAA", &mut decoded) == Err(Error::MissingTextPrefix));
+    assert_eq!(Enr::from_text_by::<keyops::Native>(b"enr").err(), Some(EnrError::Text));
+    assert_eq!(Enr::from_text_by::<keyops::Native>(b"ENR:AAAA").err(), Some(EnrError::Text));
 }

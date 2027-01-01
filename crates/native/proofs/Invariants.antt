@@ -1,10 +1,9 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.std.contracts use collections-hash_map-map-HashMap-read-Hidden as Maps
 from Rattle.evm.contracts use types-Bytecode-read-Hidden as Hidden
 from Rattle.native.crate.given use factory-create_b20-given
 from RattleGenerated.Prelude use ◌≤◌
 
-abbrev pub factory-create_b20 {𝓁} : ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → (generics : _) → factory-create_b20-given {𝓁, _} generics
+abbrev pub factory-create_b20 {𝓁} : ⦃code : Hidden {𝓁}⦄ → (generics : _) → factory-create_b20-given {𝓁, _} generics
 factory-create_b20 generics = record { loop-index = λ now. now.ctx.old.gas_used ≤ now.ctx.old.gas_limit; }

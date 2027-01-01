@@ -19,11 +19,9 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 here = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, here)
-import l1_launch
-import launch
+sys.path[:0] = [here, os.path.dirname(here)]
+from ethereum import Key, keccak, rlp_bytes, rlp_list, rlp_uint
 from engine_test import SECRET, ZERO, Node, free_port
-from keys import keccak, public_key
 from ws_test import node_binary
 
 KEPT = os.path.join(os.path.dirname(os.path.dirname(here)), "fixtures", "ethereum", "forks.json.gz")
@@ -36,6 +34,7 @@ PICKED = [
 ]
 NETWORKS = ("Prague", "Osaka", "Amsterdam", "BPO")
 TRANSITION = 15_000
+NOT_BUILT = {"code": -38003, "message": "this node does not build Ethereum blocks"}
 BLOCK_FORKS = ["homestead", "eip150", "eip155", "eip158", "byzantium", "constantinople", "petersburg", "istanbul", "berlin", "london"]
 
 
@@ -61,11 +60,11 @@ def genesis_of(test):
 class EthereumNode(Node):
     def command(self, engine_port, http_port, genesis=None, extra=None):
         return [
-            self.binary, "ethereum", "--genesis", os.path.join(self.directory, self.genesis), "--datadir", os.path.join(self.directory, self.name),
+            self.binary, "run", "--network", "ethereum", "--genesis", os.path.join(self.directory, self.genesis), "--datadir", os.path.join(self.directory, self.name),
             "--engine-listen", "127.0.0.1:%d" % engine_port, "--rpc-listen", "127.0.0.1:%d" % http_port, "--engine-jwt", os.path.join(self.directory, "jwt"),
-            "--pool-mb", "64", "--arena-mb", "512", "--value-mb", "1", "--root-memo-mb", "1", "--root-lanes", "1", "--parallel", "2", "--rpc-workers", "2",
+            "--pool-mb", "64", "--arena-mb", "512", "--value-mb", "1", "--root-memo-mb", "1", "--root-lanes", "1", "--jobs", "2", "--rpc-workers", "2",
             "--rpc-history-gb", "1", "--state-history-gb", "1", "--txpool-mb", "16", "--txpool-blob-mb", "32", "--min-tip", "1",
-            "--jit", "16", "--jit-mb", "64", "--metrics-listen", "127.0.0.1:0",
+            "--jit", "16", "--jit-mb", "64", "--peers", "0", "--metrics", "127.0.0.1:0",
         ] + (self.extra if extra is None else list(extra))
 
     def start(self):
@@ -89,8 +88,7 @@ class Unsupported(Exception):
 
 class Walk:
     def __init__(self, node, test):
-        self.node, self.test, self.done, self.payload_id, self.beacon_root = node, test, 0, None, None
-        self.built = {}
+        self.node, self.test, self.done = node, test, 0
         self.hashes = {"zero": ZERO, "genesis": test["genesisBlockHeader"]["hash"], "null": None}
         for name, block in test["blocks"].items():
             self.hashes[name] = block["payload"]["params"][0]["blockHash"]
@@ -99,7 +97,7 @@ class Walk:
         raise AssertionError("%s: heard %s" % (json.dumps({key: value for key, value in step.items() if key != "branches"})[:600], json.dumps(heard)[:400]))
 
     def block(self, name):
-        payload = self.built.get(name) or self.test["blocks"][name]["payload"]
+        payload = self.test["blocks"][name]["payload"]
         return self.node.raw_call("engine_newPayloadV" + payload["newPayloadVersion"], *payload["params"])
 
     def choose(self, head, safe="zero", finalized="zero", version=None, attributes=None):
@@ -108,6 +106,10 @@ class Walk:
 
     def answered(self, step, reply):
         for wanted in step["expect"]:
+            if step.get("payloadAttributes") and wanted.get("status") == "VALID":
+                if reply.get("error") == NOT_BUILT:
+                    return wanted
+                continue
             if "errorCode" in wanted:
                 if reply.get("error", {}).get("code") == int(wanted["errorCode"]):
                     return wanted
@@ -118,26 +120,10 @@ class Walk:
             status = result.get("payloadStatus", result)
             if status["status"] != wanted["status"] or status["latestValidHash"] != self.hashes[wanted["latestValidHash"]]:
                 continue
-            if (wanted.get("payloadId") == "nonNull") != (result.get("payloadId") is not None):
+            if result.get("payloadId") is not None:
                 continue
-            self.payload_id = result.get("payloadId")
             return wanted
         self.fail(step, reply)
-
-    def fetch(self, step):
-        reply = self.node.raw_call("engine_getPayloadV" + step["version"], self.payload_id)
-        if "result" not in reply:
-            self.fail(step, reply)
-        answer = reply["result"]
-        payload = answer["executionPayload"]
-        hashes = {"0x" + keccak(bytes.fromhex(raw[2:])).hex() for raw in payload["transactions"]}
-        wanted = {self.transaction(place) for place in step["transactionsInclude"]}
-        unwanted = {self.transaction(place) for place in step["transactionsExclude"]}
-        if payload["parentHash"] != self.hashes[step["parent"]] or not wanted <= hashes or unwanted & hashes:
-            self.fail(step, [payload["parentHash"], sorted(hashes)])
-        self.hashes[step["bind"]] = payload["blockHash"]
-        version = {"3": "3", "4": "4", "5": "4", "6": "5"}[step["version"]]
-        self.built[step["bind"]] = {"newPayloadVersion": version, "params": [payload, [], self.beacon_root, answer["executionRequests"]]}
 
     def tag(self, tag):
         block = self.node.raw_call("eth_getBlockByNumber", tag, False, public=True).get("result")
@@ -154,12 +140,14 @@ class Walk:
             if kind == "newPayload":
                 reply = self.block(step["block"])
             else:
-                self.beacon_root = (step.get("payloadAttributes") or {}).get("parentBeaconBlockRoot")
                 reply = self.choose(step["head"], step["safe"], step["finalized"], step["version"], step.get("payloadAttributes"))
             wanted = self.answered(step, reply)
             self.walk((step.get("branches") or {}).get(wanted["id"], []))
         elif kind == "getPayload":
-            self.fetch(step)
+            heard = self.node.raw_call("engine_getPayloadV" + step["version"], "0x0000000000000001")
+            if heard.get("error", {}).get("code") != -38001:
+                self.fail(step, heard)
+            raise Unsupported("a block to build")
         elif kind == "sendRawTransaction":
             place = step["tx"]
             raw = self.test["blocks"][place["block"]]["payload"]["params"][0]["transactions"][int(place["index"], 16)]
@@ -294,6 +282,26 @@ def line_of(test):
     return longest[::-1]
 
 
+EMPTY_ROOT = "56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"
+NO_UNCLES = "1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347"
+NO_REQUESTS = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+WITHOUT_SYSTEM = ("0x0000f90827f1c53a10cb7a02335b175320002935", "0x000f3df6d732807ef1319fb7b8bb8522d0beac02")
+
+
+def empty_blocks(genesis, first, parent, count, extra):
+    words = lambda *hashes: [rlp_bytes(bytes.fromhex(text.removeprefix("0x"))) for text in hashes]
+    gas, out = int(genesis["gasLimit"], 16), []
+    for number in range(first, first + count):
+        fields = words(parent, NO_UNCLES, "00" * 20, genesis["stateRoot"], EMPTY_ROOT, EMPTY_ROOT, "00" * 256) + [rlp_uint(value) for value in (0, number, gas, 0, 12 * number)]
+        fields += [rlp_bytes(extra)] + words(ZERO, "00" * 8) + [rlp_uint(7)] + words(EMPTY_ROOT) + [rlp_uint(0), rlp_uint(0)] + words(ZERO, NO_REQUESTS)
+        found = "0x" + keccak(rlp_list(fields)).hex()
+        out.append({"parentHash": parent, "feeRecipient": "0x" + "00" * 20, "stateRoot": genesis["stateRoot"], "receiptsRoot": "0x" + EMPTY_ROOT, "logsBloom": "0x" + "00" * 256,
+                    "prevRandao": ZERO, "blockNumber": hex(number), "gasLimit": hex(gas), "gasUsed": "0x0", "timestamp": hex(12 * number), "extraData": "0x" + extra.hex(), "baseFeePerGas": "0x7",
+                    "blockHash": found, "transactions": [], "withdrawals": [], "blobGasUsed": "0x0", "excessBlobGas": "0x0"})
+        parent = found
+    return out
+
+
 class EthereumEndToEnd(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -312,22 +320,16 @@ class EthereumEndToEnd(unittest.TestCase):
                 return walk.done, None, "%s: %s %s" % (title, type(error).__name__, error)
 
     def test_too_little_memory_is_said_before_anything_is_fetched(self):
-        def said(network, gigabytes, *extra):
+        def look(network, gigabytes):
             with tempfile.TemporaryDirectory() as home:
-                asked = l1_launch.parser().parse_args(["--rpc-listen", "1", "--peers", "0"])
-                machine = {"memory": gigabytes << 30, "cores": 16, "sizes": launch.sizing(16, gigabytes << 30, True, l1_launch.trie_mb(network, home), True)}
-                words = l1_launch.command(self.binary, network, home, "", asked, list(extra), machine)
-                ended = subprocess.run(words, capture_output=True, text=True, timeout=60)
-                self.assertNotEqual(ended.returncode, 0)
-                return machine["sizes"]["fits"], ended.stdout + ended.stderr
+                command = [self.binary, "check", "--network", network, "--datadir", home, "--memory-gb", str(gigabytes), "--rpc-listen", "1"]
+                said = subprocess.run(command, capture_output=True, text=True, timeout=60).stdout
+                return re.search(r"^(ok|FAIL) +memory +(.*)$", said, re.M).groups()
 
         for network, least in (("hoodi", 8), ("sepolia", 10), ("ethereum", 14)):
             for gigabytes in (6, 8, 10, 12, 14, 16, 24, 32, 48, 125):
-                fits, told = said(network, gigabytes)
-                self.assertEqual(fits, gigabytes >= least, (network, gigabytes))
-                if fits:
-                    self.assertIn("holds no state of " + network, told)
-            self.assertIn("the node may need", said(network, 64, "--memory-mb", "6000")[1])
+                mark, told = look(network, gigabytes)
+                self.assertEqual(mark, "ok" if gigabytes >= least else "FAIL", (network, gigabytes, told))
 
     def test_forks_and_forkchoice(self):
         given = os.environ.get("SW_ETHEREUM_FORKS", "")
@@ -349,7 +351,7 @@ class EthereumEndToEnd(unittest.TestCase):
         for title, test in self.tests:
             way = line_of(test)
             for how in (signal.SIGTERM, signal.SIGKILL):
-                with Room(self.binary, test, "--persist-every", "2") as node:
+                with Room(self.binary, test, "--persist-every", "2", "--persist-seconds", "0") as node:
                     walk = Walk(node, test)
                     for name in way:
                         self.assertEqual(walk.block(name)["result"]["status"], "VALID", title)
@@ -370,6 +372,84 @@ class EthereumEndToEnd(unittest.TestCase):
                         self.assertEqual(walk.block(name)["result"]["status"], "VALID", title)
                     self.assertEqual(walk.choose(way[-1])["result"]["payloadStatus"]["status"], "VALID", title)
                     self.assertEqual(self.head(node)["hash"], last["hash"])
+
+    def test_a_node_changes_to_another_branch_right_after_a_restart(self):
+        test = next(test for title, test in self.tests if "test_storage_across_multi_block_reorgs" in title)
+        with Room(self.binary, test) as node:
+            walk = Walk(node, test)
+            for name in ("a1", "a2"):
+                self.assertEqual(walk.block(name)["result"]["status"], "VALID")
+                self.assertEqual(walk.choose(name)["result"]["payloadStatus"]["status"], "VALID")
+            node.stop(signal.SIGTERM)
+            node.start()
+            for name in ("b1", "b2", "b3"):
+                self.assertEqual(walk.block(name)["result"]["status"], "VALID")
+            self.assertEqual(walk.choose("b3").get("result", {}).get("payloadStatus", {}).get("status"), "VALID", "the branch was not taken")
+            self.assertEqual(self.head(node)["hash"], walk.hashes["b3"])
+            self.assertEqual(walk.block("a1")["result"]["status"], "VALID")
+            self.assertEqual(walk.block("a2")["result"]["status"], "VALID")
+            self.assertEqual(walk.choose("a2")["result"]["payloadStatus"]["status"], "VALID")
+            self.assertEqual(self.head(node)["hash"], walk.hashes["a2"])
+
+    def test_a_node_killed_on_a_long_way_back_ends_it_at_the_next_start(self):
+        test = next(test for _, test in self.tests if test["network"] == "Osaka")
+        test = dict(test, network="Prague", pre={address: account for address, account in test["pre"].items() if address not in WITHOUT_SYSTEM})
+        with Room(self.binary, test) as node:
+            genesis = node.raw_call("eth_getBlockByNumber", "0x0", False, public=True)["result"]
+            extend = lambda block: self.assertIn('"VALID"', json.dumps(node.raw_call("engine_newPayloadV4", block, [], ZERO, [])))
+            choose = lambda block: self.assertIn('"VALID"', json.dumps(node.raw_call("engine_forkchoiceUpdatedV3", {"headBlockHash": block["blockHash"], "safeBlockHash": ZERO, "finalizedBlockHash": ZERO}, None)))
+            ours = empty_blocks(genesis, 1, genesis["hash"], 700, b"ours")
+            theirs = empty_blocks(genesis, 11, ours[9]["blockHash"], 3, b"theirs")
+            for block in ours:
+                extend(block)
+                choose(block)
+            node.stop(signal.SIGTERM)
+            data, kept = (os.path.join(node.directory, name) for name in (node.name, "kept"))
+            shutil.copytree(data, kept)
+            states = [os.path.join(data, "head.fstate" + end) for end in ("", "1")]
+            for saves, file in enumerate(sorted(states, key=os.path.getmtime)):
+                shutil.rmtree(data)
+                shutil.copytree(kept, data)
+                node.start()
+                os.rename(file, file + ".kept")
+                os.mkdir(file)
+                with ThreadPoolExecutor(1) as pool:
+                    pool.submit(node.raw_call, "engine_newPayloadV4", theirs[0], [], ZERO, [])
+                    node.process.wait(timeout=60)
+                self.assertEqual(node.since_start().count("\tpersist_done\t"), saves)
+                node.stop()
+                os.rmdir(file)
+                os.rename(file + ".kept", file)
+                node.start()
+                opened = int(re.search(r"coil\thead\t(\d+)", node.since_start()).group(1))
+                self.assertEqual(opened, [700, 444][saves])
+                self.assertEqual(self.head(node)["hash"], ours[[699, 9][saves]]["blockHash"])
+                for block in theirs:
+                    extend(block)
+                choose(theirs[-1])
+                self.assertEqual(self.head(node)["hash"], theirs[-1]["blockHash"])
+                node.stop(signal.SIGKILL)
+
+    def test_proofs_of_the_newest_blocks_are_those_their_heads_had(self):
+        for title, test in self.tests:
+            way, people = line_of(test), sorted(test["pre"])[:12]
+            with Room(self.binary, test) as node:
+                walk, known = Walk(node, test), []
+                prove = lambda tag: [node.raw_call("eth_getProof", name, ["0x0", "0x1"], tag, public=True) for name in people]
+                for name in way:
+                    known.append(prove("latest"))
+                    self.assertEqual(walk.block(name)["result"]["status"], "VALID", title)
+                    self.assertEqual(walk.choose(name)["result"]["payloadStatus"]["status"], "VALID", title)
+                known.append(prove("latest"))
+                results = lambda answers: [answer.get("result") for answer in answers]
+                for number, before in enumerate(known):
+                    self.assertTrue(all(results(before)), title)
+                    self.assertEqual(results(prove(hex(number))), results(before), (title, number))
+                node.stop()
+                node.start()
+                for number in range(len(way)):
+                    self.assertEqual({answer.get("error", {}).get("code") for answer in prove(hex(number))}, {4444}, (title, number))
+                self.assertEqual(results(prove("latest")), results(known[-1]), title)
 
     def head(self, node):
         return node.call("eth_getBlockByNumber", "latest", False, public=True)
@@ -438,39 +518,20 @@ class EthereumEndToEnd(unittest.TestCase):
             later = dict(payload, blockAccessList="0xc0", slotNumber="0x1")
             self.assertEqual(node.raw_call("engine_newPayloadV5", later, hashes, root, requests)["error"]["code"], -38005)
             self.assertEqual(walk.block(way[0])["result"]["status"], "VALID")
-            wish = {"timestamp": payload["timestamp"], "prevRandao": ZERO, "suggestedFeeRecipient": "0x" + "00" * 20, "withdrawals": [], "parentBeaconBlockRoot": ZERO}
-            self.assertEqual(walk.choose(way[0], attributes=wish)["error"]["code"], -38003)
-            self.assertEqual(self.head(node)["hash"], walk.hashes[way[0]])
-            wish["timestamp"] = hex(int(payload["timestamp"], 16) + 1)
-            told = walk.choose(way[0], attributes=wish)["result"]
-            self.assertEqual(told["payloadStatus"]["status"], "VALID")
-            self.assertEqual(node.raw_call("engine_getPayloadV6", told["payloadId"])["error"]["code"], -38005)
-            self.assertEqual(node.raw_call("engine_getPayloadV5", "0x0000000000000001")["error"]["code"], -38001)
-            answer = node.call("engine_getPayloadV5", told["payloadId"])
-            self.assertEqual((answer["executionPayload"]["parentHash"], answer["executionPayload"]["transactions"]), (walk.hashes[way[0]], []))
-            self.assertEqual((answer["blockValue"], answer["shouldOverrideBuilder"]), ("0x0", False))
-            self.assertEqual(answer["blobsBundle"], {"commitments": [], "proofs": [], "blobs": []})
-            again = node.call("engine_newPayloadV4", answer["executionPayload"], [], ZERO, answer["executionRequests"])
-            self.assertEqual(again["status"], "VALID")
+            wish = {"timestamp": hex(int(payload["timestamp"], 16) + 1), "prevRandao": ZERO, "suggestedFeeRecipient": "0x" + "00" * 20, "withdrawals": [], "parentBeaconBlockRoot": ZERO}
+            walk.hashes["unknown"] = "0x" + "11" * 32
+            syncing = walk.choose("unknown", attributes=wish)["result"]
+            self.assertEqual((syncing["payloadStatus"]["status"], syncing["payloadId"]), ("SYNCING", None))
+            self.assertEqual(walk.choose(way[0], way[0], way[0], attributes=wish)["error"], NOT_BUILT)
+            self.assertEqual([walk.tag(tag) for tag in ("latest", "safe", "finalized")], [walk.hashes[way[0]]] * 3)
+            self.assertEqual(walk.choose(way[0], attributes={})["error"], NOT_BUILT)
+            for version in "3456":
+                self.assertEqual(node.raw_call("engine_getPayloadV" + version, "0x0000000000000001")["error"]["code"], -38001)
             self.assertEqual(node.raw_call("engine_getBlobsV1", [])["error"]["code"], -38005)
             self.assertEqual(node.call("engine_getBlobsV3", ["0x01" + "22" * 31]), [None])
             self.assertEqual(node.call("txpool_status", public=True), {"pending": "0x0", "queued": "0x0"})
-            wish["timestamp"] = hex(int(payload["timestamp"], 16) + 2)
-            self.assertEqual(node.call("engine_newPayloadV4", answer["executionPayload"], [], ZERO, answer["executionRequests"])["status"], "VALID")
-            other = walk.choose(way[0], attributes=wish)["result"]["payloadId"]
-            self.assertNotEqual(other, told["payloadId"])
-            answer_late = node.call("engine_getPayloadV5", other)
-            late = answer_late["executionPayload"]
-            self.assertEqual(node.call("engine_newPayloadV4", late, [], ZERO, answer_late["executionRequests"])["status"], "VALID")
-            self.assertEqual((late["parentHash"], late["timestamp"]), (walk.hashes[way[0]], wish["timestamp"]))
-            walk.hashes["built"] = answer["executionPayload"]["blockHash"]
-            self.assertEqual(walk.choose("built", "built", "built")["result"]["payloadStatus"]["status"], "VALID")
-            wish["timestamp"] = hex(int(payload["timestamp"], 16) + 9)
-            behind = walk.choose(way[0], "built", "built", attributes=wish)["result"]
-            self.assertEqual((behind["payloadStatus"]["status"], behind["payloadId"]), ("VALID", None))
-            self.assertEqual(self.head(node)["hash"], walk.hashes["built"])
 
-    def test_a_reorg_brings_a_transaction_back_into_the_pool_and_the_next_block(self):
+    def test_a_reorg_brings_a_transaction_back_into_the_pool(self):
         test = next(test for _, test in self.tests if test["network"] == "Osaka")
         way = line_of(test)
         name = way[-1]
@@ -483,12 +544,8 @@ class EthereumEndToEnd(unittest.TestCase):
                 self.assertEqual(walk.choose(each)["result"]["payloadStatus"]["status"], "VALID")
             pending = lambda: int(node.call("txpool_status", public=True)["pending"], 16)
             self.assertEqual((pending(), len(payload["transactions"])), (0, 1))
-            wish = {"timestamp": payload["timestamp"], "prevRandao": ZERO, "suggestedFeeRecipient": "0x" + "00" * 20, "withdrawals": [], "parentBeaconBlockRoot": ZERO}
-            told = walk.choose(parent, attributes=wish)["result"]
-            self.assertEqual(told["payloadStatus"]["status"], "VALID")
+            self.assertEqual(walk.choose(parent)["result"]["payloadStatus"]["status"], "VALID")
             wait_until(lambda: pending() == len(payload["transactions"]))
-            built = node.call("engine_getPayloadV5", told["payloadId"])["executionPayload"]
-            self.assertEqual(sorted(built["transactions"]), sorted(payload["transactions"]))
             self.assertEqual(walk.choose(name)["result"]["payloadStatus"]["status"], "VALID")
             wait_until(lambda: pending() == 0)
 
@@ -503,14 +560,16 @@ class EthereumEndToEnd(unittest.TestCase):
                 self.assertEqual(int(page[name]), len(line_of(test)), name)
             self.assertIn("sidewinder_jit_code_bytes", page)
 
-    def test_a_transaction_reaches_the_pool_and_the_block_of_another_node(self):
+    def test_a_transaction_reaches_the_pool_of_another_node(self):
         test = next(test for _, test in self.tests if test["network"] == "Osaka")
         name = line_of(test)[-1]
         payload, parent = test["blocks"][name]["payload"]["params"][0], test["blocks"][name]["parent"]
         port = free_port()
         with Room(self.binary, test, "--peers", "2", "--p2p-port", str(port)) as first:
-            with open(os.path.join(first.directory, "node", "p2p-secret")) as kept_secret:
-                key = public_key(int(kept_secret.read(), 16))
+            place = os.path.join(first.directory, "node", "p2p-secret")
+            wait_until(lambda: os.path.exists(place))
+            with open(place) as kept_secret:
+                key = Key(int(kept_secret.read(), 16)).public.hex()
             os.mkdir(os.path.join(first.directory, "other"))
             with open(os.path.join(first.directory, "other", "peers"), "w") as out:
                 out.write("enode://%s@127.0.0.1:%d\n" % (key, port))
@@ -525,10 +584,8 @@ class EthereumEndToEnd(unittest.TestCase):
                 self.assertEqual((pending(), len(payload["transactions"])), (0, 1))
                 first.call("eth_sendRawTransaction", payload["transactions"][0], public=True)
                 wait_until(lambda: pending() == 1)
-                wish = {"timestamp": payload["timestamp"], "prevRandao": ZERO, "suggestedFeeRecipient": "0x" + "00" * 20, "withdrawals": [], "parentBeaconBlockRoot": ZERO}
-                told = walks[1].choose(parent, attributes=wish)["result"]
-                built = second.call("engine_getPayloadV5", told["payloadId"])["executionPayload"]
-                self.assertEqual(built["transactions"], payload["transactions"])
+                waiting = second.call("txpool_content", public=True)["pending"]
+                self.assertEqual([tx["hash"] for txs in waiting.values() for tx in txs.values()], ["0x" + keccak(bytes.fromhex(payload["transactions"][0][2:])).hex()])
             finally:
                 second.stop()
 

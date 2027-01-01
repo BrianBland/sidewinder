@@ -43,19 +43,14 @@ impl<T> Waiting<T> {
     }
 
     pub fn put(&mut self, until: Until, bytes: usize, deadline_ms: u64, held: T) -> Vec<T> {
-        let mut out: Vec<T> = Vec::new();
         if bytes > self.most_bytes || self.most_items == 0 {
-            out.push(held);
-            return out;
+            return vec![held];
         }
+        let mut out: Vec<T> = Vec::new();
         while self.items.len() >= self.most_items || self.bytes > self.most_bytes - bytes {
-            match self.items.pop_front() {
-                Some(item) => {
-                    self.bytes = self.bytes.saturating_sub(item.bytes);
-                    out.push(item.held);
-                }
-                None => break,
-            }
+            let Some(item) = self.items.pop_front() else { break };
+            self.bytes = self.bytes.saturating_sub(item.bytes);
+            out.push(item.held);
         }
         self.bytes = self.bytes.saturating_add(bytes);
         self.items.push_back(Item { until: until, bytes: bytes, deadline_ms: deadline_ms, held: held });
@@ -63,26 +58,13 @@ impl<T> Waiting<T> {
     }
 
     fn taken<F: Fn(&Item<T>) -> bool>(&mut self, wanted: F) -> Vec<T> {
-        let mut any = false;
-        let mut at: usize = 0;
-        while at < self.items.len() && !any {
-            any = wanted(&self.items[at]);
-            at += 1;
+        if !self.items.iter().any(|item| wanted(item)) {
+            return Vec::new();
         }
-        let mut out: Vec<T> = Vec::new();
-        if !any {
-            return out;
-        }
-        let items = std::mem::take(&mut self.items);
-        for item in items {
-            if wanted(&item) {
-                self.bytes = self.bytes.saturating_sub(item.bytes);
-                out.push(item.held);
-            } else {
-                self.items.push_back(item);
-            }
-        }
-        out
+        let (out, kept): (VecDeque<Item<T>>, VecDeque<Item<T>>) = std::mem::take(&mut self.items).into_iter().partition(|item| wanted(item));
+        self.items = kept;
+        self.bytes = self.items.iter().fold(0, |sum: usize, item| sum.saturating_add(item.bytes));
+        out.into_iter().map(|item| item.held).collect()
     }
 
     pub fn woken(&mut self, now: &Until) -> Vec<T> {

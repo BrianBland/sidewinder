@@ -104,12 +104,12 @@ list-impl-Bal-a-code-returns known code is =
       ]
 
 -- An address that the search does not find is not in the list.
-nowhere-told : (bal : Bal) → Settled bal.last bal.accounts (kept bal) bal.weights bal.starts → (address : List ℕ) → all_bytes address → length address ≡ 20
+nowhere-told : (bal : Bal) → Settled bal.last bal.accounts (kept bal) bal.weights → (address : List ℕ) → all_bytes address → length address ≡ 20
     → ((i : ℕ) (entry : AccountEntry) → get_elem? bal.accounts i ≡ Some entry → entry.address ≢ address)
     → account_of address (mapped (account_shown (kept bal)) bal.accounts) ≡ None
 nowhere-told bal it address bytes size missing =
-    account-missing bal.last bal.accounts (kept bal) bal.weights bal.starts it address (λ i entry at same.
-        let is = named bal.last bal.accounts (kept bal) bal.weights bal.starts it i entry at in
+    account-missing bal.last bal.accounts (kept bal) bal.weights it address (λ i entry at same.
+        let is = named bal.last bal.accounts (kept bal) bal.weights it i entry at in
         missing i entry at (same-number entry.address address is.0 bytes (is.1 ∙ sym size) same))
 
 pub list-impl-Bal-a-word_before-returns-in-None {𝓁} : list-impl-Bal-a-word_before-returns-in-None-goal {𝓁}
@@ -134,7 +134,7 @@ list-impl-Bal-a-word_before-returns known =
         subst (λ xs. get_elem? xs at ≡ Some entry) known.deref.ensures.value known.element-value.is in
     let (other, found, same) = known.place.ensures.found at known.in-Some.is in
     let own : entry.address ≡ address = ap (λ (e : AccountEntry). e.address) (let e : entry ≡ other = grind only (there, found) in e) ∙ same in
-    let shown = account-there bal.last bal.accounts store bal.weights bal.starts settled at entry address there own in
+    let shown = account-there bal.last bal.accounts store bal.weights settled at entry address there own in
     let whole = ap (λ it. latest (before index (slot_changes it key))) shown in
     elim known.match-slot_place.branch [
         inl way ↦
@@ -144,18 +144,18 @@ list-impl-Bal-a-word_before-returns known =
            let mine : get_elem? bal.slots j ≡ Some read =
                subst (λ xs. get_elem? xs j ≡ Some read) way.deref-in-Some.ensures.value way.element-value-2.is in
            let slot_is : read ≡ slot = grind only (mine, held) in
-           let good = slot-rises bal.last bal.accounts store bal.weights bal.starts settled at entry there key j slot after inside held in
+           let good = slot-rises bal.last bal.accounts store bal.weights settled at entry there key j slot after inside held in
            let part_is : way.within.result.now ≡ cut slot.values bal.values =
                way.within.ensures.value ∙ (ap (cut read.values) way.as_slice.ensures.value
                ∙ ap (λ (s : SlotEntry). cut s.values bal.values) slot_is) in
            ap (given value) way.value-is
            ∙ (word-last index (cut slot.values bal.values) way.within.result.now way.before-2.result part_is good.timed.rises way.before-2.ensures.value
            ∙ sym (whole ∙ ap (λ xs. latest (before index xs))
-               (slot-there bal.last bal.accounts store bal.weights bal.starts settled at entry there key j slot after inside held is_key))))
+               (slot-there bal.last bal.accounts store bal.weights settled at entry there key j slot after inside held is_key))))
       | inr way ↦
           ap (given value) way.value-is
           ∙ sym (whole ∙ ap (λ xs. latest (before index xs))
-              (slot-missing bal.last bal.accounts store bal.weights bal.starts settled at entry there key
+              (slot-missing bal.last bal.accounts store bal.weights settled at entry there key
                   (known.slot_place.ensures.missing at there way.in-None-slot_place.is)))
       ]
 
@@ -166,7 +166,7 @@ list-impl-Bal-a-info_before-returns-then-is_none known at there =
     let entry = known.args.entry.now in
     let index = known.args.index in
     let settled = known.ranges.self-invariant.settled in
-    let good = account-is bal.last bal.accounts (kept bal) bal.weights bal.starts settled at entry there in
+    let good = account-is bal.last bal.accounts (kept bal) bal.weights settled at entry there in
     let it = account_shown (kept bal) entry in
     let b = word-last index (cut entry.balances bal.balances) known.within.result.now known.before-balance.result
         (known.within.ensures.value ∙ ap (cut entry.balances) known.as_slice.ensures.value) good.balances.rises known.before-balance.ensures.value in
@@ -192,7 +192,7 @@ list-impl-Bal-a-info_before-returns known at there =
     let entry = known.args.entry.now in
     let index = known.args.index in
     let settled = known.ranges.self-invariant.settled in
-    let good = account-is bal.last bal.accounts (kept bal) bal.weights bal.starts settled at entry there in
+    let good = account-is bal.last bal.accounts (kept bal) bal.weights settled at entry there in
     let it = account_shown (kept bal) entry in
     let b = word-last index (cut entry.balances bal.balances) known.within.result.now known.before-balance.result
         (known.within.ensures.value ∙ ap (cut entry.balances) known.as_slice.ensures.value) good.balances.rises known.before-balance.ensures.value in
@@ -295,7 +295,7 @@ list-impl-Bal-a-account_before-returns known =
            ap (given info_of) way.value-is
            ∙ (way.info_before.ensures.value at there
            ∙ sym (ap (λ it. info_before index it base)
-               (account-there bal.last bal.accounts (kept bal) bal.weights bal.starts settled at entry address there own))))
+               (account-there bal.last bal.accounts (kept bal) bal.weights settled at entry address there own))))
       | inr way ↦
           ap (given info_of) way.value-is
           ∙ sym (ap (λ it. info_before index it base)
@@ -304,7 +304,7 @@ list-impl-Bal-a-account_before-returns known =
       ]
 
 -- No lookup leaves its part of the list.
-held-at : (bal : Bal) → Settled bal.last bal.accounts (kept bal) bal.weights bal.starts → (at : ℕ) (entry : AccountEntry)
+held-at : (bal : Bal) → Settled bal.last bal.accounts (kept bal) bal.weights → (at : ℕ) (entry : AccountEntry)
     → get_elem? bal.accounts at ≡ Some entry → Held (kept bal) entry
 held-at bal it at entry there = all-at (Held (kept bal)) bal.accounts at entry (all-held bal.accounts (kept bal) it.stands) there
 

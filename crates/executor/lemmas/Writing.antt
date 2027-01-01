@@ -1,15 +1,15 @@
 from Rattle.evm.specs use
-    Added, Base, Bytecode, Loaded, World, account_at, account_place, cell, coded, empty_code_hash, face, face_of, marking, or_else, plus, put, renewed, same,
+    Base, Bytecode, Loaded, World, account_at, account_place, cell, coded, empty_code_hash, face, face_of, marking, or_else, plus, put, renewed, same,
     seen_slot, used_at, with_balance, with_code, with_nonce
 from Rattle.evm.specs.Lemmas.Filing use same_lists
 from Rattle.executor.specs.Applying use born
 from Rattle.executor.specs.Posting use
-    Books, Once, Opens, Posted, Sheet, Sound, add_deltas, books, one_sheet, one_slots, one_words, or_number, sheet_of, sheet_written, stirred,
+    Books, Once, Opens, Posted, Sheet, Sound, books, one_sheet, one_slots, one_words, or_number, sheet_of, sheet_written, stirred,
     word_written, words_written, write_sheets, write_words
 from Rattle.executor.specs.Lemmas.Carrying use
     Changed, Moved, On, changed_loaded, on_balance, on_both, on_by, on_code, on_marking, on_nonce, on_put, on_renewed, or_deep, or_no, seen_word
 from Rattle.executor.types use
-    speculative-AccountWrite as AccountWrite, speculative-SlotDelta as SlotDelta, speculative-SlotWrite as SlotWrite
+    speculative-AccountWrite as AccountWrite, speculative-SlotWrite as SlotWrite
 from Rattle.u256.specs use value
 from Rattle.u256.types use U256
 from Prim.Native.Nat use suc, zero
@@ -301,46 +301,3 @@ pub writes_post : (base : Base) (store : List ℕ → Bytecode) (n : ℕ) (all :
 writes_post base store n all it u w v is p q =
     posted_by base store _ (write_sheets (take (suc n) all)) _ (write_words (take (suc n) all)) u v (writes_next n all it is) (words_next n all it is)
       (posted_both base store (write_sheets (take n all)) (one_sheet it) (write_words (take n all)) (one_words it) u w v (blind_one it) p q)
-
--- An open sum is added.
-abbrev pub one_delta : SlotDelta → List ℕ → List ℕ → ℕ → ℕ
-one_delta d a key held = cond (same d.address a && same d.key.field-0 key) (plus held (value d.delta)) held
-
-pub delta_added : (base : Base) (store : List ℕ → Bytecode) (d : SlotDelta) (i : ℕ) (w v : World)
-    → account_place d.address w ≡ Some i
-    → Added base i d.key d.delta w v
-    → Posted base store (λ _ s. s) (one_delta d) w v
-delta_added base store d i w v at p = record {
-    marked = m.marked; sheets = m.sheets; words = λ a key. m.words a key ∙ go a key (same d.address a) (same d.key.field-0 key) refl refl;
-    idle = m.idle; idle_words = m.idle_words; used = m.used; destroyed = m.destroyed; stays = m.stays; sound = m.sound
-  }
-  where
-    m : Posted base store (λ _ s. s) (λ a name held. cond (same d.address a) (cond (same d.key.field-0 name) (value p.sum) held) held) w v
-    m = subst (Posted base store (λ _ s. s) (λ a name held. cond (same d.address a) (cond (same d.key.field-0 name) (value p.sum) held) held) w) (sym p.step)
-        (posted_moved base store d.address d.key.field-0 (value p.sum) w (put base i d.key p.sum w) (on_put base store w d.address i at d.key p.sum))
-    go : (a key : List ℕ) (hit slot : Bool) → same d.address a ≡ hit → same d.key.field-0 key ≡ slot
-        → cond hit (cond slot (value p.sum) (value (cell base w a key).present)) (value (cell base w a key).present)
-          ≡ cond (hit && slot) (plus (value (cell base w a key).present) (value d.delta)) (value (cell base w a key).present)
-    go a key true true one two =
-        p.right ∙ ap (λ x. plus (value x) (value d.delta)) (seen_word base w d.address i at d.key.field-0)
-          ∙ ap (λ a. plus (value (cell base w a d.key.field-0).present) (value d.delta)) (same_lists d.address a one)
-          ∙ ap (λ k. plus (value (cell base w a k).present) (value d.delta)) (same_lists d.key.field-0 key two)
-    go _ _ true false _ _ = refl
-    go _ _ false _ _ _ = refl
-
-deltas_next : (n : ℕ) (all : List SlotDelta) (d : SlotDelta) → get_elem? all n ≡ Some d → (a key : List ℕ) (held : ℕ)
-    → one_delta d a key (add_deltas (take n all) a key held) ≡ add_deltas (take (suc n) all) a key held
-deltas_next _ [] _ bad _ _ _ = absurd (grind only bad)
-deltas_next zero (x ∷ _) d is a key held = ap (λ d. one_delta d a key held) (sym (some-injective _ _ is))
-deltas_next (suc n) (x ∷ rest) d is a key held = deltas_next n rest d is a key (one_delta x a key held)
-
-pub deltas_post : (base : Base) (store : List ℕ → Bytecode) (n : ℕ) (all : List SlotDelta) (d : SlotDelta) (i : ℕ) (u w v : World)
-    → get_elem? all n ≡ Some d
-    → account_place d.address w ≡ Some i
-    → Posted base store (λ _ s. s) (add_deltas (take n all)) u w
-    → Added base i d.key d.delta w v
-    → Posted base store (λ _ s. s) (add_deltas (take (suc n) all)) u v
-deltas_post base store n all d i u w v is at p q =
-    posted_by base store _ (λ _ s. s) _ (add_deltas (take (suc n) all)) u v (λ _ _. refl) (deltas_next n all d is)
-      (posted_both base store (λ _ s. s) (λ _ s. s) (add_deltas (take n all)) (one_delta d) u w v (λ _. blind_not) p
-        (delta_added base store d i w v at q))

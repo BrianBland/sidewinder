@@ -10,18 +10,14 @@ use crate::head::Version;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Method {
     Get,
-    Head,
     Post,
-    Put,
-    Delete,
     Options,
     Other,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Request {
     pub method: Method,
-    pub method_name: Span,
     pub target: Span,
     pub version: Version,
     pub headers: Headers,
@@ -30,40 +26,13 @@ pub struct Request {
     pub total_len: usize,
 }
 
-fn same(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
+fn method_of(name: &[u8]) -> Method {
+    match name {
+        b"POST" => Method::Post,
+        b"GET" => Method::Get,
+        b"OPTIONS" => Method::Options,
+        _ => Method::Other,
     }
-    let mut index: usize = 0;
-    while index < left.len() {
-        if left[index] != right[index] {
-            return false;
-        }
-        index += 1;
-    }
-    true
-}
-
-fn classify(name: &[u8]) -> Method {
-    if same(name, b"POST") {
-        return Method::Post;
-    }
-    if same(name, b"GET") {
-        return Method::Get;
-    }
-    if same(name, b"OPTIONS") {
-        return Method::Options;
-    }
-    if same(name, b"HEAD") {
-        return Method::Head;
-    }
-    if same(name, b"PUT") {
-        return Method::Put;
-    }
-    if same(name, b"DELETE") {
-        return Method::Delete;
-    }
-    Method::Other
 }
 
 pub fn parse_request(input: &[u8], limits: &Limits) -> Result<Option<Request>, Error>
@@ -93,20 +62,15 @@ pub fn parse_request(input: &[u8], limits: &Limits) -> Result<Option<Request>, E
     let version = head::parse_version(&input[target_end + 1..line_end])?;
     let headers = head::parse_header_lines(input, line_end + 2, head_end, limits.max_headers)?;
     let framing = head::framing(input, &headers, version)?;
-    let content_length = match framing.content_length {
-        Some(length) => length,
-        None => 0,
-    };
+    let content_length = framing.content_length.unwrap_or(0);
     if content_length > limits.max_body_bytes {
         return Err(Error::BodyTooLarge);
     }
     if input.len() - head_end < content_length {
         return Ok(None);
     }
-    let method_name = Span { start: 0, end: method_end };
     Ok(Some(Request {
-        method: classify(method_name.of(input)),
-        method_name,
+        method: method_of(&input[..method_end]),
         target: Span { start: target_start, end: target_end },
         version,
         headers,
@@ -123,15 +87,7 @@ pub fn write_request(out: &mut Vec<u8>, method: &[u8], target: &[u8], host: &[u8
     out.extend_from_slice(b" HTTP/1.1\r\nHost: ");
     out.extend_from_slice(host);
     out.extend_from_slice(b"\r\n");
-    let mut index: usize = 0;
-    while index < headers.len() {
-        let (name, value) = headers[index];
-        out.extend_from_slice(name);
-        out.extend_from_slice(b": ");
-        out.extend_from_slice(value);
-        out.extend_from_slice(b"\r\n");
-        index += 1;
-    }
+    head::put_headers(out, headers);
     out.extend_from_slice(b"Content-Length: ");
     head::put_decimal(out, body.len());
     out.extend_from_slice(b"\r\n\r\n");

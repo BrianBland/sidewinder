@@ -7,7 +7,6 @@ use crate::number::{MOST_SLOTS, own_slot};
 pub struct Placed {
     pub reused: u64,
     pub appended: u64,
-    pub first_appended: u64,
 }
 
 pub fn hint(page: u32, before_page: u32, before_slot: u64, old: u32, neighbour: u32, cursor: u64) -> u64 {
@@ -75,7 +74,7 @@ pub fn assign(map: &mut FreeMap, pages: &[u32], old: &[u32], neighbours: &[u32],
         return None;
     }
     let mut returning = returning_of(old);
-    let mut placed = Placed { reused: 0, appended: 0, first_appended: 0 };
+    let mut placed = Placed { reused: 0, appended: 0 };
     let mut before_page = u32::MAX;
     let mut before_slot = 0u64;
     let mut cursor = 1u64;
@@ -96,9 +95,6 @@ pub fn assign(map: &mut FreeMap, pages: &[u32], old: &[u32], neighbours: &[u32],
             if slot == 0 {
                 return None;
             }
-            if placed.appended == 0 {
-                placed.first_appended = slot;
-            }
             placed.appended = placed.appended.wrapping_add(1);
         }
         out.push(slot as u32);
@@ -108,41 +104,4 @@ pub fn assign(map: &mut FreeMap, pages: &[u32], old: &[u32], neighbours: &[u32],
         index += 1;
     }
     Some(placed)
-}
-
-fn search(map: &FreeMap, count: u64, near: u64, tries: u32) -> Option<u64> {
-    match map.run(count, near, tries) {
-        Some(first) => Some(first),
-        None => if near > 1 { map.run(count, 1, tries) } else { None },
-    }
-}
-
-pub fn grant(map: &mut FreeMap, count: u64, near: u64, floor: u64, tries: u32) -> Option<u64>
-    ensures run { (first : ℕ) → result ≡ Some first → specs.Granted map.old.bits map.old.slots map.new.bits first count }
-    ensures only { (s : ℕ) → specs.free_at map.new.bits s ≡ true → specs.free_at map.old.bits s ≡ true }
-{
-    if count == 0 {
-        return None;
-    }
-    if map.free() >= count.saturating_add(floor) {
-        match search(map, count, near, tries) {
-            Some(first) => {
-                if map.take_run(first, count) {
-                    return Some(first);
-                }
-            }
-            None => {}
-        }
-    }
-    let first = if map.slots() == 0 { 1 } else { map.slots() };
-    let end = match first.checked_add(count) {
-        Some(end) => end,
-        None => return None,
-    };
-    if end > MOST_SLOTS {
-        return None;
-    }
-    map.extend(end);
-    map.clear_run(first, count);
-    Some(first)
 }

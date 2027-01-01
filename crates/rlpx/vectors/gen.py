@@ -123,19 +123,11 @@ def check_eip8():
     assert aes_secret.hex() == eip8.AES_SECRET and mac_secret.hex() == eip8.MAC_SECRET
     ingress = oracle.keccak256(xor(mac_secret, nonce_b) + auth + b"foo")
     assert ingress.hex() == eip8.INGRESS_MAC_FOO
-    legacy = ecies_decrypt(static_b, bytes.fromhex(eip8.AUTH_LEGACY), b"")
-    assert len(legacy) == 194 and legacy[97:161] == oracle.pubkey(static_a)
-    extra, _ = oracle.rlp_decode_at(
-        ecies_decrypt(static_b, bytes.fromhex(eip8.AUTH_EIP8_EXTRA)[2:], bytes.fromhex(eip8.AUTH_EIP8_EXTRA)[:2]), 0
-    )
-    ack_extra = bytes.fromhex(eip8.ACK_EIP8_EXTRA)
-    ack_fields, _ = oracle.rlp_decode_at(ecies_decrypt(static_a, ack_extra[2:], ack_extra[:2]), 0)
-    return int.from_bytes(extra[3], "big"), int.from_bytes(ack_fields[2], "big")
 
 
 def main():
     out = []
-    auth_extra_version, ack_extra_version = check_eip8()
+    check_eip8()
     for name in [
         "STATIC_KEY_A",
         "STATIC_KEY_B",
@@ -143,10 +135,8 @@ def main():
         "EPHEMERAL_KEY_B",
         "NONCE_A",
         "NONCE_B",
-        "AUTH_LEGACY",
         "AUTH_EIP8",
         "AUTH_EIP8_EXTRA",
-        "ACK_LEGACY",
         "ACK_EIP8",
         "ACK_EIP8_EXTRA",
         "AES_SECRET",
@@ -155,10 +145,7 @@ def main():
         "HELLO_V22",
     ]:
         out.append(oracle.rust_str("EIP8_" + name, getattr(eip8, name)))
-    out.append("pub const EIP8_AUTH_EXTRA_VERSION: u64 = %d;\n" % auth_extra_version)
-    out.append("pub const EIP8_ACK_EXTRA_VERSION: u64 = %d;\n" % ack_extra_version)
     hello = oracle.rlp_decode(bytes.fromhex(eip8.HELLO_V22))
-    out.append("pub const EIP8_HELLO_VERSION: u64 = %d;\n" % int.from_bytes(hello[0], "big"))
     out.append(oracle.rust_hex("EIP8_HELLO_CLIENT", hello[1]))
     caps = "".join('("%s", %d), ' % (cap[0].hex(), int.from_bytes(cap[1], "big")) for cap in hello[2])
     out.append("pub const EIP8_HELLO_CAPABILITIES: &[(&str, u64)] = &[%s];\n" % caps)
@@ -259,10 +246,6 @@ def main():
     def crafted(fields):
         return eip8_seal(key_b, ecies_a, iv_a, oracle.rlp(fields), 100)
 
-    def legacy(body):
-        return ecies_encrypt(key_b, ecies_a, iv_a, body, b"")
-
-    legacy_good = legacy(full_signature + oracle.keccak256(oracle.pubkey(ephemeral_a)) + key_a + nonce_a + b"\x00")
     flipped = bytearray(good)
     flipped[150] ^= 1
     prefix_changed = bytearray(good)
@@ -270,11 +253,9 @@ def main():
     rejected = [
         ("Accepted", good),
         ("Accepted", good + b"\xaa\xbb"),
-        ("Accepted", legacy_good),
         ("Accepted", crafted([full_signature, key_a, nonce_a, 4, b"extra", [b"more"]])),
         ("NeedMore", good[:-1]),
         ("NeedMore", good[:1]),
-        ("NeedMore", legacy_good[:306]),
         ("MacMismatch", bytes(flipped)),
         ("MacMismatch", bytes(prefix_changed) + b"\x00"),
         ("MacMismatch", make_auth(static_a, oracle.pubkey(rng.randbytes(32)), ephemeral_a, nonce_a, ecies_a, iv_a, 100)),
@@ -291,7 +272,6 @@ def main():
         ("Rlp", crafted([full_signature, key_a, nonce_a + b"\x00", 4])),
         ("Rlp", crafted(b"flat")),
         ("Rlp", eip8_seal(key_b, ecies_a, iv_a, b"", 0)),
-        ("EphemeralKeyMismatch", legacy(full_signature + bytes(32) + key_a + nonce_a + b"\x00")),
     ]
     out.append(oracle.rust_hex("AUTH_REJECTED_SECRET", static_b))
     out.append(oracle.rust_hex("AUTH_REJECTED_INITIATOR", key_a))
@@ -321,6 +301,7 @@ def main():
         ("Rlp", oracle.rlp([5, b"c", [b"eth"], 0, key])),
         ("Rlp", oracle.rlp([[5], b"c", [], 0, key])),
         ("Rlp", oracle.rlp(b"hello")),
+        ("ProtocolVersion", oracle.rlp([4, b"c", [[b"eth", 69]], 0, key])),
         ("Rlp", oracle.rlp([5, b"c", [], 0, key])[:-1]),
     ]
     rows = "".join('    ("%s", "%s"),\n' % (name, data.hex()) for name, data in bad_hellos)
@@ -341,35 +322,6 @@ def main():
     ]
     rows = "".join('    ("%s", %d),\n' % (data.hex(), reason) for data, reason in disconnects)
     out.append("pub const DISCONNECTS: &[(&str, i32)] = &[\n%s];\n" % rows)
-
-    counts = {(b"eth", 68): 17, (b"eth", 69): 18, (b"snap", 1): 8, (b"les", 4): 21, (b"aaa", 1): 3, (b"eth", 66): 17}
-    names = sorted(counts)
-    rows = []
-    for _ in range(14):
-        local = rng.sample(names, rng.randrange(1, len(names) + 1))
-        remote = rng.sample(names, rng.randrange(0, len(names) + 1)) + [(b"eth", 70), (b"et", 68), (b"ethh", 68)]
-        rng.shuffle(remote)
-        best = {}
-        for name, version in local:
-            if (name, version) in remote and version > best.get(name, -1):
-                best[name] = version
-        shared = []
-        offset = 16
-        for name in sorted(best):
-            shared.append((local.index((name, best[name])), best[name], offset, counts[(name, best[name])]))
-            offset += counts[(name, best[name])]
-        rows.append(
-            "    (&[%s], &[%s], &[%s]),\n"
-            % (
-                "".join('("%s", %d, %d), ' % (n.hex(), v, counts[(n, v)]) for n, v in local),
-                "".join('("%s", %d), ' % (n.hex(), v) for n, v in remote),
-                "".join("(%d, %d, %d, %d), " % entry for entry in shared),
-            )
-        )
-    out.append(
-        "pub const NEGOTIATIONS: &[(&[(&str, u64, u64)], &[(&str, u64)], &[(usize, u64, u64, u64)])] = &[\n%s];\n"
-        % "".join(rows)
-    )
 
     aes_secret, mac_secret, seed_out, seed_in = (rng.randbytes(32) for _ in range(4))
     sender = Direction(aes_secret, mac_secret, seed_out)

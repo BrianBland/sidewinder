@@ -8,6 +8,7 @@ mod swap;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+#[path = "tests/weave.rs"]
 mod weave;
 
 pub use engine::{Engine, Tally};
@@ -16,7 +17,7 @@ pub use swap::Forge;
 use std::ops::Deref;
 
 use evm::{
-    Address, Database, Desk, Env, Flight, Gate, Journal, Landing, NativeCall, NativeResult, NativeSet, PrecompileResult, Script, Spec,
+    Address, Database, Desk, Env, Flight, Gate, Journal, Landing, NativeCall, NativeResult, NativeSet, Script, Spec,
 };
 
 #[derive(Clone, Copy)]
@@ -75,15 +76,11 @@ impl<N: NativeSet, E: Deref<Target = Engine>> NativeSet for Compiled<N, E> {
         self.inner.contains(address)
     }
 
-    fn run<D: Database>(&self, journal: &mut Journal<D>, env: &Env, spec: &Spec, call: &NativeCall, input: &[u8]) -> PrecompileResult {
+    fn run<D: Database>(&self, journal: &mut Journal<D>, env: &Env, spec: &Spec, call: &NativeCall, input: &[u8]) -> NativeResult {
         self.inner.run(journal, env, spec, call, input)
     }
 
     fn prewarmed(&self, address: &Address) -> bool {
         self.inner.prewarmed(address)
-    }
-
-    fn run_native<D: Database>(&self, journal: &mut Journal<D>, env: &Env, spec: &Spec, call: &NativeCall, input: &[u8]) -> NativeResult {
-        self.inner.run_native(journal, env, spec, call, input)
     }
 }

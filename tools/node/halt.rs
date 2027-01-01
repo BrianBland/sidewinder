@@ -52,17 +52,24 @@ pub fn write_line(out: &mut impl std::io::Write, line: &str) {
     let _ = out.write_all(line.as_bytes());
 }
 
-pub fn say(line: &str) {
+fn write_to(descriptors: &[i32], text: &str) {
     use std::os::fd::FromRawFd;
-    let text = format!("{}\n", line);
-    for descriptor in [2, 1] {
-        let mut console = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(descriptor) });
-        write_line(&mut *console, &text);
+    for descriptor in descriptors {
+        let mut console = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(*descriptor) });
+        write_line(&mut *console, text);
     }
 }
 
+pub fn write_to_all(text: &str) {
+    write_to(&[2, 1], text);
+}
+
+pub fn write_to_error(text: &str) {
+    write_to(&[2], text);
+}
+
 pub fn stop(reason: &str) -> ! {
-    say(&format!("E\tstopped\t{}", explain(reason)));
+    crate::say::alarm(&format!("E\tstopped\t{}", explain(reason)));
     std::process::exit(1);
 }
 
@@ -85,6 +92,12 @@ impl<T> OrStop<T> for Option<T> {
 extern "C" fn ask(number: i32) {
     ASKED.store(true, Ordering::Release);
     unsafe { signal(number, DEFAULT_ACTION) };
+}
+
+pub fn let_the_next_signal_kill() {
+    for number in [SIGINT, SIGTERM] {
+        ask(number);
+    }
 }
 
 pub fn asked() -> bool {

@@ -4,7 +4,7 @@ from Rattle.executor.specs.Applying use BaseTrue, born
 from Rattle.executor.specs.Fees use vault_delta
 from Rattle.executor.specs.Paying use credited, named_in, vaults
 from Rattle.executor.types use
-    fees-FeeCredits as FeeCredits, speculative-AccountWrite as AccountWrite, speculative-SlotDelta as SlotDelta, speculative-SlotWrite as SlotWrite
+    fees-FeeCredits as FeeCredits, speculative-AccountWrite as AccountWrite, speculative-SlotWrite as SlotWrite
 from Rattle.evm.types use journal-AccountRead as AccountRead, types-AccountInfo as AccountInfo
 from Rattle.u256.specs use value
 from Rattle.u256.types use U256
@@ -75,12 +75,6 @@ abbrev pub write_words : List AccountWrite → List ℕ → List ℕ → ℕ →
 write_words [] _ _ held = held
 write_words (w ∷ rest) a key held = write_words rest a key (cond (same w.address a) (word_written w key held) held)
 
--- A sum that the run left open is added to what the slot holds now.
-abbrev pub add_deltas : List SlotDelta → List ℕ → List ℕ → ℕ → ℕ
-add_deltas [] _ _ held = held
-add_deltas (d ∷ rest) a key held =
-    add_deltas rest a key (cond (same d.address a && same d.key.field-0 key) (plus held (value d.delta)) held)
-
 -- A credit is added to the balance, modulo 2^256: that way it can also take something away.
 abbrev pub paid_in_all : Bool → ℕ → Sheet → Sheet
 paid_in_all false _ s = s
@@ -93,7 +87,6 @@ fees_paid coinbase (Some it) a s = paid_in_all (vaults coinbase a) (vault_delta 
 -- What a kept run leaves to be written.
 pub record Left : Type 0 where
   pub writes : List AccountWrite
-  pub deltas : List SlotDelta
   pub credits : List (List ℕ × U256)
   pub coinbase : List ℕ
   pub fees : Option FeeCredits
@@ -103,7 +96,7 @@ changed_sheet o a s =
     fees_paid o.coinbase o.fees a (paid_in_all (named_in o.credits a) (credited o.credits a) (write_sheets o.writes a s))
 
 abbrev pub changed_word : Left → List ℕ → List ℕ → ℕ → ℕ
-changed_word o a key held = add_deltas o.deltas a key (write_words o.writes a key held)
+changed_word o a key held = write_words o.writes a key held
 
 -- The state after it: all is written and paid, then an account that is empty is gone with all its storage.
 abbrev pub leave : Left → Books → Books
@@ -202,6 +195,6 @@ pub record Fitting (it : Behind) (store : List ℕ → Bytecode) (same_base : Bo
   pub once : Once writes
   pub opens : Opens writes (books it.now w)
 
-abbrev pub all_left : List AccountWrite → List SlotDelta → List (List ℕ × U256) → List ℕ → Option FeeCredits → Left
-all_left writes deltas credits coinbase fees =
-    record { writes = writes; deltas = deltas; credits = credits; coinbase = coinbase; fees = fees }
+abbrev pub all_left : List AccountWrite → List (List ℕ × U256) → List ℕ → Option FeeCredits → Left
+all_left writes credits coinbase fees =
+    record { writes = writes; credits = credits; coinbase = coinbase; fees = fees }

@@ -1,9 +1,9 @@
-use crate::node::Config;
+use crate::config::Config;
 use crate::node::DropReason;
 use crate::node::Event;
 use crate::node::Node;
 use crate::node::FIRST_RELAYED_ID;
-use crate::serve::{self, Ask, Backlog, Cost, Desk, Limits, Meter, Seat, Verdict};
+use crate::serve::{self, Ask, Backlog, Cost, Desk, Kind, Limits, Meter, Seat, Verdict};
 use ethwire::message;
 
 const DEADLINE_MS: u64 = 30_000;
@@ -60,61 +60,61 @@ fn the_desk_takes_what_the_limits_allow_holds_what_must_wait_and_refuses_the_res
     rules.held = 1;
     let mut desk = Desk::new(rules, 0);
     let (mut one, mut two) = (Seat::new(&rules, 0), Seat::new(&rules, 0));
-    let ask = |peer: u64, snap: bool, code: u64| Ask { peer: peer, ticket: 0, snap: snap, code: code, version: 2, data: vec![1, 2, 3] };
-    assert!(desk.admit(&mut one, serve::HEADERS, 3, EMPTY, true, 0) == Verdict::Take(1));
-    assert!(desk.admit(&mut one, serve::BODIES, 3, EMPTY, true, 0) == Verdict::Take(2));
-    assert!(desk.admit(&mut one, serve::BODIES, 3, EMPTY, true, 0) == Verdict::Hold);
-    desk.hold(&mut one, ask(1, false, message::GET_BLOCK_BODIES));
-    assert!(desk.admit(&mut one, serve::BODIES, 3, EMPTY, true, 0) == Verdict::Refuse);
+    let ask = |peer: u64, kind: Kind| Ask { peer: peer, ticket: 0, kind: kind, version: 2, data: vec![1, 2, 3] };
+    assert!(desk.admit(&mut one, Kind::Headers, 3, EMPTY, true, 0) == Verdict::Take(1));
+    assert!(desk.admit(&mut one, Kind::Bodies, 3, EMPTY, true, 0) == Verdict::Take(2));
+    assert!(desk.admit(&mut one, Kind::Bodies, 3, EMPTY, true, 0) == Verdict::Hold);
+    desk.hold(&mut one, ask(1, Kind::Bodies));
+    assert!(desk.admit(&mut one, Kind::Bodies, 3, EMPTY, true, 0) == Verdict::Refuse);
     assert!(desk.release(&mut one, EMPTY, true, 0).is_none() && desk.served.held == 1);
-    assert!(desk.settle(&mut one, 1, 10, FREE));
+    assert!(desk.settle(&mut one, 1, 10, FREE).is_some());
     let freed = desk.release(&mut one, EMPTY, true, 0).unwrap();
-    assert!(freed.ticket == 3 && freed.code == message::GET_BLOCK_BODIES && desk.served.held == 0 && desk.waiting() == 2);
-    assert!(desk.admit(&mut two, serve::ACCOUNT_RANGE, rules.request_bytes + 1, EMPTY, true, 0) == Verdict::Refuse);
-    assert!(desk.admit(&mut two, serve::ACCOUNT_RANGE, 3, Backlog { own: rules.backlog + 1, all: 0 }, true, 0) == Verdict::Hold);
-    assert!(desk.admit(&mut two, serve::ACCOUNT_RANGE, 3, Backlog { own: rules.backlog, all: 0 }, true, 0) == Verdict::Take(4));
+    assert!(freed.ticket == 3 && freed.kind == Kind::Bodies && desk.served.held == 0 && desk.waiting() == 2);
+    assert!(desk.admit(&mut two, Kind::AccountRange, rules.request_bytes + 1, EMPTY, true, 0) == Verdict::Refuse);
+    assert!(desk.admit(&mut two, Kind::AccountRange, 3, Backlog { own: rules.backlog + 1, all: 0 }, true, 0) == Verdict::Hold);
+    assert!(desk.admit(&mut two, Kind::AccountRange, 3, Backlog { own: rules.backlog, all: 0 }, true, 0) == Verdict::Take(4));
     assert!(desk.waiting() == 3);
-    assert!(desk.admit(&mut two, serve::ACCOUNT_RANGE, 3, EMPTY, true, 0) == Verdict::Hold);
-    assert!(!desk.settle(&mut two, 2, 10, FREE));
-    assert!(desk.settle(&mut one, 2, 10, FREE));
-    assert!(!desk.settle(&mut one, 2, 10, FREE));
+    assert!(desk.admit(&mut two, Kind::AccountRange, 3, EMPTY, true, 0) == Verdict::Hold);
+    assert!(desk.settle(&mut two, 2, 10, FREE).is_none());
+    assert!(desk.settle(&mut one, 2, 10, FREE).is_some());
+    assert!(desk.settle(&mut one, 2, 10, FREE).is_none());
     assert!(desk.waiting() == 2 && desk.served.lost == 2 && desk.served.bytes == 20);
-    assert!(desk.settle(&mut two, 4, rules.peer_bytes as usize * 4, FREE));
-    assert!(desk.admit(&mut two, serve::BYTE_CODES, 3, EMPTY, false, 0) == Verdict::Hold);
-    assert!(desk.admit(&mut two, serve::BYTE_CODES, 3, EMPTY, true, 0) == Verdict::Take(5));
-    assert!(desk.settle(&mut two, 5, 0, Cost { reads: rules.peer_reads * 4 + 100, micros: 0 }));
-    desk.hold(&mut two, ask(2, true, snap::message::GET_BYTE_CODES));
-    assert!(desk.admit(&mut two, serve::BYTE_CODES, 3, EMPTY, true, 1) == Verdict::Refuse);
-    assert!(desk.admit(&mut two, serve::BYTE_CODES, 3, EMPTY, true, 2) == Verdict::Refuse);
-    assert!(desk.admit(&mut two, serve::BYTE_CODES, 3, EMPTY, true, 2) == Verdict::Refuse);
-    assert!(desk.admit(&mut two, serve::BYTE_CODES, 3, EMPTY, true, 3) == Verdict::Flood);
+    assert!(desk.settle(&mut two, 4, rules.peer_bytes as usize * 4, FREE).is_some());
+    assert!(desk.admit(&mut two, Kind::ByteCodes, 3, EMPTY, false, 0) == Verdict::Hold);
+    assert!(desk.admit(&mut two, Kind::ByteCodes, 3, EMPTY, true, 0) == Verdict::Take(5));
+    assert!(desk.settle(&mut two, 5, 0, Cost { reads: rules.peer_reads * 4 + 100, micros: 0 }).is_some());
+    desk.hold(&mut two, ask(2, Kind::ByteCodes));
+    assert!(desk.admit(&mut two, Kind::ByteCodes, 3, EMPTY, true, 1) == Verdict::Refuse);
+    assert!(desk.admit(&mut two, Kind::ByteCodes, 3, EMPTY, true, 2) == Verdict::Refuse);
+    assert!(desk.admit(&mut two, Kind::ByteCodes, 3, EMPTY, true, 2) == Verdict::Refuse);
+    assert!(desk.admit(&mut two, Kind::ByteCodes, 3, EMPTY, true, 3) == Verdict::Flood);
     assert!(desk.served.floods == 1 && desk.served.refused == 5);
     assert!(desk.release(&mut two, EMPTY, false, 3).is_none());
     let freed = desk.release(&mut two, EMPTY, false, 20_000).unwrap();
-    assert!(freed.ticket == 6 && freed.snap && desk.served.held == 0);
-    assert!(desk.settle(&mut two, 6, 0, Cost { reads: 0, micros: rules.peer_micros * 4 + 1 }));
-    assert!(desk.admit(&mut two, serve::BYTE_CODES, 3, EMPTY, false, 20_000) == Verdict::Hold);
-    assert!(desk.served.asked[serve::BYTE_CODES] == 7 && desk.served.answered[serve::BYTE_CODES] == 2);
-    desk.hold(&mut one, ask(1, false, message::GET_BLOCK_HEADERS));
+    assert!(freed.ticket == 6 && freed.kind == Kind::ByteCodes && desk.served.held == 0);
+    assert!(desk.settle(&mut two, 6, 0, Cost { reads: 0, micros: rules.peer_micros * 4 + 1 }).is_some());
+    assert!(desk.admit(&mut two, Kind::ByteCodes, 3, EMPTY, false, 20_000) == Verdict::Hold);
+    assert!(desk.served.asked[Kind::ByteCodes as usize] == 7 && desk.served.answered[Kind::ByteCodes as usize] == 2);
+    desk.hold(&mut one, ask(1, Kind::Headers));
     assert!(desk.waiting() == 1 && desk.served.held == 1);
     desk.leave(&one);
     assert!(desk.waiting() == 0 && desk.served.held == 0);
     let mut all = Desk::new(rules, 0);
     let mut seat = Seat::new(&rules, 0);
-    assert!(all.admit(&mut seat, serve::HEADERS, 3, EMPTY, true, 0) == Verdict::Take(1));
-    assert!(all.settle(&mut seat, 1, 0, Cost { reads: rules.total_reads * 4 + 1, micros: 0 }));
+    assert!(all.admit(&mut seat, Kind::Headers, 3, EMPTY, true, 0) == Verdict::Take(1));
+    assert!(all.settle(&mut seat, 1, 0, Cost { reads: rules.total_reads * 4 + 1, micros: 0 }).is_some());
     let mut other = Seat::new(&rules, 0);
-    assert!(all.admit(&mut other, serve::HEADERS, 3, EMPTY, true, 0) == Verdict::Hold);
+    assert!(all.admit(&mut other, Kind::Headers, 3, EMPTY, true, 0) == Verdict::Hold);
     let mut busy = Desk::new(rules, 0);
     busy.orphan(Cost { reads: 0, micros: rules.total_micros * 4 + 1 });
-    assert!(busy.admit(&mut other, serve::HEADERS, 3, EMPTY, true, 0) == Verdict::Hold);
+    assert!(busy.admit(&mut other, Kind::Headers, 3, EMPTY, true, 0) == Verdict::Hold);
     let mut wide = Desk::new(rules, 0);
     let mut seat = Seat::new(&rules, 0);
-    assert!(wide.admit(&mut seat, serve::HEADERS, 3, EMPTY, true, 0) == Verdict::Take(1));
-    assert!(wide.settle(&mut seat, 1, rules.total_bytes as usize * 4 + 1, FREE));
+    assert!(wide.admit(&mut seat, Kind::Headers, 3, EMPTY, true, 0) == Verdict::Take(1));
+    assert!(wide.settle(&mut seat, 1, rules.total_bytes as usize * 4 + 1, FREE).is_some());
     let mut other = Seat::new(&rules, 0);
-    assert!(wide.admit(&mut other, serve::HEADERS, 3, EMPTY, true, 0) == Verdict::Hold);
-    assert!(wide.admit(&mut other, serve::HEADERS, 3, EMPTY, true, 60_000) == Verdict::Take(2));
+    assert!(wide.admit(&mut other, Kind::Headers, 3, EMPTY, true, 0) == Verdict::Hold);
+    assert!(wide.admit(&mut other, Kind::Headers, 3, EMPTY, true, 60_000) == Verdict::Take(2));
 }
 
 #[test]
@@ -126,21 +126,21 @@ fn what_all_peers_make_the_node_keep_is_bounded_and_a_peer_that_owes_nothing_is_
     rules.held_bytes = 50;
     let mut desk = Desk::new(rules, 0);
     let (mut one, mut two) = (Seat::new(&rules, 0), Seat::new(&rules, 0));
-    assert!(desk.admit(&mut one, serve::BODIES, 3, Backlog { own: 10, all: 350 }, true, 0) == Verdict::Take(1));
-    assert!(desk.admit(&mut one, serve::BODIES, 20, Backlog { own: 10, all: 251 }, true, 0) == Verdict::Hold);
-    let ask = |size: usize| Ask { peer: 1, ticket: 0, snap: false, code: message::GET_BLOCK_BODIES, version: 71, data: vec![1; size] };
+    assert!(desk.admit(&mut one, Kind::Bodies, 3, Backlog { own: 10, all: 350 }, true, 0) == Verdict::Take(1));
+    assert!(desk.admit(&mut one, Kind::Bodies, 20, Backlog { own: 10, all: 251 }, true, 0) == Verdict::Hold);
+    let ask = |size: usize| Ask { peer: 1, ticket: 0, kind: Kind::Bodies, version: 71, data: vec![1; size] };
     desk.hold(&mut one, ask(20));
-    assert!(desk.admit(&mut one, serve::BODIES, 20, EMPTY, true, 0) == Verdict::Hold);
+    assert!(desk.admit(&mut one, Kind::Bodies, 20, EMPTY, true, 0) == Verdict::Hold);
     desk.hold(&mut one, ask(20));
-    assert!(desk.admit(&mut one, serve::BODIES, 11, EMPTY, true, 0) == Verdict::Refuse);
-    assert!(desk.admit(&mut one, serve::BODIES, 10, EMPTY, true, 0) == Verdict::Hold);
+    assert!(desk.admit(&mut one, Kind::Bodies, 11, EMPTY, true, 0) == Verdict::Refuse);
+    assert!(desk.admit(&mut one, Kind::Bodies, 10, EMPTY, true, 0) == Verdict::Hold);
     assert!(desk.release(&mut one, Backlog { own: 0, all: 251 }, true, 0).is_none());
     assert!(desk.release(&mut one, Backlog { own: 0, all: 250 }, true, 0).unwrap().ticket == 2);
-    assert!(desk.admit(&mut one, serve::BODIES, 20, EMPTY, true, 0) == Verdict::Hold);
-    assert!(desk.admit(&mut two, serve::BODIES, 3, Backlog { own: 1, all: 600 }, true, 0) == Verdict::Hold);
-    assert!(desk.admit(&mut two, serve::BODIES, 3, Backlog { own: 0, all: 601 }, true, 0) == Verdict::Hold);
-    assert!(desk.admit(&mut two, serve::BODIES, 3, Backlog { own: 0, all: 600 }, true, 0) == Verdict::Take(3));
-    assert!(desk.admit(&mut two, serve::BODIES, 3, Backlog { own: 0, all: 500 }, true, 0) == Verdict::Hold);
+    assert!(desk.admit(&mut one, Kind::Bodies, 20, EMPTY, true, 0) == Verdict::Hold);
+    assert!(desk.admit(&mut two, Kind::Bodies, 3, Backlog { own: 1, all: 600 }, true, 0) == Verdict::Hold);
+    assert!(desk.admit(&mut two, Kind::Bodies, 3, Backlog { own: 0, all: 601 }, true, 0) == Verdict::Hold);
+    assert!(desk.admit(&mut two, Kind::Bodies, 3, Backlog { own: 0, all: 600 }, true, 0) == Verdict::Take(3));
+    assert!(desk.admit(&mut two, Kind::Bodies, 3, Backlog { own: 0, all: 500 }, true, 0) == Verdict::Hold);
 }
 
 #[test]
@@ -148,10 +148,10 @@ fn gossip_is_heard_within_its_own_budget() {
     let rules = limits();
     let mut desk = Desk::new(rules, 0);
     let mut seat = Seat::new(&rules, 0);
-    assert!(desk.hears(&mut seat, (rules.gossip_bytes * rules.burst_secs) as usize, 0));
-    assert!(!desk.hears(&mut seat, 1, 0));
-    assert!(desk.hears(&mut seat, 1, 1_000));
-    assert!(desk.served.asked[serve::GOSSIP] == 3 && desk.served.answered[serve::GOSSIP] == 2 && desk.served.refused == 1);
+    assert!(desk.hears(&mut seat, Kind::Broadcast, (rules.gossip_bytes * rules.burst_secs) as usize, 0));
+    assert!(!desk.hears(&mut seat, Kind::Broadcast, 1, 0));
+    assert!(desk.hears(&mut seat, Kind::Broadcast, 1, 1_000));
+    assert!(desk.served.asked[Kind::Broadcast as usize] == 3 && desk.served.answered[Kind::Broadcast as usize] == 2 && desk.served.refused == 1);
 }
 
 #[test]
@@ -179,22 +179,17 @@ fn config(tag: u8) -> Config {
     config.bind_ip = [127, 0, 0, 1];
     config.tcp_port = Some(0);
     config.status_wait_ms = 400;
-    config.versions.push(message::ETH72);
     config.relay = true;
     config
 }
 
 fn pair(rules: Limits, pool: bool) -> (Node, Node, u64) {
-    pair_of(rules, pool, config(0x42))
-}
-
-fn pair_of(rules: Limits, pool: bool, other: Config) -> (Node, Node, u64) {
     let mut settings = config(0x41);
     settings.serve = Some(rules);
     settings.pool = pool;
     settings.earliest = 7;
     settings.head_number = 900;
-    joined(settings, other)
+    joined(settings, config(0x42))
 }
 
 fn joined(settings: Config, other: Config) -> (Node, Node, u64) {
@@ -237,7 +232,7 @@ fn turn(server: &mut Node, client: &mut Node, asks: &mut Vec<Ask>, reasons: &mut
 fn a_request_reaches_the_owner_and_its_packed_answer_reaches_the_peer() {
     let (mut server, mut client, peer) = pair(limits(), false);
     let seen = client.peers();
-    assert!(seen[0].version == 72 && seen[0].snap == 2 && seen[0].earliest == 7 && seen[0].latest == 900);
+    assert!(seen[0].version == 71 && seen[0].snap == 2 && seen[0].status.is_some_and(|status| status.earliest_block == 7 && status.latest_block == 900));
     let id = FIRST_RELAYED_ID + 9;
     assert!(client.request(peer, false, message::GET_BLOCK_HEADERS, headers_request(id).as_slice()));
     let mut ranged = Vec::new();
@@ -254,17 +249,17 @@ fn a_request_reaches_the_owner_and_its_packed_answer_reaches_the_peer() {
         assert!(now() - start < DEADLINE_MS);
         turn(&mut server, &mut client, &mut asks, &mut reasons);
     }
-    assert!(asks[0].code == message::GET_BLOCK_HEADERS && !asks[0].snap && asks[0].version == 72 && asks[0].data == headers_request(id));
-    assert!(asks[1].code == snap::message::GET_ACCOUNT_RANGE && asks[1].snap && asks[1].version == 2 && asks[1].data == ranged);
+    assert!(asks[0].kind == Kind::Headers && asks[0].version == 71 && asks[0].data == headers_request(id));
+    assert!(asks[1].kind == Kind::AccountRange && asks[1].version == 2 && asks[1].data == ranged);
     assert!(server.waker().is_some() && server.served().waiting == 2);
     let mut reply = Vec::new();
     message::encode_response(id, &[&[0xc3, 1, 2, 3]], &mut reply);
     let mut packed = Vec::new();
     serve::pack_literal(reply.as_slice(), &mut packed);
-    assert!(!server.answer(asks[0].peer, asks[0].ticket + 50, false, message::BLOCK_HEADERS, packed.as_slice(), FREE));
-    assert!(!server.answer(asks[0].peer + 50, asks[0].ticket, false, message::BLOCK_HEADERS, packed.as_slice(), FREE));
-    assert!(server.answer(asks[0].peer, asks[0].ticket, false, message::BLOCK_HEADERS, packed.as_slice(), FREE));
-    assert!(!server.answer(asks[0].peer, asks[0].ticket, false, message::BLOCK_HEADERS, packed.as_slice(), FREE));
+    assert!(!server.answer(asks[0].peer, asks[0].ticket + 50, packed.as_slice(), FREE));
+    assert!(!server.answer(asks[0].peer + 50, asks[0].ticket, packed.as_slice(), FREE));
+    assert!(server.answer(asks[0].peer, asks[0].ticket, packed.as_slice(), FREE));
+    assert!(!server.answer(asks[0].peer, asks[0].ticket, packed.as_slice(), FREE));
     let mut found = Vec::new();
     let start = now();
     while found.len() < 2 {
@@ -275,7 +270,7 @@ fn a_request_reaches_the_owner_and_its_packed_answer_reaches_the_peer() {
     assert!(found[0].snap && found[0].code == snap::message::TRIE_NODES && snap::message::request_id_of(found[0].data.as_slice()) == Ok(id + 2) && found[0].data.len() <= 12);
     assert!(!found[1].snap && found[1].code == message::BLOCK_HEADERS && found[1].data == reply);
     let served = server.served();
-    assert!(served.asked[serve::HEADERS] == 1 && served.answered[serve::HEADERS] == 1 && served.asked[serve::TRIE_NODES] == 1 && served.answered[serve::TRIE_NODES] == 1);
+    assert!(served.asked[Kind::Headers as usize] == 1 && served.answered[Kind::Headers as usize] == 1 && served.asked[Kind::TrieNodes as usize] == 1 && served.answered[Kind::TrieNodes as usize] == 1);
     assert!(served.waiting == 1 && served.lost == 3 && served.bytes == packed.len() as u64 && reasons.is_empty());
 }
 
@@ -287,14 +282,14 @@ fn requests_beyond_the_limits_get_empty_answers_and_a_flood_ends_the_connection(
     rules.held = 0;
     let (mut server, mut client, peer) = pair(rules, false);
     let id = FIRST_RELAYED_ID;
-    let mut cells = Vec::new();
-    message::encode_get_cells(id + 1, &[[3u8; 32]], 5, &mut cells);
+    let mut lists = Vec::new();
+    message::encode_hash_request(id + 1, &[[3u8; 32]], &mut lists);
     let mut receipts = Vec::new();
     message::encode_get_receipts70(id + 2, 0, &[[4u8; 32]], &mut receipts);
     let mut codes = Vec::new();
     snap::message::encode_hash_request(id + 3, &[[5u8; 32]], 1000, &mut codes);
     assert!(client.request(peer, false, message::GET_BLOCK_HEADERS, headers_request(id).as_slice()));
-    assert!(client.request(peer, false, message::GET_CELLS, cells.as_slice()));
+    assert!(client.request(peer, false, message::GET_BLOCK_ACCESS_LISTS, lists.as_slice()));
     assert!(client.request(peer, false, message::GET_RECEIPTS, receipts.as_slice()));
     assert!(client.request(peer, true, snap::message::GET_BYTE_CODES, codes.as_slice()));
     assert!(client.request(peer, false, message::GET_BLOCK_BODIES, {
@@ -309,9 +304,9 @@ fn requests_beyond_the_limits_get_empty_answers_and_a_flood_ends_the_connection(
         turn(&mut server, &mut client, &mut asks, &mut reasons);
         found.extend(client.take_replies());
     }
-    assert!(asks.len() == 1 && asks[0].code == message::GET_BLOCK_HEADERS);
-    let empty = message::decode_cells(found[0].data.as_slice()).unwrap();
-    assert!(found[0].code == message::CELLS && empty.request_id == id + 1 && empty.cells == 0 && empty.hashes.count() == Ok(0));
+    assert!(asks.len() == 1 && asks[0].kind == Kind::Headers);
+    let empty = message::decode_response(found[0].data.as_slice()).unwrap();
+    assert!(found[0].code == message::BLOCK_ACCESS_LISTS && empty.request_id == id + 1 && empty.items.count() == Ok(0));
     let none = message::decode_receipts(found[1].data.as_slice(), message::ETH70).unwrap();
     assert!(found[1].code == message::RECEIPTS && none.request_id == id + 2 && !none.last_incomplete && none.blocks.count() == Ok(0));
     assert!(found[2].snap && found[2].code == snap::message::BYTE_CODES && snap::message::request_id_of(found[2].data.as_slice()) == Ok(id + 3));
@@ -363,7 +358,7 @@ fn requests_over_a_budget_wait_and_are_answered_in_their_order_when_it_allows() 
             message::encode_response(order[order.len() - 1], &[&[0xc3, 1, 2, 3]], &mut reply);
             let mut packed = Vec::new();
             serve::pack_literal(reply.as_slice(), &mut packed);
-            assert!(server.answer(ask.peer, ask.ticket, false, message::BLOCK_HEADERS, packed.as_slice(), FREE));
+            assert!(server.answer(ask.peer, ask.ticket, packed.as_slice(), FREE));
         }
     }
     assert!(order == vec![id, id + 1, id + 2, id + 3]);
@@ -374,7 +369,7 @@ fn requests_over_a_budget_wait_and_are_answered_in_their_order_when_it_allows() 
         found.extend(client.take_replies());
     }
     let served = server.served();
-    assert!(served.held == 0 && served.waiting == 0 && served.answered[serve::HEADERS] == 4 && served.refused == 1 && reasons.is_empty() && asks.is_empty());
+    assert!(served.held == 0 && served.waiting == 0 && served.answered[Kind::Headers as usize] == 4 && served.refused == 1 && reasons.is_empty() && asks.is_empty());
 }
 
 #[test]
@@ -383,9 +378,7 @@ fn a_peer_dropped_for_a_flood_is_turned_away_when_it_comes_back() {
     rules.inflight = 1;
     rules.held = 0;
     rules.refusals = 0;
-    let mut eager = config(0x42);
-    eager.retry_ms = 50;
-    let (mut server, mut client, peer) = pair_of(rules, false, eager);
+    let (mut server, mut client, peer) = pair(rules, false);
     for extra in 0..2u64 {
         assert!(client.request(peer, false, message::GET_BLOCK_HEADERS, headers_request(FIRST_RELAYED_ID + extra).as_slice()));
     }
@@ -394,13 +387,13 @@ fn a_peer_dropped_for_a_flood_is_turned_away_when_it_comes_back() {
     while reasons.len() < 3 {
         assert!(now() - start < DEADLINE_MS);
         turn(&mut server, &mut client, &mut asks, &mut reasons);
-        let again: Vec<u64> = client.peers().iter().filter(|peer| peer.ready).map(|peer| peer.id).collect();
-        if reasons.len() > 0 && again.len() == 1 {
-            client.request(again[0], false, message::GET_BLOCK_HEADERS, headers_request(FIRST_RELAYED_ID + 9).as_slice());
+        if client.take_events().iter().any(|event| matches!(event, Event::Dropped { .. })) {
+            client = Node::new(config(0x42)).unwrap();
+            assert!(client.add_peer(server.public_key(), [127, 0, 0, 1], server.tcp_port()));
         }
     }
     assert!(reasons == vec![DropReason::Flood, DropReason::Banned, DropReason::Banned]);
-    assert!(asks.len() == 1 && server.served().asked[serve::HEADERS] == 2 && server.stats().bans == 1);
+    assert!(asks.len() == 1 && server.served().asked[Kind::Headers as usize] == 2 && server.stats().bans == 1);
 }
 
 #[test]
@@ -413,7 +406,7 @@ fn a_small_frame_that_claims_a_large_message_ends_the_connection_and_the_peer_is
         assert!(now() - start < DEADLINE_MS);
         turn(&mut server, &mut client, &mut asks, &mut reasons);
     }
-    assert!(server.answer(asks[0].peer, asks[0].ticket, false, message::BLOCK_HEADERS, &[0x80, 0x80, 0x40, 0x00, 0x61], FREE));
+    assert!(server.answer(asks[0].peer, asks[0].ticket, &[0x80, 0x80, 0x40, 0x00, 0x61], FREE));
     let mut ended = Vec::new();
     while ended.is_empty() {
         assert!(now() - start < DEADLINE_MS);
@@ -438,7 +431,6 @@ fn the_peer_with_the_most_unfinished_input_is_dropped_when_all_peers_hold_too_mu
     for (most, dropped) in [(3usize << 20, true), (64 << 20, false)] {
         let mut settings = config(0x41);
         settings.serve = Some(limits());
-        settings.most_input = most;
         let (mut server, mut client, peer) = joined(settings, config(0x42));
         assert!(client.request(peer, false, message::TRANSACTIONS, bytes.as_slice()));
         assert!(client.request(peer, false, message::GET_BLOCK_HEADERS, headers_request(FIRST_RELAYED_ID).as_slice()));
@@ -446,6 +438,7 @@ fn the_peer_with_the_most_unfinished_input_is_dropped_when_all_peers_hold_too_mu
         let start = now();
         while reasons.is_empty() && asks.is_empty() {
             assert!(now() - start < DEADLINE_MS);
+            server.bound_input(most);
             turn(&mut server, &mut client, &mut asks, &mut reasons);
         }
         assert!(if dropped { reasons == vec![DropReason::Flood] && asks.is_empty() } else { reasons.is_empty() && asks.len() == 1 });
@@ -501,7 +494,7 @@ fn a_peer_that_asks_and_never_reads_is_left_alone_and_then_dropped() {
         body.as_slice()
     }, &mut big);
     for ask in asks.iter() {
-        assert!(server.answer(ask.peer, ask.ticket, false, message::BLOCK_HEADERS, big.as_slice(), FREE));
+        assert!(server.answer(ask.peer, ask.ticket, big.as_slice(), FREE));
     }
     for extra in 0..200u64 {
         client.request(peer, false, message::GET_BLOCK_HEADERS, headers_request(FIRST_RELAYED_ID + 100 + extra).as_slice());
@@ -514,7 +507,7 @@ fn a_peer_that_asks_and_never_reads_is_left_alone_and_then_dropped() {
         server.poll(5).unwrap();
         let fresh = server.take_asks();
         if now() - start > 400 {
-            let asked = server.served().asked[serve::HEADERS];
+            let asked = server.served().asked[Kind::Headers as usize];
             if quiet_from.is_none() {
                 for extra in 0..50u64 {
                     client.request(peer, false, message::GET_BLOCK_HEADERS, headers_request(FIRST_RELAYED_ID + 1_000 + extra).as_slice());
@@ -539,50 +532,22 @@ fn announcements_are_handed_on_only_when_a_pool_listens() {
     for pool in [false, true] {
         let (mut server, mut client, peer) = pair(limits(), pool);
         let mut hashes = Vec::new();
-        message::encode_new_pooled_transaction_hashes72(&[2], &[100], &[[9u8; 32]], 0, &mut hashes).unwrap();
+        message::encode_new_pooled_transaction_hashes(&[2], &[100], &[[9u8; 32]], &mut hashes).unwrap();
         assert!(client.request(peer, false, message::NEW_POOLED_TRANSACTION_HASHES, hashes.as_slice()));
         let mut pooled = Vec::new();
         message::encode_hash_request(FIRST_RELAYED_ID + 1, &[[9u8; 32]], &mut pooled);
         assert!(client.request(peer, false, message::GET_POOLED_TRANSACTIONS, pooled.as_slice()));
         let (mut asks, mut reasons) = (Vec::new(), Vec::new());
         let start = now();
-        while asks.iter().filter(|ask: &&Ask| ask.code == message::GET_POOLED_TRANSACTIONS).count() == 0 {
+        while asks.iter().filter(|ask: &&Ask| ask.kind == Kind::Pooled).count() == 0 {
             assert!(now() - start < DEADLINE_MS);
             turn(&mut server, &mut client, &mut asks, &mut reasons);
         }
         assert!(asks.len() == if pool { 2 } else { 1 });
         if pool {
-            assert!(asks[0].ticket == 0 && asks[0].code == message::NEW_POOLED_TRANSACTION_HASHES && asks[0].data == hashes && asks[0].version == 72);
-            assert!(server.served().answered[serve::GOSSIP] == 1);
+            assert!(asks[0].ticket == 0 && asks[0].kind == Kind::Announcement && asks[0].data == hashes && asks[0].version == 71);
+            assert!(server.served().answered[Kind::Announcement as usize] == 1);
         }
         assert!(reasons.is_empty());
     }
-}
-
-#[test]
-fn one_turn_starts_no_more_dials_than_the_limit() {
-    let server = Node::new(config(0x41)).unwrap();
-    let mut settings = config(0x52);
-    settings.max_dials = 3;
-    let mut node = Node::new(settings).unwrap();
-    for tag in 1..10u8 {
-        assert!(node.add_peer(&[tag; 64], [127, 0, 0, 1], server.tcp_port()));
-    }
-    node.poll(0).unwrap();
-    assert_eq!(node.stats().dials, 3);
-    assert_eq!(node.peers().len(), 3);
-}
-
-#[test]
-fn a_fault_keeps_the_key_away_and_a_flood_the_address_too() {
-    let mut node = Node::new(config(0x53)).unwrap();
-    node.keep_away(&[1; 64], [10, 0, 0, 1], false);
-    node.keep_away(&[2; 64], [10, 0, 0, 2], true);
-    let at = now();
-    assert!(node.banned(&[1; 64], [10, 0, 0, 9], at));
-    assert!(!node.banned(&[3; 64], [10, 0, 0, 1], at));
-    assert!(node.banned(&[2; 64], [10, 0, 0, 9], at));
-    assert!(node.banned(&[3; 64], [10, 0, 0, 2], at));
-    assert!(!node.banned(&[3; 64], [10, 0, 0, 3], at));
-    assert!(!node.banned(&[1; 64], [10, 0, 0, 1], at + 2 * 3_600_000));
 }

@@ -11,7 +11,6 @@ use bls12_381::g2::G2_GENERATOR;
 use bls12_381::pairing::pairing_product_is_one;
 
 use crate::cells_setup::GENERATOR;
-use crate::cells_setup::MODULUS;
 use crate::cells_setup::MONOMIALS;
 use crate::cells_setup::ONE;
 use crate::cells_setup::ROOT;
@@ -29,7 +28,6 @@ const NEEDED: usize = COLUMNS / 2;
 pub struct Cells {
     roots: Vec<Element>,
     inverse_roots: Vec<Element>,
-    cell_roots: Vec<Element>,
     inverse_cell_roots: Vec<Element>,
     monomials: Vec<G1Affine>,
     tau: G2Affine,
@@ -117,7 +115,6 @@ impl Cells {
         Cells {
             roots: powers(&ROOT, EXTENDED),
             inverse_roots: powers(&inverse, EXTENDED),
-            cell_roots: powers(&small, CELL_ELEMENTS),
             inverse_cell_roots: powers(&field::invert(&small), CELL_ELEMENTS),
             monomials: monomials,
             tau: g2_affine_from_compressed(&TAU_64).expect("ceremony point"),
@@ -320,15 +317,6 @@ impl Cells {
     }
 }
 
-fn drawn_from(blob: &[u8], commitment: &[u8; 48]) -> Element {
-    let mut transcript: Vec<u8> = Vec::with_capacity(blob.len() + 80);
-    transcript.extend_from_slice(b"FSBLOBVERIFY_V1_".as_slice());
-    transcript.extend_from_slice((EXTENDED as u128 / 2).to_be_bytes().as_slice());
-    transcript.extend_from_slice(blob);
-    transcript.extend_from_slice(commitment.as_slice());
-    field::reduced(&sha256::sha256(transcript.as_slice()))
-}
-
 fn weights(seed: &[u8; 32], count: usize) -> Vec<Element> {
     let mut out: Vec<Element> = Vec::with_capacity(count + 1);
     let mut input = [0u8; 40];
@@ -441,15 +429,6 @@ impl Cells {
         pairing_product_is_one(first.as_slice(), [G2_GENERATOR, self.tau].as_slice())
     }
 
-    pub fn blob_holds(&self, blob: &[u8], commitment: &[u8; 48], proof: &[u8; 48]) -> bool {
-        if blob.len() != 16 * EXTENDED {
-            return false;
-        }
-        let challenge = drawn_from(blob, commitment);
-        let Some(value) = self.evaluate(blob, &challenge) else { return false };
-        crate::verify_kzg_proof(commitment, &field::to_bytes(&challenge), &field::to_bytes(&value), proof)
-    }
-
     pub fn prove(&self, committer: &Committer, blob: &[u8]) -> Option<Vec<[u8; 48]>> {
         let half = EXTENDED / 2;
         let mut values: Vec<Element> = Vec::with_capacity(half);
@@ -482,65 +461,5 @@ impl Cells {
             column += 1;
         }
         Some(out)
-    }
-
-    pub fn prove_blob(&self, committer: &Committer, blob: &[u8], commitment: &[u8; 48]) -> Option<[u8; 48]> {
-        if blob.len() != 16 * EXTENDED {
-            return None;
-        }
-        let challenge = drawn_from(blob, commitment);
-        let value = self.evaluate(blob, &challenge)?;
-        let half = EXTENDED / 2;
-        let mut apart: Vec<Element> = Vec::with_capacity(half);
-        let mut index: usize = 0;
-        while index < half {
-            apart.push(field::sub(&self.roots[2 * field::reverse_bits(index, 12)], &challenge));
-            index += 1;
-        }
-        if apart.contains(&field::ZERO) {
-            return None;
-        }
-        let inverses = field::invert_all(apart.as_slice());
-        let mut bytes: Vec<u8> = Vec::with_capacity(32 * half);
-        for (word, inverse) in blob.chunks(32).zip(inverses.iter()) {
-            bytes.extend_from_slice(field::to_bytes(&field::mul(&field::sub(&field::from_bytes(word)?, &value), inverse)).as_slice());
-        }
-        committer.commit(bytes.as_slice())
-    }
-
-    fn evaluate(&self, blob: &[u8], at: &Element) -> Option<Element> {
-        let half = EXTENDED / 2;
-        let mut values: Vec<Element> = Vec::with_capacity(half);
-        let mut apart: Vec<Element> = Vec::with_capacity(half);
-        let mut hit: Option<usize> = None;
-        let mut index: usize = 0;
-        while index < half {
-            values.push(field::from_bytes(&blob[32 * index..32 * index + 32])?);
-            let root = self.roots[2 * field::reverse_bits(index, 12)];
-            let distance = field::sub(at, &root);
-            if distance == field::ZERO {
-                hit = Some(index);
-            }
-            apart.push(distance);
-            index += 1;
-        }
-        if let Some(index) = hit {
-            return Some(values[index]);
-        }
-        let inverses = field::invert_all(apart.as_slice());
-        let mut sum = field::ZERO;
-        index = 0;
-        while index < half {
-            let root = self.roots[2 * field::reverse_bits(index, 12)];
-            sum = field::add(&sum, &field::mul(&values[index], &field::mul(&root, &inverses[index])));
-            index += 1;
-        }
-        let mut raised = *at;
-        index = 1;
-        while index < half {
-            raised = field::mul(&raised, &raised);
-            index *= 2;
-        }
-        Some(field::mul(&field::mul(&field::sub(&raised, &ONE), &inverse_size(half as u64)), &sum))
     }
 }

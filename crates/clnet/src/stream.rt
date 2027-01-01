@@ -1,0 +1,342 @@
+#![dialect(Rust)]
+use crate::connection::drop_front;
+use crate::connection::ConnEvent;
+use crate::connection::Failure;
+use crate::connection::Terms;
+use crate::connection::MAX_BACKLOG_BYTES;
+use crate::multistream::Negotiation;
+use crate::multistream::Progress;
+use gossipsub::protobuf;
+use gossipsub::protobuf::Body;
+
+pub const HEADER_BYTES: usize = 12;
+pub const DATA: u8 = 0;
+pub const WINDOW: u8 = 1;
+pub const PING: u8 = 2;
+pub const GO_AWAY: u8 = 3;
+pub const SYN: u16 = 1;
+pub const ACK: u16 = 2;
+pub const FIN: u16 = 4;
+pub const RST: u16 = 8;
+pub const DEFAULT_WINDOW: u32 = 256 * 1024;
+const FRAME_BYTES: usize = 16 * 1024;
+
+const MAX_RPC_BYTES: usize = 12 << 20;
+const MAX_REQUEST_BYTES: usize = 163_840;
+const MAX_IDENTIFY_BYTES: usize = 8192;
+const MAX_PROTOCOLS: usize = 256;
+const PING_BYTES: usize = 32;
+const COMPACT_BYTES: usize = 1 << 20;
+
+pub enum Purpose {
+    Serve,
+    Gossip { waiting: Vec<u8> },
+    Identify,
+    Ask { bodies: Vec<Vec<u8>> },
+}
+
+pub enum Kind {
+    Negotiating(Negotiation, Purpose),
+    GossipIn,
+    GossipOut,
+    Identify,
+    Ping,
+    Request { protocol: usize },
+    Answering,
+    Asking,
+    Draining,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ours {
+    Open,
+    Closing,
+    Closed,
+}
+
+pub enum Stop {
+    Reset,
+    Fail(Failure),
+}
+
+pub struct Stream {
+    pub id: u32,
+    pub kind: Kind,
+    window: u32,
+    send_window: u32,
+    receive_window: u32,
+    uncredited: u32,
+    inbound: Vec<u8>,
+    pending: Vec<u8>,
+    sent: usize,
+    ours: Ours,
+    remote_closed: bool,
+}
+
+pub fn put_header(out: &mut Vec<u8>, kind: u8, flags: u16, stream: u32, length: u32) {
+    out.push(0);
+    out.push(kind);
+    out.extend_from_slice(&flags.to_be_bytes());
+    out.extend_from_slice(&stream.to_be_bytes());
+    out.extend_from_slice(&length.to_be_bytes());
+}
+
+impl Stream {
+    pub fn new(id: u32, kind: Kind, window: u32) -> Stream {
+        Stream {
+            id,
+            kind,
+            window,
+            send_window: DEFAULT_WINDOW,
+            receive_window: window,
+            uncredited: 0,
+            inbound: Vec::new(),
+            pending: Vec::new(),
+            sent: 0,
+            ours: Ours::Open,
+            remote_closed: false,
+        }
+    }
+
+    pub fn is_over(&self) -> bool {
+        self.remote_closed && self.ours == Ours::Closed
+    }
+
+    pub fn backlog(&self) -> usize {
+        self.pending.len().saturating_sub(self.sent)
+    }
+
+    pub fn is_answering(&self) -> bool {
+        matches!(self.kind, Kind::Answering) && self.ours != Ours::Closed
+    }
+
+    pub fn is_asking(&self) -> bool {
+        matches!(self.kind, Kind::Asking | Kind::Negotiating(_, Purpose::Ask { .. }))
+    }
+
+    pub fn is_gossip_out(&self) -> bool {
+        matches!(self.kind, Kind::GossipOut | Kind::Negotiating(_, Purpose::Gossip { .. }))
+    }
+
+    pub fn gossip_backlog(&self) -> usize {
+        if let Kind::Negotiating(_, Purpose::Gossip { waiting }) = &self.kind {
+            return waiting.len();
+        }
+        if self.is_gossip_out() { self.backlog() } else { 0 }
+    }
+
+    pub fn send_rpc(&mut self, frame: &[u8], out: &mut Vec<u8>) -> Result<(), Failure> {
+        if let Kind::Negotiating(_, Purpose::Gossip { waiting }) = &mut self.kind {
+            waiting.extend_from_slice(frame);
+            return if waiting.len() > MAX_BACKLOG_BYTES { Err(Failure::Backlog) } else { Ok(()) };
+        }
+        if self.is_gossip_out() { self.queue(frame, out) } else { Ok(()) }
+    }
+
+    pub fn widen(&mut self, more: u32, out: &mut Vec<u8>) -> Result<(), Failure> {
+        let Some(window) = self.send_window.checked_add(more) else { return Err(Failure::Muxer) };
+        self.send_window = window;
+        self.flush(out);
+        Ok(())
+    }
+
+    pub fn expect(&mut self, length: u32) -> Result<(), Failure> {
+        let Some(left) = self.receive_window.checked_sub(length) else { return Err(Failure::Muxer) };
+        self.receive_window = left;
+        Ok(())
+    }
+
+    fn credit(&mut self, amount: u32, out: &mut Vec<u8>) {
+        self.uncredited = self.uncredited.saturating_add(amount);
+        if self.uncredited >= self.window / 2 {
+            self.receive_window = self.receive_window.saturating_add(self.uncredited);
+            put_header(out, WINDOW, 0, self.id, self.uncredited);
+            self.uncredited = 0;
+        }
+    }
+
+    pub fn queue(&mut self, bytes: &[u8], out: &mut Vec<u8>) -> Result<(), Failure> {
+        self.pending.extend_from_slice(bytes);
+        if self.backlog() > MAX_BACKLOG_BYTES {
+            return Err(Failure::Backlog);
+        }
+        self.flush(out);
+        Ok(())
+    }
+
+    pub fn close(&mut self, out: &mut Vec<u8>) {
+        if self.ours == Ours::Open {
+            self.ours = Ours::Closing;
+        }
+        self.flush(out);
+    }
+
+    fn flush(&mut self, out: &mut Vec<u8>) {
+        let mut waiting = match self.pending.get(self.sent..) {
+            Some(waiting) if self.ours != Ours::Closed => waiting,
+            Some(_) | None => &[],
+        };
+        while !waiting.is_empty() && self.send_window > 0 {
+            let most = FRAME_BYTES.min(self.send_window as usize).min(waiting.len());
+            let (part, rest) = waiting.split_at(most);
+            put_header(out, DATA, 0, self.id, most as u32);
+            out.extend_from_slice(part);
+            self.send_window -= most as u32;
+            waiting = rest;
+        }
+        let left = waiting.len();
+        self.sent = self.pending.len().saturating_sub(left);
+        if left == 0 {
+            self.pending.clear();
+            self.sent = 0;
+            if self.ours == Ours::Closing {
+                put_header(out, DATA, FIN, self.id, 0);
+                self.ours = Ours::Closed;
+            }
+        } else if self.sent >= COMPACT_BYTES && self.sent >= left {
+            drop_front(&mut self.pending, self.sent);
+            self.sent = 0;
+        }
+    }
+
+    pub fn receive(&mut self, bytes: &[u8], terms: &Terms, events: &mut Vec<ConnEvent>, out: &mut Vec<u8>) -> Result<(), Stop> {
+        if self.remote_closed {
+            return Ok(());
+        }
+        self.credit(bytes.len() as u32, out);
+        self.inbound.extend_from_slice(bytes);
+        if let Kind::Negotiating(negotiation, purpose) = &mut self.kind {
+            let mut reply = Vec::new();
+            let done = match negotiation.read(&mut self.inbound, &mut reply) {
+                Progress::Waiting => return self.queue(reply.as_slice(), out).map_err(Stop::Fail),
+                Progress::Refused => return Err(Stop::Reset),
+                Progress::Selected(index) => {
+                    let purpose = core::mem::replace(purpose, Purpose::Serve);
+                    self.start(purpose, index, reply, terms, events, out)
+                }
+            };
+            done.map_err(Stop::Fail)?;
+        }
+        self.read(events, out)
+    }
+
+    fn start(&mut self, purpose: Purpose, index: usize, mut reply: Vec<u8>, terms: &Terms, events: &mut Vec<ConnEvent>, out: &mut Vec<u8>) -> Result<(), Failure> {
+        self.kind = match purpose {
+            Purpose::Serve => match index.checked_sub(terms.gossip.len()) {
+                None => Kind::GossipIn,
+                Some(0) => {
+                    self.ours = Ours::Closing;
+                    put_identify(terms, &mut reply);
+                    Kind::Draining
+                }
+                Some(1) => Kind::Ping,
+                Some(more) => Kind::Request { protocol: more - 2 },
+            },
+            Purpose::Gossip { waiting } => {
+                events.push(ConnEvent::GossipReady { refuses: terms.gossip.get(index) == Some(&gossipsub::PROTOCOL_V1_2) });
+                reply = waiting;
+                Kind::GossipOut
+            }
+            Purpose::Identify => Kind::Identify,
+            Purpose::Ask { mut bodies } => {
+                self.ours = Ours::Closing;
+                if index < bodies.len() {
+                    reply = bodies.swap_remove(index);
+                }
+                Kind::Asking
+            }
+        };
+        self.queue(reply.as_slice(), out)
+    }
+
+    fn read(&mut self, events: &mut Vec<ConnEvent>, out: &mut Vec<u8>) -> Result<(), Stop> {
+        match self.kind {
+            Kind::GossipIn => {
+                let mut left = self.inbound.as_slice();
+                while let Some((body, rest)) = protobuf::read_frame(left, MAX_RPC_BYTES).map_err(|protobuf::Malformed| Stop::Fail(Failure::FrameTooLarge))? {
+                    events.push(ConnEvent::Rpc { body: body.to_vec() });
+                    left = rest;
+                }
+                if left.len() < self.inbound.len() {
+                    self.inbound = left.to_vec();
+                }
+            }
+            Kind::Identify => {
+                if let Some((body, _)) = protobuf::read_frame(self.inbound.as_slice(), MAX_IDENTIFY_BYTES).map_err(|protobuf::Malformed| Stop::Reset)? {
+                    events.extend(read_identify(body));
+                    self.inbound.clear();
+                    self.kind = Kind::Draining;
+                    self.close(out);
+                }
+            }
+            Kind::Ping => {
+                let whole = self.inbound.len() - self.inbound.len() % PING_BYTES;
+                let mut rest = core::mem::replace(&mut self.inbound, Vec::new());
+                self.queue(&rest[..whole], out).map_err(Stop::Fail)?;
+                drop_front(&mut rest, whole);
+                self.inbound = rest;
+            }
+            Kind::Request { .. } => {
+                if self.inbound.len() > MAX_REQUEST_BYTES {
+                    return Err(Stop::Reset);
+                }
+            }
+            Kind::Asking => {
+                if !self.inbound.is_empty() {
+                    events.push(ConnEvent::Answer { stream: self.id, bytes: core::mem::replace(&mut self.inbound, Vec::new()) });
+                }
+            }
+            Kind::GossipOut | Kind::Answering | Kind::Draining => self.inbound.clear(),
+            Kind::Negotiating(..) => {}
+        }
+        Ok(())
+    }
+
+    pub fn finish_remote(&mut self, events: &mut Vec<ConnEvent>, out: &mut Vec<u8>) {
+        if self.remote_closed {
+            return;
+        }
+        self.remote_closed = true;
+        match self.kind {
+            Kind::GossipOut | Kind::Negotiating(_, Purpose::Gossip { .. }) | Kind::Answering => return,
+            Kind::Request { protocol } => {
+                self.kind = Kind::Answering;
+                events.push(ConnEvent::Request { stream: self.id, protocol, body: core::mem::replace(&mut self.inbound, Vec::new()) });
+                return;
+            }
+            Kind::Asking => events.push(ConnEvent::AnswerEnd { stream: self.id, clean: true }),
+            Kind::Negotiating(_, Purpose::Ask { .. }) => events.push(ConnEvent::AnswerEnd { stream: self.id, clean: false }),
+            Kind::Negotiating(..) | Kind::GossipIn | Kind::Identify | Kind::Ping | Kind::Draining => {}
+        }
+        self.kind = Kind::Draining;
+        self.close(out);
+    }
+}
+
+fn put_identify(terms: &Terms, out: &mut Vec<u8>) {
+    let mut body = Vec::new();
+    protobuf::put_bytes_field(&mut body, 1, terms.keys.peer.to_protobuf().as_slice());
+    for name in terms.protocols().iter() {
+        protobuf::put_bytes_field(&mut body, 3, name);
+    }
+    let (ip, port) = terms.remote;
+    let port = port.to_be_bytes();
+    protobuf::put_bytes_field(&mut body, 4, &[4, ip[0], ip[1], ip[2], ip[3], 6, port[0], port[1]]);
+    protobuf::put_bytes_field(&mut body, 6, crate::connection::AGENT);
+    protobuf::put_frame(out, body.as_slice());
+}
+
+pub fn read_identify(message: &[u8]) -> Option<ConnEvent> {
+    let mut agent: &[u8] = &[];
+    let mut names = Vec::new();
+    let mut reader = protobuf::Reader::new(message);
+    while let Some(field) = reader.next().ok()? {
+        match field {
+            (3, Body::Bytes(name)) if names.len() < MAX_PROTOCOLS => names.push(name),
+            (6, Body::Bytes(name)) => agent = name,
+            _ => {}
+        }
+    }
+    let gossip = names.contains(&gossipsub::PROTOCOL_V1_1) || names.contains(&gossipsub::PROTOCOL_V1_0);
+    Some(ConnEvent::Identified { agent: agent.to_vec(), protocols: names.len(), gossip })
+}

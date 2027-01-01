@@ -32,10 +32,7 @@ fn bit_of(column: u64) -> u128 {
 
 impl Gathering {
     pub fn new(sampled: &[u64]) -> Gathering {
-        let mut wanted: u128 = 0;
-        for column in sampled.iter() {
-            wanted |= bit_of(*column);
-        }
+        let wanted = sampled.iter().fold(0, |wanted, column| wanted | bit_of(*column));
         Gathering { wanted: wanted, since: 0, held: Vec::new() }
     }
 
@@ -48,67 +45,37 @@ impl Gathering {
     }
 
     fn columns_of(&self, root: &Root) -> u128 {
-        let mut at: usize = 0;
-        while at < self.held.len() {
-            if self.held[at].root == *root {
-                return self.held[at].columns;
-            }
-            at += 1;
-        }
-        0
+        self.held.iter().find(|held| held.root == *root).map_or(0, |held| held.columns)
     }
 
     pub fn note(&mut self, root: &Root, slot: u64, column: u64) -> bool {
-        let mut at: usize = 0;
-        while at < self.held.len() && self.held[at].root != *root {
-            at += 1;
-        }
-        if at == self.held.len() {
-            if at >= MOST_GATHERED {
-                let oldest = self.oldest();
-                if oldest < self.held.len() {
-                    self.held.swap_remove(oldest);
-                }
-                at = self.held.len();
-            }
-            self.held.push(Gathered { root: *root, slot: slot, columns: 0 });
-        }
         let wanted = self.wanted;
-        match self.held.get_mut(at) {
-            Some(held) => {
-                let before = held.columns;
-                held.columns = before | bit_of(column);
-                held.columns & wanted == wanted && before & wanted != wanted
+        let at = match self.held.iter().position(|held| held.root == *root) {
+            Some(at) => at,
+            None => {
+                if self.held.len() >= MOST_GATHERED {
+                    self.drop_oldest();
+                }
+                self.held.push(Gathered { root: *root, slot: slot, columns: 0 });
+                self.held.len() - 1
             }
-            None => false,
-        }
+        };
+        let held = &mut self.held[at];
+        let before = held.columns;
+        held.columns |= bit_of(column);
+        held.columns & wanted == wanted && before & wanted != wanted
     }
 
-    fn oldest(&self) -> usize {
-        let mut found: usize = 0;
-        let mut lowest = u64::MAX;
-        let mut at: usize = 0;
-        while at < self.held.len() {
-            if self.held[at].slot < lowest {
-                lowest = self.held[at].slot;
-                found = at;
-            }
-            at += 1;
+    fn drop_oldest(&mut self) {
+        let lowest = self.held.iter().fold(u64::MAX, |lowest: u64, held| lowest.min(held.slot));
+        if let Some(oldest) = self.held.iter().position(|held| held.slot == lowest) {
+            self.held.swap_remove(oldest);
         }
-        found
     }
 
     pub fn missing(&self, root: &Root) -> Vec<u64> {
         let left = self.wanted & !self.columns_of(root);
-        let mut out: Vec<u64> = Vec::new();
-        let mut column: u64 = 0;
-        while column < 128 {
-            if left & bit_of(column) != 0 {
-                out.push(column);
-            }
-            column += 1;
-        }
-        out
+        (0..128).filter(|column| left & bit_of(*column) != 0).collect()
     }
 
     pub fn no_data_before(&mut self, slot: u64) {

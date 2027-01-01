@@ -1,6 +1,6 @@
+use crate::rest::{Bell, Helper};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::thread::JoinHandle;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub const WINDOW: u64 = 256 << 20;
@@ -28,25 +28,12 @@ impl Maps for Kernel {
     }
 }
 
-struct Shared {
-    stop: Mutex<bool>,
-    changed: Condvar,
-    held: AtomicU64,
-}
-
-impl Shared {
-    fn rest(&self, most: Duration) -> bool {
-        let stop = self.stop.lock().unwrap_or_else(PoisonError::into_inner);
-        *self.changed.wait_timeout_while(stop, most, |stop| !*stop).unwrap_or_else(PoisonError::into_inner).0
-    }
-}
-
 pub struct Extents {
-    shared: Arc<Shared>,
-    thread: Option<JoinHandle<()>>,
+    held: Arc<AtomicU64>,
+    _helper: Helper,
 }
 
-fn hold<M: Maps>(maps: &M, mut files: Vec<i32>, round: Duration, shared: &Shared) {
+fn hold<M: Maps>(maps: &M, mut files: Vec<i32>, round: Duration, total: &AtomicU64, bell: &Bell) {
     files.retain(|file| maps.load(*file));
     while !files.is_empty() {
         let windows: Vec<(i32, u64)> = files.iter().flat_map(|file| (0..maps.size(*file).div_ceil(WINDOW)).map(|index| (*file, index * WINDOW))).collect();
@@ -54,13 +41,13 @@ fn hold<M: Maps>(maps: &M, mut files: Vec<i32>, round: Duration, shared: &Shared
         let pause = round / (windows.len() as u64 / share + 1) as u32;
         let mut held = 0u64;
         for spell in windows.chunks(share as usize) {
-            if shared.rest(pause) {
+            if bell.rest(pause) {
                 return;
             }
             held += spell.iter().map(|(file, at)| maps.count(*file, *at, WINDOW)).sum::<u64>();
         }
-        shared.held.store(held, Ordering::Relaxed);
-        if windows.is_empty() && shared.rest(round) {
+        total.store(held, Ordering::Relaxed);
+        if windows.is_empty() && bell.rest(round) {
             return;
         }
     }
@@ -68,23 +55,13 @@ fn hold<M: Maps>(maps: &M, mut files: Vec<i32>, round: Duration, shared: &Shared
 
 impl Extents {
     pub fn start<M: Maps>(maps: M, files: Vec<i32>, round: Duration) -> Option<Extents> {
-        let shared = Arc::new(Shared { stop: Mutex::new(false), changed: Condvar::new(), held: AtomicU64::new(0) });
-        let theirs = Arc::clone(&shared);
-        let thread = std::thread::Builder::new().name("extents".to_string()).spawn(move || hold(&maps, files, round, &theirs)).ok()?;
-        Some(Extents { shared, thread: Some(thread) })
+        let held = Arc::new(AtomicU64::new(0));
+        let theirs = Arc::clone(&held);
+        let helper = Helper::start("extents", move |bell| hold(&maps, files, round, &theirs, bell))?;
+        Some(Extents { held, _helper: helper })
     }
 
     pub fn held(&self) -> u64 {
-        self.shared.held.load(Ordering::Relaxed)
-    }
-}
-
-impl Drop for Extents {
-    fn drop(&mut self) {
-        *self.shared.stop.lock().unwrap_or_else(PoisonError::into_inner) = true;
-        self.shared.changed.notify_all();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.held.load(Ordering::Relaxed)
     }
 }

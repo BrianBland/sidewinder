@@ -2,16 +2,20 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.http.crate.given use
-    head-has_token-given, head-find_head_end-given, head-line_end-given, head-parse_header_lines-given,
-    head-put_decimal-given, head-impl-Headers-count-given
+    head-trim-given,
+    head-find_head_end-given,
+    head-line_end-given,
+    head-parse_header_lines-given,
+    head-put_decimal-given,
+    jwt-base64url_decode-given,
+    ws-sha1_compress-given,
+    ws-sha1_for_ws_accept_key_not_for_security-given
 from RattleGenerated.Prelude use length, ◌+◌, ◌≤◌
 
-abbrev pub head-has_token {𝓁} : head-has_token-given {𝓁, _}
-head-has_token = record {
-  loop-position = λ now. now.position ≤ length now.list.now + 1;
-  loop-end = λ now. (now.position ≤ now.end) × (now.end ≤ length now.list.now);
-  loop-start = λ now. (now.position ≤ now.start) × (now.start ≤ now.end);
-  loop-stop = λ now. (now.start ≤ now.stop) × (now.stop ≤ now.end);
+abbrev pub head-trim {𝓁} : head-trim-given {𝓁, _}
+head-trim = record {
+  loop-start = λ now. (now.start ≤ now.end) × (now.end ≤ length now.text.now);
+  loop-end = λ now. (now.start ≤ now.end) × (now.end ≤ length now.text.now);
 }
 
 abbrev pub head-find_head_end {𝓁} : head-find_head_end-given {𝓁, _}
@@ -30,7 +34,6 @@ head-parse_header_lines = record {
   loop-colon = λ now. (now.position ≤ now.colon) × (now.colon ≤ now.end);
   loop-value_start = λ now. (now.colon + 1 ≤ now.value_start) × (now.value_start ≤ now.end);
   loop-value_end = λ now. (now.value_start ≤ now.value_end) × (now.value_end ≤ now.end);
-  loop-index = λ now. now.value_start ≤ now.index;
 }
 
 abbrev pub head-put_decimal {𝓁} : head-put_decimal-given {𝓁, _}
@@ -39,7 +42,20 @@ head-put_decimal = record {
   loop-count = λ now. now.count ≤ 20;
 }
 
-abbrev pub head-impl-Headers-count {𝓁} : head-impl-Headers-count-given {𝓁, _}
-head-impl-Headers-count = record {
-  loop-index = λ now. now.found ≤ now.index;
+abbrev pub jwt-base64url_decode {𝓁} : jwt-base64url_decode-given {𝓁, _}
+jwt-base64url_decode = record {
+  loop-byte = λ now. now.bits ≤ 7;
+}
+
+abbrev pub ws-sha1_compress {𝓁} : ws-sha1_compress-given {𝓁, _}
+ws-sha1_compress = record {
+  loop-index = λ now. 0 ≤ now.index;
+  loop-index-2 = λ now. 16 ≤ now.index;
+  loop-round = λ now. 0 ≤ now.round;
+}
+
+abbrev pub ws-sha1_for_ws_accept_key_not_for_security {𝓁} : ws-sha1_for_ws_accept_key_not_for_security-given {𝓁, _}
+ws-sha1_for_ws_accept_key_not_for_security = record {
+  loop-input = λ now. now.offset ≤ length now.input.now;
+  loop-index = λ now. 0 ≤ now.index;
 }

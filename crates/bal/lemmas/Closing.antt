@@ -1,6 +1,6 @@
 from Prim.Native.Nat use suc, zero
 from Rattle.bal.specs use
-    Account, All, Hashed, IsAccount, Keeps, Never, Settled, Starts, Store, Took, account_item, account_shown, ceiling, change_item, code_item,
+    Account, All, Hashed, IsAccount, Keeps, Never, Settled, Store, Took, account_item, account_shown, ceiling, change_item, code_item,
     code_shown, each, mapped, num, place, rest, shown, slot_item, tally, wire, written
 from Rattle.bal.specs.Lemmas.Accounts use account-plain, account-single
 from Rattle.bal.specs.Lemmas.Cursors use one-frame
@@ -62,13 +62,12 @@ mod _ (last most : ℕ) (payload : List ℕ) (now : Reading) (accounts : List Ac
       omega (length-mapped (account_shown store) accounts, each-long account_item (shown store accounts),
           ap length (walk-done account_item (IsAccount last) (account-plain last) (account-single last) payload now (shown store accounts) it.walk ended))
 
-  pub settled-is : (starts : List ℕ) → All Hashed codes → Starts accounts starts → length payload < 2 ^ 32
-      → Settled last accounts (rehashed store codes) weights starts
-  settled-is starts hashes ranked small = record {
+  pub settled-is : All Hashed codes → length payload < 2 ^ 32
+      → Settled last accounts (rehashed store codes) weights
+  settled-is hashes small = record {
     good = told-is.1.each;
     order = it.order;
     stands = stands-kept store codes says accounts it.stands;
-    ranked = ranked;
     hashes = hashes;
     counted = it.counted ∙ ap (λ xs. tally (replicate (last + 1) 0) (written xs)) (sym same_shown);
     few = omega (few-accounts, small);

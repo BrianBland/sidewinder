@@ -3,10 +3,9 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.evm.contracts use types-Bytecode-read-Hidden as Hidden
 from Rattle.std.contracts use collections-hash_map-map-HashMap-read-Hidden as Maps
-from Rattle.std.contracts use collections-hash_map-map-HashMap-kept_invariants-Hidden as MapInvariants
 from Rattle.evm.specs use zero_word
 from Rattle.node.crate.given use
-    probe-probe_block-given, recover-impl-Recovery-submit-given, rules-same-given, state-fill-given,
+    rules-same-given, state-fill-given,
     state-impl-Layered-B-M-apply-given
 from Rattle.node.specs use Relaid, code_at, codes_run, gone_run, held, info_at, infos_run, kept, word_among, word_at, words_run
 from RattleGenerated.Prelude use Some, None, length, take, true, ℕ, ◌&&◌, ◌-◌, ◌≡◌, ◌≤◌
@@ -74,14 +73,4 @@ state-impl-Layered-B-M-apply generics = record {
               (λ address key. words_run address key (gone_run (Some zero_word) address
                   (word_at start address key) diff.destroyed) (take now.index diff.accounts))
               (λ hash. codes_run hash (code_at start hash) diff.code));
-}
-
-abbrev pub probe-probe_block {𝓁} : ⦃maps : Maps {𝓁}⦄ → ⦃map_invariants : MapInvariants {𝓁}⦄ → ⦃code : Hidden {𝓁}⦄ → (generics : _) → probe-probe_block-given {𝓁, _} generics
-probe-probe_block generics = record {
-  loop-index = λ now. (now.report.executed ≤ now.index) × (now.report.failed ≤ now.index);
-}
-
-abbrev pub recover-impl-Recovery-submit {𝓁} : recover-impl-Recovery-submit-given {𝓁, _}
-recover-impl-Recovery-submit = record {
-  loop-start = λ now. (now.left ≤ now.start) × (1 ≤ now.size);
 }

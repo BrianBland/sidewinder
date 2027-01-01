@@ -1,0 +1,8 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.tracer.crate.given use options-shortened-given
+from RattleGenerated.Prelude use length, ◌≤◌
+
+abbrev pub options-shortened {𝓁} : options-shortened-given {𝓁, _}
+options-shortened = record { loop-end = λ now. now.end ≤ length now.name.now; }

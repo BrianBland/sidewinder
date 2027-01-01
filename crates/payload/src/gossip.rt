@@ -52,23 +52,6 @@ pub fn topic(version: Version, chain_id: u64, out: &mut Vec<u8>) {
     out.extend_from_slice(TOPIC_SUFFIX);
 }
 
-pub fn topic_version(candidate: &[u8], chain_id: u64) -> Option<Version> {
-    let mut index: u8 = 0;
-    while index < 4 {
-        let version = match Version::from_topic_index(index) {
-            Some(version) => version,
-            None => return None,
-        };
-        let mut expected: Vec<u8> = Vec::with_capacity(32);
-        topic(version, chain_id, &mut expected);
-        if expected.as_slice() == candidate {
-            return Some(version);
-        }
-        index += 1;
-    }
-    None
-}
-
 pub fn decompress(compressed: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
     let declared = match snappy::decompressed_len(compressed) {
         Ok(declared) => declared,
@@ -171,12 +154,6 @@ impl<'a> Envelope<'a> {
     pub fn recover_signer_by<K: KeyOps>(&self, chain_id: u64) -> Option<[u8; 20]> {
         let message = self.signing_hash(chain_id);
         K::recover_address(&message, &self.signature.r, &self.signature.s, self.signature.recovery_id)
-    }
-
-    pub fn check_signer(&self, chain_id: u64, expected: &[u8; 20]) -> Result<(), Error>
-    panics_only_if { specs.Unmarked }
-    {
-        self.check_signer_by::<Native>(chain_id, expected)
     }
 
     pub fn check_signer_by<K: KeyOps>(&self, chain_id: u64, expected: &[u8; 20]) -> Result<(), Error> {

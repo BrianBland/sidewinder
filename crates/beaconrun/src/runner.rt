@@ -14,8 +14,9 @@ use beaconstore::{Error, Kind, Place};
 use beaconwire::wire::Asked;
 use gossiprules::epochs::Committees;
 use gossiprules::rooted::Rooted;
+use gossiprules::verdict::kind;
 use gossiprules::verdict::{Awaited, Kind as Ruling};
-use gossiprules::{Claim, Look, Outcome, Verdict};
+use gossiprules::{Claim, Outcome, Refusal};
 use keyed::lawful::HashMap;
 
 const WAITING_GOSSIP: usize = 16_384;
@@ -32,7 +33,6 @@ const FINAL_STATES: usize = 2;
 const COLUMN_EPOCHS: u64 = 4_096;
 const HALTED_MS: u64 = 60_000;
 const MOST_SERVED: usize = 128;
-const MOST_JOBS: usize = 4_096;
 const LOST_WINDOW_MS: u64 = 3_600_000;
 pub const MOST_LOST: usize = 6;
 const MOST_ASKED: usize = 128;
@@ -46,7 +46,6 @@ pub const MOST_URGENT: usize = 4_096;
 pub const MOST_USUAL: usize = 32_768;
 const MOST_DUE: usize = 256;
 const MOST_LACKING: usize = 256;
-const MOST_ROOTED: usize = 32;
 const MOST_FINALS: usize = 64;
 const MOST_SAVED: usize = 8;
 
@@ -91,7 +90,7 @@ pub enum Task {
     Feed(bool, Vec<u8>),
 }
 
-pub enum Event<J> {
+pub enum Event {
     Block(Vec<u8>),
     Heard(Heard),
     Checked(Checked),
@@ -110,8 +109,6 @@ pub enum Event<J> {
     Final(u64, Root),
     Sums(Arc<Committees>),
     Saved(u64, Root, bool),
-    Told { root: Root, justified: (u64, Root), finalized: (u64, Root) },
-    Job(J),
     Stop,
 }
 
@@ -135,13 +132,6 @@ pub enum Pass {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Step {
-    Done,
-    More,
-    Blocked,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lost {
     Clock(Trouble),
     StateToSave(Trouble),
@@ -150,7 +140,7 @@ pub enum Lost {
     HeadState(Trouble),
     NextSlot(Trouble),
     Head(Trouble),
-    Faults(u64),
+    Broken,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,7 +176,6 @@ pub enum Note {
     SetAside { slot: u64, root: Root, fate: Fate },
     Lost { why: Lost, times: usize },
     State { slot: u64, bytes: usize, nanos: u64 },
-    Unconfirmed { slot: u64, trouble: Trouble },
     Range { slot: u64, root: Root, fate: Fate },
     Payload { hash: Root, verdict: forkchoice::Verdict, dropped: usize },
     Answer { ticket: u64, chunks: Option<usize> },
@@ -195,7 +184,6 @@ pub enum Note {
     Refused { root: Root, reason: Reason },
     Head { head: Head, why: &'static str, nanos: u64, reorg: bool, slots_per_epoch: u64 },
     FinalElsewhere { slot: u64, root: Root },
-    Compared { slot: u64, same: u64, agreed: (u64, u64) },
 }
 
 pub trait Clock {
@@ -219,7 +207,6 @@ pub trait Disk: Shelf + Sized {
 }
 
 pub trait Outside<D: Disk> {
-    type Job;
     fn tell(&mut self, word: Word);
     fn note(&mut self, note: Note);
     fn sum(&mut self, job: Unsummed);
@@ -231,8 +218,6 @@ pub trait Outside<D: Disk> {
     fn chosen(&mut self, head: Root, safe: Root, finalized: Root);
     fn open(&mut self, ticket: u64, places: Vec<Place>);
     fn close(&mut self, ticket: u64);
-    fn work(&mut self, job: &mut Self::Job, chain: &mut Chain<D>) -> Step;
-    fn show(&mut self, chain: &Chain<D>, head: &Head, since: u64);
 }
 
 enum Fault {
@@ -262,7 +247,7 @@ impl Checks {
                 self.urgent.push_back(Task::Heard(vec![(heard, claim)]));
                 None
             }
-            _ => {
+            Topic::Aggregate | Topic::PayloadAttestation => {
                 let oldest = if self.usual.len() >= MOST_USUAL { self.usual.pop_front().map(|(heard, _, _)| heard) } else { None };
                 self.usual.push_back((heard, claim, now));
                 oldest
@@ -350,7 +335,6 @@ pub struct Runner<D: Disk, C: Clock, O: Outside<D>> {
     judge: Arc<Judge>,
     columns: Columns,
     lacking: VecDeque<(Root, u64)>,
-    rooted: VecDeque<(u64, Rooted)>,
     unnamed_at: u64,
     due: VecDeque<u64>,
     heeded_from: u64,
@@ -367,9 +351,6 @@ pub struct Runner<D: Disk, C: Clock, O: Outside<D>> {
     saved: Vec<(u64, Root)>,
     last_final: u64,
     prepared: u64,
-    agreed: (u64, u64),
-    jobs: VecDeque<O::Job>,
-    stalled: Vec<O::Job>,
     seed: [u8; 32],
     lost: Vec<u64>,
     round: (bool, u64, u64),
@@ -395,7 +376,6 @@ impl<D: Disk, C: Clock, O: Outside<D>> Runner<D, C, O> {
             judge,
             columns: Columns(None),
             lacking: VecDeque::new(),
-            rooted: VecDeque::new(),
             unnamed_at: 0,
             due: VecDeque::new(),
             heeded_from: 0,
@@ -412,9 +392,6 @@ impl<D: Disk, C: Clock, O: Outside<D>> Runner<D, C, O> {
             saved: Vec::new(),
             last_final: 0,
             prepared: 0,
-            agreed: (0, 0),
-            jobs: VecDeque::new(),
-            stalled: Vec::new(),
             seed: *seed,
             lost: Vec::new(),
             round: (false, 0, 0),
@@ -483,15 +460,15 @@ impl<D: Disk, C: Clock, O: Outside<D>> Runner<D, C, O> {
         self.chain.tick(self.clock.now_ms()).map_err(Replay::Tick)?;
         let anchor = self.chain.walker().slot();
         let started = self.clock.nanos();
-        let places = self.chain.shelf().range(self.chain.store().oldest().1.saturating_add(1), u64::MAX);
+        let places = self.chain.shelf().range(self.chain.oldest().1.saturating_add(1), u64::MAX);
         let (mut claimed, mut last, mut count) = (None, anchor, 0u64);
-        self.replay_envelope(&self.chain.store().oldest().0);
+        self.replay_envelope(&self.chain.oldest().0);
         for place in places {
             let Some(body) = self.chain.shelf().read(&place) else { continue };
-            let mut fate = self.chain.import(&body, &Everything, true);
+            let mut fate = self.chain.import(&body, None, &Everything, true);
             if let Fate::NoPayload(_, parent) = fate {
                 let _ = self.chain.payload_here(&parent, None);
-                fate = self.chain.import(&body, &Everything, true);
+                fate = self.chain.import(&body, None, &Everything, true);
             }
             match fate {
                 Fate::Imported(root) => {
@@ -573,7 +550,6 @@ impl<D: Disk, C: Clock, O: Outside<D>> Runner<D, C, O> {
         self.ready.clear();
         self.halted = None;
         self.asked.clear();
-        self.stalled.clear();
         (self.head, self.orphaned_to, self.last_final, self.prepared) = (None, 0, 0, 0);
         self.replay().map_err(|replay| End::NoWayBack(why, Start::Replay(replay)))?;
         let started = self.clock.nanos();
@@ -600,9 +576,9 @@ impl<D: Disk, C: Clock, O: Outside<D>> Runner<D, C, O> {
     }
 
     fn tidy(&mut self) {
-        self.lacking.retain(|(root, _)| self.chain.facts().find(root).is_some());
         let finalized = self.chain.finalized();
         let first = finalized.epoch.saturating_mul(self.slots_per_epoch());
+        self.lacking.retain(|(root, _)| self.chain.facts().find(root).is_some_and(|record| record.slot >= first));
         if first > self.last_final {
             self.last_final = first;
             self.chain.shelf_mut().write_final(first, &finalized.root);
@@ -667,7 +643,7 @@ impl<D: Disk, C: Clock, O: Outside<D>> Runner<D, C, O> {
         panics_only_if { specs.Unmarked }
     {
         let done = match done {
-            Ok(_) if self.chain.faults() > 0 => Err(Fault::Lost(Lost::Faults(self.chain.faults()))),
+            Ok(_) if self.chain.is_broken() => Err(Fault::Lost(Lost::Broken)),
             other => other,
         };
         match done {
@@ -684,7 +660,7 @@ impl<D: Disk, C: Clock, O: Outside<D>> Runner<D, C, O> {
         self.settled(done)
     }
 
-    pub fn step(&mut self, event: Option<Event<O::Job>>) -> Result<Pass, End>
+    pub fn step(&mut self, event: Option<Event>) -> Result<Pass, End>
         panics_only_if { specs.Unmarked }
     {
         let done = match event {
@@ -696,7 +672,7 @@ impl<D: Disk, C: Clock, O: Outside<D>> Runner<D, C, O> {
             None => {
                 let (advanced, slot, idle) = self.round;
                 let due = self.prepared < slot && self.clock.now_ms() >= idle;
-                Ok(if advanced || due || self.answer() { Pass::Busy } else { Pass::Idle })
+                Ok(if advanced || due { Pass::Busy } else { Pass::Idle })
             }
         };
         Ok(self.settled(done)?.unwrap_or(Pass::Busy))
@@ -723,7 +699,7 @@ impl<D: Disk, C: Clock, O: Outside<D>> Runner<D, C, O> {
         self.ask_for_columns();
         let advanced = self.advance()?;
         self.round = (advanced, slot, idle);
-        Ok(match (advanced || !self.jobs.is_empty(), self.lacking.is_empty()) {
+        Ok(match (advanced, self.lacking.is_empty()) {
             (true, _) => 0,
             (false, true) => next.saturating_sub(self.clock.now_ms()).max(1),
             (false, false) => next.saturating_sub(self.clock.now_ms()).clamp(1, 250),
@@ -738,23 +714,6 @@ impl<D: Disk, C: Clock, O: Outside<D>> Runner<D, C, O> {
                 return;
             }
             self.checks.running = self.checks.running.saturating_add(1);
-        }
-    }
-
-    fn answer(&mut self) -> bool {
-        let Some(mut job) = self.jobs.pop_front() else { return false };
-        match self.outside.work(&mut job, &mut self.chain) {
-            Step::Done => {}
-            Step::More => self.jobs.push_back(job),
-            Step::Blocked => self.stalled.push(job),
-        }
-        true
-    }
-
-    fn show(&mut self) {
-        self.jobs.extend(std::mem::take(&mut self.stalled));
-        if let Some(head) = &self.head {
-            self.outside.show(&self.chain, head, self.since);
         }
     }
 
@@ -791,9 +750,6 @@ impl<D: Disk, C: Clock, O: Outside<D>> Runner<D, C, O> {
         self.asked.retain(|_, when| when.abs_diff(now) < ASK_AGAIN_MS);
         if self.near() {
             let started = self.clock.nanos();
-            if let Err(trouble) = self.chain.confirm() {
-                self.outside.note(Note::Unconfirmed { slot, trouble });
-            }
             self.look("turn", started)?;
             self.choose();
         }
@@ -839,7 +795,7 @@ impl<D: Disk, C: Clock, O: Outside<D>> Runner<D, C, O> {
             self.column(piece.root, piece.slot, *index, bytes)?;
         }
         let started = self.clock.nanos();
-        let fate = self.chain.import(&piece.block, &self.columns, false);
+        let fate = self.chain.import(&piece.block, None, &self.columns, false);
         let bad = match &fate {
             Fate::Known(root) if self.chain.is_pending(root) => {
                 self.lack(*root);
@@ -877,6 +833,9 @@ impl<D: Disk, C: Clock, O: Outside<D>> Runner<D, C, O> {
         if let Some(envelope) = piece.envelope {
             if !old && !self.asked_envelope(&piece.root, envelope)? {
                 return Ok(Some(Part::Envelopes));
+            }
+            if self.lacks(&piece.root) {
+                return Ok(Some(Part::Columns));
             }
         }
         Ok(None)
@@ -923,8 +882,21 @@ impl<D: Disk, C: Clock, O: Outside<D>> Runner<D, C, O> {
         panics_only_if { specs.Unmarked }
     {
         self.feed(true, &bytes);
+        self.payload(bytes)
+    }
+
+    fn payload(&mut self, bytes: Vec<u8>) -> Result<(), Fault>
+        panics_only_if { specs.Unmarked }
+    {
         let Some(sent) = self.judge.envelope_of(&bytes) else { return Ok(()) };
         let (root, slot) = (sent.root, sent.slot);
+        let blobs = gossiprules::Chain::commitments(self.chain.facts(), &root).map(<[u8]>::len);
+        if blobs.is_some_and(|blobs| !self.columns.here(&root, slot, blobs)) {
+            self.lack(root);
+            drop(self.waiting.woken(&Until::Data(root)));
+            drop(self.waiting.put(Until::Data(root), bytes.len(), self.clock.now_ms().saturating_add(PATIENCE_MS), bytes));
+            return Ok(());
+        }
         if self.chain.payload_here(&root, Some(&sent)).is_ok() {
             self.chain.shelf_mut().hold(slot, &root, Kind::Envelope, &bytes);
             self.halted = self.halted.filter(|(parent, _, _)| *parent != root);
@@ -1073,26 +1045,13 @@ impl<D: Disk, C: Clock, O: Outside<D>> Runner<D, C, O> {
             self.outside.tell(Word::Verdict(heard.ticket, Ruling::Ignore));
             return Ok(());
         }
-        if let Topic::Exit | Topic::ProposerSlashing | Topic::AttesterSlashing | Topic::BlsChange | Topic::Bid = heard.kind {
-            self.chain.stand_at_head().map_err(|trouble| Fault::Lost(Lost::HeadState(trouble)))?;
-        }
-        if heard.kind == Topic::Bid {
-            self.chain.study_head();
-        }
-        let looked = self.ears.look(&self.chain, heard.kind, heard.gloas, &heard.bytes, now);
-        match looked.look {
-            Look::Claim(claim) => {
-                if let Some(rooted) = looked.rooted {
-                    if self.rooted.len() >= MOST_ROOTED {
-                        self.rooted.pop_front();
-                    }
-                    self.rooted.push_back((heard.ticket, rooted));
-                }
+        match self.ears.look(&self.chain, heard.kind, heard.gloas, &heard.bytes, now) {
+            Ok(claim) => {
                 if let Some(turned_away) = self.checks.add(heard, claim, now) {
                     self.outside.tell(Word::Verdict(turned_away.ticket, Ruling::Ignore));
                 }
             }
-            Look::Done(Verdict::Wait(_, awaited)) => {
+            Err(Refusal::Wait(_, awaited)) => {
                 let slot = self.chain.now();
                 let unnamed = heard.kind == Topic::Block && slot > self.unnamed_at && matches!(awaited, Awaited::Shuffling(_, _));
                 let body = if unnamed { Some(heard.bytes.clone()) } else { None };
@@ -1102,7 +1061,8 @@ impl<D: Disk, C: Clock, O: Outside<D>> Runner<D, C, O> {
                     self.block(body)?;
                 }
             }
-            Look::Done(verdict) => self.outside.tell(Word::Verdict(heard.ticket, verdict.kind())),
+            Err(Refusal::Ignore(_)) => self.outside.tell(Word::Verdict(heard.ticket, Ruling::Ignore)),
+            Err(Refusal::Reject(_)) => self.outside.tell(Word::Verdict(heard.ticket, Ruling::Reject)),
         }
         Ok(())
     }
@@ -1120,13 +1080,10 @@ impl<D: Disk, C: Clock, O: Outside<D>> Runner<D, C, O> {
         panics_only_if { specs.Unmarked }
     {
         self.checks.done();
-        for ((heard, claim), outcome) in checked.heard.into_iter().zip(&checked.claims).zip(&checked.outcomes) {
-            let verdict = self.ears.settle(&mut self.chain, &heard.bytes, claim, outcome);
-            let rooted = match self.rooted.iter().position(|(ticket, _)| *ticket == heard.ticket) {
-                Some(place) if heard.kind == Topic::Block => self.rooted.remove(place).map(|(_, rooted)| rooted),
-                _ => None,
-            };
-            if let Verdict::Wait(_, awaited) = verdict {
+        for ((heard, claim), outcome) in checked.heard.into_iter().zip(checked.claims).zip(&checked.outcomes) {
+            let verdict = self.ears.settle(&mut self.chain, &heard.bytes, &claim, outcome);
+            let rooted = claim.rooted;
+            if let Err(Refusal::Wait(_, awaited)) = verdict {
                 let block = (heard.kind == Topic::Block).then(|| heard.bytes.clone());
                 let now = self.clock.now_ms();
                 self.park(awaited, heard, now);
@@ -1135,8 +1092,8 @@ impl<D: Disk, C: Clock, O: Outside<D>> Runner<D, C, O> {
                 }
                 continue;
             }
-            self.outside.tell(Word::Verdict(heard.ticket, verdict.kind()));
-            if !verdict.is_accept() {
+            self.outside.tell(Word::Verdict(heard.ticket, kind(&verdict)));
+            if verdict.is_err() {
                 continue;
             }
             match heard.kind {
@@ -1153,7 +1110,7 @@ impl<D: Disk, C: Clock, O: Outside<D>> Runner<D, C, O> {
                         self.column(column.root, column.slot, column.index, &heard.bytes)?;
                     }
                 }
-                _ => {}
+                Topic::Aggregate | Topic::PayloadAttestation => {}
             }
         }
         Ok(())
@@ -1162,9 +1119,12 @@ impl<D: Disk, C: Clock, O: Outside<D>> Runner<D, C, O> {
     fn column(&mut self, root: Root, slot: u64, index: u64, bytes: &[u8]) -> Result<(), Fault>
         panics_only_if { specs.Unmarked }
     {
-        if self.keep_column(&root, slot, index, bytes) && self.lacking.iter().any(|(lacking, _)| *lacking == root) {
+        if self.keep_column(&root, slot, index, bytes) && self.lacks(&root) {
             self.lacking.retain(|(lacking, _)| *lacking != root);
             self.halted = self.halted.filter(|(parent, _, _)| *parent != root);
+            if let Some(envelope) = self.waiting.woken(&Until::Data(root)).pop() {
+                self.payload(envelope)?;
+            }
             let body = self.chain.body(&root);
             let fate = self.chain.admit(&root);
             let started = self.clock.nanos();
@@ -1174,7 +1134,7 @@ impl<D: Disk, C: Clock, O: Outside<D>> Runner<D, C, O> {
         Ok(())
     }
 
-    fn take(&mut self, event: Event<O::Job>) -> Result<(), Fault>
+    fn take(&mut self, event: Event) -> Result<(), Fault>
         panics_only_if { specs.Unmarked }
     {
         match event {
@@ -1277,16 +1237,6 @@ impl<D: Disk, C: Clock, O: Outside<D>> Runner<D, C, O> {
                 }
                 Ok(())
             }
-            Event::Told { root, justified, finalized } => {
-                self.compare(root, justified, finalized);
-                Ok(())
-            }
-            Event::Job(job) => {
-                if self.jobs.len().saturating_add(self.stalled.len()) < MOST_JOBS {
-                    self.jobs.push_back(job);
-                }
-                Ok(())
-            }
             Event::Stop => Ok(()),
         }
     }
@@ -1302,7 +1252,7 @@ impl<D: Disk, C: Clock, O: Outside<D>> Runner<D, C, O> {
     {
         let Some(rooted) = rooted else { return self.block(body) };
         let started = self.clock.nanos();
-        let fate = self.chain.import_rooted(&body, &rooted, &self.columns, false);
+        let fate = self.chain.import(&body, Some(&rooted), &self.columns, false);
         let ready = self.landed(fate, Some(body), started)?;
         self.blocks(ready)
     }
@@ -1312,7 +1262,7 @@ impl<D: Disk, C: Clock, O: Outside<D>> Runner<D, C, O> {
     {
         while let Some(body) = ready.pop() {
             let started = self.clock.nanos();
-            let fate = self.chain.import(&body, &self.columns, false);
+            let fate = self.chain.import(&body, None, &self.columns, false);
             ready.extend(self.landed(fate, Some(body), started)?);
         }
         Ok(())
@@ -1365,8 +1315,12 @@ impl<D: Disk, C: Clock, O: Outside<D>> Runner<D, C, O> {
         Ok(Vec::new())
     }
 
+    fn lacks(&self, root: &Root) -> bool {
+        self.lacking.iter().any(|(lacking, _)| lacking == root)
+    }
+
     fn lack(&mut self, root: Root) {
-        if !self.lacking.iter().any(|(lacking, _)| *lacking == root) {
+        if !self.lacks(&root) {
             if self.lacking.len() >= MOST_LACKING {
                 self.lacking.pop_front();
             }
@@ -1394,7 +1348,6 @@ impl<D: Disk, C: Clock, O: Outside<D>> Runner<D, C, O> {
             let reorg = self.head.is_some_and(|before| gossiprules::Chain::ancestor(self.chain.facts(), &head.node.root, before.slot) != Some(before.node.root));
             self.outside.note(Note::Head { head, why, nanos: self.spent(started), reorg, slots_per_epoch: self.network.preset.slots_per_epoch });
             self.head = Some(head);
-            self.show();
             self.outside.tell(Word::Head(head, self.since));
             self.choose();
             if moved {
@@ -1423,14 +1376,5 @@ impl<D: Disk, C: Clock, O: Outside<D>> Runner<D, C, O> {
         }
         self.finals = kept;
         Ok(())
-    }
-
-    fn compare(&mut self, root: Root, justified: (u64, Root), finalized: (u64, Root)) {
-        let Some(head) = self.head else { return };
-        let ours = ((head.justified.epoch, head.justified.root), (head.finalized.epoch, head.finalized.root));
-        let same = (head.node.root == root) as u64 + 2 * (ours.0 == justified) as u64 + 4 * (ours.1 == finalized) as u64;
-        self.agreed.0 = self.agreed.0.saturating_add(1);
-        self.agreed.1 = self.agreed.1.saturating_add((same == 7) as u64);
-        self.outside.note(Note::Compared { slot: self.chain.now(), same, agreed: self.agreed });
     }
 }

@@ -8,12 +8,13 @@ pub enum Awaited {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Verdict {
-    Accept,
+pub enum Refusal {
     Ignore(&'static str),
     Reject(&'static str),
     Wait(&'static str, Awaited),
 }
+
+pub type Verdict = Result<(), Refusal>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -22,32 +23,13 @@ pub enum Kind {
     Reject,
 }
 
-pub const MALFORMED: &str = "message is not well formed";
-pub const TOO_OLD: &str = "message is older than what is remembered";
+pub const MALFORMED: Refusal = Refusal::Reject("message is not well formed");
+pub const TOO_OLD: Refusal = Refusal::Ignore("message is older than what is remembered");
 
-impl Verdict {
-    pub fn kind(&self) -> Kind {
-        match self {
-            Verdict::Accept => Kind::Accept,
-            Verdict::Ignore(_) => Kind::Ignore,
-            Verdict::Wait(_, _) => Kind::Ignore,
-            Verdict::Reject(_) => Kind::Reject,
-        }
-    }
-
-    pub fn reason(&self) -> &'static str {
-        match self {
-            Verdict::Accept => "",
-            Verdict::Ignore(reason) => reason,
-            Verdict::Wait(reason, _) => reason,
-            Verdict::Reject(reason) => reason,
-        }
-    }
-
-    pub fn is_accept(&self) -> bool {
-        match self {
-            Verdict::Accept => true,
-            _ => false,
-        }
+pub fn kind(verdict: &Verdict) -> Kind {
+    match verdict {
+        Ok(()) => Kind::Accept,
+        Err(Refusal::Ignore(_) | Refusal::Wait(_, _)) => Kind::Ignore,
+        Err(Refusal::Reject(_)) => Kind::Reject,
     }
 }

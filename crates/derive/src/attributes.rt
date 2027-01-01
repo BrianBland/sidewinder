@@ -3,7 +3,7 @@
 ghost { from native.List use get_elem? };
 
 use chainspec::ChainConfig;
-use chainspec::Fork;
+use keyed::same_hash;
 
 use crate::config::l2_block_timestamp_parts;
 use crate::deposits::base_time_deposit_source_hash;
@@ -13,34 +13,17 @@ use crate::deposits::DepositError;
 use crate::deposits::DepositTx;
 use crate::l1info::encode_l1_info_calldata;
 use crate::l1info::l1_info_deposit_tx;
-use crate::l1info::L1BlobSchedule;
 use crate::l1info::L1Header;
 use crate::sysconfig::collect_config_update_logs;
 use crate::sysconfig::ConfigUpdateLog;
 use crate::sysconfig::SystemConfig;
-use crate::upgrades::upgrade_txs;
 use crate::validity::L1BlockRef;
 use crate::validity::L2BlockRef;
 
 #[inline(always)]
 #[total]
-fn same_bytes32(a: &[u8; 32], b: &[u8; 32]) -> bool
-    ensures { result ≡ specs.nat_list_eq_dep a.now b.now }
-{
-    let mut index = 0usize;
-    while index < 32 {
-        if a[index] != b[index] {
-            return false;
-        }
-        index += 1;
-    }
-    true
-}
-
-#[inline(always)]
-#[total]
 fn same_bytes(a: &[u8], b: &[u8]) -> bool
-    ensures { result ≡ specs.nat_list_eq_dep a.now b.now }
+    ensures { result ≡ specs.same_bytes a.now b.now }
 {
     if a.len() != b.len() {
         return false;
@@ -75,23 +58,6 @@ impl L1Epoch {
         }
     }
 
-    pub fn try_from_receipts<'a>(cfg: &ChainConfig, header: L1Header, receipts: &[types::Receipt<'a>]) -> Option<L1Epoch>
-        panics_only_if { ⊥ }
-    {
-        let mut total: u64 = 0;
-        let mut index: usize = 0;
-        while index < receipts.len() {
-            if receipts[index].success {
-                total = match total.checked_add(receipts[index].logs.len() as u64) {
-                    Some(total) => total,
-                    None => return None,
-                };
-            }
-            index += 1;
-        }
-        Some(L1Epoch::from_receipts(cfg, header, receipts))
-    }
-
     #[total]
     pub fn block_ref(&self) -> L1BlockRef
         ensures { result ≡ specs.l1_epoch_block_ref_spec self.now }
@@ -108,16 +74,9 @@ impl L1Epoch {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct PayloadAttributes {
     pub timestamp: u64,
-    pub timestamp_millis_part: u16,
     pub prev_randao: [u8; 32],
-    pub suggested_fee_recipient: [u8; 20],
-    pub parent_beacon_block_root: Option<[u8; 32]>,
-    pub withdrawals: bool,
+    pub parent_beacon_block_root: [u8; 32],
     pub transactions: Vec<Vec<u8>>,
-    pub no_tx_pool: bool,
-    pub gas_limit: u64,
-    pub eip1559_params: Option<[u8; 8]>,
-    pub min_base_fee: Option<u64>,
     pub l1_origin_number: u64,
     pub l1_origin_hash: [u8; 32],
     pub sequence_number: u64,
@@ -179,7 +138,6 @@ pub fn base_time_holds(cfg: &ChainConfig, l2_block_number: u64, transactions: &[
 
 pub fn prepare_payload_attributes(
     cfg: &ChainConfig,
-    schedule: &L1BlobSchedule,
     parent: &L2BlockRef,
     parent_system_config: &SystemConfig,
     epoch: &L1Epoch,
@@ -192,13 +150,13 @@ pub fn prepare_payload_attributes(
     ensures ok {
         specs.prepare_attributes_err_spec cfg.now parent.now epoch.now (specs.l2_block_timestamp_millis_spec cfg.now (parent.now.number + 1)) ≡ None
             → (a : types.attributes-PayloadAttributes) × (result ≡ Ok a)
-              × specs.PayloadAttributesOk cfg.now schedule.now parent.now parent_system_config.now epoch.now (specs.l2_block_timestamp_millis_spec cfg.now (parent.now.number + 1)) a
+              × specs.PayloadAttributesOk cfg.now parent.now parent_system_config.now epoch.now (specs.l2_block_timestamp_millis_spec cfg.now (parent.now.number + 1)) a
     }
     total_if { ⊤ }
     panics_only_if {
         (2 ^ 64 ≤ parent.now.number + 1)
         ⊎ ((parent.now.l1_origin_number ≡ epoch.now.header.number)
-           × (specs.nat_list_eq_dep parent.now.l1_origin_hash epoch.now.header.hash ≡ true)
+           × (specs.same_bytes parent.now.l1_origin_hash epoch.now.header.hash ≡ true)
            × (2 ^ 64 ≤ parent.now.sequence_number + 1))
     }
 {
@@ -209,7 +167,7 @@ pub fn prepare_payload_attributes(
     let mut deposits: Vec<Vec<u8>> = Vec::new();
     let sequence_number;
     if parent.l1_origin_number != header.number {
-        if !same_bytes32(&parent.l1_origin_hash, &header.parent_hash) {
+        if !same_hash(&parent.l1_origin_hash, &header.parent_hash) {
             return Err(AttributesError::BlockMismatchEpochReset);
         }
         match &epoch.deposits {
@@ -222,9 +180,9 @@ pub fn prepare_payload_attributes(
             }
             Err(error) => return Err(AttributesError::DepositDecode(*error)),
         }
-        system_config.apply_update_logs(epoch.config_logs.as_slice(), cfg.is_active(Fork::Ecotone, header.timestamp));
+        system_config.apply_update_logs(epoch.config_logs.as_slice());
         sequence_number = 0;
-    } else if !same_bytes32(&parent.l1_origin_hash, &header.hash) {
+    } else if !same_hash(&parent.l1_origin_hash, &header.hash) {
         return Err(AttributesError::BlockMismatch);
     } else {
         sequence_number = parent.sequence_number + 1;
@@ -232,61 +190,23 @@ pub fn prepare_payload_attributes(
     if target_time < header.timestamp {
         return Err(AttributesError::BrokenTimeInvariant);
     }
-    if cfg.is_activation_block(Fork::Denim, target_time, parent.timestamp) {
-        system_config.gas_limit = chainspec::denim_scaled_gas_limit(system_config.gas_limit);
-        system_config.eip1559_denominator = match system_config.eip1559_denominator {
-            Some(denominator) => Some(chainspec::denim_scaled_denominator(denominator)),
-            None => None,
-        };
-    }
-    let calldata = encode_l1_info_calldata(cfg, schedule, &system_config, sequence_number, header, parent.timestamp, target_time);
+    let calldata = encode_l1_info_calldata(&system_config, sequence_number, header);
     let mut transactions: Vec<Vec<u8>> = Vec::with_capacity(deposits.len().saturating_add(2));
-    transactions.push(l1_info_deposit_tx(cfg, calldata.as_slice(), &header.hash, sequence_number, target_time));
-    if cfg.is_active(Fork::Denim, target_time) {
-        match base_time_deposit_tx(cfg, target_number, target_millis) {
-            Some(tx) => transactions.push(tx),
-            None => return Err(AttributesError::BaseTimeUpdate),
-        }
+    transactions.push(l1_info_deposit_tx(cfg, calldata.as_slice(), &header.hash, sequence_number));
+    match base_time_deposit_tx(cfg, target_number, target_millis) {
+        Some(tx) => transactions.push(tx),
+        None => return Err(AttributesError::BaseTimeUpdate),
     }
     let mut index = 0usize;
     'push_deposits: while index < deposits.len() {
         transactions.push(deposits[index].clone());
         index += 1;
     }
-    let upgrades = upgrade_txs(cfg, target_time, parent.timestamp);
-    index = 0;
-    'push_upgrades: while index < upgrades.len() {
-        transactions.push(upgrades[index].clone());
-        index += 1;
-    }
-    let parent_beacon_block_root = if cfg.is_active(Fork::Ecotone, target_time) {
-        match header.parent_beacon_block_root {
-            Some(root) => Some(root),
-            None => Some([0u8; 32]),
-        }
-    } else {
-        None
-    };
-    let min_base_fee = if cfg.is_active(Fork::Jovian, target_time) {
-        match system_config.min_base_fee {
-            Some(value) => Some(value),
-            None => Some(0),
-        }
-    } else {
-        None
-    };
     Ok(PayloadAttributes {
         timestamp: target_time,
-        timestamp_millis_part: target_millis,
         prev_randao: header.mix_hash,
-        suggested_fee_recipient: cfg.sequencer_fee_vault,
-        parent_beacon_block_root: parent_beacon_block_root,
-        withdrawals: cfg.is_active(Fork::Canyon, target_time),
+        parent_beacon_block_root: header.parent_beacon_block_root,
         transactions: transactions,
-        no_tx_pool: true,
-        gas_limit: system_config.gas_limit,
-        eip1559_params: system_config.eip1559_params(cfg, parent.timestamp, target_time),
-        min_base_fee: min_base_fee,
         l1_origin_number: header.number,
         l1_origin_hash: header.hash,
         sequence_number: sequence_number,

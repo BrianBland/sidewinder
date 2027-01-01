@@ -225,10 +225,7 @@ impl Validators {
         } else if mark == FAR_MARK {
             FAR
         } else {
-            match self.wide.get(&wide_key(index, column)) {
-                Some(epoch) => *epoch,
-                None => FAR,
-            }
+            self.wide.get(&wide_key(index, column)).copied().unwrap_or(FAR)
         }
     }
 
@@ -300,20 +297,6 @@ impl Validators {
         old
     }
 
-    pub fn swap_effective_balances(&mut self, values: Vec<u64>) -> Vec<u64> {
-        if values.len() != self.effective.len() {
-            return values;
-        }
-        let mut index: usize = 0;
-        while index < values.len() {
-            if values.get(index) != self.effective.get(index) {
-                self.touch(index);
-            }
-            index += 1;
-        }
-        std::mem::replace(&mut self.effective, values)
-    }
-
     pub fn push(&mut self, validator: &Validator) -> bool {
         let index = self.len();
         if index.saturating_add(1) >= WIDE_MARK as usize {
@@ -375,10 +358,7 @@ impl Validators {
         if self.index.is_none() {
             self.index = Some(KeyIndex::new(self.pubkeys.as_slice()));
         }
-        match self.index.as_ref() {
-            Some(found) => found.find(self.pubkeys.as_slice(), key),
-            None => None,
-        }
+        self.index.as_ref()?.find(self.pubkeys.as_slice(), key)
     }
 
     fn ready_points(&mut self) {
@@ -429,19 +409,11 @@ impl Validators {
         panics_only_if { specs.Unmarked }
     {
         self.ready_points();
-        let mut missing: Vec<u32> = Vec::with_capacity(wanted.len());
-        for index in wanted.iter() {
-            if self.point_of.get(*index as usize) == Some(&0) {
-                missing.push(*index);
-            }
-        }
+        let missing: Vec<u32> = wanted.iter().copied().filter(|index| self.point_of.get(*index as usize) == Some(&0)).collect();
         if missing.is_empty() {
             return;
         }
-        let share = match missing.len().checked_div(threads) {
-            Some(share) => share.saturating_add(1),
-            None => missing.len(),
-        };
+        let share = missing.len().checked_div(threads).map_or(missing.len(), |share| share.saturating_add(1));
         let pubkeys = self.pubkeys.as_slice();
         let mut found: Vec<Option<G1Affine>> = Vec::with_capacity(missing.len());
         if threads <= 1 || missing.len() < 2 {
@@ -475,25 +447,12 @@ impl Validators {
         let mut keys: Vec<[u8; 32]> = Vec::with_capacity(count);
         hashed(blocks.as_slice(), &mut keys);
         blocks.clear();
-        let nothing = [0u8; 32];
         for (key, pick) in keys.iter().zip(picks.iter()) {
-            let index = *pick as usize;
-            let credentials = match self.credentials.get(index) {
-                Some(credentials) => credentials,
-                None => &nothing,
-            };
-            let effective = match self.effective.get(index) {
-                Some(effective) => *effective,
-                None => 0,
-            };
-            let slashed = match self.slashed.get(index) {
-                Some(slashed) => *slashed,
-                None => 0,
-            };
-            blocks.push(pair(key, credentials));
-            blocks.push(pair(&number(effective), &number(slashed as u64)));
-            blocks.push(pair(&number(self.epoch(0, index)), &number(self.epoch(1, index))));
-            blocks.push(pair(&number(self.epoch(2, index)), &number(self.epoch(3, index))));
+            let held = self.get(*pick as usize);
+            blocks.push(pair(key, &held.credentials));
+            blocks.push(pair(&number(held.effective_balance), &number(held.slashed as u64)));
+            blocks.push(pair(&number(held.epochs[0]), &number(held.epochs[1])));
+            blocks.push(pair(&number(held.epochs[2]), &number(held.epochs[3])));
         }
         let mut level: Vec<[u8; 32]> = Vec::with_capacity(count.saturating_mul(4));
         hashed(blocks.as_slice(), &mut level);
@@ -507,19 +466,9 @@ impl Validators {
     }
 
     fn range_roots(&self, start: usize, end: usize, out: &mut Vec<[u8; 32]>) {
-        let step: usize = 1024;
-        let mut picks: Vec<u32> = Vec::with_capacity(step);
-        let mut from = start;
-        while from < end {
-            let to = from.saturating_add(step).min(end);
-            picks.clear();
-            let mut index = from;
-            while index < to {
-                picks.push(index as u32);
-                index += 1;
-            }
-            self.roots_of(picks.as_slice(), out);
-            from = to;
+        let picks: Vec<u32> = (start..end).map(|index| index as u32).collect();
+        for part in picks.chunks(1_024) {
+            self.roots_of(part, out);
         }
     }
 
@@ -530,10 +479,7 @@ impl Validators {
             self.range_roots(0, count, &mut roots);
             return roots;
         }
-        let share = match count.checked_div(threads) {
-            Some(share) => share.saturating_add(1),
-            None => count,
-        };
+        let share = count.checked_div(threads).map_or(count, |share| share.saturating_add(1));
         let mut asked: Vec<(&Validators, usize, usize)> = Vec::new();
         let mut start: usize = 0;
         while start < count {
@@ -575,10 +521,5 @@ impl Validators {
     pub fn root(&mut self, threads: usize) -> [u8; 32] {
         self.settle();
         self.roots.list_root(threads)
-    }
-
-    pub fn record_root(&mut self, index: usize) -> Option<[u8; 32]> {
-        self.settle();
-        self.roots.get(index)
     }
 }

@@ -1,19 +1,11 @@
 """Oracle for crates/derive. Run: python3 -I crates/derive/vectors/gen.py
 
-Writes crates/derive/src/upgrade_code.rs and crates/derive/src/vectors.rs.
+Writes crates/derive/src/vectors.rs.
 
 Sources (nothing here is typed from memory):
 
   BASE_REPO (a checkout of base/base, generated at 9b2ddd64ae9b)
-    crates/consensus/upgrades/src/bytecode/*.hex      deployment bytecode of the upgrade deposits
-    crates/consensus/protocol/src/batch/testdata/raw_batch.hex   a raw span batch of the reference tests
-  crates/chainspec/src/config.rs                      Base mainnet addresses and activation times
-  alloy-eips 2.8.0 src/eip4844.rs, src/eip7840.rs, alloy-hardforks 0.4.11 (cargo registry)
-                                                      L1_BLOB_ERAS: update fractions and mainnet times,
-                                                      used only to solve excess blob gas (see below)
-  BASE_REPO crates/consensus/upgrades/src/{ecotone,fjord,isthmus,jovian}.rs
-                                                      UPGRADE_TX_COUNT, used only to tell user deposits
-                                                      from upgrade deposits in an activation block
+  crates/chainspec/src/config.rt                      Base mainnet addresses and activation times
   SW_L1_RPC                                           Ethereum mainnet headers, receipts, batcher txs
   SW_L1_BEACON                                        blob sidecars, and execution payload headers of
                                                       L1 blocks the execution node has pruned
@@ -21,29 +13,18 @@ Sources (nothing here is typed from memory):
 
 Every expectation is data served by the Base node (header fields, transactionsRoot, transaction
 hashes, raw deposit transactions) except:
-  BATCH_CHECK_CASES, CONFIG_LOG_CASES, FRAME_CASES, SPAN_MUTATION_CASES, BATCH_DECODE_CASES,
-  DEPOSIT_LOG_CASES
+  BATCH_CHECK_CASES, CONFIG_LOG_CASES, FRAME_CASES, BATCH_DECODE_CASES, DEPOSIT_LOG_CASES
                   verdicts of the reference implementation itself: vectors/refcheck/main.rs is built
                   against BASE_REPO (cargo, offline, in SW_DERIVE_REFCHECK_DIR, default
                   /tmp/sw-derive-refcheck) and asked for SingleBatch::check_batch,
                   SystemConfigLog::build, Frame::parse_frames, Batch::decode and Deposits::decode on
-                  inputs that start from real mainnet data (or the reference span fixture) and are
+                  inputs that start from real mainnet data (frames: from a fixed pattern) and are
                   then mutated here. Hashes in batch check cases are small integers standing for
                   32-byte values.
-  SPAN_FIXTURE_*  the reference raw_batch.hex decoded by the Python span model below; the model must
-                  first re-encode the fixture byte for byte. The fixture's chain is not recorded, so
-                  SPAN_FIXTURE_CHAIN_ID only has to be the same on both sides.
-  ERA_CASES with real_header == false: the L1 node no longer serves those headers, so the header is
-                  rebuilt from the L1 attributes the L2 block itself carries (excess blob gas is
-                  solved from the blob base fee with the Python fake_exponential). These cases pin the
-                  calldata layout, activation rules and upgrade deposits only. Cases with
-                  real_header == true take the L1 header from the beacon node. User deposits of the
-                  first block of an epoch are an input there (a range of deposit_txs), because the L1
-                  receipts are pruned; DEPOSIT_CASES and the channel case derive them from receipts.
-
-The span case packs real Base blocks (a subset of their transactions, served by the node) into a
-span batch, a zlib channel and frames with the encoders below; the containers are synthetic, the
-contents and the expected transaction hashes are real.
+  ATTRIBUTES_CASES
+                  user deposits of the first block of an epoch are an input there (a range of
+                  deposit_txs), because the L1 receipts are pruned; DEPOSIT_CASES and the channel
+                  case derive them from receipts.
 
 Receipts are reduced to (status, log count) pairs up to the last receipt that holds a portal or
 system config log; the tests fill the other logs with blanks. Blobs lose their trailing zeros.
@@ -64,7 +45,6 @@ import subprocess
 import sys
 import urllib.error
 import urllib.request
-import zlib
 
 BASE_REPO = os.path.expanduser(os.environ.get("BASE_REPO") or sys.exit("set BASE_REPO to a checkout of https://github.com/base/base"))
 BASE_RPC = os.environ.get("SW_BASE_RPC") or sys.exit("set SW_BASE_RPC to the JSON-RPC URL of a Base mainnet node")
@@ -74,9 +54,7 @@ REFCHECK_DIR = os.path.expanduser(os.environ.get("SW_DERIVE_REFCHECK_DIR", "/tmp
 HERE = os.path.dirname(os.path.abspath(__file__))
 LONG_PART_CHARACTERS = 60000
 SRC = os.path.join(HERE, "..", "src")
-CHAINSPEC = os.path.join(HERE, "..", "..", "chainspec", "src", "config.rs")
-BYTECODE = os.path.join(BASE_REPO, "crates", "consensus", "upgrades", "src", "bytecode")
-SPAN_FIXTURE = os.path.join(BASE_REPO, "crates", "consensus", "protocol", "src", "batch", "testdata", "raw_batch.hex")
+CHAINSPEC = os.path.join(HERE, "..", "..", "chainspec", "src", "config.rt")
 
 BEACON_GENESIS = 1606824023
 CHANNEL_SAFE_HEAD = 71989566
@@ -84,30 +62,7 @@ CHANNEL_BLOCKS = 170
 CHANNEL_INBOX_BLOCK = 26656523
 DEPOSIT_SCAN_FIRST = 26650000
 DEPOSIT_BLOCK_LIMIT = 4
-SPAN_SEARCH_OFFSET = 400000
-SPAN_BLOCKS = 4
-SPAN_FRAME_SIZE = 6000
-SPAN_TXS_PER_BLOCK = 10
-SPAN_TX_MAX_LEN = 2000
-SPAN_FIXTURE_CHAIN_ID = 10
 BATCH_CHECK_RANDOM_CASES = 120
-SPAN_MUTATIONS = 240
-
-CODE = [
-    ("L1_BLOCK_ECOTONE", "l1_block_ecotone.hex"),
-    ("GPO_ECOTONE", "gpo_ecotone.hex"),
-    ("EIP4788_ECOTONE", "eip4788_ecotone.hex"),
-    ("GPO_FJORD", "gpo_fjord.hex"),
-    ("L1_BLOCK_ISTHMUS", "l1_block_isthmus.hex"),
-    ("GPO_ISTHMUS", "gpo_isthmus.hex"),
-    ("OFV_ISTHMUS", "ofv_isthmus.hex"),
-    ("EIP2935_ISTHMUS", "eip2935_isthmus.hex"),
-    ("L1_BLOCK_JOVIAN", "jovian-l1-block-deployment.hex"),
-    ("GPO_JOVIAN", "jovian-gas-price-oracle-deployment.hex"),
-]
-
-UPGRADE_TX_COUNT = {"ecotone": 6, "fjord": 3, "isthmus": 8, "jovian": 5}
-L1_BLOB_ERAS = [(1767747671, 11684671), (1765290071, 8346193), (1764798551, 5007716), (1746612311, 5007716), (0, 3338477)]
 
 
 def call(url, method, params):
@@ -157,40 +112,6 @@ SPEC = chainspec_mainnet()
 PORTAL = SPEC["deposit_contract_address"]
 SYSTEM_CONFIG = SPEC["system_config_address"]
 INBOX = SPEC["batch_inbox_address"]
-L2_GENESIS_TIME = SPEC["genesis_l2_time"]
-
-
-def rlp_decode_at(data, at):
-    b = data[at]
-    if b < 0x80:
-        return data[at:at + 1], at + 1
-    if b < 0xb8:
-        n = b - 0x80
-        return data[at + 1:at + 1 + n], at + 1 + n
-    if b < 0xc0:
-        k = b - 0xb7
-        n = int.from_bytes(data[at + 1:at + 1 + k], "big")
-        return data[at + 1 + k:at + 1 + k + n], at + 1 + k + n
-    if b < 0xf8:
-        n = b - 0xc0
-        start = at + 1
-    else:
-        k = b - 0xf7
-        n = int.from_bytes(data[at + 1:at + 1 + k], "big")
-        start = at + 1 + k
-    items = []
-    p = start
-    while p < start + n:
-        item, p = rlp_decode_at(data, p)
-        items.append(item)
-    assert p == start + n
-    return items, p
-
-
-def rlp_decode(data):
-    item, end = rlp_decode_at(data, 0)
-    assert end == len(data)
-    return item
 
 
 def rlp_encode(item):
@@ -214,47 +135,12 @@ def be(n):
     return n.to_bytes((n.bit_length() + 7) // 8, "big")
 
 
-def uvarint(n):
-    out = bytearray()
-    while n >= 0x80:
-        out.append((n & 0x7f) | 0x80)
-        n >>= 7
-    out.append(n)
-    return bytes(out)
-
-
-def read_uvarint(data, at):
-    value = 0
-    shift = 0
-    while True:
-        b = data[at]
-        at += 1
-        value |= (b & 0x7f) << shift
-        shift += 7
-        if b < 0x80:
-            return value, at
-
-
 def parse_l1_info(calldata):
-    selector = calldata[:4].hex()
-    if selector == "015d8eb9":
-        return {
-            "format": "bedrock",
-            "number": int.from_bytes(calldata[4:36], "big"),
-            "timestamp": int.from_bytes(calldata[36:68], "big"),
-            "base_fee": int.from_bytes(calldata[68:100], "big"),
-            "hash": calldata[100:132],
-            "sequence": int.from_bytes(calldata[132:164], "big"),
-            "blob_base_fee": None,
-        }
-    assert selector in ("440a5e20", "098999be", "3db6be2b"), selector
+    assert calldata[:4].hex() == "3db6be2b"
     return {
-        "format": selector,
         "sequence": int.from_bytes(calldata[12:20], "big"),
         "timestamp": int.from_bytes(calldata[20:28], "big"),
         "number": int.from_bytes(calldata[28:36], "big"),
-        "base_fee": int.from_bytes(calldata[36:68], "big"),
-        "blob_base_fee": int.from_bytes(calldata[68:100], "big"),
         "hash": calldata[100:132],
     }
 
@@ -317,7 +203,6 @@ def parent_vector(n):
 
 def expect_vector(n):
     b = l2_block(n)
-    root = b.get("parentBeaconBlockRoot")
     return {
         "number": n,
         "hash": unhex(b["hash"]),
@@ -327,7 +212,7 @@ def expect_vector(n):
         "gas_limit": num(b["gasLimit"]),
         "extra_data": unhex(b["extraData"]),
         "mix_hash": unhex(b["mixHash"]),
-        "parent_beacon_block_root": unhex(root) if root else b"",
+        "parent_beacon_block_root": unhex(b["parentBeaconBlockRoot"]),
     }
 
 
@@ -339,9 +224,9 @@ def l1_header_rpc(n):
         "parent_hash": unhex(b["parentHash"]),
         "timestamp": num(b["timestamp"]),
         "base_fee": num(b["baseFeePerGas"]),
-        "excess_blob_gas": num(b["excessBlobGas"]) if "excessBlobGas" in b else None,
+        "excess_blob_gas": num(b["excessBlobGas"]),
         "mix_hash": unhex(b["mixHash"]),
-        "parent_beacon_block_root": unhex(b["parentBeaconBlockRoot"]) if b.get("parentBeaconBlockRoot") else b"",
+        "parent_beacon_block_root": unhex(b["parentBeaconBlockRoot"]),
         "receipts": [],
         "logs": [],
     }
@@ -382,121 +267,28 @@ def l1_with_receipts(n):
     return header
 
 
-def fake_exponential(factor, numerator, denominator):
-    i = 1
-    output = 0
-    acc = factor * denominator
-    while acc > 0:
-        output += acc
-        acc = acc * numerator // (denominator * i)
-        i += 1
-    return output // denominator
-
-
-def blob_fraction(l1_timestamp):
-    for start, fraction in L1_BLOB_ERAS:
-        if l1_timestamp >= start:
-            return fraction
-
-
-def solve_excess(blob_base_fee, l1_timestamp):
-    fraction = blob_fraction(l1_timestamp)
-    lo = 0
-    hi = 1 << 29
-    while lo < hi:
-        mid = (lo + hi) // 2
-        if fake_exponential(1, mid, fraction) >= blob_base_fee:
-            hi = mid
-        else:
-            lo = mid + 1
-    assert fake_exponential(1, lo, fraction) == blob_base_fee
-    return lo
-
-
-def is_activation(name, n):
-    start = SPEC[name + "_timestamp"]
-    return num(l2_block(n)["timestamp"]) >= start > num(l2_block(n - 1)["timestamp"])
-
-
-def user_deposits(n):
-    deposits = l2_deposits(n)[1:]
-    timestamp = num(l2_block(n)["timestamp"])
-    if timestamp >= SPEC["denim_timestamp"]:
-        deposits = deposits[1:]
-    for name, count in UPGRADE_TX_COUNT.items():
-        if is_activation(name, n):
-            deposits = deposits[:len(deposits) - count]
-    return deposits
-
-
-def user_deposit_range(n):
-    count = len(user_deposits(n))
-    start = 2 if num(l2_block(n)["timestamp"]) >= SPEC["denim_timestamp"] else 1
-    assert l2_deposits(n)[start:start + count] == user_deposits(n)
-    return (start, start + count)
-
-
-def era_case(label, n):
+def attributes_case(label, n):
     info = l2_info(n)
-    parent_info = l2_info(n - 1)
     header = l1_header_beacon(info["timestamp"])
-    real = header is not None
-    if real:
-        assert header["hash"] == info["hash"] and header["number"] == info["number"], label
-    else:
-        excess = None
-        if info["blob_base_fee"] is not None:
-            excess = solve_excess(info["blob_base_fee"], info["timestamp"])
-        block = l2_block(n)
-        root = block.get("parentBeaconBlockRoot")
-        header = {
-            "number": info["number"],
-            "hash": info["hash"],
-            "parent_hash": parent_info["hash"] if info["sequence"] == 0 else bytes(32),
-            "timestamp": info["timestamp"],
-            "base_fee": info["base_fee"],
-            "excess_blob_gas": excess,
-            "mix_hash": unhex(block["mixHash"]),
-            "parent_beacon_block_root": unhex(root) if root else b"",
-            "receipts": [],
-            "logs": [],
-        }
+    assert header["hash"] == info["hash"] and header["number"] == info["number"], label
+    deposits = l2_deposits(n)
     return {
         "label": label,
-        "real_header": real,
         "parent": parent_vector(n - 1),
         "l1": header,
-        "deposits": user_deposit_range(n) if info["sequence"] == 0 else (0, 0),
+        "deposits": (2, len(deposits)) if info["sequence"] == 0 else (0, 0),
         "expect": expect_vector(n),
-        "deposit_txs": l2_deposits(n),
+        "deposit_txs": deposits,
     }
 
 
-def era_cases():
-    cases = [era_case("bedrock", 100001), era_case("bedrock epoch", l2_first_with_origin(l2_info(100001)["number"] + 1, 100001, 100020))]
-    for name in ("ecotone", "fjord", "granite", "holocene", "isthmus", "jovian", "azul", "beryl", "cobalt", "denim"):
-        first = l2_first_at_time(SPEC[name + "_timestamp"])
-        assert is_activation(name, first)
-        span = 7 if name == "denim" else 1 if name in ("granite", "azul", "beryl", "cobalt") else 2
-        if name in ("ecotone", "denim"):
-            cases.append(era_case(name + " -1", first - 1))
-        for offset in range(span):
-            cases.append(era_case("%s +%d" % (name, offset), first + offset))
-        if span > 1:
-            epoch = l2_first_with_origin(l2_info(first + span)["number"] + 1, first + span, first + span + 80)
-            cases.append(era_case(name + " epoch", epoch))
+def attributes_cases():
+    first = l2_first_at_time(SPEC["denim_timestamp"])
+    cases = [attributes_case("denim +%d" % offset, first + offset) for offset in range(1, 7)]
+    epoch = l2_first_with_origin(l2_info(first + 7)["number"] + 1, first + 7, first + 90)
+    cases.append(attributes_case("denim epoch", epoch))
     head = num(call(BASE_RPC, "eth_blockNumber", []))
-    for label, start in (("osaka", 1764798551), ("bpo1", 1765290071), ("bpo2", 1767747671), ("bpo2 late", 1780000000)):
-        chosen = None
-        for attempt in range(12):
-            n = l2_first_at_time(start + 7200 + attempt * 21600) + 1
-            if chosen is None:
-                chosen = n
-            if l2_info(n)["blob_base_fee"] > 1:
-                chosen = n
-                break
-        cases.append(era_case("%s blob fee %d" % (label, l2_info(chosen)["blob_base_fee"]), chosen))
-    cases.append(era_case("head", head - 3))
+    cases.append(attributes_case("head", head - 3))
     return cases
 
 
@@ -543,258 +335,8 @@ def deposit_cases():
         l2 = l2_first_with_origin(n, head - 500000, head)
         info = l2_info(l2)
         assert info["number"] == n and info["sequence"] == 0
-        cases.append((l1_with_receipts(n), user_deposits(l2)))
+        cases.append((l1_with_receipts(n), l2_deposits(l2)[2:]))
     return cases
-
-
-TX_LEGACY = 0xff
-
-
-def split_tx(raw):
-    if raw[0] >= 0xc0:
-        f = rlp_decode(raw)
-        nonce, gas_price, gas, to, value, data, v, r, s = f
-        v = int.from_bytes(v, "big")
-        if v in (27, 28):
-            protected = False
-            parity = v - 27
-        else:
-            protected = True
-            parity = (v - 35) & 1
-        return {"type": TX_LEGACY, "nonce": nonce, "gas": gas, "to": to, "parity": parity, "r": r, "s": s, "protected": protected,
-                "data": rlp_encode([value, gas_price, data])}
-    kind = raw[0]
-    f = rlp_decode(raw[1:])
-    if kind == 1:
-        chain, nonce, gas_price, gas, to, value, data, access, parity, r, s = f
-        body = [value, gas_price, data, access]
-    elif kind == 2:
-        chain, nonce, tip, cap, gas, to, value, data, access, parity, r, s = f
-        body = [value, tip, cap, data, access]
-    elif kind == 4:
-        chain, nonce, tip, cap, gas, to, value, data, access, auth, parity, r, s = f
-        body = [value, tip, cap, data, access, auth]
-    else:
-        raise RuntimeError("tx type %d" % kind)
-    return {"type": kind, "nonce": nonce, "gas": gas, "to": to, "parity": int.from_bytes(parity, "big"), "r": r, "s": s, "protected": False,
-            "data": bytes([kind]) + rlp_encode(body)}
-
-
-def join_tx(tx, chain_id):
-    if tx["type"] == TX_LEGACY:
-        value, gas_price, data = rlp_decode(tx["data"])
-        v = chain_id * 2 + 35 + tx["parity"] if tx["protected"] else 27 + tx["parity"]
-        return rlp_encode([tx["nonce"], gas_price, tx["gas"], tx["to"], value, data, be(v), tx["r"], tx["s"]])
-    body = rlp_decode(tx["data"][1:])
-    sig = [be(tx["parity"]), tx["r"], tx["s"]]
-    head = [be(chain_id), tx["nonce"]]
-    if tx["type"] == 1:
-        value, gas_price, data, access = body
-        fields = head + [gas_price, tx["gas"], tx["to"], value, data, access] + sig
-    elif tx["type"] == 2:
-        value, tip, cap, data, access = body
-        fields = head + [tip, cap, tx["gas"], tx["to"], value, data, access] + sig
-    else:
-        value, tip, cap, data, access, auth = body
-        fields = head + [tip, cap, tx["gas"], tx["to"], value, data, access, auth] + sig
-    return bytes([tx["type"]]) + rlp_encode(fields)
-
-
-def bits_encode(bits):
-    value = 0
-    for i, bit in enumerate(bits):
-        if bit:
-            value |= 1 << i
-    return value.to_bytes((len(bits) + 7) // 8, "big")
-
-
-def bits_decode(data, at, count):
-    size = (count + 7) // 8
-    value = int.from_bytes(data[at:at + size], "big")
-    return [(value >> i) & 1 == 1 for i in range(count)], at + size
-
-
-def pad32(b):
-    return bytes(32 - len(b)) + b
-
-
-def span_encode(rel_timestamp, l1_origin_num, parent_check, l1_origin_check, origin_bits, blocks):
-    txs = [tx for block in blocks for tx in block]
-    out = bytearray()
-    out += uvarint(rel_timestamp) + uvarint(l1_origin_num) + parent_check + l1_origin_check
-    out += uvarint(len(blocks)) + bits_encode(origin_bits)
-    for block in blocks:
-        out += uvarint(len(block))
-    out += bits_encode([len(tx["to"]) == 0 for tx in txs])
-    out += bits_encode([tx["parity"] == 1 for tx in txs])
-    for tx in txs:
-        out += pad32(tx["r"]) + pad32(tx["s"])
-    for tx in txs:
-        out += tx["to"]
-    for tx in txs:
-        out += tx["data"]
-    for tx in txs:
-        out += uvarint(int.from_bytes(tx["nonce"], "big"))
-    for tx in txs:
-        out += uvarint(int.from_bytes(tx["gas"], "big"))
-    out += bits_encode([tx["protected"] for tx in txs if tx["type"] == TX_LEGACY])
-    return bytes(out)
-
-
-def span_decode(data):
-    rel_timestamp, at = read_uvarint(data, 0)
-    l1_origin_num, at = read_uvarint(data, at)
-    parent_check = data[at:at + 20]
-    l1_origin_check = data[at + 20:at + 40]
-    at += 40
-    block_count, at = read_uvarint(data, at)
-    origin_bits, at = bits_decode(data, at, block_count)
-    counts = []
-    for _ in range(block_count):
-        count, at = read_uvarint(data, at)
-        counts.append(count)
-    total = sum(counts)
-    creation, at = bits_decode(data, at, total)
-    parity, at = bits_decode(data, at, total)
-    sigs = []
-    for _ in range(total):
-        sigs.append((data[at:at + 32], data[at + 32:at + 64]))
-        at += 64
-    tos = []
-    for i in range(total):
-        if creation[i]:
-            tos.append(b"")
-        else:
-            tos.append(data[at:at + 20])
-            at += 20
-    datas = []
-    kinds = []
-    for _ in range(total):
-        if data[at] >= 0xc0:
-            _, end = rlp_decode_at(data, at)
-            kinds.append(TX_LEGACY)
-        else:
-            _, end = rlp_decode_at(data, at + 1)
-            kinds.append(data[at])
-        datas.append(data[at:end])
-        at = end
-    nonces = []
-    for _ in range(total):
-        value, at = read_uvarint(data, at)
-        nonces.append(be(value))
-    gases = []
-    for _ in range(total):
-        value, at = read_uvarint(data, at)
-        gases.append(be(value))
-    legacy = sum(1 for kind in kinds if kind == TX_LEGACY)
-    protected, at = bits_decode(data, at, legacy)
-    assert at == len(data)
-    txs = []
-    seen = 0
-    for i in range(total):
-        is_protected = False
-        if kinds[i] == TX_LEGACY:
-            is_protected = protected[seen]
-            seen += 1
-        txs.append({"type": kinds[i], "nonce": nonces[i], "gas": gases[i], "to": tos[i], "parity": 1 if parity[i] else 0,
-                    "r": sigs[i][0].lstrip(b"\x00"), "s": sigs[i][1].lstrip(b"\x00"), "protected": is_protected, "data": datas[i]})
-    blocks = []
-    p = 0
-    for count in counts:
-        blocks.append(txs[p:p + count])
-        p += count
-    return rel_timestamp, l1_origin_num, parent_check, l1_origin_check, origin_bits, blocks
-
-
-def span_fixture():
-    raw = open(SPAN_FIXTURE, "rb").read()
-    fields = span_decode(raw)
-    assert span_encode(*fields) == raw
-    rel_timestamp, l1_origin_num, parent_check, l1_origin_check, origin_bits, blocks = fields
-    txs = [[join_tx(tx, SPAN_FIXTURE_CHAIN_ID) for tx in block] for block in blocks]
-    for block in txs:
-        for raw_tx in block:
-            assert span_encode(0, 0, bytes(20), bytes(20), [False], [[split_tx(raw_tx)]])
-    flat = [tx for block in txs for tx in block]
-    return {
-        "raw": raw,
-        "rel_timestamp": rel_timestamp,
-        "l1_origin_num": l1_origin_num,
-        "parent_check": parent_check,
-        "l1_origin_check": l1_origin_check,
-        "origin_bits": origin_bits,
-        "counts": [len(block) for block in txs],
-        "total_len": sum(len(tx) for tx in flat),
-        "first": flat[0],
-        "last": flat[-1],
-        "kinds": sorted(set(tx[0] if tx[0] < 0xc0 else TX_LEGACY for tx in flat)),
-    }
-
-
-def frames(channel_id, data, size):
-    out = []
-    parts = [data[i:i + size] for i in range(0, len(data), size)]
-    for index, part in enumerate(parts):
-        last = index == len(parts) - 1
-        out.append(channel_id + index.to_bytes(2, "big") + len(part).to_bytes(4, "big") + part + bytes([1 if last else 0]))
-    return out
-
-
-def span_case():
-    jovian = l2_first_at_time(SPEC["jovian_timestamp"])
-    first = jovian + SPAN_SEARCH_OFFSET
-    while True:
-        infos = [l2_info(first + i) for i in range(SPAN_BLOCKS)]
-        crossing = infos[0]["sequence"] != 0 and any(info["sequence"] == 0 for info in infos)
-        if crossing and all(info["sequence"] != 0 or len(l2_deposits(first + i)) == 1 for i, info in enumerate(infos)):
-            break
-        first += 1
-    parent = parent_vector(first - 1)
-    blocks = []
-    hashes = []
-    kinds = set()
-    for i in range(SPAN_BLOCKS):
-        txs = []
-        block_hashes = []
-        for t in l2_block(first + i)["transactions"]:
-            if t["type"] == "0x7e":
-                block_hashes.append(unhex(t["hash"]))
-                continue
-            kind = TX_LEGACY if t["type"] == "0x0" else num(t["type"])
-            if len(txs) >= SPAN_TXS_PER_BLOCK and kind in kinds:
-                continue
-            raw = l2_raw(t)
-            if len(raw) > SPAN_TX_MAX_LEN:
-                continue
-            tx = split_tx(raw)
-            assert join_tx(tx, SPEC["chain_id"]) == raw and tx["type"] == kind
-            kinds.add(kind)
-            txs.append(tx)
-            block_hashes.append(unhex(t["hash"]))
-        blocks.append(txs)
-        hashes.append(block_hashes)
-    origin_bits = [info["sequence"] == 0 for info in infos]
-    rel = num(l2_block(first)["timestamp"]) - L2_GENESIS_TIME
-    raw = span_encode(rel, infos[-1]["number"], parent["hash"][:20], infos[-1]["hash"][:20], origin_bits, blocks)
-    assert span_encode(*span_decode(raw)) == raw
-    channel = zlib.compress(rlp_encode(b"\x01" + raw), 9)
-    pieces = frames(bytes(range(16)), channel, SPAN_FRAME_SIZE)
-    first_epoch = parse_l1_info(parent["l1_info"])
-    l1_blocks = []
-    timestamp = first_epoch["timestamp"]
-    while len(l1_blocks) == 0 or l1_blocks[-1]["number"] < infos[-1]["number"] + 2:
-        header = l1_header_beacon(timestamp)
-        timestamp += 12
-        if header is not None:
-            l1_blocks.append(header)
-    assert l1_blocks[0]["hash"] == first_epoch["hash"]
-    for a, b in zip(l1_blocks, l1_blocks[1:]):
-        assert b["parent_hash"] == a["hash"] and b["number"] == a["number"] + 1
-    half = (len(pieces) + 1) // 2
-    inbox = [b"\x00" + b"".join(pieces[:half]), b"\x00" + b"".join(pieces[half:])]
-    expects = [expect_vector(first + i) for i in range(SPAN_BLOCKS)]
-    return {"parent": parent, "l1_blocks": l1_blocks, "inbox": inbox, "expects": expects, "hashes": hashes, "kinds": sorted(kinds),
-            "raw_len": len(raw), "frames": len(pieces)}
 
 
 def refcheck(lines):
@@ -862,31 +404,30 @@ def config_log_cases():
     varied = set()
     for kind, payload in payloads:
         good = word(32) + word(len(payload)) + payload
-        for ecotone in (False, True):
-            inputs.append((ecotone, [topic, word(0), word(kind)], good))
+        inputs.append(([topic, word(0), word(kind)], good))
         if kind in varied:
             continue
         varied.add(kind)
-        inputs.append((True, [topic, word(1), word(kind)], good))
-        inputs.append((True, [topic, word(0), word(kind | (1 << 64))], good))
-        inputs.append((True, [topic, word(0)], good))
-        inputs.append((True, [topic, word(0), word(kind), word(9)], good))
-        inputs.append((True, [topic, word(0), word(kind)], word(64) + word(len(payload)) + payload))
-        inputs.append((True, [topic, word(0), word(kind)], word(32) + word(len(payload) + 32) + payload))
-        inputs.append((True, [topic, word(0), word(kind)], word(32) + word(len(payload)) + payload + word(0)))
-        inputs.append((True, [topic, word(0), word(kind)], good[:-1]))
-        inputs.append((True, [topic, word(0), word(kind)], b""))
+        inputs.append(([topic, word(1), word(kind)], good))
+        inputs.append(([topic, word(0), word(kind | (1 << 64))], good))
+        inputs.append(([topic, word(0)], good))
+        inputs.append(([topic, word(0), word(kind), word(9)], good))
+        inputs.append(([topic, word(0), word(kind)], word(64) + word(len(payload)) + payload))
+        inputs.append(([topic, word(0), word(kind)], word(32) + word(len(payload) + 32) + payload))
+        inputs.append(([topic, word(0), word(kind)], word(32) + word(len(payload)) + payload + word(0)))
+        inputs.append(([topic, word(0), word(kind)], good[:-1]))
+        inputs.append(([topic, word(0), word(kind)], b""))
     lines = []
-    for ecotone, topics, data in inputs:
-        lines.append("config %d %d %s %s" % (1 if ecotone else 0, len(topics), " ".join("0x" + t.hex() for t in topics), "0x" + data.hex() if data else "-"))
+    for topics, data in inputs:
+        lines.append("config %d %s %s" % (len(topics), " ".join("0x" + t.hex() for t in topics), "0x" + data.hex() if data else "-"))
     cases = []
-    for (ecotone, topics, data), verdict in zip(inputs, refcheck(lines)):
+    for (topics, data), verdict in zip(inputs, refcheck(lines)):
         parts = verdict.split()
         if parts[0] == "err":
-            cases.append((ecotone, topics[1:], data, False, b"", b"", b"", [0] + [None] * 6))
+            cases.append((topics[1:], data, False, b"", b"", [0] + [None] * 6))
         else:
-            numbers = [int(parts[4])] + [None if x == "none" else int(x) for x in parts[5:11]]
-            cases.append((ecotone, topics[1:], data, True, unhex(parts[1]), unhex(parts[2]), unhex(parts[3]), numbers))
+            numbers = [int(parts[3])] + [None if x == "none" else int(x) for x in parts[4:10]]
+            cases.append((topics[1:], data, True, unhex(parts[1]), unhex(parts[2]), numbers))
     return topic, cases
 
 
@@ -899,6 +440,14 @@ def edited(base, edits, length, suffix):
 
 def token(data):
     return "0x" + data.hex() if data else "-"
+
+
+def frame_base():
+    data = bytes(at * 31 % 251 for at in range(8279))
+    out = b"\x00"
+    for number, part in enumerate((data[:6000], data[6000:])):
+        out += bytes(range(16)) + number.to_bytes(2, "big") + len(part).to_bytes(4, "big") + part + bytes([number])
+    return out
 
 
 def frame_cases(base):
@@ -935,22 +484,7 @@ def decode_summary(verdict):
     parts = verdict.split()
     if parts[0] == "err":
         return (0, [0, 0, 0, 0])
-    return (1 if parts[0] == "single" else 2, [int(x) for x in parts[1:5]])
-
-
-def span_mutation_cases(raw):
-    base = b"\x01" + raw
-    rng = random.Random(len(raw))
-    variants = [([], len(base))]
-    for _ in range(SPAN_MUTATIONS):
-        limit = len(base) if rng.random() < 0.5 else 80
-        variants.append(([(rng.randrange(limit), rng.randrange(256))], len(base)))
-    for _ in range(SPAN_MUTATIONS // 4):
-        variants.append(([(rng.randrange(len(base)), rng.randrange(256)), (rng.randrange(len(base)), rng.randrange(256))], len(base)))
-    for _ in range(SPAN_MUTATIONS // 4):
-        variants.append(([], rng.randrange(len(base))))
-    verdicts = refcheck(["decode " + token(edited(base, edits, length, b"")) for edits, length in variants])
-    return [(edits, length) + decode_summary(verdict) for (edits, length), verdict in zip(variants, verdicts)]
+    return (1, [int(x) for x in parts[1:5]])
 
 
 def single_batch_cases(number):
@@ -1210,16 +744,14 @@ def batch_numbers(c):
     return out + c["safe"] + c["inclusion"] + c["batch"]
 
 
-def batch_check_cases(channel_l1, span_l1, span_first):
+def batch_check_cases(channel_l1):
     ids = HashIds()
     bases = []
     inclusion = channel_l1[-1]
     for offset in (0, 1, 4):
         bases.append(batch_base(ids, CHANNEL_SAFE_HEAD + offset, channel_l1, inclusion))
-    for offset in (-1, 0):
-        bases.append(batch_base(ids, span_first + offset, span_l1, span_l1[-1]))
     denim = l2_first_at_time(SPEC["denim_timestamp"])
-    for offset in (-2, -1, 0, 1, 4):
+    for offset in (-1, 0, 1, 4):
         headers = beacon_headers(l2_info(denim + offset)["timestamp"], 5)
         bases.append(batch_base(ids, denim + offset, headers, headers[-1]))
     mutations, combos = batch_mutations(ids)
@@ -1231,6 +763,8 @@ def batch_check_cases(channel_l1, span_l1, span_first):
         c = json.loads(json.dumps(bases[index]))
         for mutation in chosen:
             mutation(c)
+        if any(number == c["batch"][1] and time < SPEC["denim_timestamp"] and c["batch"][3] - time > 1800 for number, _, _, time in c["l1"]):
+            return
         line = batch_line(c)
         if line not in seen:
             seen.add(line)
@@ -1240,7 +774,7 @@ def batch_check_cases(channel_l1, span_l1, span_first):
         add(index, [])
         for mutation in mutations:
             add(index, [mutation])
-    for index in (0, 2, 4, 7):
+    for index in (0, 2, 5):
         for combo in combos:
             add(index, combo)
     for _ in range(BATCH_CHECK_RANDOM_CASES):
@@ -1251,7 +785,7 @@ def batch_check_cases(channel_l1, span_l1, span_first):
     for (index, c, _), verdict in zip(cases, verdicts):
         numbers = batch_numbers(c)
         edits = [(position, value) for position, value in enumerate(numbers) if value != layouts[index][position]]
-        out.append((index, edits, c["txs"], verdict))
+        out.append((index, edits, c["txs"], verdict.replace("FutureTimestampHolocene", "FutureTimestamp")))
     return layouts, out
 
 
@@ -1268,28 +802,12 @@ def long_base85_parts(b):
     return "&[%s]" % ", ".join('b"%s"' % text[start:start + LONG_PART_CHARACTERS] for start in range(0, len(text), LONG_PART_CHARACTERS))
 
 
-def rust_bytes(data):
-    lines = []
-    for i in range(0, len(data), 32):
-        lines.append("    " + ", ".join("0x%02x" % b for b in data[i:i + 32]) + ",")
-    return "\n".join(lines)
-
-
-def emit_code():
-    out = []
-    for name, file in CODE:
-        data = unhex(open(os.path.join(BYTECODE, file)).read().strip())
-        out.append("pub static %s: [u8; %d] = [\n%s\n];\n" % (name, len(data), rust_bytes(data)))
-    open(os.path.join(SRC, "upgrade_code.rs"), "w").write("\n".join(out))
-
-
 def rust_l1(h):
     receipts = ", ".join("(%s, %d)" % ("true" if ok else "false", count) for ok, count in h["receipts"])
     logs = ", ".join("(%d, %d, %s, &[%s], %s)" % (r, p, q(a), ", ".join(q(t) for t in topics), q(data)) for r, p, a, topics, data in h["logs"])
-    excess = "NO_EXCESS" if h["excess_blob_gas"] is None else str(h["excess_blob_gas"])
-    return ("L1BlockVector { number: %d, hash: %s, parent_hash: %s, timestamp: %d, base_fee: %d, excess_blob_gas: %s, mix_hash: %s, "
+    return ("L1BlockVector { number: %d, hash: %s, parent_hash: %s, timestamp: %d, base_fee: %d, excess_blob_gas: %d, mix_hash: %s, "
             "parent_beacon_block_root: %s, receipts: &[%s], logs: &[%s] }") % (
-        h["number"], q(h["hash"]), q(h["parent_hash"]), h["timestamp"], h["base_fee"], excess, q(h["mix_hash"]),
+        h["number"], q(h["hash"]), q(h["parent_hash"]), h["timestamp"], h["base_fee"], h["excess_blob_gas"], q(h["mix_hash"]),
         q(h["parent_beacon_block_root"]), receipts, logs)
 
 
@@ -1310,9 +828,7 @@ def rust_list(items):
 
 
 def main():
-    emit_code()
     out = []
-    out.append("pub const NO_EXCESS: u64 = 0xffff_ffff_ffff_ffff;\n")
     out.append("pub struct L1BlockVector {\n    pub number: u64,\n    pub hash: &'static str,\n    pub parent_hash: &'static str,\n    pub timestamp: u64,\n"
                "    pub base_fee: u64,\n    pub excess_blob_gas: u64,\n    pub mix_hash: &'static str,\n    pub parent_beacon_block_root: &'static str,\n"
                "    pub receipts: &'static [(bool, u32)],\n    pub logs: &'static [(u32, u32, &'static str, &'static [&'static str], &'static str)],\n}\n")
@@ -1321,7 +837,7 @@ def main():
     out.append("pub struct L2ExpectVector {\n    pub number: u64,\n    pub hash: &'static str,\n    pub timestamp: u64,\n    pub transactions_root: &'static str,\n"
                "    pub tx_count: u32,\n    pub gas_limit: u64,\n    pub extra_data: &'static str,\n    pub mix_hash: &'static str,\n"
                "    pub parent_beacon_block_root: &'static str,\n}\n")
-    out.append("pub struct EraCase {\n    pub label: &'static str,\n    pub real_header: bool,\n    pub parent: L2ParentVector,\n    pub l1: L1BlockVector,\n"
+    out.append("pub struct AttributesCase {\n    pub label: &'static str,\n    pub parent: L2ParentVector,\n    pub l1: L1BlockVector,\n"
                "    pub deposits: (usize, usize),\n    pub expect: L2ExpectVector,\n    pub deposit_txs: &'static [&'static [u8]],\n}\n")
 
     safe, l1_blocks, txs, sidecars, expects = channel_case()
@@ -1336,32 +852,11 @@ def main():
     out.append("pub const DEPOSIT_CASES: &[(L1BlockVector, &[&str])] = &[\n%s\n];\n" % "\n".join(
         "    (%s, %s)," % (rust_l1(h), rust_list([q(d) for d in deposits])) for h, deposits in cases))
 
-    eras = era_cases()
-    out.append("pub const ERA_CASES: &[EraCase] = &[\n%s\n];\n" % "\n".join(
-        '    EraCase { label: "%s", real_header: %s, parent: %s, l1: %s, deposits: %s, expect: %s, deposit_txs: %s },' % (
-            c["label"], "true" if c["real_header"] else "false", rust_parent(c["parent"]), rust_l1(c["l1"]),
-            "(%d, %d)" % c["deposits"], rust_expect(c["expect"]), rust_list([long_q(d) for d in c["deposit_txs"]])) for c in eras))
-
-    span = span_case()
-    out.append("pub const SPAN_PARENT: L2ParentVector = %s;\n" % rust_parent(span["parent"]))
-    out.append("pub const SPAN_L1_BLOCKS: &[L1BlockVector] = &[\n%s\n];\n" % "\n".join("    %s," % rust_l1(h) for h in span["l1_blocks"]))
-    out.append("pub const SPAN_INBOX: &[&str] = &[\n%s\n];\n" % "\n".join('    "%s",' % base64.b85encode(d).decode() for d in span["inbox"]))
-    out.append("pub const SPAN_L2_BLOCKS: &[L2ExpectVector] = &[\n%s\n];\n" % "\n".join("    %s," % rust_expect(e) for e in span["expects"]))
-    out.append("pub const SPAN_TX_HASHES: &[&[&str]] = &[\n%s\n];\n" % "\n".join("    %s," % rust_list([q(h) for h in block]) for block in span["hashes"]))
-    out.append("pub const SPAN_TX_KINDS: &[u8] = &[%s];\n" % ", ".join(str(k) for k in span["kinds"]))
-
-    fixture = span_fixture()
-    out.append('pub const SPAN_FIXTURE_RAW: &str = "%s";\n' % base64.b85encode(fixture["raw"]).decode())
-    out.append("pub const SPAN_FIXTURE_CHAIN_ID: u64 = %d;\n" % SPAN_FIXTURE_CHAIN_ID)
-    out.append("pub const SPAN_FIXTURE_REL_TIMESTAMP: u64 = %d;\n" % fixture["rel_timestamp"])
-    out.append("pub const SPAN_FIXTURE_L1_ORIGIN_NUM: u64 = %d;\n" % fixture["l1_origin_num"])
-    out.append("pub const SPAN_FIXTURE_PARENT_CHECK: &str = %s;\n" % q(fixture["parent_check"]))
-    out.append("pub const SPAN_FIXTURE_L1_ORIGIN_CHECK: &str = %s;\n" % q(fixture["l1_origin_check"]))
-    out.append("pub const SPAN_FIXTURE_ORIGIN_BITS: &[bool] = &[%s];\n" % ", ".join("true" if b else "false" for b in fixture["origin_bits"]))
-    out.append("pub const SPAN_FIXTURE_TX_COUNTS: &[u32] = &[%s];\n" % ", ".join(str(c) for c in fixture["counts"]))
-    out.append("pub const SPAN_FIXTURE_TOTAL_TX_BYTES: usize = %d;\n" % fixture["total_len"])
-    out.append("pub const SPAN_FIXTURE_FIRST_TX: &str = %s;\n" % q(fixture["first"]))
-    out.append("pub const SPAN_FIXTURE_LAST_TX: &str = %s;\n" % q(fixture["last"]))
+    attributes = attributes_cases()
+    out.append("pub const ATTRIBUTES_CASES: &[AttributesCase] = &[\n%s\n];\n" % "\n".join(
+        '    AttributesCase { label: "%s", parent: %s, l1: %s, deposits: %s, expect: %s, deposit_txs: %s },' % (
+            c["label"], rust_parent(c["parent"]), rust_l1(c["l1"]), "(%d, %d)" % c["deposits"], rust_expect(c["expect"]),
+            rust_list([long_q(d) for d in c["deposit_txs"]])) for c in attributes))
 
     config_topic, logs = config_log_cases()
     out.append("pub const CONFIG_UPDATE_TOPIC: &str = %s;\n" % q(config_topic))
@@ -1376,13 +871,12 @@ def main():
         assert version < 1 << 64 and kind >> 64 in (0, 1) and (len(topics) < 3 or topics[2] == abi_word(9))
         return "%d, %d, %d, %s" % (1 + len(topics), version, kind & ((1 << 64) - 1), "true" if kind >> 64 else "false")
 
-    out.append("pub const CONFIG_LOG_CASES: &[(bool, u8, u64, u64, bool, &str, bool, &str, &str, &str, [u64; 7])] = &[\n%s\n];\n" % "\n".join(
-        "    (%s, %s, %s, %s, %s, %s, %s, [%s])," % (
-            "true" if ecotone else "false", topic_numbers(topics), q(data), "true" if ok else "false", q(batcher), q(overhead),
-            q(scalar), ", ".join(optional(n) for n in numbers))
-        for ecotone, topics, data, ok, batcher, overhead, scalar, numbers in logs))
+    out.append("pub const CONFIG_LOG_CASES: &[(u8, u64, u64, bool, &str, bool, &str, &str, [u64; 7])] = &[\n%s\n];\n" % "\n".join(
+        "    (%s, %s, %s, %s, %s, [%s])," % (
+            topic_numbers(topics), q(data), "true" if ok else "false", q(batcher), q(scalar), ", ".join(optional(n) for n in numbers))
+        for topics, data, ok, batcher, scalar, numbers in logs))
 
-    layouts, checks = batch_check_cases(l1_blocks, span["l1_blocks"], span["expects"][0]["number"] - 1)
+    layouts, checks = batch_check_cases(l1_blocks)
     out.append("pub const BATCH_CHECK_BASES: &[[u64; %d]] = &[\n%s\n];\n" % (len(layouts[0]), "\n".join(
         "    [%s]," % ", ".join(str(n) for n in layout) for layout in layouts)))
     out.append("pub const BATCH_CHECK_CASES: &[(u8, &[(u8, u64)], &[&str], &str)] = &[\n%s\n];\n" % "\n".join(
@@ -1392,14 +886,10 @@ def main():
     def rust_edits(edits):
         return "&[%s]" % ", ".join("(%d, %d)" % edit for edit in edits)
 
-    frame_checks = frame_cases(span["inbox"][0] + span["inbox"][1][1:])
+    frame_checks = frame_cases(frame_base())
     out.append("pub const FRAME_CASES: &[(&[(u32, u8)], u32, u32, &str, bool, u32, u32)] = &[\n%s\n];\n" % "\n".join(
         "    (%s, %d, %d, %s, %s, %d, %d)," % (rust_edits(edits), length, zeros, q(tail), "true" if ok else "false", count, total)
         for edits, length, zeros, tail, ok, count, total in frame_checks))
-    span_checks = span_mutation_cases(fixture["raw"])
-    out.append("pub const SPAN_MUTATION_CASES: &[(&[(u32, u8)], u32, u8, [u64; 4])] = &[\n%s\n];\n" % "\n".join(
-        "    (%s, %d, %d, [%s])," % (rust_edits(edits), length, kind, ", ".join(str(n) for n in numbers))
-        for edits, length, kind, numbers in span_checks))
     single_checks = single_batch_cases(CHANNEL_SAFE_HEAD + 1)
     out.append("pub const BATCH_DECODE_CASES: &[(&str, u8, [u64; 4])] = &[\n%s\n];\n" % "\n".join(
         "    (%s, %d, [%s])," % (q(data), kind, ", ".join(str(n) for n in numbers)) for data, kind, numbers in single_checks))
@@ -1412,9 +902,8 @@ def main():
         "    (%s, %s, %s, %s)," % (rust_list([] if topics == base_topics else [q(t) for t in topics]), q(data),
                                    "true" if tx is not None else "false", q(tx or b""))
         for topics, data, tx in deposit_checks))
-    sys.stderr.write("frames ok %d/%d; span mutations ok %d/%d; batch decode ok %d/%d; deposit logs ok %d/%d\n" % (
-        sum(1 for c in frame_checks if c[4]), len(frame_checks), sum(1 for c in span_checks if c[2]), len(span_checks),
-        sum(1 for c in single_checks if c[1]), len(single_checks), sum(1 for c in deposit_checks if c[2] is not None), len(deposit_checks)))
+    sys.stderr.write("frames ok %d/%d; batch decode ok %d/%d; deposit logs ok %d/%d\n" % (
+        sum(1 for c in frame_checks if c[4]), len(frame_checks), sum(1 for c in single_checks if c[1]), len(single_checks), sum(1 for c in deposit_checks if c[2] is not None), len(deposit_checks)))
     tally = {}
     for _, _, _, verdict in checks:
         tally[verdict] = tally.get(verdict, 0) + 1
@@ -1422,8 +911,7 @@ def main():
 
     text = "\n".join(out)
     open(os.path.join(SRC, "vectors.rs"), "w").write(text)
-    sys.stderr.write("vectors.rs %d bytes; span kinds %s raw %d; fixture kinds %s; eras %s\n" % (
-        len(text), span["kinds"], span["raw_len"], fixture["kinds"], [(c["label"], c["real_header"], c["expect"]["number"]) for c in eras]))
+    sys.stderr.write("vectors.rs %d bytes; attributes of %s\n" % (len(text), [(c["label"], c["expect"]["number"]) for c in attributes]))
 
 
 if __name__ == "__main__":

@@ -1,7 +1,8 @@
 use crate::{Error, from_coil};
 use coil::PAGE_SIZE;
 use coil::io::{read_full, write_all};
-use coil::map::{Live, PAGE_NUMBERS, lock};
+use coil::io::locked;
+use coil::map::{Live, PAGE_NUMBERS};
 use pagemap::number::MOST_SLOTS;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -102,7 +103,7 @@ impl Pages {
             step += 1;
         }
         if self.keep && count > 0 {
-            let mut runs = lock(&self.runs);
+            let mut runs = locked(self.runs.lock());
             let joined = match runs.last_mut() {
                 Some(last) => {
                     if last.first + last.count == first && last.slot + last.count == slot {
@@ -122,7 +123,7 @@ impl Pages {
     }
 
     pub fn take_runs(&self) -> Vec<Run> {
-        std::mem::take(&mut *lock(&self.runs))
+        std::mem::take(&mut *locked(self.runs.lock()))
     }
 
     pub fn lay(&self, run: &Run) -> Result<(), Error> {

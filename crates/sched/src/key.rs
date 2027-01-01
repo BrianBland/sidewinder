@@ -5,7 +5,7 @@ use evm::Address;
 use evm::B256;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum Key {
+pub enum Key {
     Account(Address),
     Slot(Address, [u64; 4]),
     Code(B256),

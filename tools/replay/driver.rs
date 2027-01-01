@@ -12,8 +12,6 @@ use evm::Env;
 use evm::Journal;
 use evm::NativeCall;
 use evm::NativeSet;
-use evm::PrecompileResult;
-use evm::PrecompileStatus;
 use evm::Spec;
 use evm::B256;
 use evm::KECCAK_EMPTY;
@@ -93,7 +91,7 @@ struct NativeProbe {
 
 impl NativeSet for NativeProbe {
     fn contains(&self, address: &Address) -> bool {
-        let found = native::NativeHost::has_native(&self.inner, address);
+        let found = self.inner.contains(address);
         if found {
             let mut touched = self.touched.borrow_mut();
             if !touched.contains(address) {
@@ -104,47 +102,12 @@ impl NativeSet for NativeProbe {
     }
 
     fn prewarmed(&self, address: &Address) -> bool {
-        native::NativeHost::warm_addresses(&self.inner).contains(address)
+        self.inner.prewarmed(address)
     }
 
-    fn run<D: Database>(
-        &self,
-        _journal: &mut Journal<D>,
-        _env: &Env,
-        _spec: &Spec,
-        _call: &NativeCall,
-        _input: &[u8],
-    ) -> PrecompileResult {
-        PrecompileResult { status: PrecompileStatus::Failure, gas_used: 0, output: Vec::new() }
-    }
-
-    fn run_native<D: Database>(
-        &self,
-        journal: &mut Journal<D>,
-        env: &Env,
-        _spec: &Spec,
-        call: &NativeCall,
-        input: &[u8],
-    ) -> evm::NativeResult {
-        let request = native::NativeRequest {
-            target: call.target,
-            storage_address: call.address,
-            caller: call.caller,
-            value: call.value,
-            is_static: call.is_static,
-            gas_limit: call.gas_limit,
-        };
-        let outcome = native::NativeHost::execute(&self.inner, journal, env, &request, input);
-        let status = match outcome.status {
-            native::NativeStatus::Success => PrecompileStatus::Success,
-            native::NativeStatus::Revert => PrecompileStatus::Revert,
-            native::NativeStatus::OutOfGas => PrecompileStatus::OutOfGas,
-            native::NativeStatus::Fatal => PrecompileStatus::Failure,
-        };
-        if std::env::var("SW_NATIVE_TRACE").is_ok() {
-            eprintln!("native to={} from={} in={} -> {} gas={} refund={} out={}", hex(&call.target), hex(&call.caller), hex(input), outcome.status as u8, outcome.gas_used, outcome.gas_refund, hex(outcome.output.as_slice()));
-        }
-        evm::NativeResult { status, gas_used: outcome.gas_used, gas_refund: outcome.gas_refund, output: outcome.output }
+    fn run<D: Database>(&self, journal: &mut Journal<D>, env: &Env, spec: &Spec, call: &NativeCall, input: &[u8]) -> evm::NativeResult {
+        let outcome = self.inner.run(journal, env, spec, call, input);
+        outcome
     }
 }
 
@@ -291,16 +254,16 @@ struct ReadySource<'a> {
 }
 
 impl<'a> sched::Source for ReadySource<'a> {
-    fn account(&mut self, address: &Address) -> sched::Fetch<Option<Option<AccountInfo>>> {
-        sched::Fetch::Ready(self.state.accounts.get(address).copied())
+    fn account(&mut self, address: &Address) -> sched::Read<Option<AccountInfo>> {
+        sched::Read::of(self.state.accounts.get(address).copied())
     }
 
-    fn storage(&mut self, address: &Address, slot: &U256) -> sched::Fetch<Option<U256>> {
-        sched::Fetch::Ready(self.state.storage.get(&(*address, slot.0)).copied())
+    fn storage(&mut self, address: &Address, slot: &U256) -> sched::Read<U256> {
+        sched::Read::of(self.state.storage.get(&(*address, slot.0)).copied())
     }
 
-    fn code(&mut self, code_hash: &B256) -> sched::Fetch<Option<Vec<u8>>> {
-        sched::Fetch::Ready(self.state.codes.get(code_hash).cloned())
+    fn code(&mut self, code_hash: &B256) -> sched::Read<Vec<u8>> {
+        sched::Read::of(self.state.codes.get(code_hash).cloned())
     }
 
     fn block_hash(&mut self, number: u64) -> Option<B256> {
@@ -339,16 +302,16 @@ impl<'a> LateSource<'a> {
 }
 
 impl<'a> sched::Source for LateSource<'a> {
-    fn account(&mut self, address: &Address) -> sched::Fetch<Option<Option<AccountInfo>>> {
-        if self.arrived((*address, None)) { self.inner.account(address) } else { sched::Fetch::Pending(0) }
+    fn account(&mut self, address: &Address) -> sched::Read<Option<AccountInfo>> {
+        if self.arrived((*address, None)) { self.inner.account(address) } else { sched::Read::Pending(0) }
     }
 
-    fn storage(&mut self, address: &Address, slot: &U256) -> sched::Fetch<Option<U256>> {
-        if self.arrived((*address, Some(slot.0))) { self.inner.storage(address, slot) } else { sched::Fetch::Pending(0) }
+    fn storage(&mut self, address: &Address, slot: &U256) -> sched::Read<U256> {
+        if self.arrived((*address, Some(slot.0))) { self.inner.storage(address, slot) } else { sched::Read::Pending(0) }
     }
 
-    fn code(&mut self, code_hash: &B256) -> sched::Fetch<Option<Vec<u8>>> {
-        if self.arrived(([0xc0; 20], Some(U256::from_be_bytes(code_hash).0))) { self.inner.code(code_hash) } else { sched::Fetch::Pending(0) }
+    fn code(&mut self, code_hash: &B256) -> sched::Read<Vec<u8>> {
+        if self.arrived(([0xc0; 20], Some(U256::from_be_bytes(code_hash).0))) { self.inner.code(code_hash) } else { sched::Read::Pending(0) }
     }
 
     fn block_hash(&mut self, number: u64) -> Option<B256> {
@@ -366,61 +329,10 @@ impl<'a> sched::Source for LateSource<'a> {
     }
 }
 
-struct PlainNatives {
-    inner: native::BaseNatives,
-}
-
-impl NativeSet for PlainNatives {
-    fn contains(&self, address: &Address) -> bool {
-        native::NativeHost::has_native(&self.inner, address)
-    }
-
-    fn prewarmed(&self, address: &Address) -> bool {
-        native::NativeHost::warm_addresses(&self.inner).contains(address)
-    }
-
-    fn run<D: Database>(
-        &self,
-        _journal: &mut Journal<D>,
-        _env: &Env,
-        _spec: &Spec,
-        _call: &NativeCall,
-        _input: &[u8],
-    ) -> PrecompileResult {
-        PrecompileResult { status: PrecompileStatus::Failure, gas_used: 0, output: Vec::new() }
-    }
-
-    fn run_native<D: Database>(
-        &self,
-        journal: &mut Journal<D>,
-        env: &Env,
-        _spec: &Spec,
-        call: &NativeCall,
-        input: &[u8],
-    ) -> evm::NativeResult {
-        let request = native::NativeRequest {
-            target: call.target,
-            storage_address: call.address,
-            caller: call.caller,
-            value: call.value,
-            is_static: call.is_static,
-            gas_limit: call.gas_limit,
-        };
-        let outcome = native::NativeHost::execute(&self.inner, journal, env, &request, input);
-        let status = match outcome.status {
-            native::NativeStatus::Success => PrecompileStatus::Success,
-            native::NativeStatus::Revert => PrecompileStatus::Revert,
-            native::NativeStatus::OutOfGas => PrecompileStatus::OutOfGas,
-            native::NativeStatus::Fatal => PrecompileStatus::Failure,
-        };
-        evm::NativeResult { status, gas_used: outcome.gas_used, gas_refund: outcome.gas_refund, output: outcome.output }
-    }
-}
-
 fn serial_reference(
     config: &chainspec::ChainConfig,
     state: &SharedState,
-    natives: &forge::Compiled<PlainNatives>,
+    natives: &forge::Compiled<native::BaseNatives>,
     input: &BlockInput,
 ) -> Result<(executor::BlockOutput, u32), String> {
     let l1_info = if input.transactions.is_empty() {
@@ -496,8 +408,7 @@ fn run_parallel(text: &str, workers: usize, repeat: usize, tracing: bool) {
         Some(threshold) => forge::Engine::new(256 << 20, threshold).map(|engine| forge::Lent(&*Box::leak(Box::new(engine)))),
         None => None,
     };
-    let natives = forge::Compiled { inner: PlainNatives { inner: native::BaseNatives::for_chain(config, input.timestamp) }, engine };
-    let lanes = sched::SharedNatives { natives: &natives };
+    let natives = forge::Compiled { inner: native::BaseNatives::for_chain(config, input.timestamp), engine };
     let stdout = std::io::stdout();
     let mut out = std::io::BufWriter::new(stdout.lock());
     let mut serial_ns = u128::MAX;
@@ -525,81 +436,48 @@ fn run_parallel(text: &str, workers: usize, repeat: usize, tracing: bool) {
             }
         }
     }
-    if let (true, Ok(options)) = (tracing, std::env::var("SW_REPLAY_TRACERS")) {
-        match traced::show(config, &state, &natives, &input, senders.as_deref().unwrap_or(&[]), &options) {
-            Ok(lines) => lines.iter().for_each(|line| writeln!(out, "{}", line).unwrap()),
-            Err(trouble) => writeln!(out, "error {}", trouble).unwrap(),
-        }
-        return;
-    }
     if let (true, Some(output)) = (tracing, &last) {
         out.write_all(serial_text.as_bytes()).unwrap();
         match traced::check(config, &state, &natives, &input, senders.as_deref().unwrap_or(&[]), output) {
-            Ok(timings) => {
-                writeln!(out, "parallel_match 1").unwrap();
-                writeln!(out, "traced serial {} 0", serial_ns).unwrap();
-                for timing in timings.iter() {
-                    writeln!(out, "traced {} {} {}", timing.name, timing.nanos, timing.bytes).unwrap();
-                }
-            }
+            Ok(()) => writeln!(out, "parallel_match 1").unwrap(),
             Err(difference) => writeln!(out, "parallel_match 0\nparallel_error {}", difference).unwrap(),
         }
         return;
     }
     let mut parallel_ns = u128::MAX;
     let mut matches = true;
-    let mut totals = [0u64; 9];
-    let mut conflicts: Vec<sched::Conflict> = Vec::new();
+    let mut totals = [0u64; 5];
     let served = std::env::var("SW_REPLAY_SERVED").map(|value| value == "1").unwrap_or(false);
-    let ahead = std::env::var("SW_REPLAY_AHEAD").map(|value| value == "1").unwrap_or(false);
-    let mut foreseen = [0u64; 5];
+    let late = std::env::var("SW_REPLAY_LATE").map(|value| value == "1").unwrap_or(false);
     for round in 0..repeat {
-        let parked = sched::Parked::new();
-        parked.set_ahead(ahead);
-        parked.set_scouts(ahead);
+        let crew = sched::Crew::new(std::sync::Arc::new(sched::Parked::new()));
         let source = RefCell::new(ReadySource { state: &state });
         let roll = executor::Roll::new(types::Bundle::gather(transactions.iter().copied()), gas_used);
         let input = BlockInput { senders: Senders::Arriving(&roll), ..input };
         let started = std::time::Instant::now();
         let done = std::thread::scope(|scope| {
             scope.spawn(|| roll.work());
-            if ahead {
+            if late {
                 let seed = (input.number << 8 | round as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-                let late = RefCell::new(LateSource { inner: ReadySource { state: &state }, due: HashMap::default(), clock: 0, seed });
-                sched::execute_block_served(config, &parked, &late, &natives, &lanes, &input, workers, 0)
+                let source = RefCell::new(LateSource { inner: ReadySource { state: &state }, due: HashMap::default(), clock: 0, seed });
+                sched::execute_block_crewed(config, &crew, &source, &natives, &input, workers)
             } else if served {
-                sched::execute_block_served(config, &parked, &source, &natives, &lanes, &input, workers, 0)
+                sched::execute_block_crewed(config, &crew, &source, &natives, &input, workers)
             } else {
-                sched::execute_block(config, &state, &natives, &lanes, &input, workers)
+                sched::execute_block(config, &state, &natives, &input, workers)
             }
         });
         let elapsed = started.elapsed().as_nanos();
-        let stats = parked.ahead_stats();
-        for (total, count) in foreseen.iter_mut().zip([stats.runs, stats.guesses, stats.posted, stats.used]) {
-            *total += count;
-        }
         match done {
             Ok((output, report)) => {
-                foreseen[4] += report.scouts.run as u64;
                 parallel_ns = parallel_ns.min(elapsed);
                 if render(&output) != serial_text {
                     matches = false;
                 }
-                let counts = [
-                    report.transactions,
-                    report.workers,
-                    report.executions,
-                    report.validations,
-                    report.aborts,
-                    report.suspensions,
-                    report.retries,
-                    report.tainted,
-                    report.fallbacks,
-                ];
+                let counts = [report.transactions, report.workers, report.executions, report.led, report.refused];
                 for (total, count) in totals.iter_mut().zip(counts.iter()) {
                     *total += *count as u64;
                 }
-                conflicts.extend(report.conflicts.iter().cloned());
             }
             Err(error) => {
                 matches = false;
@@ -610,21 +488,7 @@ fn run_parallel(text: &str, workers: usize, repeat: usize, tracing: bool) {
     out.write_all(serial_text.as_bytes()).unwrap();
     writeln!(out, "parallel_match {}", if matches { 1 } else { 0 }).unwrap();
     writeln!(out, "time {} {} {}", serial_ns, parallel_ns, repeat).unwrap();
-    writeln!(
-        out,
-        "sched {} {} {} {} {} {} {} {} {}",
-        totals[0], totals[1], totals[2], totals[3], totals[4], totals[5], totals[6], totals[7], totals[8]
-    )
-    .unwrap();
-    if ahead {
-        writeln!(out, "ahead {} {} {} {} {}", foreseen[0], foreseen[1], foreseen[2], foreseen[3], foreseen[4]).unwrap();
-    }
-    for conflict in conflicts.iter() {
-        match conflict.slot {
-            Some(slot) => writeln!(out, "conflict {} {} 0", hex(&conflict.address), word_hex(slot)).unwrap(),
-            None => writeln!(out, "conflict {} - {}", hex(&conflict.address), conflict.fields).unwrap(),
-        }
-    }
+    writeln!(out, "sched {} {} {} {} {}", totals[0], totals[1], totals[2], totals[3], totals[4]).unwrap();
 }
 
 fn main() {

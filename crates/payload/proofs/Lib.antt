@@ -9,11 +9,11 @@ from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
 from Rattle.payload.crate.needs use
     payload-bytes_at-loop-index-preserved-goal, payload-bytes_at-returns-goal,
     payload-impl-Payload-a-base_fee_per_gas-returns-goal,
-    payload-impl-Payload-a-to_header_with_transactions_root-returns-clause-sound-goal, payload-impl-Payload-a-decode_with_limits-returns-in_err-ssz_error-clause-complete-goal,
-    payload-impl-Payload-a-decode_with_limits-returns-in_err-transactions-clause-complete-goal, payload-put_behind-returns-goal, payload-put_fixed_part-returns-goal, payload-put_front-returns-goal, payload-u64_at-returns-goal
+    payload-impl-Payload-a-to_header_with_transactions_root-returns-clause-sound-goal,
+    payload-impl-Payload-a-decode-returns-in_err-transactions-clause-complete-goal, payload-put_behind-returns-goal, payload-put_fixed_part-returns-goal, payload-put_front-returns-goal, payload-u64_at-returns-goal
 from RattleGenerated.Prelude use
     Bool, Err, List, Ok, Result, Some, [], cond, drop, false, inl, inr, length, refl, take, true, ℕ, ◌*◌, ◌+◌, ◌++◌, ◌%◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌^◌
-from Rattle.payload.specs use Behind, Front, Written, between, carried, field, fixed_len, has_blob_gas, has_withdrawals, has_withdrawals_root, uint, withdrawals_at
+from Rattle.payload.specs use Behind, Front, Written, between, carried, field, fixed_len, has_blob_gas, has_withdrawals, has_withdrawals_root, uint
 from Rattle.ssz.specs use Table, offset_at
 from Rattle.ssz.types use decode-Error as SszError
 from Rattle.payload.types use V1, V2, V3, V4, error-Error as Error, payload-Version as Version
@@ -399,21 +399,9 @@ kept : {X : Type 0} (outcome : Result X SszError) {e : Error} → carried outcom
 kept (Ok _) is = absurd (grind only is)
 kept (Err it) _ = (it, refl)
 
-pub payload-impl-Payload-a-decode_with_limits-returns-in_err-transactions-clause-complete {𝓁} : payload-impl-Payload-a-decode_with_limits-returns-in_err-transactions-clause-complete-goal {𝓁}
-payload-impl-Payload-a-decode_with_limits-returns-in_err-transactions-clause-complete known many few e shaped _ =
+pub payload-impl-Payload-a-decode-returns-in_err-transactions-clause-complete {𝓁} : payload-impl-Payload-a-decode-returns-in_err-transactions-clause-complete-goal {𝓁}
+payload-impl-Payload-a-decode-returns-in_err-transactions-clause-complete known many e shaped _ =
     let raw = known.args.raw.now in
-    let same : known.of.result.now ≡ between raw (offset_at raw 504) (withdrawals_at known.args.version raw) = grind in
+    let same : known.of.result.now ≡ between raw (offset_at raw 504) (length raw) = grind in
     let (it, is) = kept known.decode.result (sym known.ssz_error-transactions.ensures.value ∙ known.in_err-transactions.is) in
     absurd (known.decode.ensures.complete many it (subst (λ l. Table l many) (sym same) shaped.transactions) shaped.transactions_few is)
-
-pub payload-impl-Payload-a-decode_with_limits-returns-in_err-ssz_error-clause-complete {𝓁} : payload-impl-Payload-a-decode_with_limits-returns-in_err-ssz_error-clause-complete-goal {𝓁}
-payload-impl-Payload-a-decode_with_limits-returns-in_err-ssz_error-clause-complete known many few e shaped _ =
-    let raw = known.args.raw.now in
-    let span = known.if-has_withdrawals.withdrawals_span in
-    let place : (span.offset ≡ withdrawals_at known.args.version raw) × (span.offset + span.len ≡ length raw) = grind in
-    let bytes : known.len-2.result ≡ length (drop span.offset (take (span.offset + span.len) raw))
-          = known.len-2.ensures.value ∙ ap length known.of-withdrawals.ensures.value in
-    let same : withdrawals_at known.args.version raw + known.len-2.result ≡ length raw
-          = omega (place, bytes, length-drop span.offset (take (span.offset + span.len) raw), length-take (span.offset + span.len) raw, known.of-withdrawals.ensures.inside) in
-    let (it, is) = kept known.fixed_item_count.result (sym known.ssz_error.ensures.value ∙ known.in_err-ssz_error.is) in
-    absurd (known.fixed_item_count.ensures.complete few it (omega) (omega (same, shaped.withdrawals)) shaped.withdrawals_few is)

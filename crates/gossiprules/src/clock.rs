@@ -1,7 +1,6 @@
 pub use crate::slots::future_slot;
 pub use crate::slots::slot_at;
 pub use crate::slots::start_ms;
-pub use crate::slots::subnet_of_committee;
 pub use crate::slots::within_slots;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,10 +14,6 @@ pub struct Clock {
 impl Clock {
     pub fn epoch_of(&self, slot: u64) -> u64 {
         if self.slots_per_epoch == 0 { 0 } else { slot / self.slots_per_epoch }
-    }
-
-    pub fn slot_in_epoch(&self, slot: u64) -> u64 {
-        if self.slots_per_epoch == 0 { 0 } else { slot % self.slots_per_epoch }
     }
 
     pub fn first_slot(&self, epoch: u64) -> u128 {
@@ -38,13 +33,6 @@ impl Clock {
         future_slot(self.genesis_ms, self.slot_ms, self.disparity_ms, slot, now_ms)
     }
 
-    pub fn is_future_epoch(&self, epoch: u64, now_ms: u64) -> bool {
-        match self.slot_now(now_ms) {
-            Some(current) => self.epoch_of(current) < epoch,
-            None => true,
-        }
-    }
-
     pub fn is_within_slots(&self, first: u64, span: u64, now_ms: u64) -> bool {
         within_slots(self.genesis_ms, self.slot_ms, self.disparity_ms, first as u128, span, now_ms)
     }
@@ -62,17 +50,6 @@ impl Clock {
 
     pub fn is_current_or_previous_epoch(&self, epoch: u64, now_ms: u64) -> bool {
         self.is_within_epoch(epoch as u128, now_ms) || self.is_within_epoch((epoch as u128) + 1, now_ms)
-    }
-
-    pub fn is_current_or_next_slot(&self, slot: u64, now_ms: u64) -> bool {
-        self.is_current_slot(slot, now_ms) || (slot > 0 && self.is_current_slot(slot - 1, now_ms))
-    }
-
-    pub fn is_past_slot(&self, slot: u64, now_ms: u64) -> bool {
-        if self.is_future_slot(slot, now_ms) {
-            return false;
-        }
-        (now_ms as u128) > start_ms(self.genesis_ms, self.slot_ms, slot as u128).saturating_add(self.disparity_ms as u128)
     }
 
     pub fn decision_slot(&self, epoch: u64) -> u64 {

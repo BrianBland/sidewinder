@@ -1,18 +1,17 @@
 #![dialect(Rust)]
 
-use bls12_381::g1::G1Projective;
+use beacon::signing::signing_root;
 
 use crate::chain::Chain;
-use crate::claim::Claim;
-use crate::claim::Look;
 use crate::claim::claimed;
+use crate::claim::Look;
 use crate::claim::Mark;
 use crate::claim::SignatureSet;
-use crate::roots;
+use crate::once::Place;
 use crate::rules::DOMAIN_PTC_ATTESTER;
 use crate::verdict::Awaited;
 use crate::verdict::MALFORMED;
-use crate::verdict::TOO_OLD;
+use crate::verdict::Refusal;
 use crate::verdict::Verdict;
 use crate::view::View;
 use crate::view::key_of;
@@ -21,23 +20,19 @@ use crate::wire;
 pub const MESSAGE_BYTES: usize = 146;
 pub const DATA_BYTES: usize = 42;
 
-fn holds(members: &[u64], validator: u64) -> bool {
-    let mut at: usize = 0;
-    while at < members.len() {
-        if members[at] == validator {
-            return true;
-        }
-        at += 1;
+fn attests<C: Chain>(view: &View<C>, validator: u64, root: &[u8; 32], slot: u64) -> Verdict {
+    let head = &view.known.head;
+    if view.chain.slot(root) != Some(slot) {
+        return Err(Refusal::Ignore("payload attestation's block is not at the assigned slot"));
     }
-    false
-}
-
-const REASON: &str = "invalid payload attestation signature";
-
-fn signed<C: Chain>(view: &View<C>, key: G1Projective, data: &[u8], bytes: &[u8], epoch: u64) -> Option<SignatureSet> {
-    let rules = view.rules;
-    let object = rules.forms.schema.root(rules.forms.payload_attestation_data?, data)?;
-    Some(SignatureSet { key: key, message: roots::signing_root(&object, &view.known.head.domain(&DOMAIN_PTC_ATTESTER, epoch)), signature: wire::signature(bytes, 50), reason: REASON })
+    if validator >= head.validator_count {
+        return Err(Refusal::Reject("validator index out of range"));
+    }
+    let members = head.ptc_of(view.rules.clock.slots_per_epoch, slot).ok_or(Refusal::Ignore("the payload timeliness committee of the slot is not known"))?;
+    if !members.contains(&validator) {
+        return Err(Refusal::Reject("validator is not in the payload timeliness committee"));
+    }
+    Ok(())
 }
 
 pub fn look_payload_attestation<C: Chain>(view: &View<C>, bytes: &[u8]) -> Look
@@ -46,68 +41,40 @@ pub fn look_payload_attestation<C: Chain>(view: &View<C>, bytes: &[u8]) -> Look
     let rules = view.rules;
     let clock = &rules.clock;
     if bytes.len() != MESSAGE_BYTES {
-        return Look::Done(Verdict::Reject(MALFORMED));
+        return Err(MALFORMED);
     }
     let validator = wire::number(bytes, 0);
     let data = &bytes[8..8 + DATA_BYTES];
     if data[40] > 1 || data[41] > 1 {
-        return Look::Done(Verdict::Reject(MALFORMED));
+        return Err(MALFORMED);
     }
     let root = wire::root(data, 0);
     let slot = wire::number(data, 32);
     let epoch = clock.epoch_of(slot);
-    if epoch < rules.config.gloas_fork_epoch {
-        return Look::Done(Verdict::Reject("payload attestation's slot is pre-gloas"));
+    if epoch < rules.config.forks.gloas.epoch {
+        return Err(Refusal::Reject("payload attestation's slot is pre-gloas"));
     }
-    if view.seen.slot_forgotten(slot) {
-        return Look::Done(Verdict::Ignore(TOO_OLD));
-    }
-    if view.seen.payload_attester(slot, validator) {
-        return Look::Done(Verdict::Ignore("already seen payload attestation from this validator"));
-    }
+    let place = Place::PayloadAttestation { slot, validator };
+    view.seen.first(&place, 0)?;
     if !clock.is_current_slot(slot, view.now_ms) {
-        return Look::Done(Verdict::Ignore("payload attestation is not for the current slot"));
+        return Err(Refusal::Ignore("payload attestation is not for the current slot"));
     }
     let block = view.known_block(&root, "payload attestation's block has not been seen", "payload attestation's block failed validation");
-    if let Verdict::Wait(_, Awaited::Block(_)) = block {
-        let head = &view.known.head;
-        return match key_of(head, validator) {
-            Some(key) => match signed(view, key, data, bytes, epoch) {
-                Some(set) => {
-                    let mut sets: Vec<SignatureSet> = Vec::with_capacity(1);
-                    sets.push(set);
-                    Look::Claim(Claim { sets: sets, cells: None, after_signatures: block, after_cells: Verdict::Accept, mark: Mark::PayloadAttestation { slot: slot, validator: validator } })
-                }
-                None => Look::Done(Verdict::Reject(MALFORMED)),
-            },
-            None => Look::Done(block),
-        };
-    }
-    if !block.is_accept() {
-        return Look::Done(block);
-    }
-    if view.chain.slot(&root) != Some(slot) {
-        return Look::Done(Verdict::Ignore("payload attestation's block is not at the assigned slot"));
-    }
+    let missing = match block {
+        Ok(()) => {
+            attests(view, validator, &root, slot)?;
+            Refusal::Reject(REASON)
+        }
+        Err(Refusal::Wait(reason, Awaited::Block(root))) => Refusal::Wait(reason, Awaited::Block(root)),
+        Err(refusal) => return Err(refusal),
+    };
     let head = &view.known.head;
-    if validator >= head.validator_count {
-        return Look::Done(Verdict::Reject("validator index out of range"));
-    }
-    let members = match head.ptc_of(clock.slots_per_epoch, slot) {
-        Some(members) => members,
-        None => return Look::Done(Verdict::Ignore("the payload timeliness committee of the slot is not known")),
-    };
-    if !holds(members, validator) {
-        return Look::Done(Verdict::Reject("validator is not in the payload timeliness committee"));
-    }
-    let key = match key_of(head, validator) {
-        Some(key) => key,
-        None => return Look::Done(Verdict::Reject(REASON)),
-    };
-    let mut sets: Vec<SignatureSet> = Vec::with_capacity(1);
-    match signed(view, key, data, bytes, epoch) {
-        Some(set) => sets.push(set),
-        None => return Look::Done(Verdict::Reject(MALFORMED)),
-    }
-    claimed(Claim { sets: sets, cells: None, after_signatures: Verdict::Accept, after_cells: Verdict::Accept, mark: Mark::PayloadAttestation { slot: slot, validator: validator } })
+    let key = key_of(head, validator).ok_or(missing)?;
+    let types = &rules.forms.types;
+    let object = types.schema.root(types.bids.ok_or(MALFORMED)?.payload_attestation_data, data).ok_or(MALFORMED)?;
+    let message = signing_root(&object, &head.domain(&DOMAIN_PTC_ATTESTER, epoch));
+    let set = SignatureSet { key, message, signature: wire::signature(bytes, 50), reason: REASON };
+    claimed(vec![set], None, block, Mark::Once { place, part: 0 })
 }
+
+const REASON: &str = "invalid payload attestation signature";

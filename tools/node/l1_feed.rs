@@ -3,23 +3,20 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
 use chainspec::{ChainConfig, Fork, BASE_MAINNET};
-use derive::{L2BlockRef, PayloadAttributes, SystemConfig};
+use derive::{L2BlockRef, PayloadAttributes, Step, SystemConfig};
 use evm::B256;
 use lightclient::{Confirmed, HeadEvent};
-use safehead::Step;
 use types::Header;
 use u256::U256;
 
 use crate::blob_fetch::{Clock, Lack, Order};
 use crate::consensus::Sight;
 use crate::halt;
-use crate::l1::{self, Access, Doubt, Told, Verdict, L1};
+use crate::l1::{self, Told, Verdict, L1};
 use crate::l1_net::{self, Net};
 use crate::run::*;
 
 struct Asked {
-    l1: String,
-    beacon: String,
     inbox: [u8; 20],
     batcher: [u8; 20],
     portal: [u8; 20],
@@ -35,13 +32,11 @@ fn address(text: &str) -> [u8; 20] {
 
 impl Asked {
     fn read(args: Vec<String>) -> Asked {
-        let mut asked = Asked { l1: String::new(), beacon: String::new(), inbox: [0; 20], batcher: [0; 20], portal: [0; 20], origin: 0, genesis: String::new(), directory: String::new(), fixed: Vec::new() };
+        let mut asked = Asked { inbox: [0; 20], batcher: [0; 20], portal: [0; 20], origin: 0, genesis: String::new(), directory: String::new(), fixed: Vec::new() };
         let mut args = args.into_iter();
         while let Some(name) = args.next() {
             let value = args.next().unwrap_or_else(|| halt::stop(&format!("{} needs a value", name)));
             match name.as_str() {
-                "--l1" => asked.l1 = value,
-                "--l1-beacon" => asked.beacon = value,
                 "--inbox" => asked.inbox = address(&value),
                 "--batcher" => asked.batcher = address(&value),
                 "--portal" => asked.portal = address(&value),
@@ -58,21 +53,17 @@ impl Asked {
     fn chain(&self) -> ChainConfig {
         let mut chain = BASE_MAINNET.clone();
         chain.block_time = 2;
-        chain.bedrock_block = 0;
         chain.regolith_timestamp = 0;
         chain.canyon_timestamp = 0;
-        chain.delta_timestamp = 0;
         chain.ecotone_timestamp = 0;
         chain.fjord_timestamp = 0;
         chain.granite_timestamp = 0;
         chain.holocene_timestamp = 0;
-        chain.pectra_blob_schedule_timestamp = None;
         chain.isthmus_timestamp = 0;
         chain.jovian_timestamp = 0;
         chain.azul_timestamp = None;
         chain.beryl_timestamp = None;
         chain.cobalt_timestamp = None;
-        chain.denim_timestamp = None;
         chain.everest_timestamp = None;
         chain.genesis_l1_number = self.origin;
         chain.genesis_l2_number = 0;
@@ -113,7 +104,7 @@ fn private_network(asked: &Asked) -> Result<Net, String> {
     let blobs = format!("{}/blobs", asked.directory);
     let _ = std::thread::spawn(move || told_what_is_confirmed(tell));
     let _ = std::thread::spawn(move || blobs_from(blobs, desk));
-    let settings = l1_net::Settings { directory: asked.directory.clone(), checkpoints: Vec::new(), fixed: asked.fixed.iter().map(|text| l1_net::fixed_peer(text)).collect(), peers: 2, beacon_peers: 0, p2p_port: 0, beacon_port: 0 };
+    let settings = l1_net::Settings { directory: asked.directory.clone(), checkpoints: Vec::new(), fixed: asked.fixed.iter().map(|text| l1_net::fixed_peer("--l1-peer", text)).collect(), fixed_beacon: Vec::new() };
     Net::told_by(sights, orders, Clock { genesis_time: config.genesis_time, seconds_per_slot: 12 }, &config, &settings)
 }
 
@@ -123,21 +114,20 @@ fn name_of(parent: &B256, number: u64, origin: &B256) -> B256 {
 
 fn step_of(chain: &ChainConfig, parent: &L2BlockRef, wanted: &PayloadAttributes) -> Step {
     let number = parent.number + 1;
-    let params = wanted.eip1559_params.unwrap_or([0; 8]);
-    let part = |at: usize| u32::from_be_bytes([params[at], params[at + 1], params[at + 2], params[at + 3]]);
-    let extra = chainspec::encode_jovian_extra_data(part(0), part(4), chain.base_fee_params(wanted.timestamp), wanted.min_base_fee.unwrap_or(0)).expect("extra data");
+    let config = &wanted.system_config;
+    let extra = chainspec::encode_jovian_extra_data(config.eip1559_denominator, config.eip1559_elasticity, chain.base_fee_params(wanted.timestamp), config.min_base_fee).expect("extra data");
     let leaves: Vec<&[u8]> = wanted.transactions.iter().map(|raw| raw.as_slice()).collect();
     let header = Header {
         parent_hash: parent.hash,
         ommers_hash: [0; 32],
-        beneficiary: wanted.suggested_fee_recipient,
+        beneficiary: chain.sequencer_fee_vault,
         state_root: [0; 32],
         transactions_root: types::ordered_trie_root(&leaves),
         receipts_root: [0; 32],
         logs_bloom: [0; 256],
         difficulty: U256::ZERO,
         number,
-        gas_limit: wanted.gas_limit,
+        gas_limit: config.gas_limit,
         gas_used: 0,
         timestamp: wanted.timestamp,
         extra_data: &extra,
@@ -147,7 +137,7 @@ fn step_of(chain: &ChainConfig, parent: &L2BlockRef, wanted: &PayloadAttributes)
         withdrawals_root: Some([0; 32]),
         blob_gas_used: Some(0),
         excess_blob_gas: Some(0),
-        parent_beacon_block_root: wanted.parent_beacon_block_root,
+        parent_beacon_block_root: Some(wanted.parent_beacon_block_root),
         requests_hash: Some([0; 32]),
         block_access_list_hash: None,
         slot_number: None,
@@ -170,15 +160,18 @@ fn print_step(step: &Step, wanted: &PayloadAttributes) {
 fn first_step(chain: &ChainConfig, origin: &derive::L1Epoch) -> (Step, PayloadAttributes) {
     let header = &origin.header;
     let genesis = L2BlockRef { number: 0, hash: chain.genesis_l2_hash, parent_hash: [0; 32], timestamp: chain.genesis_l2_time, l1_origin_number: header.number, l1_origin_hash: header.hash, sequence_number: 0 };
-    let mut config = SystemConfig::genesis(chain);
-    config.gas_limit = 60_000_000;
-    config.eip1559_denominator = Some(250);
-    config.eip1559_elasticity = Some(6);
-    config.operator_fee_scalar = Some(0);
-    config.operator_fee_constant = Some(0);
-    config.min_base_fee = Some(7);
-    config.da_footprint_gas_scalar = Some(139);
-    let wanted = derive::prepare_payload_attributes(chain, &derive::ETHEREUM_MAINNET_BLOB_SCHEDULE, &genesis, &config, origin).expect("the first block");
+    let config = SystemConfig {
+        batcher_address: chain.genesis_batcher_address,
+        scalar: [0; 32],
+        gas_limit: 60_000_000,
+        eip1559_denominator: 250,
+        eip1559_elasticity: 6,
+        operator_fee_scalar: 0,
+        operator_fee_constant: 0,
+        min_base_fee: 7,
+        da_footprint_gas_scalar: 139,
+    };
+    let wanted = derive::prepare_payload_attributes(chain, &genesis, &config, origin).expect("the first block");
     (step_of(chain, &genesis, &wanted), wanted)
 }
 
@@ -193,41 +186,29 @@ fn blob_name(path: &str) {
     }
 }
 
-fn compare(args: &[String]) {
-    let [network, execution, beacon, checkpoint, directory, first, count] = args else { halt::stop("compare NETWORK EXECUTION BEACON CHECKPOINT DIRECTORY FIRST COUNT") };
-    let chain = chainspec::chain_config(if network == "base-sepolia" { chainspec::Chain::BaseSepolia } else { chainspec::Chain::BaseMainnet }).unwrap_or_else(|| halt::stop("no such chain"));
-    let settings = l1_net::Settings { directory: directory.clone(), checkpoints: vec![unhex32(checkpoint)], fixed: Vec::new(), peers: 12, beacon_peers: 24, p2p_port: 0, beacon_port: 0 };
-    let connected = Net::start(chain, &settings).and_then(|net| {
-        let node = Access::Node { execution: execution.clone(), beacon: beacon.clone() };
-        let node = if execution == "-" { None } else { Some(L1::connect(chain, &node)?) };
-        Ok((L1::connect(chain, &Access::Network(Arc::new(net)))?, node))
-    });
-    let (network, node) = connected.unwrap_or_else(|reason| halt::stop(&reason));
+fn read(args: &[String]) {
+    let [network, checkpoint, directory, first, count] = args else { halt::stop("read NETWORK CHECKPOINT DIRECTORY FIRST COUNT") };
+    let chain = match network.as_str() {
+        "base-mainnet" => chainspec::Chain::BaseMainnet,
+        "base-sepolia" => chainspec::Chain::BaseSepolia,
+        _ => halt::stop("NETWORK is base-mainnet or base-sepolia"),
+    };
+    let chain = chainspec::chain_config(chain).unwrap_or_else(|| halt::stop("no such chain"));
+    let settings = l1_net::Settings { directory: directory.clone(), checkpoints: vec![unhex32(checkpoint)], fixed: Vec::new(), fixed_beacon: Vec::new() };
+    let l1 = L1::new(chain, Arc::new(Net::start(chain, &settings).unwrap_or_else(|reason| halt::stop(&reason))));
     let (first, count): (u64, u64) = (first.parse().expect("first"), count.parse().expect("count"));
-    let began = now_ns();
-    let (mut same, mut number) = (0, first);
+    let mut number = first;
     while number < first + count {
         let asked = now_ns();
-        let input = match network.input(number) {
-            Ok(Some(input)) => input,
-            Ok(None) => {
-                std::thread::sleep(std::time::Duration::from_millis(500));
-                continue;
+        match l1.input(number) {
+            Ok(Some(input)) => {
+                say(&format!("block\t{}\t0x{}\tms={}\tinbox={}", number, hex(&input.epoch.header.hash), (now_ns() - asked) / 1_000_000, input.inbox.len()));
+                number += 1;
             }
-            Err(reason) => {
-                say(&format!("wait\t{}\t{}", number, reason));
-                continue;
-            }
-        };
-        let took = (now_ns() - asked) / 1_000_000;
-        let other = node.as_ref().map(|node| node.input(number).ok().flatten());
-        let right = other.map(|other| other.is_some_and(|other| other.epoch == input.epoch && other.inbox == input.inbox));
-        same += right.unwrap_or(false) as u64;
-        say(&format!("block\t{}\t0x{}\tms={}\tinbox={}\tat={}\t{}", number, hex(&input.epoch.header.hash), took, input.inbox.len(), (now_ns() - began) / 1_000_000, match right { Some(true) => "same", Some(false) => "DIFFERENT", None => "read" }));
-        number += 1;
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(500)),
+            Err(reason) => say(&format!("wait\t{}\t{}", number, reason)),
+        }
     }
-    say(&format!("final\t{:?}\tand\t{:?}", network.finalized().ok().flatten().map(|id| id.number), node.as_ref().and_then(|node| node.finalized().ok().flatten()).map(|id| id.number)));
-    say(&format!("{} of {} the same", same, count));
 }
 
 pub fn main(args: Vec<String>) {
@@ -236,30 +217,27 @@ pub fn main(args: Vec<String>) {
             return blob_name(path);
         }
     }
-    if args.first().is_some_and(|word| word == "compare") {
-        return compare(&args[1..]);
+    if args.first().is_some_and(|word| word == "read") {
+        return read(&args[1..]);
     }
     let asked = Asked::read(args);
     let mut chain = asked.chain();
-    let access = match asked.l1.as_str() {
-        "network" => Access::Network(Arc::new(private_network(&asked).unwrap_or_else(|reason| halt::stop(&reason)))),
-        _ => Access::Node { execution: asked.l1.clone(), beacon: asked.beacon.clone() },
-    };
-    let input = L1::connect(chain.clone().leak(), &access).and_then(|source| source.input(asked.origin));
+    let net = Arc::new(private_network(&asked).unwrap_or_else(|reason| halt::stop(&reason)));
+    let input = L1::new(chain.clone().leak(), Arc::clone(&net)).input(asked.origin);
     let first = match input {
         Ok(Some(input)) => input.epoch,
-        Ok(None) => halt::stop("the L1 node does not have the first block"),
+        Ok(None) => halt::stop("L1 does not have the first block"),
         Err(reason) => halt::stop(&reason),
     };
-    chain.genesis_l1_hash = first.header.hash;
     chain.genesis_l2_time = first.header.timestamp;
+    chain.denim_timestamp = Some(first.header.timestamp);
     chain.genesis_l2_hash = name_of(&[0; 32], 0, &first.header.hash);
     let chain = chain.leak();
-    assert!(chain.is_active(Fork::Jovian, chain.genesis_l2_time));
+    assert!(chain.is_active(Fork::Denim, chain.genesis_l2_time));
     let (step, wanted) = first_step(chain, &first);
     print_step(&step, &wanted);
     let mut trail = vec![step.clone()];
-    let watch = l1::start(chain, access, vec![step], 1, Doubt { every: 0, above: 0 });
+    let watch = l1::start(chain, net, vec![step], 1);
     let mut turns = 0;
     loop {
         let Some((turn, verdict)) = watch.hear(turns) else {

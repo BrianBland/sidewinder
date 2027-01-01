@@ -30,22 +30,13 @@ impl<P: Clone> Asks<P> {
         swarm: &mut SwarmOf<K>,
         conn: u64,
         purpose: P,
-        protocols: &[&'static [u8]],
-        bodies: Vec<Vec<u8>>,
+        offers: Vec<(&'static [u8], Vec<u8>)>,
         reading: Reading,
         now: Now,
     ) -> bool {
-        let stream = match swarm.connection(conn) {
-            Some(connection) => connection.ask(protocols, bodies),
-            None => None,
-        };
-        match stream {
-            Some(stream) => {
-                self.list.push(Ask { conn: conn, stream: stream, purpose: purpose, reading: reading, started_ms: now.mono_ms, answers: 0 });
-                true
-            }
-            None => false,
-        }
+        let Some(stream) = swarm.connection(conn).and_then(|connection| connection.ask(offers)) else { return false };
+        self.list.push(Ask { conn: conn, stream: stream, purpose: purpose, reading: reading, started_ms: now.mono_ms, answers: 0 });
+        true
     }
 
     pub fn index(&self, conn: u64, stream: u32) -> Option<usize>

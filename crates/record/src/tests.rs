@@ -2,7 +2,7 @@ use crate::account::{
     ACCOUNT_MAX, AccountValue, EMPTY_CODE_HASH, EMPTY_STORAGE_ROOT, LOCATOR_EXTENT, LOCATOR_INLINE, LOCATOR_NONE, LOCATOR_SMALL, Locator,
     account_end, decode_account, encode_account,
 };
-use crate::blob::{SlotIter, blob_entry, blob_push, blob_search, merge_blob};
+use crate::blob::{SlotIter, blob_entry, blob_push, merge_blob};
 use crate::coded::{CODE_PLAIN, code_key, coded_entry, coded_push, coded_search, key_code, pack, unpack};
 use crate::frame::{
     BODY_FIXED, KIND_APPLY, KIND_UNWIND, MAX_BODY, RECORD_HEADER, RECORD_MAGIC, begin, block, body, code_count, finish, hash, header_body_len, kind,
@@ -253,12 +253,6 @@ fn a_merge_is_the_update_of_a_map() {
         let mut changes = SlotIter { reader: Reader::new(&run, 5), left, failed: false };
         assert!(merge_blob(&old, &mut changes, &mut merged) == Some(count));
         assert!(merged == want && changes.left == 0 && !changes.failed && changes.reader.at() == end);
-        let mut byte = 0;
-        while byte < model.len() {
-            let found = blob_search(&merged, &slot(byte as u8)).unwrap();
-            assert!(found.unwrap_or(&[]) == model[byte].as_slice() && found.is_some() == (model[byte].len() > 0));
-            byte += 1;
-        }
         round += 1;
     }
 }
@@ -272,8 +266,7 @@ fn a_cut_blob_is_refused() {
     assert!(blob_entry(&blob, first) == Some((slot(2).as_slice(), [9u8; 32].as_slice(), blob.len())));
     let mut len = first + 1;
     while len < blob.len() {
-        assert!(blob_entry(&blob[0..len], first).is_none() && blob_search(&blob[0..len], &slot(2)).is_none());
-        assert!(blob_search(&blob[0..len], &slot(1)) == Some(Some([7u8, 8].as_slice())));
+        assert!(blob_entry(&blob[0..len], first).is_none());
         let mut none = SlotIter { reader: Reader::new(&[], 0), left: 0, failed: false };
         assert!(merge_blob(&blob[0..len], &mut none, &mut Vec::new()).is_none());
         len += 1;
@@ -608,8 +601,7 @@ fn a_coded_blob_answers_as_the_plain_one() {
         while probe < 200 {
             let key = if probe < slots.len() { slots[probe].0 } else { some_key(&mut state) };
             let found = coded_search(&direct, &key);
-            assert!(found.is_some() && found == blob_search(&plain, &key));
-            assert!(probe >= slots.len() || found == Some(Some(slots[probe].1.as_slice())));
+            assert!(found == Some(slots.iter().find(|slot| slot.0 == key).map(|slot| slot.1.as_slice())));
             probe += 1;
         }
         round += 1;
@@ -680,23 +672,17 @@ fn inconsistent_change_indices_are_rejected() {
     changes.delete_account(&[0; 20]);
     changes.accounts.clear();
     assert!(changes.seal().is_none());
-    changes.clear();
-    changes.add_code(&[3; 32], &[1, 2]);
-    changes.codes[0].len = usize::MAX;
-    assert!(changes.encode(&mut Vec::new()).is_none());
 }
 
 #[test]
 fn short_journals_do_not_reach_the_section_reader() {
-    let mut changes = crate::changes::ChangeSet::new();
     let mut bytes = Vec::new();
     crate::frame::begin(&mut bytes, 1, &[1; 32], &[2; 32]);
     crate::frame::finish(&mut bytes, crate::frame::KIND_UNWIND, 1);
     for end in 0..bytes.len() {
-        assert!(crate::journal::collect(&bytes[..end], &mut changes).is_none());
         assert!(crate::journal::olds(&bytes[..end], |_, _, _| {}).is_none());
     }
-    assert!(crate::journal::collect(&bytes, &mut changes).is_some());
+    assert!(crate::journal::olds(&bytes, |_, _, _| {}).is_some());
 }
 
 #[test]
@@ -743,16 +729,6 @@ fn code_entry_refuses_wrapping_and_truncated_payloads() {
 }
 
 #[test]
-fn a_short_key_or_missing_filter_data_cannot_rule_out_a_slot() {
-    use crate::sieve::{Ticket, contains, decode, image_entry, image_header};
-    assert!(Ticket::suffix(&[0; 23]).is_none());
-    assert!(contains(&[], Ticket::of(&[0; 32])));
-    let index = image_entry(&[1; 32], 1 << 40, 0, 0);
-    let header = image_header(1, &[2; 32], &index);
-    assert!(decode(&header, &index, 120).is_none());
-}
-
-#[test]
 fn checkpoint_does_not_accept_an_extent_that_wraps() {
     use crate::alloc::Allocator;
     use crate::manifest::{BlockInfo, decode, encode};
@@ -786,11 +762,9 @@ fn short_pages_cannot_supply_a_key_or_word() {
 }
 
 #[test]
-fn failed_grow_and_change_codecs_do_not_leave_partial_state() {
+fn a_failed_grow_does_not_leave_partial_state() {
     use crate::alloc::Allocator;
-    use crate::changes::ChangeSet;
     use crate::cidx::table_bytes;
-    use crate::codec::AccountValue;
     use crate::segment::{LARGEST, Segment, grow};
 
     let mut alloc = Allocator::new();
@@ -814,21 +788,6 @@ fn failed_grow_and_change_codecs_do_not_leave_partial_state() {
     assert!(alloc.leaving().is_empty());
     assert!(alloc.freeze());
     assert_eq!(alloc.leaving(), &[(a, 0)]);
-
-    let mut changes = ChangeSet::new();
-    changes.set_account(&[1u8; 20], &AccountValue::empty());
-    changes.set_slot(&[1u8; 20], &[2u8; 32], U256::from_u64(9));
-    let mut encoded = Vec::new();
-    changes.encode(&mut encoded).unwrap();
-    let mut decoded = ChangeSet::new();
-    assert!(decoded.decode(&encoded[..encoded.len() - 5]).is_none());
-    assert!(decoded.is_empty());
-
-    changes.add_code(&[3u8; 32], &[1, 2]);
-    changes.codes[0].len = usize::MAX;
-    let mut out = vec![0xaa, 0xbb];
-    assert!(changes.encode(&mut out).is_none());
-    assert_eq!(out, vec![0xaa, 0xbb]);
 
     assert!(table_bytes(&[(0, 48)]).is_none());
 }
@@ -859,25 +818,6 @@ fn frontier_frame_rejects_a_tear_and_patches_only_the_named_words() {
 }
 
 #[test]
-fn sieve_saved_index_binds_the_head_and_every_note() {
-    let mut body = crate::sieve::saved_entry(&[4; 32], 37, 91, 16, 1).to_vec();
-    crate::number::push_u64(&mut body, 32);
-    crate::number::push_u32(&mut body, 53);
-    let head = crate::sieve::saved_header(46, &[5; 32], &body);
-    assert_eq!(crate::sieve::saved_image(&head, &body), Some((46, [5; 32])));
-    for at in 0..body.len() {
-        body[at] ^= 1;
-        assert!(crate::sieve::saved_image(&head, &body).is_none());
-        body[at] ^= 1;
-        assert!(crate::sieve::read_saved(&body[..at]).is_none());
-    }
-    let entry = crate::sieve::read_saved(&body).unwrap();
-    assert_eq!(entry.account, [4; 32]);
-    assert!(entry.rest.is_empty());
-    assert_eq!(crate::sieve::saved_bit(entry.notes.first_chunk::<{crate::sieve::SAVED_BIT}>().unwrap()), (32, 53));
-}
-
-#[test]
 fn frontier_layout_checks_depth_and_bounds() {
     use crate::layout::{FANOUT, FANOUT_BYTES, MAX_DEPTH, PAGE, REF_SIZE, build, bytes_for, page_of, page_range};
 
@@ -894,10 +834,6 @@ fn frontier_layout_checks_depth_and_bounds() {
     assert!(shape.tag_offset(3, 4096).is_none());
     assert!(shape.children_offsets(2, 255).is_some_and(|(t, r)| t + FANOUT <= shape.end && r + FANOUT_BYTES <= shape.end));
     assert!(shape.children_offsets(3, 0).is_none());
-    assert!(shape.dirty_word(3, 4095).is_some_and(|(at, bit)| at + 8 <= shape.end && bit == 1u64 << 63));
-    assert!(shape.dirty_word(3, 4096).is_none());
-    assert!(shape.dirty_words(3).is_some_and(|(base, words)| words == 64 && base + words * 8 <= shape.end));
-    assert!(shape.dirty_words(4).is_none());
     assert_eq!(page_of(PAGE * 2 + 5, PAGE * 3), Some(2));
     assert!(page_of(PAGE * 3, PAGE * 3).is_none());
     assert_eq!(page_range(1, 2, PAGE * 2), Some((PAGE, PAGE * 2)));

@@ -5,8 +5,8 @@ use std::cell::RefCell;
 use bal::Bal;
 use evm::NativeSet;
 use executor::Senders;
+use sched::Key;
 use sched::Crew;
-use sched::Lanes;
 use sched::Parked;
 use sched::Report;
 use sched::Source;
@@ -30,11 +30,10 @@ pub fn read_list<'a>(block: &EthBlock, raw: &'a [u8]) -> Result<Bal<'a>, BlockEr
     Bal::parse(raw, block.transactions.len(), block.header.gas_limit).map_err(BlockError::List)
 }
 
-pub fn execute_block<S: StateReader + Sync, N: NativeSet, L: Lanes + Sync>(
+pub fn execute_block<S: StateReader + Sync, N: NativeSet + Clone + Send + Sync>(
     rules: &Rules,
     base: &S,
     natives: &N,
-    lanes: &L,
     block: &EthBlock,
     list: Option<&Bal>,
     senders: Senders,
@@ -45,9 +44,9 @@ pub fn execute_block<S: StateReader + Sync, N: NativeSet, L: Lanes + Sync>(
     let task = Task::new(rules, block);
     let output = match list {
         Some(list) if list.last_index() != block.last_index() => return Err(BlockError::ListIndices),
-        Some(list) => run_listed(&task, base, natives, lanes, list, senders, workers)?,
+        Some(list) => run_listed(&task, base, natives, list, senders, workers)?,
         None if rules.has_list() => run_serial(&task, base, natives, senders)?,
-        None => run_scheduled(&task, base, natives, lanes, senders, workers)?.0,
+        None => run_scheduled(&task, base, natives, senders, workers)?.0,
     };
     output.agrees_with(&block.header)?;
     if let Some(list) = &output.list {
@@ -60,22 +59,18 @@ pub fn foretell<S: Source>(parked: &Parked, source: &RefCell<S>, list: &Bal)
     panics_only_if { bounds-panic ⊎ specs.Relocked }
 {
     let accounts = list.accounts();
-    parked.ask_for(
-        source,
-        accounts.iter().map(|entry| &entry.address),
-        accounts.iter().flat_map(|entry| {
-            let changed = list.slots_of(entry).iter().map(|slot| &slot.key);
-            changed.chain(list.reads_of(entry).iter()).map(|key| (&entry.address, key))
-        }),
-    );
+    let slots = accounts.iter().flat_map(|entry| {
+        let changed = list.slots_of(entry).iter().map(|slot| &slot.key);
+        changed.chain(list.reads_of(entry).iter()).map(|key| Key::Slot(entry.address, key.0))
+    });
+    parked.ask_for(source, accounts.iter().map(|entry| Key::Account(entry.address)).chain(slots));
 }
 
-pub fn execute_block_served<S: Source, N: NativeSet, L: Lanes + Sync>(
+pub fn execute_block_served<S: Source, N: NativeSet + Clone + Send + Sync>(
     rules: &Rules,
     parked: &Parked,
     source: &RefCell<S>,
     natives: &N,
-    lanes: &L,
     block: &EthBlock,
     list: &Bal,
     senders: Senders,
@@ -86,17 +81,16 @@ pub fn execute_block_served<S: Source, N: NativeSet, L: Lanes + Sync>(
     if list.last_index() != block.last_index() {
         return Err(BlockError::ListIndices);
     }
-    let output = run_served(&Task::new(rules, block), parked, source, natives, lanes, list, senders, workers)?;
+    let output = run_served(&Task::new(rules, block), parked, source, natives, list, senders, workers)?;
     output.agrees_with(&block.header)?;
     Ok(output)
 }
 
-pub fn execute_block_crewed<S: Source, N: NativeSet, L: Lanes + Clone + Send + Sync + 'static>(
+pub fn execute_block_crewed<S: Source, N: NativeSet + Clone + Send + Sync + 'static>(
     rules: &Rules,
-    crew: &Crew<Parked, L>,
+    crew: &Crew<N>,
     source: &RefCell<S>,
     natives: &N,
-    lanes: &L,
     block: &EthBlock,
     senders: Senders,
     workers: usize,
@@ -106,7 +100,7 @@ pub fn execute_block_crewed<S: Source, N: NativeSet, L: Lanes + Clone + Send + S
     if rules.has_list() {
         return Err(BlockError::UnsupportedFork);
     }
-    let (output, report) = run_crewed(&Task::new(rules, block), crew, source, natives, lanes, senders, workers)?;
+    let (output, report) = run_crewed(&Task::new(rules, block), crew, source, natives, senders, workers)?;
     output.agrees_with(&block.header)?;
     Ok((output, report))
 }

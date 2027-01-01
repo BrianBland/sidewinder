@@ -14,7 +14,6 @@ rattle_library(
         "//crates/discv5",
         "//crates/gossipsub",
         "//crates/keccak",
-        "//crates/multiaddr",
         "//crates/secp256k1",
         "//crates/snappy",
         "//crates/sys",

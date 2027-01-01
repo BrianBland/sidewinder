@@ -1,7 +1,7 @@
 from Prim.Native.Nat use suc, zero
 from Rattle.core.specs.Lemmas.Unsafe.Elements use has_some
 from Rattle.evm.specs use
-    Account, Acts, Added, Base, Ended, Fetched, HasAccount, World, account_at, act, adjust, balance_at, brought, done, destroy,
+    Account, Acts, Base, Ended, Fetched, HasAccount, World, account_at, act, adjust, balance_at, brought, done, destroy,
     doomed_at, doomed_in, fresh_slot, held_word, is_slot, lasting, load_slot, marking, or_else, place_in, plus, put, put_at,
     read_word, run, same, seen_slot, selfdestruct, set_balance, slot_at_place, slot_by, slot_place, slots_in, step, then, touch, transfer,
     unchanged, unless_held, value, with_balance, written, zero_word
@@ -87,38 +87,6 @@ shown base i key w v place p = go (slot_place i key.field-0 w) refl p.at p.step
           accessed = ap (λ it. it.accessed_tx) (sym seen);
           tx = ap (λ u. u.tx) is
         }
-
-pub added_held : (base : Base) (i j : ℕ) (key delta sum : U256) (w v : World) (a : Account) (s : Slot)
-    → get_elem? w.accounts i ≡ Some a
-    → slot_place i key.field-0 w ≡ Some j
-    → get_elem? a.slots j ≡ Some s
-    → value sum ≡ plus (value s.present) (value delta)
-    → v ≡ cond (unchanged i j sum w) w (written i j sum (marking i w))
-    → Added base i key delta w v
-added_held base i j key delta sum w v a s found place there right is =
-    record {
-      sum = sum;
-      right = right ∙ ap (λ it. plus (value it.present) (value delta)) (sym (seen_held base i j key.field-0 w a s found place there));
-      step = is ∙ ap (λ o. put_at base i key sum o w) (sym place)
-    }
-
-pub added_none : (base : Base) (i : ℕ) (key delta sum read : U256) (w v : World) (a : Account)
-    → get_elem? w.accounts i ≡ Some a
-    → slot_place i key.field-0 w ≡ None
-    → read ≡ held_word base a key.field-0
-    → value sum ≡ plus (value read) (value delta)
-    → v ≡ brought i key read sum (cond (same read.field-0 sum.field-0) w (marking i w))
-    → Added base i key delta w v
-added_none base i key delta sum read w v a found place from right is =
-    let here : read ≡ read_word base (get_elem? w.accounts i) key.field-0 =
-      from ∙ ap (λ o. read_word base o key.field-0) (sym found) in
-    record {
-      sum = sum;
-      right = right ∙ ap (λ it. plus (value it) (value delta)) (from ∙ ap (λ it. it.present) (sym (seen_none base i key.field-0 w a found place)));
-      step =
-        is ∙ ap (λ r. brought i key r sum (cond (same r.field-0 sum.field-0) w (marking i w))) here
-          ∙ ap (λ o. put_at base i key sum o w) (sym place)
-    }
 
 -- What one step does to balances and marks.
 eqb_self : (k : ℕ) → eqb k k ≡ true

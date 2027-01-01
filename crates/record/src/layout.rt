@@ -14,7 +14,6 @@ pub struct Layout {
     pub base: usize,
     pub refs: [usize; MAX_DEPTH + 1],
     pub tags: [usize; MAX_DEPTH + 1],
-    pub dirty: [usize; MAX_DEPTH + 1],
     pub end: usize,
 }
 
@@ -49,7 +48,6 @@ pub fn build(depth: usize, base: usize) -> Option<Layout>
         base,
         refs: [0; MAX_DEPTH + 1],
         tags: [0; MAX_DEPTH + 1],
-        dirty: [0; MAX_DEPTH + 1],
         end: base,
     };
     let mut at = base;
@@ -70,11 +68,9 @@ pub fn build(depth: usize, base: usize) -> Option<Layout>
     }
     level = 0;
     while level <= depth {
-        out.dirty[level] = at;
         let nodes = level_nodes(level)?;
-        let words = (nodes + 63) / 64;
-        let bytes = words.checked_mul(8)?;
-        at = align64(at.checked_add(bytes)?)?;
+        let spare = ((nodes + 63) / 64).checked_mul(8)?;
+        at = align64(at.checked_add(spare)?)?;
         level += 1;
     }
     if at < base {
@@ -175,43 +171,5 @@ impl Layout {
             return None;
         }
         Some((tags, refs))
-    }
-
-    #[inline]
-    pub fn dirty_word(&self, depth: usize, index: usize) -> Option<(usize, u64)>
-        ensures in_shape { (at : _) (bit : _) → result ≡ Some (at, bit) → (depth ≤ self.now.depth) × (self.now.depth ≤ 8) × (at + 8 ≤ self.now.end) }
-    {
-        if depth > self.depth || self.depth > MAX_DEPTH {
-            return None;
-        }
-        let nodes = level_nodes(depth)?;
-        if index >= nodes {
-            return None;
-        }
-        let word = index / 64;
-        let at = self.dirty[depth].checked_add(word.checked_mul(8)?)?;
-        let end = at.checked_add(8)?;
-        if end > self.end {
-            return None;
-        }
-        Some((at, 1u64 << ((index % 64) as u32)))
-    }
-
-    #[inline]
-    pub fn dirty_words(&self, depth: usize) -> Option<(usize, usize)>
-        ensures in_shape { (base : _) (words : _) → result ≡ Some (base, words) → (depth ≤ self.now.depth) × (self.now.depth ≤ 8) × (base + words * 8 ≤ self.now.end) }
-    {
-        if depth > self.depth || self.depth > MAX_DEPTH {
-            return None;
-        }
-        let nodes = level_nodes(depth)?;
-        let words = nodes.checked_add(63)? / 64;
-        let bytes = words.checked_mul(8)?;
-        let base = self.dirty[depth];
-        let end = base.checked_add(bytes)?;
-        if end > self.end {
-            return None;
-        }
-        Some((base, words))
     }
 }

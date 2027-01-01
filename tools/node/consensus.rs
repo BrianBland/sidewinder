@@ -1,24 +1,23 @@
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::thread::JoinHandle;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use beacon::columns::{Assembled, Assembler};
-use lightclient::{BlobFault, LightClient, HeadEvent, HeadSource, Note, Parts, Service, Settings};
+use clnet::reactor::{clock, Wires};
+use lightclient::{BlobFault, HeadEvent, LightClient, Note, Parts, Settings};
 use discv5::Enr;
 use evm::B256;
 
 use crate::run::{hex, unhex32, write_atomic};
 use crate::blob_fetch::{Lack, Order};
+use crate::worker::{bench, Bench, Hands, Worker};
 
-pub struct Consensus {
-    stopping: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
-}
+pub struct Consensus(Worker);
 
 pub enum Sight {
     Head(HeadEvent),
+    Payload { hash: B256, header: Vec<u8>, body: Vec<u8>, list: Vec<u8> },
     Chosen { head: B256, safe: B256, finalized: B256 },
     Peers(usize),
     Contradiction,
@@ -39,27 +38,8 @@ struct Remembered {
 pub struct Trust {
     directory: String,
     path: String,
-    kept: String,
     given: String,
     slots_per_epoch: u64,
-}
-
-pub fn network_of(chain_id: u64) -> Option<(beacon::Network, &'static str)> {
-    match chain_id {
-        1 => Some((beacon::Network::mainnet(), "mainnet")),
-        11_155_111 => Some((beacon::Network::sepolia(), "sepolia")),
-        560_048 => Some((beacon::Network::hoodi(), "hoodi")),
-        _ => None,
-    }
-}
-
-pub fn bootnodes_of(chain_id: u64) -> Vec<discv5::Enr> {
-    match chain_id {
-        1 => clnet::bootnodes::parse(&clnet::ethereum_bootnodes::MAINNET),
-        11_155_111 => clnet::bootnodes::parse(&clnet::ethereum_bootnodes::SEPOLIA),
-        560_048 => clnet::bootnodes::parse(&clnet::ethereum_bootnodes::HOODI),
-        _ => Vec::new(),
-    }
 }
 
 pub fn root(name: &str, text: &str) -> B256 {
@@ -77,7 +57,7 @@ fn listed(roots: &[B256]) -> String {
 impl Trust {
     pub fn read(directory: &str, given: &[B256], slots_per_epoch: u64, slot_now: u64) -> Result<(Trust, Vec<B256>), String> {
         let path = format!("{}/checkpoint", directory);
-        let mut trust = Trust { directory: directory.to_string(), path, kept: format!("{}/given", directory), given: listed(given), slots_per_epoch };
+        let mut trust = Trust { directory: directory.to_string(), path, given: listed(given), slots_per_epoch };
         let Ok(text) = std::fs::read_to_string(&trust.path) else { return Ok((trust, given.to_vec())) };
         let words: Vec<&str> = text.split_whitespace().collect();
         let [root, slot, before] = words.as_slice() else { return Ok((trust, given.to_vec())) };
@@ -97,14 +77,11 @@ impl Trust {
         match sight {
             Sight::Head(HeadEvent::Finalized(last)) if last.slot % self.slots_per_epoch == 0 => {
                 if let Err(error) = write_atomic(&self.path, format!("{} {}\n{}\n", hex(&last.beacon_root), last.slot, self.given).as_bytes()) {
-                    crate::halt::say(&format!("E\tlight_client\t{}: {}", self.path, error));
+                    crate::say::alarm(&format!("E\tlight_client\t{}: {}", self.path, error));
                 }
             }
             Sight::Contradiction => {
                 let _ = std::fs::remove_file(&self.path);
-                if std::fs::metadata(&self.kept).is_ok() {
-                    let _ = write_atomic(&self.kept, b"contradicted\n");
-                }
             }
             _ => {}
         }
@@ -127,7 +104,7 @@ impl Remembered {
     fn read(directory: &str) -> Remembered {
         let path = format!("{}/beacon-peers", directory);
         let text = std::fs::read_to_string(&path).unwrap_or_default();
-        let records = text.lines().filter_map(|line| Enr::from_text(line.trim().as_bytes()).ok()).take(MOST_REMEMBERED).collect();
+        let records = text.lines().filter_map(|line| Enr::from_text_by::<keyops::Native>(line.trim().as_bytes()).ok()).take(MOST_REMEMBERED).collect();
         Remembered { path, records, due: Instant::now() + REMEMBERED_EVERY }
     }
 
@@ -141,49 +118,40 @@ impl Remembered {
         }
         self.records = records;
         if let Err(error) = write_atomic(&self.path, &text) {
-            crate::halt::say(&format!("E\tbeacon_peers\t{}: {}", self.path, error));
+            crate::say::alarm(&format!("E\tbeacon_peers\t{}: {}", self.path, error));
         }
     }
 }
 
 struct Joiners {
-    parts: Sender<Parts>,
+    parts: Bench<Parts>,
     done: Receiver<(u64, Assembled)>,
 }
 
 impl Joiners {
-    fn start() -> std::io::Result<Joiners> {
-        let (parts, waiting) = channel::<Parts>();
+    fn start() -> Result<Joiners, String> {
         let (tell, done) = channel();
-        let waiting = Arc::new(Mutex::new(waiting));
         let assembler = Arc::new(OnceLock::new());
         let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
-        for number in 0..(cores / 2).clamp(1, MOST_JOINERS) {
-            let (waiting, assembler, tell) = (Arc::clone(&waiting), Arc::clone(&assembler), tell.clone());
-            std::thread::Builder::new().name(format!("blobs-{}", number)).spawn(move || loop {
-                let next = waiting.lock().map(|waiting| waiting.recv());
-                let Ok(Ok(parts)) = next else { return };
-                let outcome = parts.join(assembler.get_or_init(Assembler::new));
-                if tell.send((parts.id, outcome)).is_err() {
-                    return;
-                }
-            })?;
-        }
+        let parts = bench("blobs", Hands::Threads((cores / 2).clamp(1, MOST_JOINERS)), &tell, || {
+            let assembler = Arc::clone(&assembler);
+            move |parts: Parts| (parts.id, parts.join(assembler.get_or_init(Assembler::new)))
+        })?;
         Ok(Joiners { parts, done })
     }
 
-    fn serve(&self, service: &mut Service) {
+    fn serve(&mut self, node: &mut LightClient) {
         while let Ok((id, outcome)) = self.done.try_recv() {
-            service.give_back(id, outcome);
+            node.give_back(id, outcome, clock());
         }
-        while let Some(parts) = service.take_parts() {
-            let _ = self.parts.send(parts);
+        for parts in node.take_parts() {
+            let _ = (self.parts)(parts);
         }
     }
 }
 
-fn serve(service: &mut Service, orders: &Receiver<Order>, open: &mut Vec<(u64, Order)>) {
-    while let Some(done) = service.take_blobs() {
+fn serve(node: &mut LightClient, orders: &Receiver<Order>, open: &mut Vec<(u64, Order)>) {
+    while let Some(done) = node.take_blobs() {
         let Some((_, order)) = open.extract_if(.., |(id, _)| *id == done.id).next() else { continue };
         let answer = done.result.map_err(|fault| match fault {
             BlobFault::UnknownHash | BlobFault::NoBlobs => Lack::Unknown,
@@ -197,7 +165,7 @@ fn serve(service: &mut Service, orders: &Receiver<Order>, open: &mut Vec<(u64, O
         if order.versioned.is_empty() {
             let _ = order.reply.send(Ok(Vec::new()));
         } else {
-            open.push((service.want_blobs(order.slot, &order.beacon_root, &order.versioned), order));
+            open.push((node.want_blobs(order.slot, order.beacon_root, &order.versioned, clock()), order));
         }
     }
 }
@@ -210,62 +178,55 @@ impl Consensus {
             trust.see(&sight);
             tell(sight);
         };
-        let node = LightClient::new(settings, &seed, clnet::reactor::clock()).ok_or("the light client needs --checkpoint")?;
+        let node = LightClient::new(settings, &seed, clock()).ok_or("the light client needs --checkpoint")?;
         let any = [0; 4];
-        let mut service = Service::new(node, (any, port), Some((any, port))).map_err(|error| format!("--beacon-port {}: {:?}", port, error))?;
-        let joiners = Joiners::start().map_err(|error| format!("blob threads {}", error))?;
-        service.hand_out_parts();
-        let stopping = Arc::new(AtomicBool::new(false));
-        let told = Arc::clone(&stopping);
-        let thread = std::thread::Builder::new()
-            .name(String::from("light-client"))
-            .spawn(move || {
-                let mut peers = 0;
-                let mut open = Vec::new();
-                while !told.load(Ordering::Acquire) {
-                    joiners.serve(&mut service);
-                    serve(&mut service, &orders, &mut open);
-                    while let Some(event) = service.poll() {
-                        if let HeadEvent::Confirmed(head) | HeadEvent::Revealed(head) = &event {
-                            let word = if matches!(event, HeadEvent::Revealed(_)) { "revealed" } else { "confirmed" };
-                            println!("I\t{}\tslot={}\t0x{}\tsigners={}", word, head.slot, hex(&head.hash), head.signers);
-                        }
-                        tell(Sight::Head(event));
+        let mut wires = Wires::new(node, (any, port), Some((any, port))).map_err(|error| format!("--beacon-port {}: {:?}", port, error))?;
+        let mut joiners = Joiners::start()?;
+        Worker::start("light-client", move |stopping| {
+            let mut peers = 0;
+            let mut open = Vec::new();
+            while !stopping.load(Ordering::Acquire) {
+                joiners.serve(wires.node_mut());
+                serve(wires.node_mut(), &orders, &mut open);
+                wires.run_once(20);
+                for event in wires.node_mut().take_heads() {
+                    if let HeadEvent::Confirmed(head) = &event {
+                        println!("I\tconfirmed\tslot={}\t0x{}\tsigners={}", head.slot, hex(&head.hash), head.signers);
                     }
-                    for note in service.take_notes() {
-                        match line_of(&note) {
-                            Some(line) if line.starts_with('E') => crate::halt::say(&line),
-                            Some(line) => println!("{}", line),
-                            None => {}
-                        }
-                        if matches!(note, Note::Contradiction(_)) {
-                            tell(Sight::Contradiction);
-                        }
+                    tell(Sight::Head(event));
+                }
+                for note in wires.node_mut().take_notes() {
+                    match line_of(&note) {
+                        Some(line) if line.starts_with('E') => crate::say::alarm(&line),
+                        Some(line) => println!("{}", line),
+                        None => {}
                     }
-                    if Instant::now() >= remembered.due {
-                        remembered.due = Instant::now() + REMEMBERED_EVERY;
-                        let here = service.node().friend_records();
-                        if !here.is_empty() {
-                            remembered.see(here);
-                        }
-                    }
-                    let now = service.node().friend_count();
-                    if now != peers {
-                        peers = now;
-                        tell(Sight::Peers(peers));
+                    if matches!(note, Note::Contradiction(_)) {
+                        tell(Sight::Contradiction);
                     }
                 }
-                service.shutdown();
-            })
-            .map_err(|error| format!("light client thread {}", error))?;
-        Ok(Consensus { stopping, thread: Some(thread) })
+                if Instant::now() >= remembered.due {
+                    remembered.due = Instant::now() + REMEMBERED_EVERY;
+                    let here = wires.node().friend_records();
+                    if !here.is_empty() {
+                        remembered.see(here);
+                    }
+                }
+                let now = wires.node().friend_count();
+                if now != peers {
+                    peers = now;
+                    tell(Sight::Peers(peers));
+                }
+            }
+            wires.node_mut().farewell();
+            wires.run_once(0);
+            wires.shutdown();
+        })
+        .map(Consensus)
     }
 
     pub fn stop(&mut self) {
-        self.stopping.store(true, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.0.stop();
     }
 }
 
@@ -279,7 +240,7 @@ mod tests {
         let directory = format!("{}/sw-beacon-peers-{}", std::env::temp_dir().display(), std::process::id());
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
-        let all: Vec<Enr> = [1, 11_155_111, 560_048].into_iter().flat_map(bootnodes_of).collect();
+        let all: Vec<Enr> = crate::network::EthereumNetwork::ALL.into_iter().flat_map(crate::network::EthereumNetwork::beacon_bootnodes).collect();
         let ids = |records: &[Enr]| records.iter().map(|record| *record.node_id()).collect::<Vec<B256>>();
         assert!(all.len() > 8);
         let mut first = Remembered::read(&directory);
@@ -312,12 +273,7 @@ mod tests {
         trust.see(&last(672, 9));
         assert_eq!(read(&[[5; 32], [6; 32]], 700).unwrap().1, [[9; 32]]);
         assert!(read(&[], 672 + 32 * 1_025).is_err());
-        let kept = format!("{}/given", directory);
         trust.see(&Sight::Contradiction);
-        assert!(std::fs::metadata(&kept).is_err());
-        std::fs::write(&kept, "root 1").unwrap();
-        trust.see(&Sight::Contradiction);
-        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "contradicted\n");
         assert_eq!(read(&[[5; 32], [6; 32]], 700).unwrap().1, [[5; 32], [6; 32]]);
         std::fs::remove_dir_all(&directory).unwrap();
     }

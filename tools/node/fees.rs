@@ -1,15 +1,33 @@
 use json::Writer;
 use ledger::Depth;
 
-use crate::history::{Held, Pages, Refusal};
-use crate::network::Network;
+use crate::history::{Held, Reader};
 
-pub fn render_fee_history(network: &Network, blocks: &[Held], req: &rpc::FeeHistoryRequest, pages: &mut Pages, out: &mut Writer) -> Result<(), Refusal> {
-    if blocks.is_empty() {
-        out.raw(b"{\"oldestBlock\":\"0x0\",\"gasUsedRatio\":[]}");
-        return Ok(());
+fn write_prices(out: &mut Writer, name: &[u8], prices: &[u256::U256]) {
+    out.key(name);
+    out.begin_array();
+    for price in prices {
+        out.quantity_word(&price.to_be_bytes());
     }
-    let depth = if req.reward_percentiles.is_empty() { Depth::Header } else { Depth::Whole };
+    out.end_array();
+}
+
+fn write_ratios(out: &mut Writer, name: &[u8], ratios: &[f64]) {
+    out.key(name);
+    out.begin_array();
+    for ratio in ratios {
+        out.raw(format!("{}", ratio).as_bytes());
+    }
+    out.end_array();
+}
+
+pub fn render_fee_history(blocks: &[Held], asked: &rpc::FeeHistoryRequest, reader: &mut Reader) -> Result<Vec<u8>, rpc::Refusal> {
+    if blocks.is_empty() {
+        return Ok(b"{\"oldestBlock\":\"0x0\",\"gasUsedRatio\":[]}".to_vec());
+    }
+    let network = reader.network;
+    let percentiles = asked.percentiles.as_deref().unwrap_or(&[]);
+    let depth = if percentiles.is_empty() { Depth::Header } else { Depth::Whole };
     let mut base_fees: Vec<u256::U256> = Vec::with_capacity(blocks.len() + 1);
     let mut gas_ratios: Vec<f64> = Vec::with_capacity(blocks.len());
     let mut blob_base_fees: Vec<u256::U256> = Vec::with_capacity(blocks.len() + 1);
@@ -18,7 +36,7 @@ pub fn render_fee_history(network: &Network, blocks: &[Held], req: &rpc::FeeHist
     let mut last_next_base_fee = u256::U256::ZERO;
     let mut last_blob_base_fee = u256::U256::ZERO;
     for (position, held) in blocks.iter().enumerate() {
-        let entry = pages.fetch(held, depth)?;
+        let entry = reader.fetch(held, depth)?;
         let header = entry.header();
         let base_fee = header.base_fee.unwrap_or(u256::U256::ZERO);
         base_fees.push(base_fee);
@@ -34,11 +52,11 @@ pub fn render_fee_history(network: &Network, blocks: &[Held], req: &rpc::FeeHist
             last_next_base_fee = network.next_base_fee(&header);
             last_blob_base_fee = network.next_blob_price(&header);
         }
-        if !req.reward_percentiles.is_empty() {
+        if !percentiles.is_empty() {
             let tips = entry.tips(base_fee);
-            let mut block_rewards: Vec<u128> = Vec::with_capacity(req.reward_percentiles.len());
+            let mut block_rewards: Vec<u128> = Vec::with_capacity(percentiles.len());
             let total_gas = if network.is_ethereum() { tips.iter().map(|item| item.1 as u128).sum() } else { header.gas_used as u128 };
-            for &p_scaled in req.reward_percentiles.iter() {
+            for &p_scaled in percentiles.iter() {
                 if tips.is_empty() || total_gas == 0 {
                     block_rewards.push(0);
                     continue;
@@ -66,51 +84,25 @@ pub fn render_fee_history(network: &Network, blocks: &[Held], req: &rpc::FeeHist
     }
     base_fees.push(last_next_base_fee);
     blob_base_fees.push(last_blob_base_fee);
+    let mut out = Writer::new();
     out.begin_object();
-    out.key(b"oldestBlock");
-    out.quantity_u64(blocks.first().map_or(0, |held| held.number()));
-    out.key(b"baseFeePerGas");
-    out.begin_array();
-    for fee in base_fees.iter() {
-        rpc::write_quantity_word(out, &fee.to_be_bytes());
-    }
-    out.end_array();
-    out.key(b"gasUsedRatio");
-    out.begin_array();
-    for ratio in gas_ratios.iter() {
-        let formatted = format!("{}", ratio);
-        out.raw(formatted.as_bytes());
-    }
-    out.end_array();
-    out.key(b"baseFeePerBlobGas");
-    out.begin_array();
-    for fee in blob_base_fees.iter() {
-        rpc::write_quantity_word(out, &fee.to_be_bytes());
-    }
-    out.end_array();
-    out.key(b"blobGasUsedRatio");
-    out.begin_array();
-    for ratio in blob_ratios.iter() {
-        let formatted = format!("{}", ratio);
-        out.raw(formatted.as_bytes());
-    }
-    out.end_array();
-    if req.has_percentiles {
+    out.quantity_field(b"oldestBlock", blocks.first().map_or(0, |held| held.number()));
+    write_prices(&mut out, b"baseFeePerGas", base_fees.as_slice());
+    write_ratios(&mut out, b"gasUsedRatio", gas_ratios.as_slice());
+    write_prices(&mut out, b"baseFeePerBlobGas", blob_base_fees.as_slice());
+    write_ratios(&mut out, b"blobGasUsedRatio", blob_ratios.as_slice());
+    if asked.percentiles.is_some() {
         out.key(b"reward");
         out.begin_array();
         for row in rewards.iter() {
             out.begin_array();
-            for &tip in row.iter() {
-                let mut word = [0u8; 32];
-                if let Some(low) = word.last_chunk_mut() {
-            *low = tip.to_be_bytes();
-        }
-                rpc::write_quantity_word(out, &word);
+            for tip in row.iter() {
+                out.quantity_word(&u256::U256::from_u128(*tip).to_be_bytes());
             }
             out.end_array();
         }
         out.end_array();
     }
     out.end_object();
-    Ok(())
+    Ok(out.into_bytes())
 }

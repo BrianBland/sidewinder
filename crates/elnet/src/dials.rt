@@ -1,0 +1,243 @@
+use crate::node::DropReason;
+
+const MAX_BACKOFF_STEPS: u32 = 16;
+const FIXED_BACKOFF_STEPS: u32 = 3;
+const BAN_MS: u64 = 3_600_000;
+const RETRY_MS: u64 = 20_000;
+const USELESS_MS: u64 = 600_000;
+const MAX_BANS: usize = 4096;
+const MAX_SUPPLIERS: usize = 1024;
+const MAX_CANDIDATES: usize = 4096;
+const MAX_CANDIDATES_PER_RANGE: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Origin {
+    Given,
+    Found,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Reach {
+    Key,
+    Address,
+}
+
+#[derive(Clone, Copy)]
+pub struct Place {
+    pub key: [u8; 64],
+    pub ip: [u8; 4],
+    pub port: u16,
+}
+
+pub struct Candidate {
+    pub place: Place,
+    pub origin: Origin,
+    pub active: bool,
+    proven: bool,
+    next_try: u64,
+    tried: u64,
+    attempts: u32,
+}
+
+struct Ban {
+    key: [u8; 64],
+    ip: [u8; 4],
+    until: u64,
+    reach: Reach,
+}
+
+impl Ban {
+    fn covers(&self, key: &[u8; 64], ip: [u8; 4]) -> bool {
+        self.key == *key || (self.reach == Reach::Address && self.ip == ip && ip[0] != 127)
+    }
+}
+
+pub struct Dials {
+    own: [u8; 64],
+    pub candidates: Vec<Candidate>,
+    bans: Vec<Ban>,
+    met: Vec<(u64, Place)>,
+}
+
+pub fn range_of(ip: [u8; 4]) -> [u8; 2] {
+    [ip[0], ip[1]]
+}
+
+impl Dials {
+    pub fn new(own: [u8; 64]) -> Dials {
+        Dials { own: own, candidates: Vec::new(), bans: Vec::new(), met: Vec::new() }
+    }
+
+    pub fn bans(&self) -> usize {
+        self.bans.len()
+    }
+
+    pub fn is_banned(&self, key: &[u8; 64], ip: [u8; 4], now: u64) -> bool {
+        for ban in self.bans.iter() {
+            if ban.until > now && ban.covers(key, ip) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn ban(&mut self, key: &[u8; 64], ip: [u8; 4], reach: Reach, now: u64) {
+        let ban = Ban { key: *key, ip: ip, until: now.saturating_add(BAN_MS), reach: reach };
+        for candidate in self.candidates.iter_mut() {
+            if ban.covers(&candidate.place.key, candidate.place.ip) {
+                candidate.next_try = ban.until;
+            }
+        }
+        if self.bans.len() >= MAX_BANS {
+            self.bans.remove(0);
+        }
+        self.bans.push(ban);
+    }
+
+    fn room_for(&self, ip: [u8; 4]) -> Option<usize> {
+        let mut same_range: usize = 0;
+        let mut worst: Option<(u32, usize)> = None;
+        let mut worst_in_range: Option<(u32, usize)> = None;
+        let mut index: usize = 0;
+        while index < self.candidates.len() {
+            let candidate = &self.candidates[index];
+            let near = range_of(candidate.place.ip) == range_of(ip);
+            if near {
+                same_range = same_range.saturating_add(1);
+            }
+            if candidate.origin == Origin::Found && !candidate.active && candidate.attempts > 0 {
+                worst = Some(worse(worst, candidate.attempts, index));
+                if near {
+                    worst_in_range = Some(worse(worst_in_range, candidate.attempts, index));
+                }
+            }
+            index += 1;
+        }
+        let replaced = if same_range >= MAX_CANDIDATES_PER_RANGE {
+            worst_in_range
+        } else if self.candidates.len() < MAX_CANDIDATES {
+            return Some(self.candidates.len());
+        } else {
+            worst
+        };
+        let (_, slot) = replaced?;
+        Some(slot)
+    }
+
+    pub fn add(&mut self, place: Place, origin: Origin, now: u64) -> bool {
+        if place.key == self.own || place.port == 0 {
+            return false;
+        }
+        for candidate in self.candidates.iter() {
+            if candidate.place.key == place.key {
+                return false;
+            }
+        }
+        let slot = match origin {
+            Origin::Given => self.candidates.len(),
+            Origin::Found => {
+                if self.is_banned(&place.key, place.ip, now) {
+                    return false;
+                }
+                let Some(slot) = self.room_for(place.ip) else { return false };
+                slot
+            }
+        };
+        let candidate = Candidate { place: place, origin: origin, active: false, proven: false, next_try: 0, tried: 0, attempts: 0 };
+        match self.candidates.get_mut(slot) {
+            Some(held) => *held = candidate,
+            None => self.candidates.push(candidate),
+        }
+        true
+    }
+
+    pub fn is_due(&self, index: usize, alone: bool, now: u64) -> bool {
+        let Some(candidate) = self.candidates.get(index) else { return false };
+        let place = &candidate.place;
+        let sooner = alone && candidate.proven && now >= candidate.tried.saturating_add(RETRY_MS);
+        !candidate.active && (now >= candidate.next_try || (sooner && !self.is_banned(&place.key, place.ip, now)))
+    }
+
+    pub fn begin(&mut self, index: usize, now: u64) {
+        let Some(candidate) = self.candidates.get_mut(index) else { return };
+        let most = match candidate.origin {
+            Origin::Given => FIXED_BACKOFF_STEPS,
+            Origin::Found => MAX_BACKOFF_STEPS,
+        };
+        candidate.attempts = candidate.attempts.saturating_add(1).min(most);
+        candidate.next_try = now.saturating_add(RETRY_MS.saturating_mul(candidate.attempts as u64));
+        candidate.tried = now;
+    }
+
+    pub fn hold(&mut self, index: usize) {
+        if let Some(candidate) = self.candidates.get_mut(index) {
+            candidate.active = true;
+        }
+    }
+
+    pub fn meet(&mut self, index: Option<usize>, peer: u64, place: Place) {
+        if self.met.len() >= MAX_SUPPLIERS {
+            self.met.remove(0);
+        }
+        self.met.push((peer, place));
+        let Some(index) = index else { return };
+        if let Some(candidate) = self.candidates.get_mut(index) {
+            candidate.attempts = 0;
+            candidate.proven = true;
+        }
+    }
+
+    pub fn who(&self, peer: u64) -> Option<Place> {
+        for (id, place) in self.met.iter() {
+            if *id == peer {
+                return Some(*place);
+            }
+        }
+        None
+    }
+
+    pub fn let_go(&mut self, index: usize, reason: DropReason, was_ready: bool, now: u64) {
+        let Some(place) = self.place_of(index) else { return };
+        let banned = self.is_banned(&place.key, place.ip, now);
+        let Some(candidate) = self.candidates.get_mut(index) else { return };
+        candidate.active = false;
+        candidate.tried = now;
+        if banned {
+            return;
+        }
+        match (reason, candidate.origin) {
+            (DropReason::Fault(_), _) | (DropReason::WrongGenesis, _) | (DropReason::WrongNetwork, _) => {
+                candidate.proven = false;
+                candidate.next_try = now.saturating_add(USELESS_MS);
+            }
+            (DropReason::Useless, Origin::Found) => candidate.next_try = now.saturating_add(USELESS_MS),
+            (DropReason::Useless, Origin::Given) => candidate.next_try = now.saturating_add(RETRY_MS),
+            (DropReason::Remote(_), _)
+            | (DropReason::Conn(_), _)
+            | (DropReason::ConnectFailed(_), _)
+            | (DropReason::Closed, _)
+            | (DropReason::Timeout, _)
+            | (DropReason::BadStatus, _)
+            | (DropReason::Banned, _)
+            | (DropReason::Shutdown, _)
+            | (DropReason::Flood, _)
+            | (DropReason::Stalled, _) => {
+                if was_ready {
+                    candidate.next_try = now.saturating_add(RETRY_MS);
+                }
+            }
+        }
+    }
+
+    fn place_of(&self, index: usize) -> Option<Place> {
+        let candidate = self.candidates.get(index)?;
+        Some(candidate.place)
+    }
+}
+
+fn worse(than: Option<(u32, usize)>, attempts: u32, index: usize) -> (u32, usize) {
+    match than {
+        Some((most, at)) if most >= attempts => (most, at),
+        Some(_) | None => (attempts, index),
+    }
+}

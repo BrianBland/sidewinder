@@ -901,8 +901,8 @@ fn a_fee_for_an_account_that_the_transaction_destroys_is_burned_on_every_path() 
         assert_eq!(serial.execute(&raw, Some(&sender)), Ok(()));
         assert!(trailed.execute_trailed(&raw, Some(&sender)).is_ok());
         let mut machine = evm::Machine::new(settled.context().spec);
-        let (speculation, _) = crate::speculate(&mut machine, settled.context(), &natives, state(), &raw, Some(&sender));
-        assert!(settled.commit(speculation));
+        let (speculation, _) = crate::speculate(&mut machine, settled.context(), &natives, state(), &raw, Some(&sender), crate::Capture::Reads);
+        assert!(settled.commit(speculation, crate::Base::Moved));
         let [serial, trailed, settled] = [serial, trailed, settled].map(|executor| {
             let (output, mut db) = executor.finish();
             db.apply(&output.state);
@@ -934,11 +934,34 @@ fn a_run_made_for_another_chain_is_refused() {
     for (made_for, kept) in [(8453, true), (84532, false)] {
         let (mut here, there) = (open(8453), open(made_for));
         let mut machine = evm::Machine::new(there.context().spec);
-        let (speculation, _) = crate::speculate(&mut machine, there.context(), &natives, state(), &raw, Some(&sender));
+        let (speculation, _) = crate::speculate(&mut machine, there.context(), &natives, state(), &raw, Some(&sender), crate::Capture::Reads);
         assert!(speculation.result.as_ref().is_ok_and(|outcome| outcome.success));
         assert_eq!(speculation.stamp.admits(here.context()), kept);
-        assert_eq!(here.commit(speculation), kept);
+        assert_eq!(here.commit(speculation, crate::Base::Moved), kept);
     }
+}
+
+#[test]
+fn a_refusal_stands_only_while_what_it_read_is_the_same() {
+    let vector = BLOCKS.last().unwrap();
+    let raws = raw_transactions(vector);
+    let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
+    let info = crate::l1_info_from_first_transaction(&transactions);
+    let (rich, poor): (Address, Address) = ([0x71; 20], [0x72; 20]);
+    let state = || {
+        let mut db = prestate(vector);
+        db.set_account(&rich, U256::from_u128(1 << 100), 0);
+        db
+    };
+    let input = block_input(vector, &transactions);
+    let sent = |to, value| body_of(&Sent { kind: 2, chain: 8453, nonce: 0, tip: 0, cap: input.base_fee.low_u128(), gas: 21_000, to, value, data: false });
+    let natives = NoNatives;
+    let mut executor = BlockExecutor::new(&chainspec::BASE_MAINNET, state(), &natives, &input, info).ok().unwrap();
+    let mut machine = evm::Machine::new(executor.context().spec);
+    let (speculation, _) = crate::speculate(&mut machine, executor.context(), &natives, state(), &sent(rich, 1), Some(&poor), crate::Capture::Reads);
+    assert!(executor.verdict(&speculation, crate::Base::Moved) == crate::Verdict::Refused(TxError::InsufficientFunds));
+    assert_eq!(executor.execute(&sent(poor, 1 << 90), Some(&rich)), Ok(()));
+    assert!(executor.verdict(&speculation, crate::Base::Moved) == crate::Verdict::Stale);
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -1032,19 +1055,6 @@ fn a_settled_transaction_leaves_what_its_writes_say_in_a_plain_ledger() {
                 }
                 expected.insert(write.address, sheet);
             }
-            let mut coded: Vec<Address> = people.iter().filter(|address| sheet_of(&expected, address).code != KECCAK_EMPTY).copied().collect();
-            coded.retain(|_| dice.below(2) == 0);
-            let mut deltas: Vec<crate::SlotDelta> = Vec::new();
-            for address in coded.iter() {
-                for key in 0..2 {
-                    let delta = U256::ZERO.sub(U256::from_u64(dice.below(3)));
-                    deltas.push(crate::SlotDelta { address: *address, key: U256::from_u64(key), delta });
-                    let mut sheet = sheet_of(&expected, address);
-                    let word = sheet.words.entry(key).or_insert(U256::ZERO);
-                    *word = word.add(delta);
-                    expected.insert(*address, sheet);
-                }
-            }
             let mut credits: Vec<(Address, U256)> = Vec::new();
             let ended = |address: &Address| writes.iter().any(|write| write.address == *address && write.cleared && write.nonce == Some(0));
             let paid: Vec<Address> = people.iter().filter(|address| !ended(address) && dice.below(3) == 0).copied().collect();
@@ -1056,7 +1066,6 @@ fn a_settled_transaction_leaves_what_its_writes_say_in_a_plain_ledger() {
                 expected.insert(*address, sheet);
             }
             crate::posting::apply_writes_commit(&mut journal, &writes, &reads.accounts, &codes, same_base);
-            crate::posting::apply_deltas_commit(&mut journal, &deltas);
             crate::posting::apply_credits_commit(&mut journal, &credits, &reads.accounts, same_base);
             journal.finish_commit();
             expected.retain(|_, sheet| !(sheet.balance.is_zero() && sheet.nonce == 0 && sheet.code == KECCAK_EMPTY));

@@ -1,29 +1,22 @@
 #![dialect(Rust)]
 #![never_panics]
 
-mod book;
-pub mod bytes;
-mod error;
-pub mod file;
-pub mod filter;
+mod dense;
 mod ledger;
-mod lock;
-mod pack;
+pub mod pack;
 mod posting;
 mod record;
-mod scan;
-mod storage;
 mod table;
-mod writer;
-mod words;
 
 #[cfg(test)]
 mod tests;
 
-pub use crate::error::Error;
-pub use crate::error::Flaw;
+pub use crate::ledger::open;
 pub use crate::ledger::Ledger;
+pub use crate::ledger::Opened;
 pub use crate::ledger::Place;
+pub use crate::ledger::Presser;
+pub use crate::ledger::Writer;
 pub use crate::posting::{address_tag, topic_tag, SearchError, Work};
 pub use crate::record::append_block;
 pub use crate::record::decode;
@@ -34,9 +27,10 @@ pub use crate::record::Depth;
 pub use crate::record::Draft;
 pub use crate::record::Extent;
 pub use crate::record::Receipt;
-pub use crate::writer::open;
-pub use crate::writer::Gate;
-pub use crate::writer::Limits;
-pub use crate::writer::Opened;
-pub use crate::writer::Settings;
-pub use crate::writer::Writer;
+pub use seglog::bytes;
+pub use seglog::file;
+pub use seglog::Error;
+pub use seglog::Flaw;
+pub use seglog::Gate;
+pub use seglog::Limits;
+pub use seglog::Settings;

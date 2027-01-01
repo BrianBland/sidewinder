@@ -9,13 +9,12 @@ use executor::BlockOutput;
 use sched::StateReader;
 use tracer::Bench;
 use tracer::Chain;
-use tracer::Families;
 use tracer::Job;
 use tracer::Plan;
 use tracer::Prestate;
-use tracer::Readers;
 use tracer::Steady;
 use tracer::StepOptions;
+use tracer::Task;
 use tracer::Tracer;
 use tracer::Versions;
 use u256::U256;
@@ -23,10 +22,6 @@ use u256::U256;
 use crate::SharedState;
 
 const MOST_BYTES: usize = 1 << 30;
-
-struct Whole<'s> {
-    state: &'s SharedState,
-}
 
 struct Handle<'s> {
     state: &'s SharedState,
@@ -67,20 +62,6 @@ impl StateReader for Handle<'_> {
     }
 }
 
-impl<'s> Readers for Whole<'s> {
-    type Reader = Handle<'s>;
-
-    fn reader(&self) -> Option<Handle<'s>> {
-        Some(Handle::new(self.state))
-    }
-}
-
-pub struct Timing {
-    pub name: &'static str,
-    pub nanos: u128,
-    pub bytes: usize,
-}
-
 fn tracers() -> Vec<(&'static str, Tracer)> {
     let plain = StepOptions { disable_stack: false, disable_storage: false, enable_memory: false, enable_return_data: false, limit: 0 };
     let calls = Tracer::Calls { top_only: false, with_log: true };
@@ -94,7 +75,6 @@ fn tracers() -> Vec<(&'static str, Tracer)> {
         ("before", Tracer::Prestate(Prestate::default())),
         ("diff", Tracer::Prestate(Prestate { diff: true, ..Prestate::default() })),
         ("flat", Tracer::Flat { natives: true, convert: true }),
-        ("parity", Tracer::Parity(Families { trace: true, state_diff: true, vm_trace: true })),
         ("several", Tracer::Mux(several)),
     ]
 }
@@ -143,26 +123,19 @@ pub fn check<N: NativeSet + Sync>(
     input: &BlockInput,
     senders: &[Address],
     serial: &BlockOutput,
-) -> Result<Vec<Timing>, String> {
+) -> Result<(), String> {
     let plan = Plan::new(Chain::Base { config, input }, None, senders).map_err(|trouble| format!("plan {:?}", trouble))?;
-    let readers = Whole { state };
-    let job = Job { readers: &readers, natives, pulse: &Steady, most_bytes: MOST_BYTES, workers: 1 };
-    let started = std::time::Instant::now();
-    let ledger = tracer::build(&plan, &job, plan.units.len()).map_err(|trouble| format!("first run {:?}", trouble))?;
-    let mut timings = vec![Timing { name: "first", nanos: started.elapsed().as_nanos(), bytes: 0 }];
-    let mut writes: Vec<AccountWrite> = Vec::new();
     let base = Handle::new(state);
-    let mut unrecorded = 0;
+    let job = Job { reader: &base, natives, pulse: &Steady, most_bytes: MOST_BYTES };
+    let ledger = job.build(&plan, plan.units.len()).map_err(|trouble| format!("first run {:?}", trouble))?;
+    let mut writes: Vec<AccountWrite> = Vec::new();
     for (name, tracer) in tracers() {
-        let started = std::time::Instant::now();
-        let mut bytes = 0;
         let mut bench = Bench::new(&plan.context, natives, &Steady, MOST_BYTES);
         for (at, unit) in plan.units.iter().enumerate() {
             let past = ledger.versions.at(at as u32 + 1, &base);
-            let (ran, text) = bench
-                .trace(&past, unit, &tracer, ledger.first_log(at), &plan.location(at))
+            let (ran, _) = bench
+                .trace(&past, &Task::Unit(unit), &tracer)
                 .map_err(|trouble| format!("{} of {}: {:?} {:?}", name, at, trouble, base.unknown.borrow()))?;
-            bytes += text.len();
             let receipt = &serial.receipts[at];
             if ran.gas_used != receipt.gas_used || ran.success != receipt.success || ran.logs != receipt.logs {
                 return Err(format!("{} of {}: gas {} success {} logs {}, not {} {} {}", name, at, ran.gas_used, ran.success, ran.logs.len(), receipt.gas_used, receipt.success, receipt.logs.len()));
@@ -183,41 +156,6 @@ pub fn check<N: NativeSet + Sync>(
         if !unknown.is_empty() && !matches!(name, "before" | "diff") {
             return Err(format!("{}: the block does not read {:?}", name, unknown));
         }
-        unrecorded = unrecorded.max(unknown.len());
-        timings.push(Timing { name, nanos: started.elapsed().as_nanos(), bytes });
     }
-    timings.push(Timing { name: "unrecorded", nanos: 0, bytes: unrecorded });
-    ends_alike(state, &ledger.versions, writes.as_slice(), serial)?;
-    Ok(timings)
-}
-
-pub fn show<N: NativeSet + Sync>(
-    config: &chainspec::ChainConfig,
-    state: &SharedState,
-    natives: &N,
-    input: &BlockInput,
-    senders: &[Address],
-    options: &str,
-) -> Result<Vec<String>, String> {
-    let document = json::Document::parse(options.as_bytes()).map_err(|error| format!("{:?}", error))?;
-    let plan = Plan::new(Chain::Base { config, input }, None, senders).map_err(|trouble| format!("plan {:?}", trouble))?;
-    let readers = Whole { state };
-    let job = Job { readers: &readers, natives, pulse: &Steady, most_bytes: MOST_BYTES, workers: 1 };
-    let mut lines = Vec::new();
-    let root = document.root();
-    for place in 0..root.len() {
-        let asked = root.index(place).unwrap();
-        let done = if asked.is_null() {
-            tracer::frames_of_all(&plan, &job, None, &[], &[], true)
-        } else {
-            let parsed = if asked.kind() == json::Kind::Array { Tracer::families(&asked).map(Tracer::Parity) } else { Tracer::parse(Some(&asked)) };
-            let tracer = parsed.map_err(|text| String::from_utf8_lossy(&text).to_string())?;
-            tracer::trace_all(&plan, &job, None, &tracer)
-        };
-        let (pieces, _) = done.map_err(|trouble| format!("tracer {}: {:?}", place, trouble))?;
-        for (at, piece) in pieces.iter().enumerate() {
-            lines.push(format!("trace {} {} {}", place, at, String::from_utf8_lossy(&piece.text)));
-        }
-    }
-    Ok(lines)
+    ends_alike(state, &ledger.versions, writes.as_slice(), serial)
 }

@@ -1,9 +1,9 @@
 use chainspec::ChainConfig;
-use evm::{intrinsic_gas, Address, BlockEnv, Env, InMemoryDb, Journal, Spec, TxEnv};
+use evm::{intrinsic_gas, Address, BlockEnv, Env, InMemoryDb, Journal, NativeCall, NativeSet, PrecompileStatus, Spec, TxEnv};
 use u256::U256;
 
 use crate::vectors::{TxVector, BLOCKS, CHAIN_ID, PRESTATE, TXS, TX_GAS_LIMIT};
-use crate::{sigs, BaseNatives, NativeHost, NativeRequest, NativeStatus};
+use crate::{sigs, BaseNatives, RESIDENTS};
 
 const MODE_CALL: u8 = 0;
 const MODE_STATIC: u8 = 1;
@@ -158,50 +158,45 @@ fn execute_vector(journal: &mut Journal<InMemoryDb>, config: &ChainConfig, spec:
     let checkpoint = journal.checkpoint();
     let _ = journal.warm_address(&vector.from);
     let _ = journal.warm_address(&env.block.coinbase);
-    let warm = natives.warm_addresses();
-    let mut index: usize = 0;
-    while index < warm.len() {
-        let _ = journal.warm_address(&warm[index]);
-        index += 1;
+    for (resident, _) in RESIDENTS {
+        if natives.prewarmed(&resident) {
+            let _ = journal.warm_address(&resident);
+        }
     }
-    let request = if vector.mode == MODE_CALL {
+    let call = if vector.mode == MODE_CALL {
         let _ = journal.warm_address(&vector.to);
-        NativeRequest {
+        NativeCall {
             target: vector.to,
-            storage_address: vector.to,
+            address: vector.to,
             caller: vector.from,
             value: U256::from_u64(vector.value),
             is_static: false,
             gas_limit: TX_GAS_LIMIT - intrinsic.standard,
         }
     } else if vector.mode == MODE_STATIC {
-        NativeRequest {
+        NativeCall {
             target: vector.to,
-            storage_address: vector.to,
+            address: vector.to,
             caller: vector.probe,
             value: U256::ZERO,
             is_static: true,
             gas_limit: TX_GAS_LIMIT / 2,
         }
     } else {
-        NativeRequest {
+        NativeCall {
             target: vector.to,
-            storage_address: vector.probe,
+            address: vector.probe,
             caller: vector.from,
             value: U256::ZERO,
             is_static: false,
             gas_limit: TX_GAS_LIMIT / 2,
         }
     };
-    let outcome = natives.execute(journal, &env, &request, input.as_slice());
-    let success = match outcome.status {
-        NativeStatus::Success => true,
-        _ => false,
-    };
+    let outcome = natives.run(journal, &env, spec, &call, input.as_slice());
+    let success = outcome.status == PrecompileStatus::Success;
     let native_gas = match outcome.status {
-        NativeStatus::OutOfGas => request.gas_limit,
-        NativeStatus::Fatal => request.gas_limit,
-        _ => outcome.gas_used,
+        PrecompileStatus::OutOfGas | PrecompileStatus::Failure => call.gas_limit,
+        PrecompileStatus::Success | PrecompileStatus::Revert => outcome.gas_used,
     };
     let gas = settled_gas(intrinsic.standard, intrinsic.floor, native_gas, outcome.gas_refund);
     if !success {
@@ -210,106 +205,6 @@ fn execute_vector(journal: &mut Journal<InMemoryDb>, config: &ChainConfig, spec:
     let logs = journal.take_logs();
     journal.end_tx();
     Observed { success, output: outcome.output, gas, logs }
-}
-
-fn perturbations(base: U256, predicates: &[evm::Predicate]) -> Vec<U256> {
-    let mut candidates: Vec<U256> = vec![
-        U256::ZERO,
-        U256::ONE,
-        U256::MAX,
-        base.add(U256::ONE),
-        base.sub(U256::ONE),
-        base.add(base),
-        base.add(U256::from_u64(1_000_000_007)),
-        base.shr_bits(1),
-        base.add(U256([0, 1, 0, 0])),
-    ];
-    for predicate in predicates.iter() {
-        if predicate.same {
-            continue;
-        }
-        let edge = predicate.operand.sub(predicate.offset);
-        candidates.push(edge.sub(U256::ONE));
-        candidates.push(edge);
-        candidates.push(edge.add(U256::ONE));
-        let zero = U256::ZERO.sub(predicate.offset);
-        candidates.push(zero);
-        candidates.push(zero.add(U256::ONE));
-    }
-    candidates.retain(|candidate| *candidate != base && predicates.iter().all(|predicate| predicate.holds_for(*candidate)));
-    candidates.sort_by(|left, right| left.0.cmp(&right.0));
-    candidates.dedup();
-    candidates
-}
-
-#[test]
-fn traced_slot_symbols_reproduce_every_outcome_for_any_base_their_predicates_admit() {
-    let config = &chainspec::BASE_MAINNET;
-    let spec = Spec::base_current();
-    let mut db = prestate_db();
-    let mut failures: Vec<(usize, u8)> = Vec::new();
-    let mut checked: usize = 0;
-    let mut moved: usize = 0;
-    let mut index: usize = 0;
-    while index < TXS.len() {
-        let vector = &TXS[index];
-        let mut traced = Journal::new(db);
-        traced.set_tracing(true);
-        let observed = execute_vector(&mut traced, config, &spec, vector);
-        if problems_of(&observed, vector) != 0 {
-            failures.push((index, 16));
-        }
-        let mut symbols: Vec<(evm::Symbol, Vec<evm::Predicate>, U256, bool)> = Vec::new();
-        for (at, symbol) in traced.symbols().iter().enumerate() {
-            let account = traced.account(symbol.account);
-            if symbol.pinned || account.storage_cleared {
-                continue;
-            }
-            let id = (at + 1) as u32;
-            let slot = &account.slots[symbol.slot];
-            let predicates: Vec<evm::Predicate> = traced.predicates().iter().filter(|p| p.symbol == id).copied().collect();
-            symbols.push((*symbol, predicates, slot.present, slot.tag == id));
-        }
-        let diff = traced.finalize();
-        db = traced.into_db();
-        for (symbol, predicates, present, symbolic) in symbols.iter() {
-            if *symbolic && *present != symbol.value {
-                moved += 1;
-            }
-            for candidate in perturbations(symbol.value, predicates.as_slice()) {
-                db.set_storage(&symbol.address, symbol.key, candidate);
-                let mut probe = Journal::new(db);
-                let seen = execute_vector(&mut probe, config, &spec, vector);
-                let account = probe.load_account(&symbol.address);
-                let (after, _) = probe.sload(account, symbol.key);
-                let expected = if *symbolic { candidate.add(present.sub(symbol.value)) } else { *present };
-                let mut problems: u8 = 0;
-                if seen.success != observed.success || seen.output != observed.output {
-                    problems |= 1;
-                }
-                if seen.gas != observed.gas {
-                    problems |= 2;
-                }
-                if seen.logs != observed.logs {
-                    problems |= 4;
-                }
-                if after != expected {
-                    problems |= 8;
-                }
-                if problems != 0 {
-                    failures.push((index, problems));
-                }
-                checked += 1;
-                db = probe.into_db();
-                db.set_storage(&symbol.address, symbol.key, symbol.value);
-            }
-        }
-        db.apply(&diff);
-        index += 1;
-    }
-    assert_eq!(failures, Vec::new());
-    assert!(moved > 20, "moved {}", moved);
-    assert!(checked > 200, "checked {}", checked);
 }
 
 #[test]
@@ -382,7 +277,7 @@ fn mainnet_token_address_is_native_but_not_prewarmed() {
     let natives = BaseNatives::for_chain(config, 1797616762);
     let mut token: Address = [0u8; 20];
     token.copy_from_slice(unhex("b2000000000000000000002d0ba3164cc74f58b7").as_slice());
-    assert!(evm::NativeSet::contains(&natives, &token));
-    assert!(!evm::NativeSet::prewarmed(&natives, &token));
-    assert!(evm::NativeSet::prewarmed(&natives, &crate::factory::ADDRESS));
+    assert!(natives.contains(&token));
+    assert!(!natives.prewarmed(&token));
+    assert!(natives.prewarmed(&crate::factory::ADDRESS));
 }

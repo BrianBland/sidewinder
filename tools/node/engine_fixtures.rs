@@ -1,18 +1,22 @@
 use std::io::Write;
 
 use chainspec::{BlobParams, EthereumConfig};
-use engine::{EthereumForkchoice, Era, Status};
+use rpc::engine::{self, EthereumForkchoice, Era, Status};
 use evm::B256;
 use genesis::{Account, EthereumGenesis};
 use json::{Document, Value};
-use rpc::{Call, Request, Scope};
+use http::Scope;
+use rpc::{Answer, Call, Request};
 use types::Header;
 use u256::U256;
 
 use crate::chain::{Chain, Choice, Payload, Verdict};
 use crate::ethereum::{self, Options, Start};
+use crate::memory::{Kind, Sizes};
+use crate::network::EthereumNetwork;
+use crate::options::{Knobs, Shared};
+use crate::run::start_jit;
 use crate::halt;
-use crate::rpc_service::Told;
 use crate::run::*;
 
 const TRANSITION: u64 = 15_000;
@@ -157,14 +161,15 @@ fn ask(chain: &mut Chain, version: &str, params: &[u8]) -> Result<Heard, String>
     let mut body = format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"engine_newPayloadV{}\",\"params\":", version).into_bytes();
     body.extend_from_slice(params);
     body.push(b'}');
-    let mut calls = rpc::decode_body(Scope::EthereumEngine, &body).calls;
+    let mut calls = rpc::decode_body(Scope::EthereumEngine, &body, 1).calls;
     Ok(match calls.pop() {
         Some(Call::Open { request: Request::NewEthereumPayload(payload), .. }) => match ethereum::new_payload(chain, payload)? {
-            Told::Payload(standing) => Heard::Payload(standing.status, standing.latest),
-            Told::Error(code) => Heard::Code(code.to_string()),
+            Answer::Payload(standing) => Heard::Payload(standing.status, standing.latest_valid_hash),
+            Answer::Refused(refusal) => Heard::Code(refusal.code.to_string()),
             _ => return Err(String::from("an answer of another kind")),
         },
         Some(Call::Settled(reply)) => {
+            let reply: Vec<u8> = reply.iter().flat_map(|chunk| chunk.bytes().iter().copied()).collect();
             let document = Document::parse(&reply).map_err(|_| String::from("the reply is not JSON"))?;
             let code = document.root().get(b"error").and_then(|error| error.get(b"code"));
             Heard::Code(code.map_or(String::from("none"), |code| String::from_utf8_lossy(code.as_number_raw().unwrap_or(b"")).to_string()))
@@ -174,10 +179,10 @@ fn ask(chain: &mut Chain, version: &str, params: &[u8]) -> Result<Heard, String>
 }
 
 fn choose(chain: &mut Chain, head: B256) -> Result<(), String> {
-    let wish = EthereumForkchoice { era: Era::Amsterdam, state: engine::ForkchoiceState { head_block_hash: head, safe_block_hash: [0; 32], finalized_block_hash: [0; 32] }, attributes: None, custody: None };
+    let wish = EthereumForkchoice { state: engine::ForkchoiceState { head_block_hash: head, safe_block_hash: [0; 32], finalized_block_hash: [0; 32] }, wants_payload: false };
     match ethereum::forkchoice(chain, wish, None)? {
-        Told::Forkchoice(standing, _) if standing.status == Status::Valid && standing.latest == Some(head) => Ok(()),
-        Told::Forkchoice(standing, _) => Err(format!("the head was not taken: {:?} {:?}", standing.status, standing.reason)),
+        Answer::Forkchoice(standing, _) if standing.status == Status::Valid && standing.latest_valid_hash == Some(head) => Ok(()),
+        Answer::Forkchoice(standing, _) => Err(format!("the head was not taken: {:?} {:?}", standing.status, standing.validation_error)),
         _ => Err(String::from("the head was refused")),
     }
 }
@@ -240,7 +245,7 @@ fn compare(chain: &mut Chain, expected: &[Account], others: &[Account], tally: &
 }
 
 fn open(asked: &Asked, start: &Start) -> Chain {
-    Chain::new(ethereum::open(&asked.options, start), start.config, start.header.clone(), asked.options.workers)
+    Chain::new(ethereum::open(&asked.options, start), start.config, start.header.clone(), asked.options.shared.sizes.jobs)
 }
 
 fn run(asked: &Asked, test: &Value, tally: &mut Tally) -> Result<bool, String> {
@@ -253,7 +258,7 @@ fn run(asked: &Asked, test: &Value, tally: &mut Tally) -> Result<bool, String> {
     if Some(first) != hash_at(&fields, b"hash") {
         return Err(String::from("the hash of the genesis header"));
     }
-    let start = ethereum::from_genesis(&asked.options.datadir, EthereumGenesis { config: config.clone(), accounts: accounts_of(&alloc), header: header.clone() }, "");
+    let start = ethereum::from_genesis(&asked.options.shared.home, EthereumGenesis { config: config.clone(), accounts: accounts_of(&alloc), header: header.clone() });
     let mut chain = open(asked, &start);
     let mut head = first;
     let mut payloads = test.get(b"engineNewPayloads").ok_or("no payloads")?.iter_array();
@@ -311,16 +316,17 @@ fn run(asked: &Asked, test: &Value, tally: &mut Tally) -> Result<bool, String> {
         tally.undone += 1;
         if tally.tests % asked.reopen.max(1) as u64 == 0 {
             chain.close()?;
-            let start = ethereum::from_genesis(&asked.options.datadir, EthereumGenesis { config, accounts: accounts_of(&alloc), header }, "");
-            if start.head != head {
+            let start = ethereum::from_genesis(&asked.options.shared.home, EthereumGenesis { config, accounts: accounts_of(&alloc), header });
+            if start.anchor.hash != head {
                 return Err(String::from("another head after closing and opening"));
             }
             let mut chain = open(asked, &start);
             if let Some(post) = &post {
                 compare(&mut chain, post, &pre, tally).map_err(|reason| format!("opened again: {}", reason))?;
             }
-            let newest = chain.run.store.head().number;
-            chain.run.hashes.retain(|number, _| *number == newest);
+            let newest = chain.run.store.head();
+            let time = chain.run.recent.time(newest.number).ok_or("the time of the head")?;
+            chain.run.recent = Recent::starting_at(Anchor { number: newest.number, hash: newest.hash, time });
             mark_a_stranger(&mut chain, head, true)?;
             tally.reopened += 1;
         }
@@ -329,8 +335,8 @@ fn run(asked: &Asked, test: &Value, tally: &mut Tally) -> Result<bool, String> {
 }
 
 fn read(args: Vec<String>) -> Asked {
-    let mut options = Options { pool_mb: 32, arena_mb: 256, value_mb: 1, memo_mb: 1, root_lanes: 1, workers: 2, undo_blocks: 512, persist_every: 1 << 40, ..Options::default() };
-    options.jit = 0;
+    let sizes = Sizes { pool_mb: 32, arena_mb: 256, value_mb: 1, memo_mb: 1, root_lanes: 1, jobs: 2, ..Sizes::default() };
+    let options = Options { shared: Shared { sizes, knobs: Knobs { undo_blocks: Some(512), persist_every: 1 << 40, ..Knobs::of(Kind::Ethereum) }, ..Shared::of(Kind::Ethereum) }, ..Options::usual(EthereumNetwork::Mainnet) };
     let mut asked = Asked { files: String::new(), room: String::new(), part: 0, parts: 1, every: 1, only: String::new(), reopen: 16, options };
     let mut args = args.into_iter();
     while let Some(name) = args.next() {
@@ -344,8 +350,8 @@ fn read(args: Vec<String>) -> Asked {
             "--every" => asked.every = count(),
             "--only" => asked.only = value,
             "--reopen" => asked.reopen = count(),
-            "--workers" => asked.options.workers = count(),
-            "--jit" => asked.options.jit = count() as u16,
+            "--workers" => asked.options.shared.sizes.jobs = count(),
+            "--jit" => asked.options.shared.sizes.jit = count() as u16,
             other => halt::stop(&format!("unknown argument {}", other)),
         }
     }
@@ -354,7 +360,7 @@ fn read(args: Vec<String>) -> Asked {
 
 pub fn main(args: Vec<String>) {
     let mut asked = read(args);
-    ethereum::start_jit(asked.options.jit, 64);
+    start_jit(asked.options.shared.sizes.jit, 64);
     let listing = std::fs::read_to_string(&asked.files).unwrap_or_else(|error| halt::stop(&format!("{}: {}", asked.files, error)));
     let log = std::fs::File::create(format!("{}/log-{}", asked.room, asked.part)).unwrap_or_else(|error| halt::stop(&format!("{}: {}", asked.room, error)));
     let mut log = std::io::BufWriter::new(log);
@@ -370,9 +376,9 @@ pub fn main(args: Vec<String>) {
             if !name.contains(&asked.only) || seen % asked.every != 0 {
                 continue;
             }
-            asked.options.datadir = format!("{}/part-{}", asked.room, asked.part);
-            let _ = std::fs::remove_dir_all(&asked.options.datadir);
-            std::fs::create_dir_all(&asked.options.datadir).unwrap_or_else(|error| halt::stop(&format!("{}: {}", asked.options.datadir, error)));
+            asked.options.shared.home = format!("{}/part-{}", asked.room, asked.part);
+            let _ = std::fs::remove_dir_all(&asked.options.shared.home);
+            std::fs::create_dir_all(&asked.options.shared.home).unwrap_or_else(|error| halt::stop(&format!("{}: {}", asked.options.shared.home, error)));
             let _ = writeln!(log, "{}", name).and_then(|()| log.flush());
             match run(&asked, &test, &mut tally) {
                 Ok(true) => tally.tests += 1,
@@ -385,7 +391,7 @@ pub fn main(args: Vec<String>) {
             }
         }
     }
-    let _ = std::fs::remove_dir_all(&asked.options.datadir);
+    let _ = std::fs::remove_dir_all(&asked.options.shared.home);
     println!(
         "D\ttests={}\tpayloads={}\tvalid={}\tinvalid={}\tchildren={}\terrors={}\tslots={}\tundone={}\treopened={}\tfaults={}",
         tally.tests, tally.payloads, tally.valid, tally.invalid, tally.children, tally.errors, tally.slots, tally.undone, tally.reopened, tally.faults

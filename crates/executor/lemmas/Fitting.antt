@@ -304,6 +304,6 @@ fit_to_commit it w v store same_base reads is coded_ trimmed sound marks = recor
 -- And the commit then leaves the block with what the run's journal showed.
 pub committed_to : (it : Behind) (w v : World) {codes : List (List ℕ × List ℕ)} {credits : List (List ℕ × U256)} {writes : List AccountWrite}
     → Faithful (found_by it.now w) v codes credits writes
-    → (coinbase : List ℕ) → leave (all_left writes [] credits coinbase None) (books it.now w) ≡ books (found_by it.now w) v
+    → (coinbase : List ℕ) → leave (all_left writes credits coinbase None) (books it.now w) ≡ books (found_by it.now w) v
 committed_to it w v {credits} {writes} is coinbase =
-    ap (leave (all_left writes [] credits coinbase None)) (sym (books_found it.now w)) ∙ is.committed coinbase
+    ap (leave (all_left writes credits coinbase None)) (sym (books_found it.now w)) ∙ is.committed coinbase

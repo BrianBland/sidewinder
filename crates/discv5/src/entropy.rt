@@ -1,7 +1,6 @@
 #![dialect(Rust)]
-use keyops::KeyOps;
-use keyops::Native;
 use hmac::hmac_sha256;
+use keyops::KeyOps;
 
 pub struct Entropy {
     key: [u8; 32],
@@ -13,45 +12,31 @@ impl Entropy {
         Entropy { key: *seed, counter: 0 }
     }
 
-    pub fn reseed(&mut self, material: &[u8]) {
-        self.key = hmac_sha256(self.key.as_slice(), material);
-    }
-
     pub fn fill(&mut self, out: &mut [u8]) {
-        let total = out.len();
-        let mut position: usize = 0;
-        while position < total {
-            let counter_bytes = self.counter.to_be_bytes();
-            let block = hmac_sha256(self.key.as_slice(), counter_bytes.as_slice());
+        for chunk in out.chunks_mut(32) {
+            let block = hmac_sha256(self.key.as_slice(), self.counter.to_be_bytes().as_slice());
             self.counter = self.counter.wrapping_add(1);
-            let mut index: usize = 0;
-            while index < 32 && position < total {
-                out[position] = block[index];
-                position += 1;
-                index += 1;
+            for (place, byte) in chunk.iter_mut().zip(block.iter()) {
+                *place = *byte;
             }
         }
     }
 
-    pub fn next_u64(&mut self) -> u64 {
-        let mut bytes = [0u8; 8];
-        self.fill(bytes.as_mut_slice());
-        u64::from_be_bytes(bytes)
+    pub fn bytes<const N: usize>(&mut self) -> [u8; N] {
+        let mut out = [0u8; N];
+        self.fill(out.as_mut_slice());
+        out
     }
 
-    pub fn secret_key(&mut self) -> ([u8; 32], [u8; 64])
-    panics_only_if { specs.Unmarked }
-    {
-        self.secret_key_by::<Native>()
+    pub fn next_u64(&mut self) -> u64 {
+        u64::from_be_bytes(self.bytes())
     }
 
     pub fn secret_key_by<K: KeyOps>(&mut self) -> ([u8; 32], [u8; 64]) {
         loop {
-            let mut candidate = [0u8; 32];
-            self.fill(candidate.as_mut_slice());
-            match K::public_key(&candidate) {
-                Some(public) => return (candidate, public),
-                None => continue,
+            let candidate = self.bytes();
+            if let Some(public) = K::public_key(&candidate) {
+                return (candidate, public);
             }
         }
     }

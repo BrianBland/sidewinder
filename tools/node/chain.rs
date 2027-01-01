@@ -1,26 +1,23 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 use chainspec::EthereumConfig;
-use ::ethereum::{BlockError, EthBlock, EthOutput, Rules};
+use ::ethereum::{BlockError, EthBlock, Rules};
 use evm::{Address, B256};
-use executor::{Roll, Senders};
+use executor::{ExecutedReceipt, Roll, Senders};
 use follow::tail::{BlockChanges, UndoneChanges};
 use keyed::{HashMap, HashSet};
 use node::ExecHeader;
 
-use crate::guide::Stop;
 use crate::history::{self, Receipt};
-use crate::rpc_service::{CommittedBlock, EngineAnswer, Rewind, RpcService, SyncState};
+use crate::rpc_service::{Commit, CommittedBlock, EngineAnswer, Rewind, RpcService, SyncState};
 use crate::run::*;
-use crate::{berth, hex, metrics};
+use crate::halt::OrStop;
+use crate::{halt, hex, metrics};
 
 const BLOCKS_KEPT: u64 = 96;
 const MOST_BLOCKS_KEPT: u64 = 1_024;
 pub const MOST_BYTES_KEPT: usize = 128 << 20;
-const HEADERS_KEPT: u64 = 1_100;
 const MOST_WAITING: usize = 512;
 const MOST_WAITING_BYTES: usize = 256 << 20;
 const MOST_BAD: usize = 4_096;
@@ -98,15 +95,6 @@ struct Fresh {
 }
 
 #[derive(Clone, Copy, Default, Debug)]
-pub struct Split {
-    pub decode: u64,
-    pub execute: u64,
-    pub root: u64,
-    pub reads: u64,
-    pub commit: u64,
-}
-
-#[derive(Clone, Copy, Default, Debug)]
 pub struct Counts {
     pub executed: u64,
     pub refused: u64,
@@ -120,24 +108,13 @@ enum Fault {
     Node(String),
 }
 
-struct Outcome {
-    receipts: Vec<Receipt>,
-    senders: Option<Vec<Address>>,
-    changes: BlockChanges,
-    writes: coil::ChangeSet,
-    gas: u64,
-    split: Split,
-}
-
 pub struct Chain {
     pub run: CoilRun,
     pub counts: Counts,
-    pub last: Split,
     config: &'static EthereumConfig,
     natives: Natives,
     workers: usize,
     blocks: HashMap<B256, Known>,
-    headers: HashMap<B256, (u64, Vec<u8>)>,
     waiting: VecDeque<B256>,
     waiting_bytes: usize,
     ready: Vec<B256>,
@@ -146,12 +123,11 @@ pub struct Chain {
     shown: Mark,
     shown_lsn: u64,
     fresh: VecDeque<Fresh>,
-    drift: UndoneChanges,
-    drifted: bool,
+    drift: Option<UndoneChanges>,
+    behind: HashMap<B256, Mark>,
     safe: Option<Mark>,
     finalized: Option<Mark>,
     rpc: Option<RpcService>,
-    keeps_records: bool,
     pub syncing: Option<SyncState>,
 }
 
@@ -163,8 +139,8 @@ fn verdict_of(error: BlockError) -> Fault {
     Fault::Block { reason: format!("{:?}", error), unreadable }
 }
 
-fn state_root_of(header: &[u8]) -> Option<B256> {
-    types::decode_header(header).ok().map(|header| header.state_root)
+fn wrong_root(root: &B256, header: &ExecHeader) -> Fault {
+    Fault::Block { reason: format!("StateRoot computed 0x{} header 0x{}", hex(root), hex(&header.state_root)), unreadable: false }
 }
 
 fn raw_block(payload: &Payload) -> Option<Vec<u8>> {
@@ -178,21 +154,18 @@ fn raw_block(payload: &Payload) -> Option<Vec<u8>> {
 }
 
 impl Chain {
-    pub fn new(run: CoilRun, config: &'static EthereumConfig, header: Vec<u8>, workers: usize) -> Chain {
+    pub fn new(mut run: CoilRun, config: &'static EthereumConfig, header: Vec<u8>, workers: usize) -> Chain {
         let head = run.store.head();
         let shown = Mark { number: head.number, hash: head.hash };
         let shown_lsn = run.store.lsn();
-        let mut headers = HashMap::default();
-        headers.insert(head.hash, (head.number, header));
+        run.keep(head.number, &header, None);
         Chain {
             run,
             counts: Counts::default(),
-            last: Split::default(),
             config,
             natives: forge::Compiled { inner: native::BaseNatives::new(chainspec::Fork::Bedrock, None), engine: FORGE.get().and_then(forge::Forge::engine) },
             workers: workers.max(1),
             blocks: HashMap::default(),
-            headers,
             waiting: VecDeque::new(),
             waiting_bytes: 0,
             ready: Vec::new(),
@@ -201,24 +174,18 @@ impl Chain {
             shown,
             shown_lsn,
             fresh: VecDeque::new(),
-            drift: UndoneChanges::new(),
-            drifted: false,
+            drift: None,
+            behind: HashMap::default(),
             safe: None,
             finalized: None,
             rpc: None,
-            keeps_records: false,
             syncing: None,
         }
     }
 
     pub fn serve(&mut self, rpc: RpcService) {
-        self.keeps_records = rpc.keeps_state();
         self.rpc = Some(rpc);
         self.shown_lsn = self.run.store.lsn();
-    }
-
-    pub fn rpc(&mut self) -> Option<&mut RpcService> {
-        self.rpc.as_mut()
     }
 
     pub fn head(&self) -> Mark {
@@ -238,35 +205,23 @@ impl Chain {
     }
 
     fn is_stored(&self, number: u64, hash: &B256) -> bool {
-        number <= self.run.store.head().number && self.run.hashes.get(&number) == Some(hash)
+        number <= self.run.store.head().number && self.run.recent.hash(number) == Some(*hash)
     }
 
     fn number_of(&self, hash: &B256) -> Option<u64> {
-        if let Some(known) = self.blocks.get(hash) {
-            return Some(known.payload.number);
-        }
-        if let Some((number, _)) = self.headers.get(hash) {
-            return Some(*number);
-        }
-        self.run.hashes.iter().find(|(_, found)| *found == hash).map(|(number, _)| *number)
+        self.blocks.get(hash).map(|known| known.payload.number).or_else(|| self.behind.get(hash).map(|parent| parent.number + 1)).or_else(|| self.run.recent.number_of(hash))
     }
 
     fn header_of(&self, hash: &B256) -> Option<Vec<u8>> {
         if let Some(known) = self.blocks.get(hash) {
             return Some(known.payload.header.clone());
         }
-        if let Some((_, header)) = self.headers.get(hash) {
-            return Some(header.clone());
-        }
-        self.rpc.as_ref()?.header_bytes(self.number_of(hash)?, hash)
+        let number = self.run.recent.number_of(hash)?;
+        self.run.recent.header(number).map(<[u8]>::to_vec).or_else(|| self.rpc.as_ref()?.header_bytes(number, hash))
     }
 
     pub fn time_of(&self, hash: &B256) -> Option<u64> {
         types::decode_header(&self.header_of(hash)?).ok().map(|header| header.timestamp)
-    }
-
-    pub fn gas_limit_of(&self, hash: &B256) -> Option<u64> {
-        types::decode_header(&self.header_of(hash)?).ok().map(|header| header.gas_limit)
     }
 
     fn is_valid(&self, hash: &B256) -> bool {
@@ -284,9 +239,9 @@ impl Chain {
                 return Some(at).filter(|_| here == number);
             }
             if self.is_stored(here, &at) {
-                return self.run.hashes.get(&number).copied();
+                return self.run.recent.hash(number);
             }
-            at = self.blocks.get(&at)?.payload.parent;
+            at = self.blocks.get(&at).map(|known| known.payload.parent).or_else(|| self.behind.get(&at).map(|parent| parent.hash))?;
         }
     }
 
@@ -331,7 +286,7 @@ impl Chain {
     pub fn known(&self) -> (HashSet<B256>, u64) {
         let mut hashes: HashSet<B256> = self.blocks.iter().map(|(hash, _)| *hash).collect();
         let mut lowest = self.run.store.head().number;
-        for (number, hash) in self.run.hashes.iter().filter(|(number, _)| **number <= self.run.store.head().number) {
+        for (number, hash) in self.run.recent.hashes().iter().filter(|(number, _)| **number <= self.run.store.head().number) {
             hashes.insert(*hash);
             lowest = lowest.min(*number);
         }
@@ -407,48 +362,29 @@ impl Chain {
         !self.ready.is_empty()
     }
 
-    fn block_running(&self, running: bool) {
-        if let Some(rpc) = &self.rpc {
-            rpc.block_running(running);
-        }
-    }
-
     fn judge(&mut self, payload: Payload) -> Result<Verdict, String> {
-        if let Some(rpc) = &self.rpc {
-            rpc.block_running(true);
-        }
-        let verdict = self.judged(payload);
-        if let Some(rpc) = &self.rpc {
-            rpc.block_running(false);
-        }
-        verdict
+        let _running = self.rpc.as_ref().map(RpcService::block_running);
+        self.judged(payload)
     }
 
     fn judged(&mut self, payload: Payload) -> Result<Verdict, String> {
         let (hash, number, parent) = (payload.hash, payload.number, payload.parent);
         let began = now_ns();
-        self.block_running(true);
-        let outcome = self.execute(&payload);
-        self.block_running(false);
-        match outcome {
+        match self.execute(&payload) {
             Ok(None) => {
                 self.shelve(payload);
                 Ok(Verdict::Syncing)
             }
-            Ok(Some((outcome, header))) => {
-                let Outcome { receipts, senders, changes, writes, gas, mut split } = outcome;
-                let committing = now_ns();
-                let info = coil::BlockInfo { number, hash, parent_hash: parent };
-                self.store(&header, &payload.header, info, writes)?;
-                split.commit = now_ns() - committing;
-                self.last = split;
+            Ok(Some((executed, writes, header))) => {
+                self.store(&header, &payload.header, coil::BlockInfo { number, hash, parent_hash: parent }, writes);
                 self.counts.executed += 1;
+                let split = self.run.phase;
                 let ms = |nanos: u64| nanos as f64 / 1e6;
                 println!(
                     "E\t{}\t{}\t{}\t{:.3}\tok\tdecode\t{:.3}\treads\t{:.3}\texec\t{:.3}\troot\t{:.3}\tcommit\t{:.3}",
                     number,
-                    receipts.len(),
-                    gas,
+                    executed.receipts.len(),
+                    header.gas_used,
                     ms(now_ns() - began),
                     ms(split.decode),
                     ms(split.reads),
@@ -456,13 +392,13 @@ impl Chain {
                     ms(split.root),
                     ms(split.commit)
                 );
-                self.blocks.insert(hash, Known { payload, executed: Some(Executed { receipts, senders, changes }) });
+                self.blocks.insert(hash, Known { payload, executed: Some(executed) });
                 self.ready.extend(self.waiting.iter().filter(|waiting| self.blocks.get(*waiting).is_some_and(|known| known.payload.parent == hash)));
                 self.tidy();
                 Ok(Verdict::Valid)
             }
             Err(Fault::Block { reason, unreadable }) => {
-                println!("E\t{}\t0\t0\t{:.3}\tREFUSED 0x{} {}", number, (now_ns() - began) as f64 / 1e6, hex(&hash), reason);
+                news!("E\t{}\t0\t0\t{:.3}\tREFUSED 0x{} {}", number, (now_ns() - began) as f64 / 1e6, hex(&hash), reason);
                 let blame = Blame { latest: Some(parent).filter(|_| !unreadable), reason };
                 self.condemn(hash, blame.clone());
                 Ok(Verdict::Invalid(blame))
@@ -475,7 +411,7 @@ impl Chain {
         }
     }
 
-    fn execute(&mut self, payload: &Payload) -> Result<Option<(Outcome, ExecHeader)>, Fault> {
+    fn execute(&mut self, payload: &Payload) -> Result<Option<(Executed, coil::ChangeSet, ExecHeader)>, Fault> {
         let began = now_ns();
         let config = self.config;
         let Some(parent_bytes) = self.header_of(&payload.parent) else { return Ok(None) };
@@ -495,148 +431,97 @@ impl Chain {
         if !self.go_to(&payload.parent).map_err(Fault::Node)? {
             return Ok(None);
         }
-        begin_execution(&mut self.run, &header);
-        let mut outcome = match list {
+        begin_execution(&mut self.run);
+        self.run.phase.decode = decoded - began;
+        let (executed, writes) = match list {
             Some(list) => self.execute_listed(&rules, &block, &list, &header)?,
             None => self.execute_crewed(&rules, &block, &header)?,
         };
-        outcome.gas = header.gas_used;
-        outcome.split.decode = decoded - began;
-        Ok(Some((outcome, header)))
+        Ok(Some((executed, writes, header)))
     }
 
-    fn execute_listed(&mut self, rules: &Rules, block: &EthBlock, list: &bal::Bal, header: &ExecHeader) -> Result<Outcome, Fault> {
+    fn execute_listed(&mut self, rules: &Rules, block: &EthBlock, list: &bal::Bal, header: &ExecHeader) -> Result<(Executed, coil::ChangeSet), Fault> {
         let run = &mut self.run;
         let _reading = run.store.read_undisturbed();
         let (natives, workers, number) = (&self.natives, self.workers, header.number);
         let roll = Roll::new(types::Bundle::gather(block.transactions.iter().copied()), header.gas_used);
-        let idle = match run.idle_roots.take() {
-            Some(idle) => idle,
-            None => rootd::RootState::empty(rootd::Config { arena_bytes: 1 << 20, memo_bytes: 0, root_lanes: 0, ..rootd::Config::new() }).map_err(|error| Fault::Node(format!("idle roots {:?}", error)))?,
-        };
-        let mut roots = std::mem::replace(&mut run.roots, idle);
-        roots.ready();
-        let prior = roots.root();
-        let parked = Arc::clone(&run.parked);
-        let helper = Arc::new(follow::Beside::new());
-        run.beside = Some(Arc::clone(&helper));
-        let far = run.quarters.as_ref().map(berth::Quarters::far);
-        run.warm_head.store(number, Ordering::Release);
-        run.parked.wake();
-        run.parked.clear();
-        let waited = run.par_wait_nanos;
+        let work = |helper: &follow::Beside, roots: &mut rootd::RootState, ring: &dyn Fn()| (helper.work_out_list(roots, list, number, ring), now_ns());
         let began = now_ns();
-        let (executed, spent, served, rooted) = std::thread::scope(|scope| {
-            let (lent, theirs, signing) = (&mut roots, &*helper, &roll);
-            let job = scope.spawn(move || {
-                far.iter().for_each(berth::Far::go);
-                let done = theirs.work_out_list(lent, list, number, &|| parked.nudge());
-                (done, now_ns())
-            });
-            for _ in 0..SIGNERS.min(workers).min(roll.slices()) {
-                let _ = scope.spawn(move || signing.work());
-            }
-            let _ = helper.lend(&mut run.store);
-            let executed = with_source(run, |crew, source| {
-                let source = RefCell::new(source);
-                ::ethereum::foretell(crew.base(), &source, list);
-                let lanes = sched::SharedNatives { natives };
-                let done = ::ethereum::execute_block_served(rules, crew.base(), &source, natives, &lanes, block, list, Senders::Arriving(&roll), workers);
-                (done, source.into_inner())
-            });
-            let spent = now_ns() - began;
-            run.beside = None;
-            let served = helper.attend(&mut run.store);
-            (executed, spent, served, job.join().expect("state root beside execution"))
+        let ((executed, spent), prior, (rooted, rooted_at)) = root_beside(run, work, |run| {
+            std::thread::scope(|scope| {
+                for _ in 0..SIGNERS.min(workers).min(roll.slices()) {
+                    let _ = scope.spawn(|| roll.work());
+                }
+                let executed = with_source(run, |crew, source| {
+                    let source = RefCell::new(source);
+                    ::ethereum::foretell(crew.base(), &source, list);
+                    let done = ::ethereum::execute_block_served(rules, crew.base(), &source, natives, block, list, Senders::Arriving(&roll), workers);
+                    (done, source.into_inner())
+                });
+                (executed, now_ns() - began)
+            })
         });
-        run.idle_roots = Some(std::mem::replace(&mut run.roots, roots));
-        let (rooted, rooted_at) = rooted;
-        let (root, writes, changes) = match served.map_err(rootd::Error::Store).and(rooted) {
-            Ok(done) => done,
-            Err(error) => {
-                run.roots_dirty = true;
-                return Err(Fault::Node(format!("state root beside execution {:?}", error)));
-            }
-        };
+        let (root, writes, changes) = rooted.or_stop("state root beside execution");
         let judged = match executed {
-            Err(stop) => Err(Fault::Node(stop.reason())),
-            Ok(Err(error)) => Err(verdict_of(error)),
-            Ok(Ok(_)) if root != header.state_root => Err(Fault::Block { reason: format!("StateRoot computed 0x{} header 0x{}", hex(&root), hex(&header.state_root)), unreadable: false }),
-            Ok(Ok(output)) => Ok(output),
+            Err(error) => Err(verdict_of(error)),
+            Ok(_) if root != header.state_root => Err(wrong_root(&root, header)),
+            Ok(output) => Ok(output),
         };
         let output = match judged {
             Ok(output) => output,
             Err(fault) => {
-                roots_revert(run, &changes.diff(), number - 1, &prior).map_err(Fault::Node)?;
+                roots_revert(run, &changes.diff(), number - 1, &prior);
                 return Err(fault);
             }
         };
         let senders = (0..roll.len()).map(|index| roll.sender(index)).collect();
-        let split = Split { execute: spent, root: rooted_at.saturating_sub(began), reads: run.par_wait_nanos - waited, ..Split::default() };
-        (run.phase[0], run.phase[1]) = (split.execute, split.root.saturating_sub(split.execute));
-        Ok(Outcome { receipts: receipts_of(&output), senders, changes, writes, gas: 0, split })
+        (run.phase.execute, run.phase.root) = (spent, rooted_at.saturating_sub(began + spent));
+        Ok((Executed { receipts: receipts_of(output.receipts), senders, changes }, writes))
     }
 
-    fn execute_crewed(&mut self, rules: &Rules, block: &EthBlock, header: &ExecHeader) -> Result<Outcome, Fault> {
+    fn execute_crewed(&mut self, rules: &Rules, block: &EthBlock, header: &ExecHeader) -> Result<(Executed, coil::ChangeSet), Fault> {
         let run = &mut self.run;
         let reading = run.store.read_undisturbed();
         let (natives, workers, number) = (&self.natives, self.workers, header.number);
         let began = now_ns();
         let senders = recover(&block.transactions, workers).ok_or_else(|| Fault::Block { reason: String::from("a signature is wrong"), unreadable: false })?;
-        run.warm_head.store(number, Ordering::Release);
-        run.parked.wake();
-        run.parked.clear();
-        let (waited, parked_before, ahead_before) = (run.par_wait_nanos, run.parked.stats().park_nanos, run.parked.ahead_stats());
         let executed = with_source(run, |crew, source| {
             let source = RefCell::new(source);
-            let lanes = sched::OwnedNatives { natives: natives.clone() };
-            let done = ::ethereum::execute_block_crewed(rules, crew, &source, natives, &lanes, block, Senders::Known(&senders), workers);
+            let done = ::ethereum::execute_block_crewed(rules, crew, &source, natives, block, Senders::Known(&senders), workers);
             (done, source.into_inner())
         });
-        let (output, report) = executed.map_err(|stop| Fault::Node(stop.reason()))?.map_err(verdict_of)?;
-        report_parallel(run, report, number, 1, began, parked_before, ahead_before);
+        let (output, _) = executed.map_err(verdict_of)?;
         let spent = now_ns() - began;
         drop(reading);
-        let receipts = receipts_of(&output);
+        let receipts = receipts_of(output.receipts);
         let changes = BlockChanges::new(output.state.ok_or_else(|| Fault::Node(String::from("a block without changes")))?);
         let mut writes = coil::ChangeSet::new();
         changes.write_into(&mut writes);
         run.roots.ready();
         let prior = run.roots.root();
-        let root = run.roots.apply(&mut run.store, &mut writes, number).map_err(|error| {
-            run.roots_dirty = true;
-            Fault::Node(format!("state root {:?}", error))
-        })?;
+        let root = run.roots.apply(&mut run.store, &mut writes, number).or_stop("state root");
         if root != header.state_root {
-            roots_revert(run, &changes.diff(), number - 1, &prior).map_err(Fault::Node)?;
-            return Err(Fault::Block { reason: format!("StateRoot computed 0x{} header 0x{}", hex(&root), hex(&header.state_root)), unreadable: false });
+            roots_revert(run, &changes.diff(), number - 1, &prior);
+            return Err(wrong_root(&root, header));
         }
-        let split = Split { execute: spent, root: now_ns() - began - spent, reads: run.par_wait_nanos - waited, ..Split::default() };
-        (run.phase[0], run.phase[1]) = (split.execute, split.root);
-        Ok(Outcome { receipts, senders: Some(senders), changes, writes, gas: 0, split })
+        (run.phase.execute, run.phase.root) = (spent, now_ns() - began - spent);
+        Ok((Executed { receipts, senders: Some(senders), changes }, writes))
     }
 
-    fn store(&mut self, header: &ExecHeader, raw: &[u8], info: coil::BlockInfo, writes: coil::ChangeSet) -> Result<(), String> {
-        let (number, hash) = (info.number, info.hash);
+    fn store(&mut self, header: &ExecHeader, raw: &[u8], info: coil::BlockInfo, writes: coil::ChangeSet) {
+        let hash = info.hash;
         let run = &mut self.run;
-        run.headers.insert(number, raw.to_vec());
-        let matched = Matched { info, changes: writes, corrected: None, prebuilt: false };
-        coil_store(run, header, &hash, matched, &[]).map_err(Stop::reason)?;
+        run.keep(info.number, raw, None);
+        coil_store(run, header, &hash, Matched { info, changes: writes, prebuilt: false }, &[]);
         let olds = run.roots.take_olds();
-        if self.drifted {
-            self.drift.add(&run.changes);
-        } else if self.rpc.is_some() {
-            let record = if self.keeps_records { run.store.last_record().to_vec() } else { Vec::new() };
-            self.fresh.push_back(Fresh { hash, lsn: run.store.lsn(), record, olds });
-        } else {
-            self.fresh.push_back(Fresh { hash, lsn: run.store.lsn(), record: Vec::new(), olds });
+        match self.drift.as_mut() {
+            Some(drift) => drift.add(&run.changes),
+            None => {
+                let recorded = self.rpc.as_ref().is_some_and(RpcService::keeps_state);
+                let record = if recorded { run.store.last_record().to_vec() } else { Vec::new() };
+                self.fresh.push_back(Fresh { hash, lsn: run.store.lsn(), record, olds });
+            }
         }
-        let lowest = number.saturating_sub(HEADERS_KEPT);
-        self.headers.insert(hash, (number, raw.to_vec()));
-        self.headers.retain(|_, (number, _)| *number >= lowest);
-        let saved = run.saved_whole;
-        run.headers.retain(|number, _| *number >= saved.min(lowest));
-        Ok(())
     }
 
     fn go_to(&mut self, target: &B256) -> Result<bool, String> {
@@ -666,15 +551,16 @@ impl Chain {
 
     fn rewind(&mut self, base: &Mark) -> Result<bool, String> {
         let head = self.run.store.head().number;
-        if head - base.number > self.run.store.unwindable_blocks() as u64 {
+        if head - base.number > self.run.store.unwindable_blocks() {
             return Ok(false);
         }
-        let Some(root) = self.header_of(&base.hash).and_then(|header| state_root_of(&header)) else { return Ok(false) };
+        let Some(header) = self.header_of(&base.hash) else { return Ok(false) };
         println!("I\tundo\t{}..{}\tto\t0x{}", base.number + 1, head, hex(&base.hash));
-        rewind_to(&mut self.run, base.number, &base.hash, &root, Some(&mut self.drift))?;
+        let (blocks, recent) = (&self.blocks, &self.run.recent);
+        let parents = (base.number..head).filter_map(|number| Some((recent.hash(number + 1)?, Mark { number, hash: recent.hash(number)? })));
+        self.behind.extend(parents.filter(|(hash, _)| !blocks.contains_key(hash)));
+        rewind_to(&mut self.run, &header, Some(self.drift.get_or_insert_with(UndoneChanges::new)))?;
         let _ = self.run.roots.take_olds();
-        self.run.headers.retain(|number, _| *number <= base.number);
-        self.drifted = true;
         self.fresh.clear();
         self.counts.undone += head - base.number;
         Ok(true)
@@ -688,20 +574,20 @@ impl Chain {
         let mut writes = coil::ChangeSet::new();
         executed.changes.write_into(&mut writes);
         let run = &mut self.run;
-        begin_execution(run, &header);
+        begin_execution(run);
         run.roots.ready();
-        let root = run.roots.apply(&mut run.store, &mut writes, header.number);
-        if root != Ok(header.state_root) {
-            run.roots_dirty = true;
-            return Err(format!("block {} 0x{} repeated gives another state root: {:?}", header.number, hex(hash), root.map(|root| hex(&root))));
+        let root = run.roots.apply(&mut run.store, &mut writes, header.number).or_stop("state root");
+        if root != header.state_root {
+            halt::stop(&format!("block {} 0x{} repeated gives another state root: 0x{}", header.number, hex(hash), hex(&root)));
         }
         println!("I\tredo\t{}\t0x{}", header.number, hex(hash));
         self.counts.redone += 1;
-        self.store(&header, &raw, coil::BlockInfo { number: header.number, hash: *hash, parent_hash: parent }, writes)
+        self.store(&header, &raw, coil::BlockInfo { number: header.number, hash: *hash, parent_hash: parent }, writes);
+        Ok(())
     }
 
     fn knows_the_first(&self) -> bool {
-        self.run.hashes.contains_key(&0) || self.headers.values().any(|(number, _)| *number == 0) || self.rpc.as_ref().is_some_and(|rpc| rpc.hash_at(1).is_some())
+        self.run.recent.hash(0).is_some() || self.rpc.as_ref().is_some_and(|rpc| rpc.hash_at(1).is_some())
     }
 
     fn mark(&self, head: &B256, hash: &B256, before: Option<Mark>) -> Result<Option<Mark>, Choice> {
@@ -769,7 +655,7 @@ impl Chain {
         if self.shown.hash == *target {
             return Ok(true);
         }
-        if self.drifted || !self.fresh.iter().any(|fresh| fresh.hash == *target) {
+        if self.drift.is_some() || !self.fresh.iter().any(|fresh| fresh.hash == *target) {
             let Some(base) = self.common(&self.shown.hash, target) else { return Ok(false) };
             if !self.go_to(&base.hash)? {
                 return Ok(false);
@@ -786,26 +672,13 @@ impl Chain {
             let Some(fresh) = self.fresh.pop_front() else { return Err(format!("the head 0x{} is not in the store", hex(target))) };
             self.show_block(fresh)?;
         }
-        metrics::head(self.shown.number, self.run.stamps.get(&self.shown.number).copied());
-        Ok(true)
-    }
-
-    pub fn stand_on_head(&mut self) -> Result<bool, String> {
-        let shown = self.shown;
-        if !self.drifted && self.run.store.head().hash == shown.hash {
-            return Ok(true);
-        }
-        if !self.go_to(&shown.hash)? || (self.run.store.head().number != shown.number && !self.rewind(&shown)?) {
-            return Ok(false);
-        }
-        self.show_undone(shown)?;
+        metrics::head(self.shown.number, self.run.recent.time(self.shown.number));
         Ok(true)
     }
 
     fn show_undone(&mut self, base: Mark) -> Result<(), String> {
-        let undone = std::mem::replace(&mut self.drift, UndoneChanges::new());
         let last_lsn = self.run.store.lsn();
-        if std::mem::replace(&mut self.drifted, false) {
+        if let Some(undone) = self.drift.take() {
             let raw = self.header_of(&base.hash).ok_or("the header of the common block is lost")?;
             let header = node::parse_header(&raw).ok_or("the header of the common block")?;
             let version = self.run.roots.take_olds().version;
@@ -813,13 +686,12 @@ impl Chain {
                 rpc.rewind(Rewind {
                     first_lsn: self.shown_lsn + 1,
                     last_lsn,
-                    number: base.number,
                     hash: base.hash,
                     header,
                     header_rlp: raw,
                     undone,
                     version,
-                    hashes: self.run.hashes.clone(),
+                    hashes: self.run.recent.hashes().clone(),
                     safe: self.safe.map(|mark| mark.number),
                     finalized: self.finalized.map(|mark| mark.number),
                 });
@@ -827,6 +699,7 @@ impl Chain {
             self.shown_lsn = last_lsn;
         }
         self.shown = base;
+        self.behind.clear();
         Ok(())
     }
 
@@ -837,9 +710,7 @@ impl Chain {
         self.shown = Mark { number: payload.number, hash: fresh.hash };
         self.shown_lsn = fresh.lsn;
         if let Some(rpc) = &self.rpc {
-            rpc.commit_block(CommittedBlock {
-                lsn: fresh.lsn,
-                number: payload.number,
+            let committed = CommittedBlock {
                 hash: fresh.hash,
                 header: node::parse_header(&payload.header).ok_or("the header of a block to show")?,
                 header_rlp: payload.header.clone(),
@@ -848,6 +719,9 @@ impl Chain {
                 receipts: executed.receipts.clone(),
                 senders: executed.senders.clone(),
                 changes: executed.changes.clone(),
+            };
+            rpc.commit(vec![committed], Commit {
+                lsn: fresh.lsn,
                 record: fresh.record,
                 olds: fresh.olds,
                 safe: self.safe.map(|mark| mark.number),
@@ -877,10 +751,6 @@ impl Chain {
         }
     }
 
-    pub fn body_of(&self, hash: &B256) -> Option<(&[u8], &[u8], Option<&[u8]>)> {
-        self.blocks.get(hash).map(|known| (known.payload.header.as_slice(), known.payload.body.as_slice(), known.payload.list.as_deref()))
-    }
-
     pub fn close(mut self) -> Result<(), String> {
         let shown = self.shown;
         if self.run.store.head().hash != shown.hash {
@@ -892,15 +762,13 @@ impl Chain {
         if let Some(rpc) = self.rpc.take() {
             rpc.shutdown();
         }
-        relaid_settle(&mut self.run)?;
-        coil_persist(&mut self.run, false);
-        coil_finish(&mut self.run);
+        self.run.close();
         Ok(())
     }
 }
 
-fn receipts_of(output: &EthOutput) -> Vec<Receipt> {
-    output.receipts.iter().map(history::receipt_from_executed).collect()
+pub(crate) fn receipts_of(receipts: Vec<ExecutedReceipt>) -> Vec<Receipt> {
+    receipts.into_iter().map(history::receipt_from_executed).collect()
 }
 
 pub fn recover(transactions: &[&[u8]], workers: usize) -> Option<Vec<Address>> {

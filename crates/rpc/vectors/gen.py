@@ -9,7 +9,7 @@ import sys
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OUTPUT = os.path.join(HERE, "..", "src", "vectors.rs")
+OUTPUT = os.path.join(HERE, "..", "src", "tests", "vectors.rs")
 BASE_RPC = os.environ.get("SW_BASE_RPC") or sys.exit("set SW_BASE_RPC to the JSON-RPC URL of a Base mainnet node")
 BASE_REPO = os.path.expanduser(os.environ.get("BASE_REPO") or sys.exit("set BASE_REPO to a checkout of https://github.com/base/base"))
 BASE_SERVER_SOURCE = os.path.join(BASE_REPO, "crates/execution/rpc/src/engine.rs")
@@ -17,7 +17,7 @@ BLOCK = 11792527
 NOW = 1797638400
 CHAIN_ID = 8453
 BLOCK_NUMBER = 71990000
-CLIENT_NAME = "sidewinder/test"
+CLIENT_NAME = "sidewinder"
 IMPLEMENTED = {
     "engine_forkchoiceUpdatedV3", "engine_getClientVersionV1", "engine_getPayloadV3", "engine_getPayloadV4",
     "engine_getPayloadV5", "engine_newPayloadV3", "engine_newPayloadV4",
@@ -175,7 +175,7 @@ def main():
     assert len(capabilities) == len(IMPLEMENTED)
     good = [("Authorization", "Bearer " + token(SECRET, NOW - 5))]
     client = {"code": "BS", "name": "base-consensus", "version": "v1.0.0", "commit": "0x01020304"}
-    ours = {"code": "SW", "name": "sidewinder", "version": "0.0.0", "commit": "0xdeadbeef"}
+    ours = {"code": "SW", "name": "sidewinder", "version": "0", "commit": "0x00000000"}
     rows = []
 
     def post(scope, body, status, expected, headers=None, closes=False):
@@ -256,7 +256,6 @@ def main():
     lines.append("pub const SECRET: [u8; 32] = %s;" % rust_array(SECRET))
     lines.append("pub const CHAIN_ID: u64 = %d;" % CHAIN_ID)
     lines.append("pub const BLOCK_NUMBER: u64 = %d;" % BLOCK_NUMBER)
-    lines.append("pub const CLIENT_NAME: &[u8] = %s;" % rust_bytes(CLIENT_NAME.encode()))
     lines.append("")
     lines.append("pub const EXCHANGES: &[(u8, &[u8], u16, &[u8], bool)] = &[")
     for scope, text, status, expected, closes in rows:

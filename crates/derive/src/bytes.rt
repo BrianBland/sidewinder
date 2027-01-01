@@ -1,0 +1,10 @@
+#![dialect(Rust)]
+
+#[total]
+pub(crate) fn copy_bytes(data: &[u8]) -> Vec<u8>
+    ensures { result ≡ data.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(data);
+    out
+}

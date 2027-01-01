@@ -66,7 +66,6 @@ fn seek_fleeting(places: &Places, fleeting: &[Fleeting], tag: u32, address: &Add
 }
 
 impl World {
-    #[never_panics]
     pub(super) fn new() -> World
         ensures { result ≡ specs.new_world }
     {
@@ -147,14 +146,6 @@ impl World {
         ensures { result.now ≡ self.now.fleeting }
     {
         self.fleeting.as_slice()
-    }
-
-    #[inline(always)]
-    pub(super) fn fleeting(&self, position: usize) -> &Fleeting
-        panics_only_if { length self.now.fleeting ≤ position }
-        ensures { get_elem? self.now.fleeting position ≡ Some result.now }
-    {
-        &self.fleeting[position]
     }
 
     #[inline(always)]
@@ -270,21 +261,19 @@ impl World {
     }
 
     #[inline(always)]
-    pub(super) fn store(&mut self, account: usize, slot: usize, value: U256, tag: u32)
+    pub(super) fn store(&mut self, account: usize, slot: usize, value: U256)
         total_if { ⊤ }
         panics_only_if { specs.HasSlot account slot self.old → ⊥ }
-        ensures step { self.new ≡ specs.step (specs.store account slot value tag) self.old }
+        ensures step { self.new ≡ specs.step (specs.store account slot value) self.old }
         ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
         ensures allowed { specs.HasSlot account slot self.old }
     {
         let holder = &mut self.accounts[account];
         let item = &mut holder.slots[slot];
         let previous = item.present;
-        let previous_tag = item.tag;
-        if !gas::same_word(previous, value) || previous_tag != tag {
-            self.undo.push(Undo::Storage { account: account as u32, slot: slot as u32, previous_tag, previous });
+        if !gas::same_word(previous, value) {
+            self.undo.push(Undo::Storage { account: account as u32, slot: slot as u32, previous });
             item.present = value;
-            item.tag = tag;
         }
     }
 
@@ -423,7 +412,6 @@ impl World {
     {
         self.accounts[account].file(Slot {
             accessed_tx: 0,
-            tag: 0,
             key,
             present: value,
             original: value,
@@ -459,19 +447,6 @@ impl World {
     }
 
     #[inline(always)]
-    pub(super) fn set_tag(&mut self, account: usize, slot: usize, tag: u32)
-        total_if { ⊤ }
-        panics_only_if { specs.HasSlot account slot self.old → ⊥ }
-        ensures step { self.new ≡ specs.step (specs.set_tag account slot tag) self.old }
-        ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
-        ensures has_slot { specs.HasSlot account slot self.new }
-        ensures allowed { specs.HasSlot account slot self.old }
-    {
-        let holder = &mut self.accounts[account];
-        holder.slots[slot].tag = tag;
-    }
-
-    #[inline(always)]
     pub(super) fn sload(&mut self, account: usize, slot: usize) -> (U256, bool)
         total_if { ⊤ }
         panics_only_if { specs.HasSlot account slot self.old → ⊥ }
@@ -489,11 +464,11 @@ impl World {
     }
 
     #[inline(always)]
-    pub(super) fn sstore(&mut self, account: usize, slot: usize, value: U256, tag: u32) -> SstoreState
+    pub(super) fn sstore(&mut self, account: usize, slot: usize, value: U256) -> SstoreState
         total_if { ⊤ }
         panics_only_if { specs.HasSlot account slot self.old → ⊥ }
         ensures step {
-            self.new ≡ specs.run (specs.sstore account slot value tag (specs.unchanged account slot value self.old)) self.old
+            self.new ≡ specs.run (specs.sstore account slot value (specs.unchanged account slot value self.old)) self.old
         }
         ensures seen {
             (s : _) → specs.slot_at_place account slot self.old ≡ Some s
@@ -510,7 +485,7 @@ impl World {
         if !gas::same_word(present, value) {
             self.touch(account);
         }
-        self.store(account, slot, value, tag);
+        self.store(account, slot, value);
         SstoreState { original, present, cold }
     }
 
@@ -907,7 +882,6 @@ impl World {
     }
 
     #[cfg(test)]
-    #[never_panics]
     pub(super) fn renumber(&mut self, tx: u64)
         ensures accounts_len { length self.new.accounts ≡ length self.old.accounts }
     {
@@ -960,10 +934,9 @@ fn take_back(accounts: &mut Vec<Account>, fleeting: &mut Vec<Fleeting>, entry: U
             item.code = previous_code;
             return;
         }
-        Undo::Storage { account, slot, previous_tag, previous } => {
+        Undo::Storage { account, slot, previous } => {
             let holder = &mut accounts[account as usize];
             let item = &mut holder.slots[slot as usize];
-            item.tag = previous_tag;
             item.present = previous;
             return;
         }

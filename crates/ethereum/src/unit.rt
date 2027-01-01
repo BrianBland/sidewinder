@@ -6,7 +6,8 @@ use evm::Machine;
 use evm::NativeSet;
 use evm::B256;
 use executor::capture_writes;
-use executor::speculate_absolute;
+use executor::speculate;
+use executor::Capture;
 use executor::take_touched;
 use executor::AccountWrite;
 use executor::BlockContext;
@@ -88,7 +89,7 @@ impl<'t, 'a> Task<'t, 'a> {
             return Err(BlockError::StateUnavailable);
         };
         let db = UnitDb::new(reader, &mut seat.codes);
-        let (speculation, db) = speculate_absolute(&mut seat.machine, &self.context, natives, db, raw, sender);
+        let (speculation, db) = speculate(&mut seat.machine, &self.context, natives, db, raw, sender, Capture::Absolute);
         if db.missing != 0 {
             return Err(BlockError::StateUnavailable);
         }

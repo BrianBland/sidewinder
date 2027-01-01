@@ -1,11 +1,13 @@
 #![dialect(Rust)]
+use crate::connection::drop_front;
+use crate::connection::MAX_BACKLOG_BYTES;
 use crate::node::Event;
 use crate::node::NodeOf;
 use crate::swarm::Action;
+use crate::swarm::CloseReason;
 use crate::swarm::Machine;
 use crate::swarm::Now;
 use discv5::Endpoint;
-use discv5::Ip;
 use keyops::KeyOps;
 use keyops::Native;
 use sys::net;
@@ -17,23 +19,30 @@ const READS_PER_STEP: usize = 16;
 const DATAGRAMS_PER_STEP: usize = 256;
 const ACCEPTS_PER_STEP: usize = 16;
 const NO_FD: i32 = -1;
+const PUMP_ROUNDS: usize = 4;
 
-struct Socket {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Line {
+    Connecting,
+    Open,
+    Dead,
+}
+
+pub(crate) struct Socket {
     conn: u64,
     fd: i32,
-    connecting: bool,
-    dead: bool,
-    out: Vec<u8>,
+    line: Line,
+    pub(crate) out: Vec<u8>,
     sent: usize,
 }
 
 pub struct Wires<M: Machine> {
     node: M,
-    udp: i32,
-    listener: i32,
+    udp: Option<i32>,
+    listener: Option<i32>,
     sockets: Vec<Socket>,
     scratch: Vec<u8>,
-    waker: i32,
+    waker: Option<i32>,
 }
 
 pub type Reactor = Wires<NodeOf<Native>>;
@@ -42,36 +51,111 @@ fn would_block(errno: Errno) -> bool {
     errno.0 == EAGAIN || errno.0 == EINTR
 }
 
-fn front(bytes: &[u8], count: usize) -> &[u8] {
-    if count <= bytes.len() {
-        &bytes[0..count]
-    } else {
-        bytes
+fn close_fd(fd: &mut Option<i32>) {
+    if let Some(fd) = fd.take() {
+        let _ = sys::file::close(fd);
     }
 }
 
-fn rest(bytes: &[u8], from: usize) -> &[u8] {
-    if from <= bytes.len() {
-        &bytes[from..]
-    } else {
-        &bytes[0..0]
+fn listener_at((ip, port): ([u8; 4], u16)) -> Result<i32, Errno> {
+    let listener = net::socket(SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC)?;
+    let _ = net::set(listener, net::Setting::ReuseAddress);
+    match net::bind(listener, Endpoint { ip, port }).and_then(|()| net::listen(listener, 64)) {
+        Ok(()) => Ok(listener),
+        Err(errno) => {
+            let _ = sys::file::close(listener);
+            Err(errno)
+        }
     }
 }
 
-fn revents_at(entries: &[[u8; net::POLLFD_SIZE]], at: usize) -> i64 {
-    match entries.get(at) {
-        Some(entry) => net::pollfd_revents(entry),
-        None => 0,
+impl Socket {
+    pub(crate) fn new(conn: u64, fd: i32, line: Line) -> Socket {
+        Socket { conn, fd, line, out: Vec::new(), sent: 0 }
     }
-}
 
-fn address_ip(address: &[u8; SOCKADDR_IN_SIZE]) -> [u8; 4] {
-    [
-        address[SOCKADDR_IN_ADDRESS],
-        address[SOCKADDR_IN_ADDRESS + 1],
-        address[SOCKADDR_IN_ADDRESS + 2],
-        address[SOCKADDR_IN_ADDRESS + 3],
-    ]
+    fn pollfd(&self) -> [u8; net::POLLFD_SIZE] {
+        let wanted = match self.line {
+            Line::Connecting => POLLOUT,
+            Line::Open | Line::Dead if self.sent < self.out.len() => POLLIN | POLLOUT,
+            Line::Open | Line::Dead => POLLIN,
+        };
+        net::pollfd(self.fd, wanted)
+    }
+
+    pub(crate) fn flush(&mut self) -> Result<(), CloseReason> {
+        while let Some(rest) = self.out.get(self.sent..).filter(|rest| !rest.is_empty()) {
+            match net::send(self.fd, rest, MSG_DONTWAIT | MSG_NOSIGNAL) {
+                Ok(0) => break,
+                Ok(sent) => self.sent = self.sent.saturating_add(sent),
+                Err(errno) if would_block(errno) => break,
+                Err(_) => return Err(CloseReason::RemoteClosed),
+            }
+        }
+        let backlog = self.out.len().saturating_sub(self.sent);
+        if backlog == 0 {
+            self.out.clear();
+            self.sent = 0;
+        } else if self.sent >= backlog {
+            drop_front(&mut self.out, self.sent);
+            self.sent = 0;
+        }
+        if backlog > MAX_BACKLOG_BYTES { Err(CloseReason::Stalled) } else { Ok(()) }
+    }
+
+    fn end<M: Machine>(&mut self, node: &mut M, reason: CloseReason, now: Now) {
+        self.line = Line::Dead;
+        node.swarm().close(self.conn, reason, now);
+    }
+
+    fn send<M: Machine>(&mut self, node: &mut M, now: Now) {
+        if self.line == Line::Open {
+            if let Err(reason) = self.flush() {
+                self.end(node, reason, now);
+            }
+        }
+    }
+
+    fn settle<M: Machine>(&mut self, node: &mut M, revents: i64, now: Now) {
+        let failed = net::connected(self.fd).is_err();
+        if failed || revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
+            self.end(node, CloseReason::DialFailed, now);
+        } else if revents & POLLOUT != 0 {
+            self.line = Line::Open;
+            node.swarm().dial_succeeded(self.conn, now);
+        }
+    }
+
+    fn read<M: Machine>(&mut self, node: &mut M, scratch: &mut [u8], now: Now) {
+        for _ in 0..READS_PER_STEP {
+            match net::recv(self.fd, scratch, MSG_DONTWAIT) {
+                Err(errno) if would_block(errno) => return,
+                Err(_) | Ok(0) => return self.end(node, CloseReason::RemoteClosed, now),
+                Ok(received) => {
+                    node.on_stream(self.conn, scratch.get(..received).unwrap_or(scratch), now);
+                    if received < scratch.len() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_ready<M: Machine>(&mut self, node: &mut M, scratch: &mut [u8], revents: i64, now: Now) {
+        match self.line {
+            Line::Dead => return,
+            Line::Connecting => return self.settle(node, revents, now),
+            Line::Open => {}
+        }
+        if revents & POLLIN != 0 {
+            self.read(node, scratch, now);
+        } else if revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
+            self.end(node, CloseReason::RemoteClosed, now);
+        }
+        if revents & POLLOUT != 0 {
+            self.send(node, now);
+        }
+    }
 }
 
 pub fn clock() -> Now {
@@ -85,47 +169,20 @@ impl<K: KeyOps> Wires<NodeOf<K>> {
 }
 
 impl<M: Machine> Wires<M> {
-    pub fn new(node: M, udp_bind: ([u8; 4], u16), tcp_listen: Option<([u8; 4], u16)>) -> Result<Wires<M>, Errno> {
-        let udp = net::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)?;
-        match net::bind(udp, &net::sockaddr_in(udp_bind.0, udp_bind.1)) {
-            Ok(()) => {}
+    pub fn new(node: M, (ip, port): ([u8; 4], u16), tcp_listen: Option<([u8; 4], u16)>) -> Result<Wires<M>, Errno> {
+        let udp = net::socket(SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC)?;
+        let mut wires = Wires { node, udp: Some(udp), listener: None, sockets: Vec::new(), scratch: vec![0; READ_BYTES], waker: None };
+        let listener = net::bind(udp, Endpoint { ip, port }).and_then(|()| tcp_listen.map(listener_at).transpose());
+        match listener {
+            Ok(listener) => {
+                wires.listener = listener;
+                Ok(wires)
+            }
             Err(errno) => {
-                let _ = sys::file::close(udp);
-                return Err(errno);
+                wires.shutdown();
+                Err(errno)
             }
         }
-        let mut reactor = Wires { node: node, udp: udp, listener: NO_FD, sockets: Vec::new(), scratch: Vec::new(), waker: NO_FD };
-        let mut filled: usize = 0;
-        while filled < READ_BYTES {
-            reactor.scratch.push(0);
-            filled += 1;
-        }
-        match tcp_listen {
-            Some((ip, port)) => {
-                let listener = match net::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0) {
-                    Ok(listener) => listener,
-                    Err(errno) => {
-                        let _ = sys::file::close(udp);
-                        return Err(errno);
-                    }
-                };
-                reactor.listener = listener;
-                let _ = net::setsockopt_i32(listener, SOL_SOCKET, SO_REUSEADDR, 1);
-                let bound = match net::bind(listener, &net::sockaddr_in(ip, port)) {
-                    Ok(()) => net::listen(listener, 64),
-                    Err(errno) => Err(errno),
-                };
-                match bound {
-                    Ok(()) => {}
-                    Err(errno) => {
-                        reactor.shutdown();
-                        return Err(errno);
-                    }
-                }
-            }
-            None => {}
-        }
-        Ok(reactor)
     }
 
     pub fn node(&self) -> &M {
@@ -137,22 +194,15 @@ impl<M: Machine> Wires<M> {
     }
 
     pub fn set_waker(&mut self, fd: i32) {
-        self.waker = fd;
+        self.waker = Some(fd);
     }
 
     pub fn socket_count(&self) -> usize {
         self.sockets.len()
     }
 
-    fn bound_port(fd: i32) -> Option<u16> {
-        if fd == NO_FD {
-            return None;
-        }
-        let mut address = [0u8; SOCKADDR_IN_SIZE];
-        match net::getsockname(fd, &mut address) {
-            Ok(_) => net::sockaddr_port(&address),
-            Err(_) => None,
-        }
+    fn bound_port(fd: Option<i32>) -> Option<u16> {
+        net::getsockname(fd?).ok().map(|at| at.port)
     }
 
     pub fn udp_port(&self) -> Option<u16> {
@@ -163,328 +213,129 @@ impl<M: Machine> Wires<M> {
         Wires::<M>::bound_port(self.listener)
     }
 
-    pub fn advertise(&mut self, ip: [u8; 4]) -> bool {
-        match (self.udp_port(), self.tcp_port()) {
-            (Some(udp), Some(tcp)) => self.node.swarm().set_advertised(ip, udp, tcp),
-            _ => false,
-        }
-    }
-
     pub fn shutdown(&mut self) {
-        let mut index: usize = 0;
-        while index < self.sockets.len() {
-            let _ = sys::file::close(self.sockets[index].fd);
-            index += 1;
+        for socket in self.sockets.iter_mut() {
+            socket.line = Line::Dead;
         }
-        self.sockets.clear();
-        if self.udp != NO_FD {
-            let _ = sys::file::close(self.udp);
-            self.udp = NO_FD;
-        }
-        if self.listener != NO_FD {
-            let _ = sys::file::close(self.listener);
-            self.listener = NO_FD;
-        }
+        self.sweep();
+        close_fd(&mut self.udp);
+        close_fd(&mut self.listener);
     }
 
     pub fn run_once(&mut self, timeout_ms: i32) {
-        self.advance(clock(), timeout_ms, true);
+        self.advance(None, timeout_ms);
     }
 
     pub fn step(&mut self, now: Now, timeout_ms: i32) {
-        self.advance(now, timeout_ms, false);
+        self.advance(Some(now), timeout_ms);
     }
 
-    fn advance(&mut self, started: Now, timeout_ms: i32, live: bool) {
-        let mut now = started;
+    fn advance(&mut self, given: Option<Now>, timeout_ms: i32) {
+        let now = given.unwrap_or_else(clock);
         self.node.step(now);
         self.pump(now);
-        let mut entries: Vec<[u8; net::POLLFD_SIZE]> = Vec::with_capacity(self.sockets.len().saturating_add(2));
-        entries.push(net::pollfd(self.udp, POLLIN));
-        let has_listener = self.listener != NO_FD;
-        if has_listener {
-            entries.push(net::pollfd(self.listener, POLLIN));
+        let fixed = [self.udp, self.listener, self.waker].map(|fd| net::pollfd(fd.unwrap_or(NO_FD), POLLIN));
+        let mut entries = fixed.to_vec();
+        entries.extend(self.sockets.iter().map(|socket| socket.pollfd()));
+        if net::poll(entries.as_mut_slice(), timeout_ms).is_err() {
+            return;
         }
-        let has_waker = self.waker != NO_FD;
-        if has_waker {
-            entries.push(net::pollfd(self.waker, POLLIN));
-        }
-        let first_socket = entries.len();
-        let polled = self.sockets.len();
-        let mut index: usize = 0;
-        while index < polled {
-            let socket = &self.sockets[index];
-            let wanted = if socket.connecting {
-                POLLOUT
-            } else if socket.sent < socket.out.len() {
-                POLLIN | POLLOUT
-            } else {
-                POLLIN
-            };
-            entries.push(net::pollfd(socket.fd, wanted));
-            index += 1;
-        }
-        match net::poll(entries.as_mut_slice(), timeout_ms) {
-            Ok(_) => {}
-            Err(_) => return,
-        }
-        if live {
-            now = clock();
-        }
-        if revents_at(entries.as_slice(), 0) & POLLIN != 0 {
+        let now = given.unwrap_or_else(clock);
+        let ready: Vec<i64> = entries.iter().map(|entry| net::pollfd_revents(entry)).collect();
+        let Some(([datagrams, callers, wakes], sockets)) = ready.split_first_chunk::<3>() else { return };
+        if datagrams & POLLIN != 0 {
             self.read_datagrams(now);
         }
-        if has_listener && revents_at(entries.as_slice(), 1) & POLLIN != 0 {
+        for (socket, revents) in self.sockets.iter_mut().zip(sockets).filter(|(_, revents)| **revents != 0) {
+            socket.on_ready(&mut self.node, self.scratch.as_mut_slice(), *revents, now);
+        }
+        if callers & POLLIN != 0 {
             self.accept(now);
         }
-        if has_waker && revents_at(entries.as_slice(), first_socket.saturating_sub(1)) & POLLIN != 0 {
-            let mut count = [0u8; 8];
-            let _ = sys::file::read(self.waker, count.as_mut_slice());
-        }
-        index = 0;
-        while index < polled {
-            let revents = revents_at(entries.as_slice(), first_socket.saturating_add(index));
-            if revents != 0 {
-                self.on_socket(index, revents, now);
-            }
-            index += 1;
+        if let Some(waker) = self.waker.filter(|_| wakes & POLLIN != 0) {
+            let _ = sys::file::read(waker, [0u8; 8].as_mut_slice());
         }
         self.sweep();
         self.pump(now);
     }
 
     fn read_datagrams(&mut self, now: Now) {
-        let mut count: usize = 0;
-        while count < DATAGRAMS_PER_STEP {
-            let mut address = [0u8; SOCKADDR_IN_SIZE];
-            let received = match net::recvfrom(self.udp, self.scratch.as_mut_slice(), MSG_DONTWAIT, &mut address) {
-                Ok((received, _)) => received,
-                Err(_) => return,
-            };
-            let port = match net::sockaddr_port(&address) {
-                Some(port) => port,
-                None => return,
-            };
-            let from = Endpoint { ip: Ip::V4(address_ip(&address)), port: port };
-            self.node.swarm().handle_datagram(from, front(self.scratch.as_slice(), received), now);
-            count += 1;
+        let Some(udp) = self.udp else { return };
+        for _ in 0..DATAGRAMS_PER_STEP {
+            let Ok((received, from)) = net::recvfrom(udp, self.scratch.as_mut_slice(), MSG_DONTWAIT) else { return };
+            let Some(datagram) = self.scratch.get(..received) else { return };
+            self.node.swarm().handle_datagram(from, datagram, now);
         }
     }
 
     fn accept(&mut self, now: Now) {
-        let mut count: usize = 0;
-        while count < ACCEPTS_PER_STEP {
-            let mut address = [0u8; SOCKADDR_IN_SIZE];
-            let fd = match net::accept4(self.listener, &mut address, SOCK_NONBLOCK | SOCK_CLOEXEC) {
-                Ok((fd, _)) => fd,
-                Err(_) => return,
-            };
-            let _ = net::setsockopt_i32(fd, IPPROTO_TCP, TCP_NODELAY, 1);
-            let port = match net::sockaddr_port(&address) {
-                Some(port) => port,
-                None => 0,
-            };
-            match self.node.swarm().accept(address_ip(&address), port, now) {
-                Some(conn) => {
-                    self.sockets.push(Socket { conn: conn, fd: fd, connecting: false, dead: false, out: Vec::new(), sent: 0 });
-                }
+        let Some(listener) = self.listener else { return };
+        for _ in 0..ACCEPTS_PER_STEP {
+            let Ok((fd, from)) = net::accept4(listener, SOCK_NONBLOCK | SOCK_CLOEXEC) else { return };
+            let _ = net::set(fd, net::Setting::NoDelay);
+            match self.node.swarm().accept(from.ip, from.port, now) {
+                Some(conn) => self.sockets.push(Socket::new(conn, fd, Line::Open)),
                 None => {
                     let _ = sys::file::close(fd);
                 }
             }
-            count += 1;
-        }
-    }
-
-    fn on_socket(&mut self, index: usize, revents: i64, now: Now) {
-        if index >= self.sockets.len() {
-            return;
-        }
-        let conn = self.sockets[index].conn;
-        let fd = self.sockets[index].fd;
-        if self.sockets[index].dead {
-            return;
-        }
-        if self.sockets[index].connecting {
-            let failed = match net::getsockopt_i32(fd, SOL_SOCKET, SO_ERROR) {
-                Ok(code) => code != 0,
-                Err(_) => true,
-            };
-            if failed || revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
-                self.sockets[index].dead = true;
-                self.node.swarm().dial_failed(conn, now);
-            } else if revents & POLLOUT != 0 {
-                self.sockets[index].connecting = false;
-                self.node.swarm().dial_succeeded(conn, now);
-            }
-            return;
-        }
-        if revents & POLLIN != 0 {
-            let mut reads: usize = 0;
-            while reads < READS_PER_STEP {
-                match net::recv(fd, self.scratch.as_mut_slice(), MSG_DONTWAIT) {
-                    Ok(received) => {
-                        if received == 0 {
-                            self.sockets[index].dead = true;
-                            self.node.swarm().connection_closed(conn, now);
-                            return;
-                        }
-                        self.node.on_stream(conn, front(self.scratch.as_slice(), received), now);
-                        if received < self.scratch.len() {
-                            break;
-                        }
-                    }
-                    Err(errno) => {
-                        if !would_block(errno) {
-                            self.sockets[index].dead = true;
-                            self.node.swarm().connection_closed(conn, now);
-                            return;
-                        }
-                        break;
-                    }
-                }
-                reads += 1;
-            }
-        } else if revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
-            self.sockets[index].dead = true;
-            self.node.swarm().connection_closed(conn, now);
-            return;
-        }
-        if revents & POLLOUT != 0 {
-            self.flush(index, now);
-        }
-    }
-
-    fn flush(&mut self, index: usize, now: Now)
-    requires { index < length self.old.sockets }
-    ensures { length self.new.sockets ≡ length self.old.sockets }
-    {
-        let socket = &mut self.sockets[index];
-        if socket.dead || socket.connecting {
-            return;
-        }
-        while socket.sent < socket.out.len() {
-            match net::send(socket.fd, rest(socket.out.as_slice(), socket.sent), MSG_DONTWAIT | MSG_NOSIGNAL) {
-                Ok(sent) => {
-                    if sent == 0 {
-                        break;
-                    }
-                    socket.sent = socket.sent.saturating_add(sent);
-                }
-                Err(errno) => {
-                    if !would_block(errno) {
-                        socket.dead = true;
-                        let conn = socket.conn;
-                        self.node.swarm().connection_closed(conn, now);
-                        return;
-                    }
-                    break;
-                }
-            }
-        }
-        if socket.sent == socket.out.len() {
-            socket.out.clear();
-            socket.sent = 0;
         }
     }
 
     fn sweep(&mut self) {
-        let mut index: usize = 0;
-        while index < self.sockets.len() {
-            if self.sockets[index].dead {
-                let _ = sys::file::close(self.sockets[index].fd);
-                self.sockets.swap_remove(index);
-            } else {
-                index += 1;
-            }
+        for socket in self.sockets.iter().filter(|socket| socket.line == Line::Dead) {
+            let _ = sys::file::close(socket.fd);
         }
-    }
-
-    fn socket_index(&self, conn: u64) -> Option<usize>
-    ensures { (index : _) → result ≡ Some index → index < length self.now.sockets }
-    {
-        for index in 0..self.sockets.len() {
-            if self.sockets[index].conn == conn {
-                return Some(index);
-            }
-        }
-        None
+        self.sockets.retain(|socket| socket.line != Line::Dead);
     }
 
     fn pump(&mut self, now: Now) {
-        let mut rounds: usize = 0;
-        loop {
+        for round in 0..PUMP_ROUNDS {
             let actions = self.node.swarm().take_actions();
-            if actions.is_empty() && rounds > 0 {
+            if actions.is_empty() && round > 0 {
                 break;
             }
-            let mut index: usize = 0;
-            while index < actions.len() {
-                match actions[index] {
+            for action in actions {
+                match action {
                     Action::Dial { conn, ip, port } => self.dial(conn, ip, port, now),
-                    Action::Close { conn } => match self.socket_index(conn) {
-                        Some(found) => {
-                            self.flush(found, now);
-                            self.sockets[found].dead = true;
+                    Action::Close { conn } => {
+                        if let Some(socket) = self.sockets.iter_mut().find(|socket| socket.conn == conn) {
+                            socket.send(&mut self.node, now);
+                            socket.line = Line::Dead;
                         }
-                        None => {}
-                    },
-                }
-                index += 1;
-            }
-            index = 0;
-            while index < self.sockets.len() {
-                if !self.sockets[index].dead && !self.sockets[index].connecting {
-                    let conn = self.sockets[index].conn;
-                    let mut output = self.node.swarm().take_stream_output(conn);
-                    if !output.is_empty() {
-                        self.sockets[index].out.append(&mut output);
-                        self.flush(index, now);
                     }
                 }
-                index += 1;
+            }
+            for socket in self.sockets.iter_mut().filter(|socket| socket.line == Line::Open) {
+                let mut output = self.node.swarm().take_stream_output(socket.conn);
+                if !output.is_empty() {
+                    socket.out.append(&mut output);
+                    socket.send(&mut self.node, now);
+                }
             }
             self.sweep();
-            rounds = rounds.saturating_add(1);
-            if rounds >= 4 {
-                break;
-            }
         }
-        let datagrams = self.node.swarm().take_datagrams();
-        let mut index: usize = 0;
-        while index < datagrams.len() {
-            match datagrams[index].to.ip {
-                Ip::V4(ip) => {
-                    let address = net::sockaddr_in(ip, datagrams[index].to.port);
-                    let _ = net::sendto(self.udp, datagrams[index].bytes.as_slice(), MSG_DONTWAIT | MSG_NOSIGNAL, &address);
-                }
-                Ip::V6(_) => {}
+        for datagram in self.node.swarm().take_datagrams() {
+            if let Some(udp) = self.udp {
+                let _ = net::sendto(udp, datagram.bytes.as_slice(), MSG_DONTWAIT | MSG_NOSIGNAL, datagram.to);
             }
-            index += 1;
         }
     }
 
     fn dial(&mut self, conn: u64, ip: [u8; 4], port: u16, now: Now) {
-        let fd = match net::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0) {
-            Ok(fd) => fd,
-            Err(_) => {
-                self.node.swarm().dial_failed(conn, now);
-                return;
-            }
+        let Ok(fd) = net::socket(SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC) else {
+            return self.node.swarm().close(conn, CloseReason::DialFailed, now);
         };
-        let _ = net::setsockopt_i32(fd, IPPROTO_TCP, TCP_NODELAY, 1);
-        match net::connect(fd, &net::sockaddr_in(ip, port)) {
+        let _ = net::set(fd, net::Setting::NoDelay);
+        match net::connect(fd, Endpoint { ip, port }) {
             Ok(()) => {
-                self.sockets.push(Socket { conn: conn, fd: fd, connecting: false, dead: false, out: Vec::new(), sent: 0 });
+                self.sockets.push(Socket::new(conn, fd, Line::Open));
                 self.node.swarm().dial_succeeded(conn, now);
             }
-            Err(errno) => {
-                if errno.0 == EINPROGRESS || errno.0 == EINTR {
-                    self.sockets.push(Socket { conn: conn, fd: fd, connecting: true, dead: false, out: Vec::new(), sent: 0 });
-                } else {
-                    let _ = sys::file::close(fd);
-                    self.node.swarm().dial_failed(conn, now);
-                }
+            Err(errno) if errno.0 == EINPROGRESS || errno.0 == EINTR => self.sockets.push(Socket::new(conn, fd, Line::Connecting)),
+            Err(_) => {
+                let _ = sys::file::close(fd);
+                self.node.swarm().close(conn, CloseReason::DialFailed, now);
             }
         }
     }

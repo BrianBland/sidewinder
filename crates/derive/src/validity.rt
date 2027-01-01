@@ -1,18 +1,15 @@
 #![dialect(Rust)]
 
-ghost { from Rattle.core.specs.Numbers.Bits use of_big_endian };
-ghost { from native.List use get_elem? };
-
 use chainspec::ChainConfig;
 use chainspec::Fork;
+use keyed::same_hash;
+use l1fee::L1InfoVersion;
 
 use crate::batch::SingleBatch;
 use crate::config::l2_block_timestamp;
-use crate::config::max_sequencer_drift;
-use crate::span::SpanBatch;
-use crate::span::BASE_TX_TYPE;
-use crate::span::DEPOSIT_TX_TYPE;
-use crate::span::EIP7702_TX_TYPE;
+use crate::deposits::DEPOSIT_TX_TYPE;
+
+const BASE_TX_TYPE: u8 = 0x79;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct L1BlockRef {
@@ -35,8 +32,7 @@ pub struct L2BlockRef {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BatchDropReason {
-    FutureTimestampHolocene,
-    PastTimestampPreHolocene,
+    FutureTimestamp,
     ParentHashMismatch,
     IncludedTooLate,
     EpochTooOld,
@@ -49,16 +45,7 @@ pub enum BatchDropReason {
     SequencerDriftNotAdoptedNextOrigin,
     EmptyTransaction,
     DepositTransaction,
-    Eip7702PreIsthmus,
     TxBasePreEverest,
-    NonEmptyTransitionBlock,
-    SpanBatchPreDelta,
-    SpanBatchPostDenim,
-    SpanBatchNoNewBlocksPreHolocene,
-    SpanBatchMisalignedTimestamp,
-    SpanBatchNotOverlappedExactly,
-    L1OriginBeforeSafeHead,
-    MissingL1Origin,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -66,87 +53,13 @@ pub enum BatchValidity {
     Drop(BatchDropReason),
     Accept,
     Undecided,
-    Future,
     Past,
 }
 
-#[inline(always)]
 #[total]
-fn same_hash32(a: &[u8; 32], b: &[u8; 32]) -> bool
-    ensures { result ≡ specs.nat_list_eq a.now b.now }
-{
-    let mut index = 0;
-    while index < 32 {
-        if a[index] != b[index] {
-            return false;
-        }
-        index += 1;
-    }
-    true
-}
-
-#[inline(always)]
-#[total]
-fn same_sel4(a: &[u8; 4], b: &[u8; 4]) -> bool
-    ensures { result ≡ specs.nat_list_eq a.now b.now }
-{
-    a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
-}
-
-#[total]
-pub fn find_l2_block_by_number(chain: &[L2BlockRef], number: u64) -> Option<L2BlockRef>
-    ensures { result ≡ specs.find_l2_by_num chain.now number }
-{
-    let mut index = 0;
-    while index < chain.len() {
-        if chain[index].number == number {
-            return Some(chain[index]);
-        }
-        index += 1;
-    }
-    None
-}
-
-#[total]
-pub fn find_l2_block_by_hash(chain: &[L2BlockRef], hash: &[u8; 32]) -> Option<L2BlockRef>
-    ensures { result ≡ specs.find_l2_by_hash chain.now hash.now }
-{
-    let mut index = 0;
-    while index < chain.len() {
-        if same_hash32(&chain[index].hash, hash) {
-            return Some(chain[index]);
-        }
-        index += 1;
-    }
-    None
-}
-
-#[total]
-pub fn check_batch_timestamp(cfg: &ChainConfig, batch_timestamp: u64, safe_head: &L2BlockRef, inclusion_block: &L1BlockRef) -> BatchValidity
-    ensures { result ≡ specs.check_timestamp_spec cfg.now batch_timestamp safe_head.now inclusion_block.now }
-{
-    let next_timestamp = l2_block_timestamp(cfg, safe_head.number.saturating_add(1));
-    let holocene = cfg.is_active(Fork::Holocene, inclusion_block.timestamp);
-    if batch_timestamp > next_timestamp {
-        if holocene {
-            return BatchValidity::Drop(BatchDropReason::FutureTimestampHolocene);
-        }
-        return BatchValidity::Future;
-    }
-    if batch_timestamp < next_timestamp {
-        if holocene {
-            return BatchValidity::Past;
-        }
-        return BatchValidity::Drop(BatchDropReason::PastTimestampPreHolocene);
-    }
-    BatchValidity::Accept
-}
-
-#[total]
-pub fn check_transactions(cfg: &ChainConfig, transactions: &[Vec<u8>], batch_timestamp: u64) -> Option<BatchDropReason>
+fn check_transactions(cfg: &ChainConfig, transactions: &[Vec<u8>], batch_timestamp: u64) -> Option<BatchDropReason>
     ensures { result ≡ specs.check_txs_spec cfg.now transactions.now batch_timestamp }
 {
-    let isthmus = cfg.is_active(Fork::Isthmus, batch_timestamp);
     let everest = cfg.is_active(Fork::Everest, batch_timestamp);
     let mut index = 0;
     while index < transactions.len() {
@@ -156,9 +69,6 @@ pub fn check_transactions(cfg: &ChainConfig, transactions: &[Vec<u8>], batch_tim
         }
         if tx[0] == DEPOSIT_TX_TYPE {
             return Some(BatchDropReason::DepositTransaction);
-        }
-        if !isthmus && tx[0] == EIP7702_TX_TYPE {
-            return Some(BatchDropReason::Eip7702PreIsthmus);
         }
         if !everest && tx[0] == BASE_TX_TYPE {
             return Some(BatchDropReason::TxBasePreEverest);
@@ -174,29 +84,31 @@ pub fn check_single_batch(
     batch: &SingleBatch,
     l1_blocks: &[L1BlockRef],
     safe_head: &L2BlockRef,
-    inclusion_block: &L1BlockRef,
+    inclusion_number: u64,
 ) -> BatchValidity
-    ensures { result ≡ specs.check_single_batch_spec cfg.now batch.now l1_blocks.now safe_head.now inclusion_block.now }
+    ensures { result ≡ specs.check_single_batch_spec cfg.now batch.now l1_blocks.now safe_head.now inclusion_number }
 {
     if l1_blocks.is_empty() {
         return BatchValidity::Undecided;
     }
     let epoch = l1_blocks[0];
-    let timestamp_check = check_batch_timestamp(cfg, batch.timestamp, safe_head, inclusion_block);
-    match timestamp_check {
-        BatchValidity::Accept => {}
-        other => return other,
+    let next_timestamp = l2_block_timestamp(cfg, safe_head.number.saturating_add(1));
+    if batch.timestamp > next_timestamp {
+        return BatchValidity::Drop(BatchDropReason::FutureTimestamp);
     }
-    if !same_hash32(&batch.parent_hash, &safe_head.hash) {
+    if batch.timestamp < next_timestamp {
+        return BatchValidity::Past;
+    }
+    if !same_hash(&batch.parent_hash, &safe_head.hash) {
         return BatchValidity::Drop(BatchDropReason::ParentHashMismatch);
     }
-    let same_second = cfg.is_active(Fork::Denim, batch.timestamp) && batch.timestamp == safe_head.timestamp;
-    if same_second && (batch.epoch_num != safe_head.l1_origin_number || !same_hash32(&batch.epoch_hash, &safe_head.l1_origin_hash)) {
+    let same_second = batch.timestamp == safe_head.timestamp;
+    if same_second && (batch.epoch_num != safe_head.l1_origin_number || !same_hash(&batch.epoch_hash, &safe_head.l1_origin_hash)) {
         return BatchValidity::Drop(BatchDropReason::SameSecondOriginChange);
     }
     match batch.epoch_num.checked_add(cfg.seq_window_size) {
         Some(expiry) => {
-            if expiry < inclusion_block.number {
+            if expiry < inclusion_number {
                 return BatchValidity::Drop(BatchDropReason::IncludedTooLate);
             }
         }
@@ -214,14 +126,13 @@ pub fn check_single_batch(
     } else {
         return BatchValidity::Drop(BatchDropReason::EpochTooFarInFuture);
     }
-    if !same_hash32(&batch.epoch_hash, &batch_origin.hash) {
+    if !same_hash(&batch.epoch_hash, &batch_origin.hash) {
         return BatchValidity::Drop(BatchDropReason::EpochHashMismatch);
     }
     if batch.timestamp < batch_origin.timestamp {
         return BatchValidity::Drop(BatchDropReason::TimestampBeforeL1Origin);
     }
-    let max_drift = max_sequencer_drift(cfg, batch_origin.timestamp);
-    let max = match batch_origin.timestamp.checked_add(max_drift) {
+    let max = match batch_origin.timestamp.checked_add(chainspec::DENIM_MAX_SEQUENCER_DRIFT) {
         Some(max) => max,
         None => return BatchValidity::Drop(BatchDropReason::SequencerDriftOverflow),
     };
@@ -240,232 +151,29 @@ pub fn check_single_batch(
             }
         }
     }
-    if cfg.is_activation_block(Fork::Jovian, batch.timestamp, safe_head.timestamp) && !no_txs {
-        return BatchValidity::Drop(BatchDropReason::NonEmptyTransitionBlock);
-    }
     match check_transactions(cfg, batch.transactions.as_slice(), batch.timestamp) {
         Some(reason) => BatchValidity::Drop(reason),
         None => BatchValidity::Accept,
     }
 }
 
-pub fn check_span_batch_prefix(
-    cfg: &ChainConfig,
-    batch: &SpanBatch,
-    l1_origins: &[L1BlockRef],
-    safe_head: &L2BlockRef,
-    inclusion_block: &L1BlockRef,
-    l2_chain: &[L2BlockRef],
-) -> (BatchValidity, Option<L2BlockRef>)
-    ensures { result ≡ specs.check_span_prefix_spec cfg.now batch.now l1_origins.now safe_head.now inclusion_block.now l2_chain.now }
-    total_if { ⊤ }
-    panics_only_if {
-        (safe_head.now.number ≡ 2 ^ 64 - 1)
-        ⊎ ((o : types.validity-L1BlockRef) × (l1_origins.now ≡ o ∷ drop 1 l1_origins.now) × (o.number ≡ 2 ^ 64 - 1))
-        ⊎ ((safe_head.now.timestamp ≡ 2 ^ 64 - 1) × (cfg.now.block_time ≡ 1))
-        ⊎ (safe_head.now.l1_origin_number ≡ 2 ^ 64 - 1)
-        ⊎ ((i : ℕ) × (pb : types.validity-L2BlockRef) × (get_elem? l2_chain.now i ≡ Some pb) × (pb.l1_origin_number ≡ 2 ^ 64 - 1))
-    }
-{
-    if l1_origins.is_empty() {
-        return (BatchValidity::Undecided, None);
-    }
-    if batch.batches.is_empty() {
-        return (BatchValidity::Undecided, None);
-    }
-    let next = safe_head.number + 1;
-    let next_timestamp = l2_block_timestamp(cfg, next);
-    if cfg.is_active(Fork::Denim, next_timestamp) {
-        return (BatchValidity::Drop(BatchDropReason::SpanBatchPostDenim), None);
-    }
-    let epoch = l1_origins[0];
-    let starting_epoch_num = batch.starting_epoch_num();
-    let mut batch_origin = epoch;
-    if starting_epoch_num == batch_origin.number + 1 {
-        if l1_origins.len() < 2 {
-            return (BatchValidity::Undecided, None);
-        }
-        batch_origin = l1_origins[1];
-    }
-    if !cfg.is_active(Fork::Delta, batch_origin.timestamp) {
-        return (BatchValidity::Drop(BatchDropReason::SpanBatchPreDelta), None);
-    }
-    let holocene = cfg.is_active(Fork::Holocene, inclusion_block.timestamp);
-    let starting_timestamp = batch.starting_timestamp();
-    if starting_timestamp > next_timestamp {
-        if holocene {
-            return (BatchValidity::Drop(BatchDropReason::FutureTimestampHolocene), None);
-        }
-        return (BatchValidity::Future, None);
-    }
-    if batch.final_timestamp() < next_timestamp {
-        if holocene {
-            return (BatchValidity::Past, None);
-        }
-        return (BatchValidity::Drop(BatchDropReason::SpanBatchNoNewBlocksPreHolocene), None);
-    }
-    let mut parent_block = *safe_head;
-    if starting_timestamp < next_timestamp {
-        if starting_timestamp > safe_head.timestamp {
-            return (BatchValidity::Drop(BatchDropReason::SpanBatchMisalignedTimestamp), None);
-        }
-        let behind = safe_head.timestamp - starting_timestamp;
-        if cfg.block_time == 0 || behind % cfg.block_time != 0 {
-            return (BatchValidity::Drop(BatchDropReason::SpanBatchNotOverlappedExactly), None);
-        }
-        let parent_num = match safe_head.number.checked_sub(behind / cfg.block_time + 1) {
-            Some(number) => number,
-            None => return (BatchValidity::Undecided, None),
-        };
-        parent_block = match find_l2_block_by_number(l2_chain, parent_num) {
-            Some(block) => block,
-            None => return (BatchValidity::Undecided, None),
-        };
-    }
-    if !batch.check_parent_hash(&parent_block.hash) {
-        return (BatchValidity::Drop(BatchDropReason::ParentHashMismatch), None);
-    }
-    match starting_epoch_num.checked_add(cfg.seq_window_size) {
-        Some(expiry) => {
-            if expiry < inclusion_block.number {
-                return (BatchValidity::Drop(BatchDropReason::IncludedTooLate), None);
-            }
-        }
-        None => {}
-    }
-    if starting_epoch_num > parent_block.l1_origin_number + 1 {
-        return (BatchValidity::Drop(BatchDropReason::EpochTooFarInFuture), None);
-    }
-    let end_epoch_num = batch.final_epoch_num();
-    let mut origin_checked = false;
-    let mut index = 0;
-    while index < l1_origins.len() {
-        if l1_origins[index].number == end_epoch_num {
-            if !batch.check_origin_hash(&l1_origins[index].hash) {
-                return (BatchValidity::Drop(BatchDropReason::EpochHashMismatch), None);
-            }
-            origin_checked = true;
-            break;
-        }
-        index += 1;
-    }
-    if !origin_checked {
-        return (BatchValidity::Undecided, None);
-    }
-    if starting_epoch_num < parent_block.l1_origin_number {
-        return (BatchValidity::Drop(BatchDropReason::EpochTooOld), None);
-    }
-    (BatchValidity::Accept, Some(parent_block))
-}
-
-#[total]
-pub fn span_batch_to_singular(batch: &SpanBatch, l1_origins: &[L1BlockRef], safe_head: &L2BlockRef) -> Result<Vec<SingleBatch>, BatchDropReason>
-    ensures { result ≡ specs.span_to_singular_go batch.now.batches l1_origins.now 0 safe_head.now }
-{
-    let mut singles: Vec<SingleBatch> = Vec::new();
-    let mut origin_index = 0usize;
-    let mut index = 0;
-    while index < batch.batches.len() {
-        let element = &batch.batches[index];
-        index += 1;
-        if element.timestamp <= safe_head.timestamp {
-            continue;
-        }
-        if element.epoch_num < safe_head.l1_origin_number {
-            return Err(BatchDropReason::L1OriginBeforeSafeHead);
-        }
-        let mut found = false;
-        let mut cursor = origin_index;
-        while cursor < l1_origins.len() {
-            if l1_origins[cursor].number == element.epoch_num {
-                found = true;
-                break;
-            }
-            cursor += 1;
-        }
-        if !found {
-            return Err(BatchDropReason::MissingL1Origin);
-        }
-        origin_index = cursor;
-        singles.push(SingleBatch {
-            parent_hash: [0u8; 32],
-            epoch_num: element.epoch_num,
-            epoch_hash: l1_origins[cursor].hash,
-            timestamp: element.timestamp,
-            transactions: element.transactions.clone(),
-        });
-    }
-    Ok(singles)
-}
-
-#[total]
-fn read_be_u64(data: &[u8], at: usize) -> u64
-    requires { at + 8 ≤ length data.now }
-    ensures { result ≡ of_big_endian (take 8 (drop at data.now)) }
-{
-    let mut value = 0u64;
-    let mut index = 0;
-    while index < 8 {
-        value = (value << 8) | data[at + index] as u64;
-        index += 1;
-    }
-    value
-}
-
-#[inline(always)]
-#[total]
-fn copy_hash32(data: &[u8], at: usize) -> [u8; 32]
-    requires { at + 32 ≤ length data.now }
-    ensures { result ≡ take 32 (drop at data.now) }
-{
-    let mut out = [0u8; 32];
-    let mut index = 0;
-    while index < 32 {
-        out[index] = data[at + index];
-        index += 1;
-    }
-    out
-}
-
 #[total]
 pub fn l2_block_ref_from_l1_info(number: u64, hash: &[u8; 32], parent_hash: &[u8; 32], timestamp: u64, l1_info_calldata: &[u8]) -> Option<L2BlockRef>
     ensures { result ≡ specs.l1_info_spec number hash.now parent_hash.now timestamp l1_info_calldata.now }
 {
-    if l1_info_calldata.len() < 4 {
-        return None;
+    match l1fee::parse_l1_info(l1_info_calldata) {
+        Ok(info) => match info.version {
+            L1InfoVersion::Jovian => Some(L2BlockRef {
+                number: number,
+                hash: *hash,
+                parent_hash: *parent_hash,
+                timestamp: timestamp,
+                l1_origin_number: info.number,
+                l1_origin_hash: info.block_hash,
+                sequence_number: info.sequence_number,
+            }),
+            L1InfoVersion::Bedrock | L1InfoVersion::Ecotone | L1InfoVersion::Isthmus => None,
+        },
+        Err(_) => None,
     }
-    let selector = [l1_info_calldata[0], l1_info_calldata[1], l1_info_calldata[2], l1_info_calldata[3]];
-    let (number_at, hash_at, sequence_at, expected_len) = if same_sel4(&selector, &l1fee::BEDROCK_SELECTOR) {
-        (4 + 24, 4 + 96, 4 + 128 + 24, l1fee::BEDROCK_CALLDATA_LEN)
-    } else if same_sel4(&selector, &l1fee::ECOTONE_SELECTOR) {
-        (28, 100, 12, l1fee::ECOTONE_CALLDATA_LEN)
-    } else if same_sel4(&selector, &l1fee::ISTHMUS_SELECTOR) {
-        (28, 100, 12, l1fee::ISTHMUS_CALLDATA_LEN)
-    } else if same_sel4(&selector, &l1fee::JOVIAN_SELECTOR) {
-        (28, 100, 12, l1fee::JOVIAN_CALLDATA_LEN)
-    } else {
-        return None;
-    };
-    if l1_info_calldata.len() != expected_len {
-        return None;
-    }
-    if same_sel4(&selector, &l1fee::BEDROCK_SELECTOR) {
-        let mut index = 0;
-        while index < 24 {
-            if l1_info_calldata[4 + index] != 0 || l1_info_calldata[4 + 128 + index] != 0 {
-                return None;
-            }
-            index += 1;
-        }
-    }
-    let l1_origin_hash = copy_hash32(l1_info_calldata, hash_at);
-    Some(L2BlockRef {
-        number: number,
-        hash: *hash,
-        parent_hash: *parent_hash,
-        timestamp: timestamp,
-        l1_origin_number: read_be_u64(l1_info_calldata, number_at),
-        l1_origin_hash: l1_origin_hash,
-        sequence_number: read_be_u64(l1_info_calldata, sequence_at),
-    })
 }

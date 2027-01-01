@@ -8,7 +8,7 @@ use u256::{
 use crate::gas::{
     CODE_COPY, COLD_SLOAD, SSTORE_SENTRY, WARM_ACCESS, copy_cost, exp_cost, keccak_cost, log_cost, sstore_cost, sstore_refund,
 };
-use crate::host::{copy_padded, copy_padded_within, grow_region, Frame};
+use crate::host::{access_slot, copy_padded, copy_padded_within, grow_region, Frame};
 use crate::journal::Journal;
 use crate::types::{word_to_address, Database, Env, Log};
 use step::memory::calldata_word;
@@ -53,13 +53,11 @@ macro_rules! region {
 }
 
 impl<'a, D: Database> Desk<'a, D> {
-    #[never_panics]
     pub fn grow(&mut self, offset: u64, len: u64) -> Served {
         let _ = region!(self, U256::from_u64(offset), U256::from_u64(len));
         Served::Done
     }
 
-    #[never_panics]
     pub fn input_word(&mut self, index: U256) -> Served {
         let Some(end) = self.frame.input_offset.checked_add(self.frame.input_len) else {
             return Served::Refused;
@@ -71,7 +69,6 @@ impl<'a, D: Database> Desk<'a, D> {
         Served::Done
     }
 
-    #[never_panics]
     pub fn power(&mut self, base: U256, exponent: U256) -> Served {
         charge!(self, exp_cost(exponent.bit_len()));
         self.out = base.exp(exponent);
@@ -79,7 +76,6 @@ impl<'a, D: Database> Desk<'a, D> {
     }
 
     #[inline]
-    #[never_panics]
     pub fn keccak(&mut self, offset: U256, len: U256) -> Served {
         let (start, len) = region!(self, offset, len);
         charge!(self, keccak_cost(len as u64));
@@ -87,7 +83,6 @@ impl<'a, D: Database> Desk<'a, D> {
         Served::Done
     }
 
-    #[never_panics]
     pub fn copy_input(&mut self, to: U256, from: U256, len: U256) -> Served {
         let (start, len) = region!(self, to, len);
         let Some(end) = self.frame.input_offset.checked_add(self.frame.input_len) else {
@@ -101,7 +96,6 @@ impl<'a, D: Database> Desk<'a, D> {
         Served::Done
     }
 
-    #[never_panics]
     pub fn copy_code(&mut self, to: U256, from: U256, len: U256) -> Served {
         let (start, len) = region!(self, to, len);
         charge!(self, copy_cost(len as u64));
@@ -109,7 +103,6 @@ impl<'a, D: Database> Desk<'a, D> {
         Served::Done
     }
 
-    #[never_panics]
     pub fn copy_output(&mut self, to: U256, from: U256, len: U256) -> Served {
         let available = self.return_data.len() as u64;
         if !from.fits_u64() || !len.fits_u64() || from.low_u64() > available || len.low_u64() > available - from.low_u64() {
@@ -121,7 +114,6 @@ impl<'a, D: Database> Desk<'a, D> {
         Served::Done
     }
 
-    #[never_panics]
     pub fn copy_memory(&mut self, to: U256, from: U256, len: U256) -> Served {
         let _ = region!(self, if to.gt(from) { to } else { from }, len);
         if !len.is_zero() {
@@ -149,21 +141,10 @@ impl<'a, D: Database> Desk<'a, D> {
     }
 
     #[inline]
-    #[never_panics]
     pub fn load(&mut self, key: U256) -> Served {
         let account = self.frame.account;
-        if account >= self.journal.account_count() {
+        let Some(slot) = access_slot(self.journal, account, key) else {
             return Served::Refused;
-        }
-        let slot = match self.journal.held_slot(account, key) {
-            Some(slot) => slot,
-            None if self.journal.slot_stalls(account, key) => return Served::Refused,
-            None => {
-                if self.journal.slot_count(account) >= u32::MAX as usize {
-                    return Served::Refused;
-                }
-                self.journal.fetch_slot(account, key)
-            }
         };
         let (value, cold) = self.journal.sload_at(account, slot);
         charge!(self, if cold { COLD_SLOAD } else { WARM_ACCESS });
@@ -172,7 +153,6 @@ impl<'a, D: Database> Desk<'a, D> {
     }
 
     #[inline]
-    #[never_panics]
     pub fn store(&mut self, key: U256, value: U256) -> Served {
         if self.frame.is_static {
             return Served::Refused;
@@ -181,18 +161,8 @@ impl<'a, D: Database> Desk<'a, D> {
             return Served::Broke;
         }
         let account = self.frame.account;
-        if account >= self.journal.account_count() {
+        let Some(slot) = access_slot(self.journal, account, key) else {
             return Served::Refused;
-        }
-        let slot = match self.journal.held_slot(account, key) {
-            Some(slot) => slot,
-            None if self.journal.slot_stalls(account, key) => return Served::Refused,
-            None => {
-                if self.journal.slot_count(account) >= u32::MAX as usize {
-                    return Served::Refused;
-                }
-                self.journal.fetch_slot(account, key)
-            }
         };
         let value = whole(value);
         let state = self.journal.sstore_at(account, slot, value);
@@ -201,13 +171,11 @@ impl<'a, D: Database> Desk<'a, D> {
         Served::Done
     }
 
-    #[never_panics]
     pub fn load_transient(&mut self, key: U256) -> Served {
         self.out = self.journal.tload(&self.frame.address, key);
         Served::Done
     }
 
-    #[never_panics]
     pub fn store_transient(&mut self, key: U256, value: U256) -> Served {
         if self.frame.is_static || self.journal.fleeting_count() >= u32::MAX as usize {
             return Served::Refused;
@@ -216,7 +184,6 @@ impl<'a, D: Database> Desk<'a, D> {
         Served::Done
     }
 
-    #[never_panics]
     pub fn own_balance(&mut self) -> Served {
         if self.frame.account >= self.journal.account_count() {
             return Served::Refused;
@@ -225,7 +192,6 @@ impl<'a, D: Database> Desk<'a, D> {
         Served::Done
     }
 
-    #[never_panics]
     fn warm(&mut self, address: U256) -> Option<usize>
         ensures there { (a : _) → result ≡ Some a → a < length self.new.journal.old.world.accounts }
     {
@@ -237,7 +203,6 @@ impl<'a, D: Database> Desk<'a, D> {
         Some(account)
     }
 
-    #[never_panics]
     pub fn balance(&mut self, address: U256) -> Served {
         match self.warm(address) {
             Some(account) => {
@@ -248,7 +213,6 @@ impl<'a, D: Database> Desk<'a, D> {
         }
     }
 
-    #[never_panics]
     pub fn code_size(&mut self, address: U256) -> Served {
         match self.warm(address) {
             Some(account) => {
@@ -259,7 +223,6 @@ impl<'a, D: Database> Desk<'a, D> {
         }
     }
 
-    #[never_panics]
     pub fn code_hash(&mut self, address: U256) -> Served {
         match self.warm(address) {
             Some(account) => {
@@ -271,21 +234,10 @@ impl<'a, D: Database> Desk<'a, D> {
     }
 
     #[inline]
-    #[never_panics]
     pub fn read_slot(&mut self, key: U256) -> Served {
         let account = self.frame.account;
-        if account >= self.journal.account_count() {
+        let Some(slot) = access_slot(self.journal, account, key) else {
             return Served::Refused;
-        }
-        let slot = match self.journal.held_slot(account, key) {
-            Some(slot) => slot,
-            None if self.journal.slot_stalls(account, key) => return Served::Refused,
-            None => {
-                if self.journal.slot_count(account) >= u32::MAX as usize {
-                    return Served::Refused;
-                }
-                self.journal.fetch_slot(account, key)
-            }
         };
         self.frame.gas = self.gas;
         match self.frame.read_slot(self.journal, slot, whole(key)) {
@@ -297,7 +249,6 @@ impl<'a, D: Database> Desk<'a, D> {
     }
 
     #[inline]
-    #[never_panics]
     pub fn write_slot(&mut self, key: U256, value: U256) -> Served {
         if self.frame.is_static {
             return Served::Refused;
@@ -306,18 +257,8 @@ impl<'a, D: Database> Desk<'a, D> {
             return Served::Broke;
         }
         let account = self.frame.account;
-        if account >= self.journal.account_count() {
+        let Some(slot) = access_slot(self.journal, account, key) else {
             return Served::Refused;
-        }
-        let slot = match self.journal.held_slot(account, key) {
-            Some(slot) => slot,
-            None if self.journal.slot_stalls(account, key) => return Served::Refused,
-            None => {
-                if self.journal.slot_count(account) >= u32::MAX as usize {
-                    return Served::Refused;
-                }
-                self.journal.fetch_slot(account, key)
-            }
         };
         self.frame.gas = self.gas;
         if self.frame.write_slot(self.journal, slot, whole(key), whole(value)).is_err() {
@@ -327,7 +268,6 @@ impl<'a, D: Database> Desk<'a, D> {
         Served::Done
     }
 
-    #[never_panics]
     pub fn look(&mut self, op: u8, address: U256) -> Served {
         let account = match self.warm(address) {
             Some(account) => account,
@@ -346,7 +286,6 @@ impl<'a, D: Database> Desk<'a, D> {
         Served::Done
     }
 
-    #[never_panics]
     pub fn log(&mut self, topic_count: usize, offset: U256, len: U256, words: &[U256; 4]) -> Served {
         if self.frame.is_static || topic_count > 4 {
             return Served::Refused;

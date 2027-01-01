@@ -128,17 +128,17 @@ impl<'a> Delayed<'a> {
 }
 
 impl<'a> sched::Source for Delayed<'a> {
-    fn account(&mut self, address: &Address) -> sched::Fetch<Option<Option<AccountInfo>>> {
-        if self.arrived(address.to_vec()) { sched::Fetch::Ready(sched::StateReader::account(self.state, address)) } else { sched::Fetch::Pending(0) }
+    fn account(&mut self, address: &Address) -> sched::Read<Option<AccountInfo>> {
+        if self.arrived(address.to_vec()) { sched::Read::of(sched::StateReader::account(self.state, address)) } else { sched::Read::Pending(0) }
     }
 
-    fn storage(&mut self, address: &Address, slot: &U256) -> sched::Fetch<Option<U256>> {
+    fn storage(&mut self, address: &Address, slot: &U256) -> sched::Read<U256> {
         let key = [address.as_slice(), &slot.to_be_bytes()].concat();
-        if self.arrived(key) { sched::Fetch::Ready(sched::StateReader::storage(self.state, address, slot)) } else { sched::Fetch::Pending(0) }
+        if self.arrived(key) { sched::Read::of(sched::StateReader::storage(self.state, address, slot)) } else { sched::Read::Pending(0) }
     }
 
-    fn code(&mut self, code_hash: &B256) -> sched::Fetch<Option<Vec<u8>>> {
-        if self.arrived(code_hash.to_vec()) { sched::Fetch::Ready(sched::StateReader::code(self.state, code_hash)) } else { sched::Fetch::Pending(0) }
+    fn code(&mut self, code_hash: &B256) -> sched::Read<Vec<u8>> {
+        if self.arrived(code_hash.to_vec()) { sched::Read::of(sched::StateReader::code(self.state, code_hash)) } else { sched::Read::Pending(0) }
     }
 
     fn block_hash(&mut self, number: u64) -> Option<B256> {

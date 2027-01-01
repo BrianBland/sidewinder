@@ -2,11 +2,13 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "native",
+    const_eval = True,
     unproved_tests = ["tests", "vectors"],
     deps = [
         "@rattle//library/std",
         "//crates/chainspec",
         "//crates/evm",
+        "//crates/gas",
         "//crates/keccak",
         "//crates/keyops",
         "//crates/secp256k1",

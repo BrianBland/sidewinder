@@ -6,9 +6,7 @@ use sched::StateReader;
 use u256::U256;
 
 use crate::vectors::{cases, Case, COINBASE, OPTIONS, SENDER};
-use crate::{list_accesses, write_list, Bench, Call, Location, Pulse, Seeing, Seen, Steady, Tracer, Trouble, Unit, Versions};
-
-const NOWHERE: Location = Location { block: None, transaction: None };
+use crate::{list_accesses, write_list, Bench, Call, Pulse, NOWHERE, Steady, Task, Tracer, Trouble, Unit, Versions};
 
 #[derive(Default)]
 struct World {
@@ -101,16 +99,30 @@ fn tracer_of(text: &str) -> Tracer {
     Tracer::parse(Some(&document.root())).map_err(|text| String::from_utf8_lossy(&text).to_string()).unwrap()
 }
 
+#[test]
+fn a_long_unknown_name_is_cut_between_two_characters() {
+    for wide in ["\u{e9}", "\u{20ac}", "\u{1d11e}"] {
+        for lead in 0..4 {
+            let name = "x".repeat(lead) + &wide.repeat(64);
+            let text = format!("{{\"tracer\":\"{name}\"}}");
+            let Err(refusal) = Tracer::parse(Some(&Document::parse(text.as_bytes()).unwrap().root())) else { panic!("{name}") };
+            let shown = String::from_utf8(refusal).unwrap();
+            let kept = shown.strip_prefix("tracer not found: ").unwrap();
+            assert!(name.starts_with(kept) && kept.len() <= 64 && kept.len() + wide.len() > 64, "{shown}");
+        }
+    }
+}
+
 fn traced(case: &Case, tracer: &Tracer, most_bytes: usize) -> Result<Vec<u8>, Trouble> {
     let (context, world, simulation, list) = (context_of(case), world_of(case), simulation_of(case), list_of(case));
     let mut bench = Bench::new(&context, &NoNatives, &Steady, most_bytes);
     if case.raw.len() > 2 {
         let raw = bytes(case.raw);
         let unit = Unit { tx: types::decode(&raw).unwrap(), sender: simulation.from, hash: [0; 32] };
-        return bench.trace(&world, &unit, tracer, 0, &NOWHERE).map(|(_, text)| text);
+        return bench.trace(&world, &Task::Unit(&unit), tracer).map(|(_, text)| text);
     }
     let call = Call { call: &simulation, gas_limit: case.gas, list: &list };
-    bench.trace_call(&world, &call, tracer, &NOWHERE).map(|(_, text)| text)
+    bench.trace(&world, &Task::Call(&call), tracer).map(|(_, text)| text)
 }
 
 const PLACES: [&[u8]; 4] = [b"blockHash", b"blockNumber", b"transactionHash", b"transactionPosition"];
@@ -215,8 +227,8 @@ impl evm::NativeSet for Two {
         *address == [0xb2; 20]
     }
 
-    fn run<D: evm::Database>(&self, _journal: &mut evm::Journal<D>, _env: &evm::Env, _spec: &Spec, _call: &evm::NativeCall, _input: &[u8]) -> evm::PrecompileResult {
-        evm::PrecompileResult { status: evm::PrecompileStatus::Success, gas_used: 9, output: vec![1] }
+    fn run<D: evm::Database>(&self, _journal: &mut evm::Journal<D>, _env: &evm::Env, _spec: &Spec, _call: &evm::NativeCall, _input: &[u8]) -> evm::NativeResult {
+        evm::NativeResult { status: evm::PrecompileStatus::Success, gas_used: 9, gas_refund: 0, output: vec![1] }
     }
 }
 
@@ -240,19 +252,18 @@ fn a_native_contract_that_is_not_warm_from_the_start_has_a_frame_of_its_own() {
     simulation.to = Some(place);
     let mut bench = Bench::new(&context, &Two, &Steady, 1 << 20);
     let call = Call { call: &simulation, gas_limit: 200_000, list: &[] };
-    let mut count = |options: &str, name: &[u8], tracer: Option<Tracer>| {
-        let (_, text) = bench.trace_call(&world, &call, &tracer.unwrap_or_else(|| tracer_of(options)), &NOWHERE).unwrap();
+    let mut count = |options: &str, name: &[u8]| {
+        let (_, text) = bench.trace(&world, &Task::Call(&call), &tracer_of(options)).unwrap();
         let document = Document::parse(&text).unwrap();
         if name.is_empty() { document.root().len() } else { document.root().get(name).unwrap().len() }
     };
-    assert_eq!(count("{\"tracer\":\"callTracer\"}", b"calls", None), 3);
-    assert_eq!(count("{\"tracer\":\"flatCallTracer\"}", b"", None), 2);
-    assert_eq!(count("", b"trace", Some(Tracer::Parity(crate::Families { trace: true, state_diff: false, vm_trace: false }))), 3);
+    assert_eq!(count("{\"tracer\":\"callTracer\"}", b"calls"), 3);
+    assert_eq!(count("{\"tracer\":\"flatCallTracer\"}", b""), 2);
     simulation.input = vec![1; 36];
     for (to, selectors) in [([0xb2; 20], 0), (other, 1)] {
         simulation.to = Some(to);
         let call = Call { call: &simulation, gas_limit: 200_000, list: &[] };
-        let (_, text) = bench.trace_call(&world, &call, &tracer_of("{\"tracer\":\"4byteTracer\"}"), &NOWHERE).unwrap();
+        let (_, text) = bench.trace(&world, &Task::Call(&call), &tracer_of("{\"tracer\":\"4byteTracer\"}")).unwrap();
         assert_eq!(Document::parse(&text).unwrap().root().len(), selectors);
     }
 }
@@ -273,7 +284,7 @@ fn a_late_trace_stops() {
     let mut bench = Bench::new(&context, &NoNatives, &Never, 1 << 20);
     let call = Call { call: &simulation, gas_limit: case.gas, list: &[] };
     for options in OPTIONS {
-        assert_eq!(bench.trace_call(&world, &call, &tracer_of(options), &NOWHERE).err(), Some(Trouble::Late));
+        assert_eq!(bench.trace(&world, &Task::Call(&call), &tracer_of(options)).err(), Some(Trouble::Late));
     }
 }
 
@@ -328,46 +339,7 @@ fn later_units_see_what_earlier_ones_wrote() {
 }
 
 #[test]
-fn a_read_value_is_not_asked_for_again() {
-    struct Once(World, std::cell::Cell<u32>);
-    impl StateReader for Once {
-        fn account(&self, address: &Address) -> Option<Option<AccountInfo>> {
-            self.1.set(self.1.get() + 1);
-            self.0.account(address)
-        }
-        fn storage(&self, address: &Address, slot: &U256) -> Option<U256> {
-            self.1.set(self.1.get() + 1);
-            self.0.storage(address, slot)
-        }
-        fn code(&self, code_hash: &B256) -> Option<Vec<u8>> {
-            self.0.code(code_hash)
-        }
-        fn block_hash(&self, number: u64) -> Option<B256> {
-            self.0.block_hash(number)
-        }
-    }
-    let cases = cases();
-    let case = &cases[6];
-    let nothing = Seen::default();
-    let first = Seeing::keeping(&nothing, Once(world_of(case), std::cell::Cell::new(0)));
-    let (place, slot) = (address(case.to), U256::from_u64(2));
-    let want = (first.account(&place), first.storage(&place, &slot));
-    assert_eq!((first.account(&place), first.storage(&place, &slot)), want);
-    let held = first.into_fresh();
-    assert!(held.size() > 0 && want.0.unwrap().is_some() && want.1 == Some(U256::from_u64(8)));
-    let second = Seeing::through(&held, Once(World::default(), std::cell::Cell::new(0)));
-    assert_eq!((second.account(&place), second.storage(&place, &slot)), want);
-}
-
-#[test]
 fn out_of_bounds_plan_indices_do_not_panic() {
-    struct NoReaders;
-    impl crate::Readers for NoReaders {
-        type Reader = World;
-        fn reader(&self) -> Option<World> {
-            Some(World::default())
-        }
-    }
     let cases = cases();
     let context = context_of(&cases[0]);
     let config = &chainspec::BASE_MAINNET;
@@ -391,18 +363,17 @@ fn out_of_bounds_plan_indices_do_not_panic() {
     };
     assert_eq!(plan.location(0).transaction, None);
     assert_eq!(plan.location(usize::MAX).transaction, None);
-    let readers = NoReaders;
-    let job = crate::Job { readers: &readers, natives: &NoNatives, pulse: &Steady, most_bytes: 1 << 20, workers: 1 };
+    let world = World::default();
+    let job = crate::Job { reader: &world, natives: &NoNatives, pulse: &Steady, most_bytes: 1 << 20 };
     let ledger = crate::Ledger::default();
-    assert_eq!(crate::build(&plan, &job, 1).err(), Some(Trouble::Missing));
-    assert_eq!(crate::trace_one(&plan, &job, &ledger, 0, &Tracer::Noop, &NOWHERE).err(), Some(Trouble::Missing));
-    assert_eq!(crate::frames_of_one(&plan, &job, &ledger, 0, None).err(), Some(Trouble::Missing));
+    assert_eq!(job.build(&plan, 1).err(), Some(Trouble::Missing));
+    assert_eq!(job.trace_one(&plan, &ledger, 0, &Tracer::Noop).err(), Some(Trouble::Missing));
 }
 
 #[test]
 fn malformed_frames_fail_instead_of_serializing_a_different_trace() {
     use crate::calls::write_calls;
-    use crate::flat::{write_flat, write_frames, Wanted};
+    use crate::flat::write_flat;
     use crate::frames::Frames;
     use crate::run::Settled;
     use evm::{Entered, FrameKind};
@@ -423,13 +394,11 @@ fn malformed_frames_fail_instead_of_serializing_a_different_trace() {
     frames.all[1].parent = 2;
 
     assert_eq!(write_flat(&mut Writer::new(), &frames, true, false, &settled, &NOWHERE), Err(Trouble::BadFrame));
-    assert_eq!(write_frames(&mut Writer::new(), &frames, &Wanted::all(), &settled, &NOWHERE, &mut Vec::new()), Err(Trouble::BadFrame));
     assert_eq!(write_calls(&mut Writer::new(), &frames, &[], false, false, &settled), Err(Trouble::BadFrame));
 
     let mut other = Frames::new(4096, false);
     other.enter(&root);
     other.all[0].output = frames.all[1].input;
     assert_eq!(write_flat(&mut Writer::new(), &other, true, false, &settled, &NOWHERE), Err(Trouble::BadFrame));
-    assert_eq!(write_frames(&mut Writer::new(), &other, &Wanted::all(), &settled, &NOWHERE, &mut Vec::new()), Err(Trouble::BadFrame));
     assert_eq!(write_calls(&mut Writer::new(), &other, &[], false, false, &settled), Err(Trouble::BadFrame));
 }

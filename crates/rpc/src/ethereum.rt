@@ -3,7 +3,7 @@
 use json::Writer;
 use rlp::Rlp;
 
-use crate::render::write_quantity_word;
+use crate::engine::write_withdrawal;
 
 fn field(cursor: &mut rlp::ListCursor) -> Option<[u8; 32]> {
     match cursor.next() {
@@ -44,16 +44,7 @@ fn write_each_withdrawal(writer: &mut Writer, encoded: &[u8]) -> Option<()> {
     let mut items = rlp::decode_exact(encoded).ok()?.items().ok()?;
     while !items.is_done() {
         let withdrawal = withdrawal_of(&part(&mut items)?)?;
-        writer.begin_object();
-        writer.key(b"index");
-        writer.quantity_u64(withdrawal.index);
-        writer.key(b"validatorIndex");
-        writer.quantity_u64(withdrawal.validator_index);
-        writer.key(b"address");
-        writer.hex_bytes(withdrawal.address.as_slice());
-        writer.key(b"amount");
-        writer.quantity_u64(withdrawal.amount);
-        writer.end_object();
+        write_withdrawal(writer, &withdrawal);
     }
     Some(())
 }
@@ -72,12 +63,11 @@ fn write_changes(writer: &mut Writer, changes: &Rlp, name: &[u8], shape: Shape) 
         let mut change = part(&mut items)?.items().ok()?;
         let index = part(&mut change)?.as_u64().ok()?;
         writer.begin_object();
-        writer.key(b"index");
-        writer.quantity_u64(index);
+        writer.quantity_field(b"index", index);
         writer.key(name);
         match shape {
             Shape::Word => writer.hex_bytes(field(&mut change)?.as_slice()),
-            Shape::Quantity => write_quantity_word(writer, &field(&mut change)?),
+            Shape::Quantity => writer.quantity_word(&field(&mut change)?),
             Shape::Bytes => writer.hex_bytes(part(&mut change)?.as_bytes().ok()?),
         }
         writer.end_object();
@@ -146,7 +136,7 @@ pub fn write_block_access_list(writer: &mut Writer, encoded: &[u8]) -> bool {
     true
 }
 
-fn put_transaction(out: &mut Vec<u8>, raw: &[u8])
+pub fn put_transaction(out: &mut Vec<u8>, raw: &[u8])
     ensures { length out.old ≤ length out.new }
 {
     if raw.len() > 0 && raw[0] >= 0xc0 {
@@ -157,20 +147,17 @@ fn put_transaction(out: &mut Vec<u8>, raw: &[u8])
 }
 
 pub fn encode_block(header: &[u8], transactions: &[&[u8]], withdrawals: Option<&[u8]>) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::with_capacity(crate::render::block_size(header, transactions, withdrawals.map_or(0, |list| list.len())) as usize);
+    let withdrawals = withdrawals.unwrap_or(&[]);
+    let mut out: Vec<u8> = Vec::with_capacity(crate::render::block_size(header, transactions, withdrawals.len()) as usize);
     let whole = rlp::begin_list(&mut out);
     out.extend_from_slice(header);
     let listed = rlp::begin_list(&mut out);
-    let mut index: usize = 0;
-    while index < transactions.len() {
-        put_transaction(&mut out, transactions[index]);
-        index += 1;
+    for raw in transactions.iter() {
+        put_transaction(&mut out, raw);
     }
     rlp::end_list(&mut out, listed);
     rlp::encode_list_header(&mut out, 0);
-    if let Some(list) = withdrawals {
-        out.extend_from_slice(list);
-    }
+    out.extend_from_slice(withdrawals);
     rlp::end_list(&mut out, whole);
     out
 }

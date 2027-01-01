@@ -1,5 +1,6 @@
 #![dialect(Rust)]
 
+use beacon::signing::signing_root;
 use beaconstate::BeaconState;
 use beaconstate::Validator;
 use beaconstate::bytes::u64_at;
@@ -21,17 +22,14 @@ use crate::refusal::div;
 use crate::refusal::ensure;
 use crate::refusal::item;
 use crate::refusal::mul;
-use crate::refusal::refuse;
 use crate::refusal::rem;
 use crate::refusal::sub;
+use crate::refusal::there;
 
 pub fn balance_churn_limit(ctx: &mut Context, state: &BeaconState) -> Result<u64, Refusal> {
     let total = ctx.total_active_balance(state)?;
     let least = ctx.config.min_per_epoch_churn_limit_electra;
-    match math::balance_churn_limit(total, least, ctx.config.churn_limit_quotient, ctx.preset().effective_balance_increment) {
-        Some(churn) => Ok(churn),
-        None => refuse("no churn limit"),
-    }
+    there(math::balance_churn_limit(total, least, ctx.config.churn_limit_quotient, ctx.preset().effective_balance_increment), "no churn limit")
 }
 
 pub fn activation_exit_churn_limit(ctx: &mut Context, state: &BeaconState) -> Result<u64, Refusal> {
@@ -43,10 +41,7 @@ pub fn activation_exit_churn_limit(ctx: &mut Context, state: &BeaconState) -> Re
 fn gloas_churn(ctx: &mut Context, state: &BeaconState) -> Result<u64, Refusal> {
     let total = ctx.total_active_balance(state)?;
     let least = ctx.config.min_per_epoch_churn_limit_electra;
-    match math::balance_churn_limit(total, least, ctx.config.churn_limit_quotient_gloas, ctx.preset().effective_balance_increment) {
-        Some(churn) => Ok(churn),
-        None => refuse("no churn limit"),
-    }
+    there(math::balance_churn_limit(total, least, ctx.config.churn_limit_quotient_gloas, ctx.preset().effective_balance_increment), "no churn limit")
 }
 
 pub fn exit_churn_limit(ctx: &mut Context, state: &BeaconState) -> Result<u64, Refusal> {
@@ -67,10 +62,7 @@ pub fn consolidation_churn_limit(ctx: &mut Context, state: &BeaconState) -> Resu
         return sub(balance_churn_limit(ctx, state)?, activation_exit_churn_limit(ctx, state)?);
     }
     let total = ctx.total_active_balance(state)?;
-    match math::share_in_increments(total, ctx.config.consolidation_churn_limit_quotient, ctx.preset().effective_balance_increment) {
-        Some(churn) => Ok(churn),
-        None => refuse("no churn limit"),
-    }
+    there(math::share_in_increments(total, ctx.config.consolidation_churn_limit_quotient, ctx.preset().effective_balance_increment), "no churn limit")
 }
 
 pub fn activation_exit_epoch(ctx: &Context, epoch: u64) -> Result<u64, Refusal> {
@@ -81,14 +73,10 @@ pub fn compute_exit_epoch_and_update_churn(ctx: &mut Context, state: &mut Beacon
     let soonest = activation_exit_epoch(ctx, access::current_epoch(ctx.preset(), state))?;
     let per_epoch = exit_churn_limit(ctx, state)?;
     let step = math::churn_step(state.scalar(scalar::EARLIEST_EXIT_EPOCH), state.scalar(scalar::EXIT_BALANCE_TO_CONSUME), soonest, per_epoch, balance);
-    match step {
-        Some(next) => {
-            state.set_scalar(scalar::EXIT_BALANCE_TO_CONSUME, next.left);
-            state.set_scalar(scalar::EARLIEST_EXIT_EPOCH, next.epoch);
-            Ok(next.epoch)
-        }
-        None => refuse("the exit queue overflows"),
-    }
+    let next = there(step, "the exit queue overflows")?;
+    state.set_scalar(scalar::EXIT_BALANCE_TO_CONSUME, next.left);
+    state.set_scalar(scalar::EARLIEST_EXIT_EPOCH, next.epoch);
+    Ok(next.epoch)
 }
 
 pub fn compute_consolidation_epoch_and_update_churn(ctx: &mut Context, state: &mut BeaconState, balance: u64) -> Result<u64, Refusal> {
@@ -101,14 +89,10 @@ pub fn compute_consolidation_epoch_and_update_churn(ctx: &mut Context, state: &m
         per_epoch,
         balance,
     );
-    match step {
-        Some(next) => {
-            state.set_scalar(scalar::CONSOLIDATION_BALANCE_TO_CONSUME, next.left);
-            state.set_scalar(scalar::EARLIEST_CONSOLIDATION_EPOCH, next.epoch);
-            Ok(next.epoch)
-        }
-        None => refuse("the consolidation queue overflows"),
-    }
+    let next = there(step, "the consolidation queue overflows")?;
+    state.set_scalar(scalar::CONSOLIDATION_BALANCE_TO_CONSUME, next.left);
+    state.set_scalar(scalar::EARLIEST_CONSOLIDATION_EPOCH, next.epoch);
+    Ok(next.epoch)
 }
 
 pub fn initiate_validator_exit(ctx: &mut Context, state: &mut BeaconState, index: usize) -> Result<(), Refusal> {
@@ -225,12 +209,12 @@ pub fn deposit_holds(ctx: &Context, state: &BeaconState, kind: &[u8; 4], pubkey:
     message[..48].copy_from_slice(pubkey);
     message[48..80].copy_from_slice(credentials);
     message[80..].copy_from_slice(&amount.to_le_bytes());
-    let root = match forms.schema.root(forms.deposit_message, message.as_slice()) {
+    let root = match forms.types.schema.root(forms.deposit_message, message.as_slice()) {
         Some(root) => root,
         None => return false,
     };
-    let domain = access::compute_domain(kind, &ctx.config.genesis_fork_version, &[0u8; 32]);
-    single_holds(pubkey, &access::signing_root(&root, &domain), signed)
+    let domain = access::compute_domain(kind, &ctx.config.forks.genesis, &[0u8; 32]);
+    single_holds(pubkey, &signing_root(&root, &domain), signed)
 }
 
 pub fn add_validator_to_registry(ctx: &Context, state: &mut BeaconState, pubkey: &[u8; 48], credentials: &[u8; 32], amount: u64) -> Result<(), Refusal> {

@@ -2,7 +2,7 @@ use crate::state::Error;
 use coil::frontier::PAGE;
 use coil::io::write_all;
 use coil::Lull;
-use roots::spill::{NAP_NANOS, RUN_PAGES, SLACK_NANOS, due_nanos, next_run, next_scatter, next_stream, padded_len};
+use roots::spill::{NAP_NANOS, RUN_PAGES, SLACK_NANOS, due_nanos, next_run, next_stream, padded_len};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use sys::numbers::{AT_FDCWD, EINVAL, O_CLOEXEC, O_CREAT, O_DIRECT, O_RDWR};
@@ -101,20 +101,6 @@ impl<'a> Spill<'a> {
         let mut start = 0usize;
         while let Some((from, end, first, target)) = next_run(pages, targets, start) {
             let fd = *fds.get(target as usize).ok_or(Error::Corrupt)?;
-            let lo = from.checked_mul(PAGE).ok_or(Error::Corrupt)?;
-            let hi = end.checked_mul(PAGE).ok_or(Error::Corrupt)?;
-            let chunk = data.get(lo..hi).ok_or(Error::Corrupt)?;
-            let at = (first as u64).checked_mul(PAGE as u64).ok_or(Error::Corrupt)?;
-            self.put(fd, chunk, at)?;
-            start = end;
-        }
-        Ok(())
-    }
-
-    pub fn scatter(&mut self, fd: i32, data: &[u8], page_at: impl Fn(usize) -> usize) -> Result<(), Error> {
-        let count = data.len() / PAGE;
-        let mut start = 0usize;
-        while let Some((from, end, first)) = next_scatter(count, start, &page_at) {
             let lo = from.checked_mul(PAGE).ok_or(Error::Corrupt)?;
             let hi = end.checked_mul(PAGE).ok_or(Error::Corrupt)?;
             let chunk = data.get(lo..hi).ok_or(Error::Corrupt)?;

@@ -5,3 +5,10 @@ disallowed-methods = [
   "std::string::String::remove", "std::string::String::insert", "std::string::String::drain",
   "std::cell::RefCell::borrow", "std::cell::RefCell::borrow_mut", "std::thread::spawn", "std::thread::Scope::spawn",
 ]
+too-many-lines-threshold = 60
+cognitive-complexity-threshold = 15
+too-many-arguments-threshold = 5
+excessive-nesting-threshold = 4
+max-fn-params-bools = 0
+max-struct-bools = 1
+type-complexity-threshold = 120

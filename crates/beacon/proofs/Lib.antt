@@ -27,14 +27,6 @@ from Rattle.beacon.crate.needs use
     columns-impl-Assembler-whole-blob-allowed-goal,
     columns-impl-Column-proofs_hold-column_holds-allowed-goal,
     columns-versioned_hashes-kzg_to_versioned_hash-allowed-goal,
-    roll-impl-Roll-name-fp12_eq-allowed-goal,
-    roll-impl-Roll-name-g2_affine_in_subgroup-allowed-goal,
-    roll-impl-Singles-put-g2_add_affine-sum-allowed-goal,
-    roll-impl-Singles-update-g2_to_affine-allowed-goal,
-    roll-impl-Singles-weed-g2_to_affine-allowed-goal,
-    roll-point_of-g2_affine_from_compressed-point-allowed-goal,
-    roll-same_key-fp_eq-allowed-goal,
-    roll-same_key-fp_eq-then-fp_eq-allowed-goal,
     signature-aggregate_holds-g2_affine_from_compressed-allowed-goal,
     signature-compressed-fp_is_lexicographically_largest-allowed-goal,
     signature-compressed-fp_is_zero-allowed-goal,
@@ -47,9 +39,9 @@ from Rattle.beacon.crate.needs use
     synthetic-committee-g1_from_affine-allowed-goal,
     synthetic-committee-g1_mul_u64-point-allowed-goal,
     synthetic-committee-g1_to_affine-allowed-goal,
-    synthetic-sign_as-g2_from_affine-allowed-goal,
-    synthetic-sign_as-g2_mul_u64-allowed-goal,
-    synthetic-sign_as-g2_to_affine-point-allowed-goal,
+    synthetic-sign-g2_from_affine-allowed-goal,
+    synthetic-sign-g2_mul_u64-allowed-goal,
+    synthetic-sign-g2_to_affine-point-allowed-goal,
     signature-hash_to_curve-g2_to_affine-allowed-goal,
     signature-hash_to_curve-map_fp2_to_g2-2-allowed-goal,
     signature-hash_to_curve-map_fp2_to_g2-allowed-goal,
@@ -62,8 +54,6 @@ from Rattle.beacon.crate.needs use
     signature-joined-g2_add_affine-total-allowed-goal,
     signature-joined-g2_affine_from_compressed-allowed-goal,
     signature-joined-g2_to_affine-sum-allowed-goal,
-    signature-paired-final_exponentiation-allowed-goal,
-    signature-paired-miller_loop-allowed-goal,
     signature-public_key-g1_affine_from_compressed-point-allowed-goal,
     signature-public_key-g1_affine_in_subgroup-allowed-goal,
     signature-reduced-fp_add-allowed-goal,
@@ -129,7 +119,7 @@ store-impl-Store-process-returns-clause-settled known = λ step is ends.
         let took = way.apply.ensures.settled there.0 ends-own there.1 in
         record {
           facts = facts; reads = reads; final = final;
-          taken = grind only (there.1, took, way.self-is, known.end-self);
+          taken = grind only (there.1, took);
         }
       | inr way ↦ absurd (grind only (applied, way.if-apply.is))
     ]
@@ -156,30 +146,6 @@ columns-impl-Column-proofs_hold-column_holds-allowed known = λ _. unmarked
 
 pub columns-versioned_hashes-kzg_to_versioned_hash-allowed {𝓁} : columns-versioned_hashes-kzg_to_versioned_hash-allowed-goal {𝓁}
 columns-versioned_hashes-kzg_to_versioned_hash-allowed known = λ _. unmarked
-
-pub roll-impl-Roll-name-fp12_eq-allowed {𝓁} : roll-impl-Roll-name-fp12_eq-allowed-goal {𝓁}
-roll-impl-Roll-name-fp12_eq-allowed known = λ _. unmarked
-
-pub roll-impl-Roll-name-g2_affine_in_subgroup-allowed {𝓁} : roll-impl-Roll-name-g2_affine_in_subgroup-allowed-goal {𝓁}
-roll-impl-Roll-name-g2_affine_in_subgroup-allowed known = λ _. unmarked
-
-pub roll-impl-Singles-put-g2_add_affine-sum-allowed {𝓁} : roll-impl-Singles-put-g2_add_affine-sum-allowed-goal {𝓁}
-roll-impl-Singles-put-g2_add_affine-sum-allowed known = λ _. unmarked
-
-pub roll-impl-Singles-update-g2_to_affine-allowed {𝓁} : roll-impl-Singles-update-g2_to_affine-allowed-goal {𝓁}
-roll-impl-Singles-update-g2_to_affine-allowed known = λ _. unmarked
-
-pub roll-impl-Singles-weed-g2_to_affine-allowed {𝓁} : roll-impl-Singles-weed-g2_to_affine-allowed-goal {𝓁}
-roll-impl-Singles-weed-g2_to_affine-allowed known = λ _. unmarked
-
-pub roll-point_of-g2_affine_from_compressed-point-allowed {𝓁} : roll-point_of-g2_affine_from_compressed-point-allowed-goal {𝓁}
-roll-point_of-g2_affine_from_compressed-point-allowed known = λ _. unmarked
-
-pub roll-same_key-fp_eq-allowed {𝓁} : roll-same_key-fp_eq-allowed-goal {𝓁}
-roll-same_key-fp_eq-allowed known = λ _. unmarked
-
-pub roll-same_key-fp_eq-then-fp_eq-allowed {𝓁} : roll-same_key-fp_eq-then-fp_eq-allowed-goal {𝓁}
-roll-same_key-fp_eq-then-fp_eq-allowed known = λ _. unmarked
 
 pub signature-aggregate_holds-g2_affine_from_compressed-allowed {𝓁} : signature-aggregate_holds-g2_affine_from_compressed-allowed-goal {𝓁}
 signature-aggregate_holds-g2_affine_from_compressed-allowed known = λ _. unmarked
@@ -241,12 +207,6 @@ signature-joined-g2_affine_from_compressed-allowed known = λ _. unmarked
 pub signature-joined-g2_to_affine-sum-allowed {𝓁} : signature-joined-g2_to_affine-sum-allowed-goal {𝓁}
 signature-joined-g2_to_affine-sum-allowed known = λ _. unmarked
 
-pub signature-paired-final_exponentiation-allowed {𝓁} : signature-paired-final_exponentiation-allowed-goal {𝓁}
-signature-paired-final_exponentiation-allowed known = λ _. unmarked
-
-pub signature-paired-miller_loop-allowed {𝓁} : signature-paired-miller_loop-allowed-goal {𝓁}
-signature-paired-miller_loop-allowed known = λ _. unmarked
-
 pub signature-public_key-g1_affine_from_compressed-point-allowed {𝓁} : signature-public_key-g1_affine_from_compressed-point-allowed-goal {𝓁}
 signature-public_key-g1_affine_from_compressed-point-allowed known = λ _. unmarked
 
@@ -274,11 +234,11 @@ synthetic-committee-g1_to_affine-allowed _ = λ _. unmarked
 pub synthetic-committee-g1_affine_to_compressed-allowed {𝓁} : synthetic-committee-g1_affine_to_compressed-allowed-goal {𝓁}
 synthetic-committee-g1_affine_to_compressed-allowed _ = λ _. unmarked
 
-pub synthetic-sign_as-g2_from_affine-allowed {𝓁} : synthetic-sign_as-g2_from_affine-allowed-goal {𝓁}
-synthetic-sign_as-g2_from_affine-allowed _ = λ _. unmarked
+pub synthetic-sign-g2_from_affine-allowed {𝓁} : synthetic-sign-g2_from_affine-allowed-goal {𝓁}
+synthetic-sign-g2_from_affine-allowed _ = λ _. unmarked
 
-pub synthetic-sign_as-g2_mul_u64-allowed {𝓁} : synthetic-sign_as-g2_mul_u64-allowed-goal {𝓁}
-synthetic-sign_as-g2_mul_u64-allowed _ = λ _. unmarked
+pub synthetic-sign-g2_mul_u64-allowed {𝓁} : synthetic-sign-g2_mul_u64-allowed-goal {𝓁}
+synthetic-sign-g2_mul_u64-allowed _ = λ _. unmarked
 
-pub synthetic-sign_as-g2_to_affine-point-allowed {𝓁} : synthetic-sign_as-g2_to_affine-point-allowed-goal {𝓁}
-synthetic-sign_as-g2_to_affine-point-allowed _ = λ _. unmarked
+pub synthetic-sign-g2_to_affine-point-allowed {𝓁} : synthetic-sign-g2_to_affine-point-allowed-goal {𝓁}
+synthetic-sign-g2_to_affine-point-allowed _ = λ _. unmarked

@@ -4,7 +4,7 @@ import sys
 import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OUTPUT = os.path.join(HERE, "..", "src", "networks.rs")
+OUTPUT = os.path.join(HERE, "..", "src", "networks.rt")
 NETWORKS = os.environ.get("SW_ETH_NETWORKS") or sys.exit(
     "set SW_ETH_NETWORKS to a directory holding net-mainnet, net-sepolia and net-hoodi (eth-clients network repositories)"
 )
@@ -278,7 +278,6 @@ def main():
         lines.append("pub const %s_GENESIS_TIMESTAMP: u64 = %d;" % (upper, timestamp))
         lines.append("pub const %s_BLOCK_FORKS: [u64; %d] = [%s];" % (upper, len(blocks), ", ".join(str(v) for v in blocks)))
         lines.append("pub const %s_TIME_FORKS: [u64; %d] = [%s];" % (upper, len(times), ", ".join(str(v) for v in times)))
-        lines.append("pub const %s_AMSTERDAM_TIME: u64 = %d;" % (upper, genesis["config"]["amsterdamTime"]))
         lines.append("pub const %s_BOOTNODES: [&[u8]; %d] = [" % (upper, len(nodes)))
         for node in nodes:
             lines.append('    b"%s",' % node)

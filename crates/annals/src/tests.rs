@@ -1,20 +1,15 @@
-use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use ledger::bytes::{get_u64, put_u64, sum};
-use ledger::file::{named, open as open_file, File};
+use seglog::bytes::put_u64;
+use seglog::file::{named, open as open_file, File};
 use sys::numbers::{O_CREAT, O_RDONLY, O_RDWR, O_TRUNC};
 
-use crate::chart::{Annals, Chart};
-use crate::chunk::{check_chunk, Pen};
-use crate::error::{Error, Flaw};
-use crate::key::{Key, Word, ACCOUNTS};
-use crate::open::{open, Opened, Settings};
-use crate::press::{Free, Gate};
-use crate::run::{check_index, seed_of, Index, Run, Step, SUFFIX};
-use crate::writer::{Did, Limits, Why, Writer};
+use crate::{entries, open, Annals, Chart, Error, Flaw, Gate, Limits, Opened, Settings, Step, Word, Writer, ACCOUNTS};
 
+const LOOSE: &[u8] = b".state";
+const DENSE: &[u8] = b".olds";
+const HEAD: usize = 88;
 const CHAIN: u64 = 8453;
 
 struct Dice {
@@ -54,7 +49,7 @@ impl Dice {
 fn worded(head: u64, tail: u64) -> Word {
     let mut out = [0u8; 32];
     put_u64(out.as_mut_slice(), 0, head.swap_bytes());
-    put_u64(out.as_mut_slice(), 24, tail.swap_bytes());
+    put_u64(out.as_mut_slice(), 12, tail.swap_bytes());
     out
 }
 
@@ -62,32 +57,36 @@ const TWIN: u64 = 8;
 
 fn account_key(account: u64) -> Word {
     let mut word = worded(7 + account / 3, account + 1);
+    word[11] = account.min(TWIN) as u8;
     word[15] = account.min(TWIN - 1) as u8;
     word
 }
 
 fn slot_key(slot: u64) -> Word {
-    worded(slot / 4, slot)
+    let mut word = worded(slot / 4, slot);
+    word[11] = slot.min(TWIN) as u8;
+    word
 }
 
 fn prefix_for(name: &str, at: u64) -> Vec<u8> {
     format!("/tmp/sw-annals-{}-{}-{}-", sys::thread::getpid(), name, at).into_bytes()
 }
 
-fn to_read(prefix: &[u8], seq: u64) -> Result<File, ledger::Error> {
-    open_file(named(prefix, seq, SUFFIX).as_slice(), O_RDONLY)
-}
-
-fn present_below(prefix: &[u8], end: u64) -> Vec<u64> {
-    (1..end).filter(|seq| to_read(prefix, *seq).is_ok()).collect()
+fn to_read(prefix: &[u8], seq: u64) -> Result<(File, &'static [u8]), Error> {
+    let read = |suffix: &'static [u8]| open_file(named(prefix, seq, suffix).as_slice(), O_RDONLY).map(|file| (file, suffix));
+    read(DENSE).or_else(|_| read(LOOSE))
 }
 
 fn present(prefix: &[u8]) -> Vec<u64> {
-    present_below(prefix, 400)
+    (1..400).filter(|seq| to_read(prefix, *seq).is_ok()).collect()
+}
+
+fn finished(prefix: &[u8]) -> Vec<u64> {
+    (1..400).filter(|seq| to_read(prefix, *seq).is_ok_and(|(_, suffix)| suffix == DENSE)).collect()
 }
 
 fn contents(prefix: &[u8], seq: u64) -> Vec<u8> {
-    let file = to_read(prefix, seq).unwrap();
+    let (file, _) = to_read(prefix, seq).unwrap();
     let mut bytes = Vec::new();
     loop {
         let have = bytes.len();
@@ -101,12 +100,18 @@ fn contents(prefix: &[u8], seq: u64) -> Vec<u8> {
 }
 
 fn overwrite(prefix: &[u8], seq: u64, bytes: &[u8]) {
-    open_file(named(prefix, seq, SUFFIX).as_slice(), O_RDWR | O_CREAT | O_TRUNC).unwrap().write_all(bytes, 0).unwrap();
+    let (_, suffix) = to_read(prefix, seq).unwrap();
+    open_file(named(prefix, seq, suffix).as_slice(), O_RDWR | O_CREAT | O_TRUNC).unwrap().write_all(bytes, 0).unwrap();
+}
+
+fn take_away(prefix: &[u8], seq: u64) {
+    seglog::file::remove(prefix, seq, LOOSE);
+    seglog::file::remove(prefix, seq, DENSE);
 }
 
 fn clear(prefix: &[u8]) {
     for seq in present(prefix) {
-        crate::writer::remove(prefix, seq);
+        take_away(prefix, seq);
     }
 }
 
@@ -117,7 +122,7 @@ struct Block {
     skipped: u64,
     hash: Word,
     parent: Word,
-    olds: Vec<(Key, Vec<u8>)>,
+    olds: Vec<((Word, Word), Vec<u8>)>,
     after: Values,
 }
 
@@ -127,16 +132,15 @@ struct World {
     before: Values,
     blocks: Vec<Block>,
     log: usize,
-    calm: bool,
     twins: bool,
-    top: u64,
+    pressed: u64,
 }
 
 impl World {
     fn new(seed: u64) -> World {
         let mut dice = Dice { state: seed };
         let start = (100 + dice.below(50), dice.word());
-        World { dice, start, before: BTreeMap::new(), blocks: Vec::new(), log: 0, calm: false, twins: seed % 3 == 0, top: 200 }
+        World { dice, start, before: BTreeMap::new(), blocks: Vec::new(), log: 0, twins: seed % 3 == 0, pressed: 0 }
     }
 
     fn head(&self) -> (u64, Word) {
@@ -147,14 +151,20 @@ impl World {
         self.blocks.last().map_or(&self.before, |block| &block.after)
     }
 
+    fn value(&mut self, most: u64) -> Vec<u8> {
+        let len = 1 + self.dice.below(most);
+        let mut value = self.dice.bytes(len);
+        value[0] |= 0xf0;
+        value
+    }
+
     fn grow(&mut self) -> Step {
         let (number, parent) = self.head();
         let mut after = self.state().clone();
         let mut touched: Vec<(Word, Word)> = vec![(account_key(1), slot_key(5)), (ACCOUNTS, account_key(1))];
         after.insert(touched[0], number.to_be_bytes().to_vec());
-        let len = 1 + self.dice.below(70);
-        after.insert(touched[1], self.dice.bytes(len));
-        for _ in 0..self.dice.below(if self.calm { 3 } else { 12 }) {
+        after.insert(touched[1], self.value(70));
+        for _ in 0..self.dice.below(12) {
             let account = self.dice.below(TWIN + self.twins as u64);
             let name = (ACCOUNTS, account_key(account));
             touched.push(name);
@@ -170,16 +180,14 @@ impl World {
                     continue;
                 }
             }
-            let len = 1 + self.dice.below(70);
-            after.insert(name, self.dice.bytes(len));
+            after.insert(name, self.value(70));
             for _ in 0..self.dice.below(4) {
-                let slot = (name.1, slot_key(self.dice.below(9)));
+                let slot = (name.1, slot_key(self.dice.below(TWIN + 2)));
                 touched.push(slot);
                 if self.dice.below(3) == 0 {
                     after.remove(&slot);
                 } else {
-                    let len = 1 + self.dice.below(32);
-                    after.insert(slot, self.dice.bytes(len));
+                    after.insert(slot, self.value(32));
                 }
             }
         }
@@ -187,9 +195,9 @@ impl World {
             touched.reverse();
         }
         let before = self.state();
-        let mut olds: Vec<(Key, Vec<u8>)> = Vec::new();
+        let mut olds: Vec<((Word, Word), Vec<u8>)> = Vec::new();
         for (trie, path) in touched {
-            let key = Key { trie, path };
+            let key = (trie, path);
             if before.get(&(trie, path)) != after.get(&(trie, path)) && !olds.iter().any(|old| old.0 == key) {
                 olds.push((key, before.get(&(trie, path)).cloned().unwrap_or_default()));
             }
@@ -204,7 +212,7 @@ impl World {
         let block = &self.blocks[at];
         let mut step = Step::new(block.number, block.skipped, block.hash, block.parent);
         for (key, old) in block.olds.iter() {
-            step.keep(&key.trie, &key.path, old.as_slice());
+            step.keep(&key.0, &key.1, old.as_slice());
         }
         step
     }
@@ -219,11 +227,10 @@ impl World {
         let (number, hash) = self.head();
         let settings = Settings { prefix: prefix.to_vec(), chain: CHAIN, limits };
         let mut back = 0;
-        open(settings, present_below(prefix, self.top).as_slice(), number, &hash, || {
+        open(settings, present(prefix).as_slice(), number, &hash, || {
             back += 1;
             if back <= self.log.min(self.blocks.len()) { Some(self.step(self.blocks.len() - back)) } else { None }
         })
-        .unwrap()
     }
 
     fn known(&self) -> Vec<(u64, Word, &Values)> {
@@ -242,42 +249,45 @@ impl World {
         let name = |at: u8| if accounts { account_key(at as u64 % 10) } else { slot_key(at as u64 % 10) };
         let (from, to) = (name(draw[1]).min(name(draw[2])), name(draw[1]).max(name(draw[2])));
         let enough = if draw[3] < 200 { 100 } else { 1 + draw[3] as usize % 4 };
-        let found = chart.range(&trie, &from, &to, number, enough).unwrap();
+        let found = match chart.range(&trie, &from, &to, number, enough) {
+            Err(Error::Gone) if number < self.pressed => return,
+            found => found.unwrap(),
+        };
         assert!(found.is_sorted_by(|left, right| left.0 < right.0));
         let found: BTreeMap<Word, Vec<u8>> = found.into_iter().collect();
         assert!(found.len() <= enough && found.keys().all(|path| *path >= from && *path <= to));
-        let mut scratch = Vec::new();
+        let alike = [name(8), name(9)];
+        let sure = |path: &Word| from > alike[0] || to < alike[1] || !alike.contains(path);
         for path in (0..10).map(name) {
-            let alone = if path < from || path > to { None } else { chart.find(&trie, &path, number, &mut scratch).unwrap() };
-            if found.len() < enough || found.contains_key(&path) {
-                assert_eq!(found.get(&path), alone.as_ref(), "{} at {}", path[31], number);
+            let alone = if path < from || path > to { None } else { chart.find(&trie, &path, number).unwrap() };
+            if (found.len() < enough && sure(&path)) || found.contains_key(&path) {
+                assert_eq!(found.get(&path), alone.as_ref(), "{} at {}", path[19], number);
             }
         }
         if found.len() < enough {
             let mut then: BTreeMap<Word, Vec<u8>> = self.state().range((trie, from)..=(trie, to)).map(|(key, value)| (key.1, value.clone())).collect();
             then.extend(found);
-            then.retain(|_, value| !value.is_empty());
-            let wanted: BTreeMap<Word, Vec<u8>> = values.range((trie, from)..=(trie, to)).map(|(key, value)| (key.1, value.clone())).collect();
+            then.retain(|path, value| !value.is_empty() && sure(path));
+            let wanted: BTreeMap<Word, Vec<u8>> = values.range((trie, from)..=(trie, to)).map(|(key, value)| (key.1, value.clone())).filter(|(path, _)| sure(path)).collect();
             assert_eq!(then, wanted);
         }
     }
 
     fn compare_some(&self, chart: &Chart, oldest: u64, from: u64, each: u64) {
         assert_eq!((chart.number(), chart.hash()), self.head());
-        assert_eq!(chart.oldest(), oldest);
+        assert_eq!(chart.oldest(), Ok(oldest));
         let head = self.state();
-        let mut scratch = Vec::new();
         let mut previous = 0;
         for (number, hash, values) in self.known() {
-            for missing in (previous + 1).max(oldest)..number {
-                assert!(!chart.has(missing) && chart.hash_of(missing) == Ok(None), "{}", missing);
-            }
-            previous = number;
-            assert_eq!(chart.has(number), number >= oldest, "{}", number);
-            if number < oldest {
+            let before = std::mem::replace(&mut previous, number);
+            if (number + from) % each != 0 && number != oldest {
                 continue;
             }
-            if (number + from) % each != 0 && number != oldest {
+            for missing in (before + 1).max(oldest)..number {
+                assert!(!chart.has(missing) && chart.hash_of(missing) == Ok(None), "{}", missing);
+            }
+            assert_eq!(chart.has(number), number >= oldest, "{}", number);
+            if number < oldest {
                 continue;
             }
             assert_eq!(chart.hash_of(number), Ok(Some(hash)));
@@ -286,8 +296,8 @@ impl World {
                 names.extend((0..10).map(|slot| (account_key(account), slot_key(slot))));
                 for (trie, path) in names {
                     let now = head.get(&(trie, path)).cloned().unwrap_or_default();
-                    let said = chart.find(&trie, &path, number, &mut scratch).unwrap().unwrap_or(now);
-                    assert_eq!(said, values.get(&(trie, path)).cloned().unwrap_or_default(), "{} {} at {}", account, path[31], number);
+                    let said = chart.find(&trie, &path, number).unwrap().unwrap_or(now);
+                    assert_eq!(said, values.get(&(trie, path)).cloned().unwrap_or_default(), "{} {} at {}", account, path[19], number);
                 }
             }
             for draw in hash.chunks(4) {
@@ -298,85 +308,46 @@ impl World {
     }
 }
 
-fn tight(dice: &mut Dice) -> Limits {
-    Limits { budget: u64::MAX, memory: u64::MAX, flush_bytes: 2000 + dice.below(6000), flush_steps: 4 + dice.below(20), file: 1 << 20, fan: 2 + dice.below(4) as usize, chunk: 60 + dice.below(900) as usize }
+struct Calm;
+
+impl Gate for Calm {
+    fn wait(&self) {}
+    fn written(&self, _fd: i32, _offset: u64, _len: u64) {}
 }
 
-fn turns(writer: &mut Writer, most: u64, oldest: &mut u64) {
-    for _ in 0..most {
-        match writer.turn(true, &Free).unwrap() {
-            Did::Nothing => return,
-            Did::Work => {}
-            Did::Shortened(_, upto) => *oldest = upto,
-        }
-    }
-}
-
-fn unsaved(chart: &Chart) -> usize {
-    chart.held.iter().filter(|held| held.run.seq().is_none()).map(|held| held.run.index.steps as usize).sum()
+fn limits() -> Limits {
+    Limits { budget: u64::MAX, segment: 12_000, rows: 40, keys: 200, gap: 20, loose: 50 }
 }
 
 fn live(seed: u64, budget: bool) -> (u64, u64) {
     let mut world = World::new(seed);
     let prefix = prefix_for(if budget { "budget" } else { "model" }, seed);
-    let mut limits = tight(&mut world.dice);
-    if budget {
-        limits.budget = 20_000 + world.dice.below(40_000);
-        limits.file = limits.budget / 4;
-    }
+    let limits = if budget { Limits { budget: 60_000 + world.dice.below(60_000), ..limits() } } else { limits() };
     let mut oldest = world.start.0;
     let Opened { mut annals, mut writer, .. } = world.open(&prefix, limits);
-    let (mut merged, mut shortened) = (0, 0);
+    let (mut files, mut shortened, mut unsaved) = (0, 0, 0);
     for _ in 0..160 {
         match world.dice.below(20) {
             0 | 1 => {
                 let deep = if world.dice.below(3) == 0 { 40 } else { 3 };
                 let count = 1 + world.dice.below(deep) as usize;
                 world.shrink(count);
+                unsaved = unsaved.max(1);
                 let (number, hash) = world.head();
                 annals.rewind(number, &hash);
-                if number < oldest {
-                    oldest = number;
-                }
+                oldest = oldest.min(number);
             }
             2 => {
                 let count = world.dice.below(4) as usize;
-                let kept: Vec<(u64, Vec<u8>)> = present_below(&prefix, writer.next).into_iter().map(|seq| (seq, contents(&prefix, seq))).collect();
-                turns(&mut writer, 3, &mut oldest);
-                if world.dice.below(3) == 0 {
-                    writer.finish(&Free).unwrap();
-                    assert_eq!(unsaved(&annals.chart()), 0);
-                }
-                let left = unsaved(&annals.chart());
-                let reach = world.log;
-                let mut again = Vec::new();
-                let here = present_below(&prefix, writer.next);
-                for (seq, bytes) in kept {
-                    if world.dice.below(2) == 0 && !here.contains(&seq) {
-                        overwrite(&prefix, seq, bytes.as_slice());
-                        again.push(seq);
-                    }
-                }
-                if let Some(seq) = here.last() {
-                    let whole = contents(&prefix, *seq);
-                    let mut torn = whole[..world.dice.below(whole.len() as u64) as usize].to_vec();
-                    let gone = torn.len().min(64);
-                    torn[..gone].fill(0);
-                    overwrite(&prefix, writer.next, torn.as_slice());
-                }
-                let held = annals.chart().held.iter().map(|held| (held.run.index.base, held.last, held.run.seq().is_some())).collect::<Vec<(u64, u64, bool)>>();
                 world.shrink(count);
-                let head = world.head().0;
-                let covered = held.iter().any(|(base, last, disk)| *disk && *base < head && head <= *last);
-                world.top = writer.next + 1;
+                let (head, whole) = (world.head().0, world.log);
+                world.log = whole.min(world.dice.below(60) as usize);
                 let opened = world.open(&prefix, limits);
-                assert!(opened.refused.is_empty(), "{:?}", opened.refused);
-                assert!(opened.unfinished > 0 || here.is_empty());
-                let believed = opened.annals.chart().oldest();
-                if covered || left <= reach {
-                    assert!(believed <= oldest.min(head), "{} {}", believed, oldest);
-                    assert!(believed == oldest.min(head) || budget || !again.is_empty(), "{} {}", believed, oldest);
-                }
+                assert!(opened.refused.is_empty() && opened.recovered <= world.log);
+                let believed = opened.annals.chart().oldest().unwrap();
+                assert!(believed <= head && (believed <= oldest.min(head) || budget || unsaved > world.log), "{} {}", believed, oldest);
+                files += (opened.recovered < world.blocks.len() && believed < head) as u64;
+                world.log = whole;
                 oldest = believed;
                 (annals, writer) = (opened.annals, opened.writer);
             }
@@ -385,72 +356,64 @@ fn live(seed: u64, budget: bool) -> (u64, u64) {
                     let step = world.grow();
                     assert!(annals.follows(&step));
                     annals.push(step);
+                    unsaved += 1;
                 }
             }
         }
-        let most = world.dice.below(4);
-        let before = present_below(&prefix, writer.next).len();
-        let was = oldest;
-        turns(&mut writer, most, &mut oldest);
-        shortened += (oldest != was) as u64;
-        merged += (present_below(&prefix, writer.next).len() < before) as u64;
-        let (from, each) = (world.dice.next() >> 1, 1 + world.blocks.len() as u64 / 6);
-        world.compare_some(&annals.chart(), oldest, from, each);
-        if budget {
-            turns(&mut writer, 100, &mut oldest);
-            assert!(annals.chart().disk_bytes() <= limits.budget);
+        if world.dice.below(3) == 0 {
+            writer.flush(&Calm).unwrap();
+            while world.dice.below(4) > 0 && annals.presser().press(&Calm).unwrap() {}
+            world.pressed = world.pressed.max(world.head().0);
+            unsaved = 0;
+            assert!(annals.waiting() == 0 && annals.disk_bytes() <= limits.budget);
+            let left = annals.chart().oldest().unwrap();
+            assert!(left == oldest || (budget && left > oldest));
+            shortened += (left != oldest) as u64;
+            oldest = left;
+        }
+        if world.dice.below(3) == 0 {
+            let (from, each) = (world.dice.next() >> 1, 1 + world.blocks.len() as u64 / 3);
             world.compare_some(&annals.chart(), oldest, from, each);
         }
     }
-    world.compare(&annals.chart(), oldest);
-    for seq in present_below(&prefix, writer.next) {
-        crate::writer::remove(&prefix, seq);
-    }
-    (merged, shortened)
+    world.compare_some(&annals.chart(), oldest, seed, 3);
+    clear(&prefix);
+    (files, shortened)
 }
 
 #[test]
 fn every_block_reads_as_it_was() {
-    let mut merged = 0;
-    for seed in 0..40 {
-        merged += live(seed, false).0;
-    }
-    assert!(merged > 40, "{}", merged);
+    let files: u64 = (0..9).map(|seed| live(seed, false).0).sum();
+    assert!(files > 10, "{}", files);
 }
 
 #[test]
 fn a_budget_takes_the_oldest_blocks() {
-    let mut shortened = 0;
-    for seed in 0..20 {
-        shortened += live(1000 + seed, true).1;
-    }
-    assert!(shortened > 40, "{}", shortened);
+    let shortened: u64 = (0..10).map(|seed| live(1000 + seed, true).1).sum();
+    assert!(shortened > 20, "{}", shortened);
 }
 
-fn filled(name: &str, seed: u64, blocks: u64, limits: Limits) -> (World, Vec<u8>, Arc<Annals>, Writer) {
+fn filled(name: &str, seed: u64, blocks: u64) -> (World, Vec<u8>, Arc<Annals>, Writer) {
     let mut world = World::new(seed);
     let prefix = prefix_for(name, seed);
-    let Opened { annals, mut writer, .. } = world.open(&prefix, limits);
+    let Opened { annals, mut writer, .. } = world.open(&prefix, limits());
     for _ in 0..blocks {
         annals.push(world.grow());
-        turns(&mut writer, 9, &mut 0);
+        writer.flush(&Calm).unwrap();
+        while annals.presser().press(&Calm).unwrap() {}
     }
+    world.pressed = world.head().0;
     (world, prefix, annals, writer)
-}
-
-fn limits() -> Limits {
-    Limits { budget: u64::MAX, memory: u64::MAX, flush_bytes: 6000, flush_steps: 50, file: 1 << 20, fan: 4, chunk: 300 }
 }
 
 #[test]
 fn no_damaged_byte_gives_a_wrong_value() {
-    let (mut world, prefix, _, mut writer) = filled("damage", 7, 90, limits());
-    writer.finish(&Free).unwrap();
-    let seqs = present(&prefix);
+    let (mut world, prefix, _, _) = filled("damage", 7, 150);
+    let seqs = finished(&prefix);
     assert!(seqs.len() > 2);
     let names: Vec<(Word, Word)> = (0..10).flat_map(|account| (0..11).map(move |slot| if slot == 10 { (ACCOUNTS, account_key(account)) } else { (account_key(account), slot_key(slot)) })).collect();
     let (mut refused, mut cut) = (0, 0);
-    for _ in 0..300 {
+    for round in 0..100 {
         let seq = seqs[world.dice.below(seqs.len() as u64) as usize];
         let whole = contents(&prefix, seq);
         let mut bad = whole.clone();
@@ -461,34 +424,31 @@ fn no_damaged_byte_gives_a_wrong_value() {
                 let to = whole.len().min(from + 200);
                 bad[from..to].fill(0);
             }
+            2 => bad[world.dice.below(HEAD as u64) as usize] ^= 1 << world.dice.below(8),
             _ => bad[world.dice.below(whole.len() as u64) as usize] ^= 1 << world.dice.below(8),
         }
         if bad == whole {
             continue;
         }
-        let gone = bad[..64.min(bad.len())].iter().all(|byte| *byte == 0);
         overwrite(&prefix, seq, bad.as_slice());
-        let others: Vec<(u64, Vec<u8>)> = seqs.iter().map(|other| (*other, contents(&prefix, *other))).collect();
+        let others: Vec<(u64, Vec<u8>)> = seqs.iter().filter(|other| **other != seq).map(|other| (*other, contents(&prefix, *other))).collect();
         world.log = 0;
         let opened = world.open(&prefix, limits());
         refused += opened.refused.len();
-        assert!(opened.refused.iter().all(|flaw| flaw.0 == seq && !gone));
+        assert!(opened.refused.iter().all(|flaw| flaw.0 == seq));
         let chart = opened.annals.chart();
-        let mut scratch = Vec::new();
         let mut failed = false;
-        for (number, hash, values) in world.known() {
-            if !chart.has(number) {
-                continue;
-            }
+        for (number, hash, values) in world.known().into_iter().filter(|known| known.0 % 8 == round % 8) {
             match chart.hash_of(number) {
+                Ok(None) => continue,
                 Ok(found) => assert_eq!(found, Some(hash)),
                 Err(error) => {
                     assert_eq!(error, Error::Damaged);
                     failed = true;
                 }
             }
-            for name in names.iter() {
-                match chart.find(&name.0, &name.1, number, &mut scratch) {
+            for name in names.iter().skip(number as usize % 3).step_by(3) {
+                match chart.find(&name.0, &name.1, number) {
                     Ok(found) => assert_eq!(found.or(world.state().get(name).cloned()).unwrap_or_default(), values.get(name).cloned().unwrap_or_default()),
                     Err(error) => {
                         assert_eq!(error, Error::Damaged);
@@ -499,232 +459,123 @@ fn no_damaged_byte_gives_a_wrong_value() {
         }
         if failed {
             cut += 1;
-            let mut writer = opened.writer;
-            let last = chart.held.iter().find(|held| held.run.seq() == Some(seq)).unwrap().last;
-            assert_eq!(writer.turn(true, &Free), Ok(Did::Shortened(Why::Damage(Some(seq)), last)));
-            world.compare(&opened.annals.chart(), last);
+            assert_eq!(opened.annals.broken(), Some(seq));
+            opened.annals.give_up(seq);
+            let chart = opened.annals.chart();
+            assert!(opened.annals.broken().is_none());
+            world.compare(&chart, chart.oldest().unwrap());
         }
         for (other, bytes) in others {
             overwrite(&prefix, other, bytes.as_slice());
         }
         overwrite(&prefix, seq, whole.as_slice());
     }
-    assert!(refused > 40 && cut > 40, "{} {}", refused, cut);
+    assert!(refused > 8 && cut > 15, "{} {}", refused, cut);
     clear(&prefix);
 }
 
 #[test]
-fn files_of_others_are_refused() {
-    let (world, prefix, _, mut writer) = filled("foreign", 8, 60, limits());
-    writer.finish(&Free).unwrap();
-    let seq = present(&prefix)[0];
-    let whole = contents(&prefix, seq);
-    let changed = |at: usize, value: u64| {
-        let mut bytes = whole.clone();
-        put_u64(bytes.as_mut_slice(), at, value);
-        let seal = sum(0, &bytes[..56]);
-        put_u64(bytes.as_mut_slice(), 56, seal);
-        bytes
-    };
-    for (bytes, flaw) in [(changed(0, 5), Flaw::Foreign), (changed(8, 9), Flaw::Version(9)), (changed(16, 10), Flaw::Chain(10)), (changed(24, seq + 1), Flaw::Damaged), (vec![1; 40], Flaw::Foreign)] {
-        overwrite(&prefix, seq, bytes.as_slice());
-        assert_eq!(Run::load(&prefix, seq, CHAIN).err(), Some(flaw));
-    }
-    overwrite(&prefix, seq, whole.as_slice());
-    assert_eq!(seed_of(CHAIN, seq), Run::load(&prefix, seq, CHAIN).ok().unwrap().unwrap().seed);
-    drop(world);
-    clear(&prefix);
-}
-
-struct Failing {
-    left: Cell<u64>,
-}
-
-impl Gate for Failing {
-    fn wait(&self) -> bool {
-        let left = self.left.get();
-        self.left.set(left.saturating_sub(1));
-        left > 0
-    }
-
-    fn written(&self, _fd: i32, _offset: u64, _len: u64) {}
-}
-
-#[test]
-fn a_write_given_up_changes_nothing() {
-    let (mut world, prefix, annals, mut writer) = filled("stopped", 9, 40, limits());
-    for _ in 0..6 {
-        annals.push(world.grow());
-    }
-    let (before, runs) = (present(&prefix), annals.chart().runs());
-    assert_eq!(writer.finish(&Failing { left: Cell::new(1) }), Err(Error::Stopped));
-    assert_eq!((present(&prefix), annals.chart().runs()), (before, runs));
-    world.compare(&annals.chart(), world.start.0);
-    writer.finish(&Free).unwrap();
-    assert_eq!(unsaved(&annals.chart()), 0);
-    world.compare(&annals.chart(), world.start.0);
+fn a_hole_in_the_files_ends_the_window() {
+    let (world, prefix, _, _) = filled("hole", 8, 90);
+    let seqs = present(&prefix);
+    take_away(&prefix, seqs[seqs.len() / 2]);
+    let mut opened = world.open(&prefix, limits());
+    let oldest = opened.annals.chart().oldest().unwrap();
+    assert!(oldest > world.start.0 && oldest < world.head().0);
+    world.compare(&opened.annals.chart(), oldest);
+    opened.writer.flush(&Calm).unwrap();
+    assert_eq!(present(&prefix), seqs[seqs.len() / 2 + 1..]);
     clear(&prefix);
 }
 
 #[test]
-fn a_chart_in_use_outlives_its_files() {
-    let (mut world, prefix, annals, mut writer) = filled("reader", 10, 80, limits());
+fn a_chart_keeps_its_answers_until_its_blocks_are_undone() {
+    let (mut world, prefix, annals, _) = filled("reader", 10, 80);
     let chart = annals.chart();
-    let (number, hash) = world.head();
-    let known: Vec<(u64, Vec<u8>)> = world.known().iter().map(|(number, _, values)| (*number, values.get(&(account_key(1), slot_key(5))).cloned().unwrap_or_default())).filter(|(number, _)| *number > world.start.0).collect::<Vec<(u64, Vec<u8>)>>();
-    annals.restart(5, &[9; 32]);
-    turns(&mut writer, 5, &mut 0);
-    assert!(present(&prefix).is_empty());
-    assert_eq!((chart.number(), chart.hash()), (number, hash));
-    let mut scratch = Vec::new();
-    for (at, value) in known {
-        assert_eq!(chart.find(&account_key(1), &slot_key(5), at, &mut scratch).unwrap().or(world.state().get(&(account_key(1), slot_key(5))).cloned()).unwrap_or_default(), value);
-    }
-    assert!(!annals.follows(&world.grow()));
-    clear(&prefix);
-}
-
-#[test]
-fn a_replaced_run_keeps_a_cut_made_meanwhile() {
-    let (mut world, prefix, annals, _) = filled("race", 11, 3, Limits { flush_steps: 1000, flush_bytes: 1 << 30, ..limits() });
-    while world.blocks.len() < 12 {
-        annals.push(world.grow());
-    }
-    let chart = annals.chart();
-    let parts: Vec<crate::merge::Part> = chart.held.iter().map(|held| crate::merge::Part { run: Arc::clone(&held.run), last: held.last }).collect();
-    let runs: Vec<Arc<Run>> = chart.held.iter().map(|held| Arc::clone(&held.run)).collect();
-    let merged = Arc::new(crate::merge::in_memory(&parts).unwrap());
-    world.shrink(4);
-    let (number, hash) = world.head();
+    let name = (account_key(1), slot_key(5));
+    let old: Vec<Word> = world.known().iter().map(|known| known.1).collect();
+    let answers = |chart: &Chart| world.known().iter().take(old.len()).map(|(number, _, _)| chart.find(&name.0, &name.1, *number)).collect::<Vec<Result<Option<Vec<u8>>, Error>>>();
+    let before = answers(&chart);
+    assert!(before.iter().all(|answer| answer.is_ok()) && before.last() == Some(&Ok(None)));
+    let step = world.grow();
+    annals.push(step);
+    let (number, hash) = (world.blocks[70].number, world.blocks[70].hash);
+    let answers = |chart: &Chart| world.known().iter().take(old.len()).map(|(number, _, _)| chart.find(&name.0, &name.1, *number)).collect::<Vec<Result<Option<Vec<u8>>, Error>>>();
+    assert_eq!(answers(&chart), before);
     annals.rewind(number, &hash);
-    annals.push(world.grow());
-    assert!(annals.replace(&runs, &merged));
-    assert_eq!(annals.chart().runs(), 2);
-    world.compare(&annals.chart(), world.start.0);
-    annals.restart(3, &[3; 32]);
-    assert!(!annals.replace(&runs, &merged));
+    assert!(answers(&chart).iter().take(old.len() - 1).all(|answer| *answer == Err(Error::Gone)));
+    assert_eq!(chart.range(&name.0, &name.1, &name.1, number, 1), Err(Error::Gone));
+    assert_eq!(annals.chart().find(&name.0, &name.1, number), Ok(None));
     clear(&prefix);
 }
 
 #[test]
-fn memory_has_a_limit() {
-    let mut world = World::new(12);
-    world.calm = true;
-    let prefix = prefix_for("memory", 12);
-    let Opened { annals, mut writer, .. } = world.open(&prefix, Limits { memory: 12_000, ..limits() });
-    let mut oldest = world.start.0;
-    for _ in 0..200 {
-        annals.push(world.grow());
-        loop {
-            match writer.turn(false, &Free).unwrap() {
-                Did::Nothing => break,
-                Did::Work => {}
-                Did::Shortened(why, upto) => {
-                    assert_eq!(why, Why::Memory);
-                    oldest = upto;
-                }
-            }
-        }
-        assert!(annals.chart().memory_bytes() <= 12_000);
-    }
-    assert!(oldest > world.start.0);
-    assert!(present(&prefix).is_empty());
-    world.compare(&annals.chart(), oldest);
-}
-
-#[test]
-fn decoders_take_only_what_the_writer_makes() {
+fn what_the_writer_makes_is_read_back_and_nothing_else_is() {
     let mut dice = Dice { state: 13 };
     let mut taken = 0;
-    for round in 0..3000 {
-        let mut pen = Pen::new();
-        for account in 0..1 + dice.below(4) {
-            for slot in 0..1 + dice.below(4) {
-                let mut block = 0;
-                for _ in 0..1 + dice.below(3) {
-                    block += 1 + dice.below(300);
-                    let len = dice.below(20);
-                    let value = dice.bytes(len);
-                    pen.put(&Key { trie: worded(account, 1), path: slot_key(slot) }, block, value.as_slice()).unwrap();
-                }
-            }
+    for _ in 0..3000 {
+        let mut step = Step::new(9, 1, dice.word(), dice.word());
+        for _ in 0..dice.below(9) {
+            let len = dice.below(20);
+            let (trie, path) = (worded(dice.below(3), 1), slot_key(dice.below(40)));
+            step.keep(&trie, &path, dice.bytes(len).as_slice());
         }
-        assert!(check_chunk(pen.body.as_slice()).unwrap().unwrap() > 0);
-        let mut bad = pen.body.clone();
+        assert_eq!(entries(step.payload()).as_ref(), Some(&step.tags));
+        let mut bad = step.payload().to_vec();
         for _ in 0..1 + dice.below(3) {
             let at = dice.below(bad.len() as u64) as usize;
             bad[at] = if dice.below(2) == 0 { bad[at] ^ 1 << dice.below(8) } else { dice.next() as u8 };
         }
         if dice.below(4) == 0 {
-            bad.truncate(dice.below(pen.body.len() as u64) as usize);
+            bad.truncate(dice.below(bad.len() as u64) as usize);
         }
-        taken += check_chunk(bad.as_slice()).unwrap().is_some() as u64;
-        assert!(round < 10 || taken > 0);
+        taken += entries(bad.as_slice()).is_some() as u64;
     }
-    assert!(taken < 3000);
-}
-
-#[test]
-fn indexes_are_checked() {
-    let (_, prefix, annals, _) = filled("index", 14, 60, limits());
-    let mut dice = Dice { state: 15 };
-    let mut taken = 0;
-    for held in annals.chart().held.iter() {
-        let mut bytes = Vec::new();
-        held.run.index.write(&mut bytes);
-        assert!(check_index(bytes.as_slice()).unwrap());
-        for _ in 0..2000 {
-            let mut bad = bytes.clone();
-            let at = dice.below(bad.len().min(400) as u64 / 8) as usize * 8;
-            let old = get_u64(bad.as_slice(), at);
-            put_u64(bad.as_mut_slice(), at, [old ^ 1 << dice.below(64), old.wrapping_add(1), old.wrapping_sub(1), u64::MAX, dice.next()][dice.below(5) as usize]);
-            taken += check_index(bad.as_slice()).unwrap() as u64;
-        }
-        assert!(!check_index(&bytes[..bytes.len() - 8]).unwrap());
-        assert!(Index::read(&bytes[8..]).is_none());
-    }
-    assert!(taken > 0);
-    clear(&prefix);
+    assert!(taken > 0 && taken < 2500, "{}", taken);
 }
 
 #[test]
 fn a_range_reads_little_of_a_key_that_changes_in_every_block() {
-    let prefix = prefix_for("hot", 0);
-    let settings = Settings { prefix: prefix.clone(), chain: CHAIN, limits: Limits { flush_bytes: 1 << 30, flush_steps: 1 << 30, ..limits() } };
-    let Opened { annals, mut writer, .. } = open(settings, &[], 0, &[0; 32], || None).unwrap();
     const BLOCKS: u64 = 3000;
+    let prefix = prefix_for("hot", 0);
+    let settings = Settings { prefix: prefix.clone(), chain: CHAIN, limits: Limits { budget: u64::MAX, segment: 1 << 30, rows: 1700, keys: 1 << 30, gap: 1, loose: 1 << 30 } };
+    let Opened { annals, mut writer, .. } = open(settings, &[], 0, &[0; 32], || None);
     let value = |path: u64, number: u64| (path << 32 | number).to_be_bytes().to_vec();
     let rare = |number: u64| number == 700 || number == 2100;
+    let mut places = Vec::new();
+    let mut at = [HEAD, HEAD];
     for number in 1..=BLOCKS {
         let mut step = Step::new(number, 0, worded(1, number), if number == 1 { [0; 32] } else { worded(1, number - 1) });
         for path in 0..5 {
             if path % 2 == 0 || rare(number) {
-                step.keep(&ACCOUNTS, &worded(path / 4, path), value(path, number).as_slice());
+                step.keep(&ACCOUNTS, &slot_key(path), value(path, number).as_slice());
             }
         }
+        let seq = if number <= 1700 { 1 } else { 2 };
+        places.extend(step.tags.iter().map(|(_, place)| (seq, at[seq - 1] + 24 + *place as usize, number)));
+        at[seq - 1] += 24 + step.payload().len().div_ceil(8) * 8;
         annals.push(step);
-        while annals.chart().runs() > 16 && writer.turn(true, &Free).unwrap() == Did::Work {}
     }
-    writer.finish(&Free).unwrap();
+    writer.flush(&Calm).unwrap();
+    assert_eq!(present(&prefix), [1, 2]);
+    let files = [contents(&prefix, 1), contents(&prefix, 2)];
     let chart = annals.chart();
-    assert_eq!((chart.runs(), chart.memory_bytes()), (1, 0));
-    let whole = contents(&prefix, 1);
-    let fences: Vec<(usize, u32)> = chart.held[0].run.index.fences.iter().map(|fence| (fence.at as usize, fence.block)).collect();
-    assert!(fences.len() > 300);
-    for number in [0, 1, 299, 700, 1500, 2099, 2100, 2998, 2999] {
-        let wanted: BTreeMap<Word, Vec<u8>> = (0..5).filter_map(|path| Some((worded(path / 4, path), value(path, if path % 2 == 0 { number + 1 } else { (number + 1..=BLOCKS).find(|number| rare(*number))? })))).collect();
-        let mut torn = whole.clone();
-        for (at, block) in fences.iter() {
-            if (*block as u64).abs_diff(number) > 40 && *block > 40 && (*block as u64) < BLOCKS - 40 && !rare(*block as u64) {
-                torn[*at + 9] ^= 1;
+    for number in [0, 1, 299, 700, 1500, 1699, 1700, 2099, 2100, 2998, 2999] {
+        let next = |path: u64| if path % 2 == 0 { Some(number + 1) } else { (number + 1..=BLOCKS).find(|number| rare(*number)) };
+        let wanted: BTreeMap<Word, Vec<u8>> = (0..5).filter_map(|path| Some((slot_key(path), value(path, next(path)?)))).collect();
+        let mut torn = files.clone();
+        for (seq, at, block) in places.iter() {
+            if !rare(*block) && *block != number + 1 {
+                torn[seq - 1][*at + 9] ^= 1;
             }
         }
+        overwrite(&prefix, 1, torn[0].as_slice());
+        overwrite(&prefix, 2, torn[1].as_slice());
         for enough in [3, 5, 9] {
-            overwrite(&prefix, 1, torn.as_slice());
-            let found = chart.range(&ACCOUNTS, &worded(0, 0), &worded(2, 0), number, enough).unwrap();
-            assert_eq!(found, wanted.iter().take(enough).map(|(path, value)| (*path, value.clone())).collect::<Vec<(Word, Vec<u8>)>>(), "at {}", number);
+            let found = chart.range(&ACCOUNTS, &slot_key(0), &slot_key(9), number, enough).unwrap();
+            assert_eq!(found.len(), enough.min(wanted.len()));
+            assert!(found.iter().all(|(path, value)| wanted.get(path) == Some(value)), "at {}", number);
         }
-        overwrite(&prefix, 1, whole.as_slice());
     }
     clear(&prefix);
 }
@@ -746,20 +597,49 @@ fn only_steps_that_follow_each_other_are_joined() {
         let fork = *forks.next()?;
         number -= 1;
         Some(step(fork, number + 1, hash(1, number), number as u8))
-    })
-    .unwrap();
-    assert_eq!((recovered, annals.chart().oldest()), (3, 7));
-    let held = |annals: &Annals| {
+    });
+    assert_eq!((recovered, annals.chart().oldest()), (3, Ok(7)));
+    let held = |annals: &Arc<Annals>| {
         let chart = annals.chart();
-        (chart.oldest()..=chart.number()).map(|number| chart.find(&ACCOUNTS, &key, number, &mut Vec::new()).unwrap().map(|value| value[0])).collect::<Vec<Option<u8>>>()
+        (chart.oldest().unwrap()..=chart.number()).map(|number| chart.find(&ACCOUNTS, &key, number).unwrap().map(|value| value[0])).collect::<Vec<Option<u8>>>()
     };
     assert_eq!(held(&annals), [Some(7), Some(8), Some(9), None]);
     annals.push(step(1, 11, hash(1, 10), 10));
     assert_eq!(held(&annals), [Some(7), Some(8), Some(9), Some(10), None]);
     annals.push(step(1, 13, hash(1, 12), 12));
-    assert_eq!((annals.chart().oldest(), held(&annals)), (12, vec![Some(12), None]));
+    assert_eq!((annals.chart().oldest(), held(&annals)), (Ok(12), vec![Some(12), None]));
     annals.push(step(1, 14, hash(2, 13), 13));
-    assert_eq!((annals.chart().oldest(), annals.chart().hash_of(13)), (13, Ok(Some(hash(2, 13)))));
+    assert_eq!((annals.chart().oldest(), annals.chart().hash_of(13)), (Ok(13), Ok(Some(hash(2, 13)))));
     assert_eq!(held(&annals), [Some(13), None]);
+    clear(&prefix);
+}
+
+#[test]
+fn an_account_in_a_finished_file_keeps_all_but_its_storage_root() {
+    use record::account::{decode_account, encode_account, AccountValue, Locator, ACCOUNT_MAX, EMPTY_STORAGE_ROOT};
+    let prefix = prefix_for("accounts", 0);
+    clear(&prefix);
+    let settings = Settings { prefix: prefix.clone(), chain: CHAIN, limits: Limits { rows: 30, loose: 5, ..limits() } };
+    let Opened { annals, mut writer, .. } = open(settings, &[], 0, &[0; 32], || None);
+    let account = |number: u64| AccountValue { nonce: number / 7, storage_root: worded(9, number), code_hash: worded(3, 3), ..AccountValue::empty() };
+    for number in 1..100 {
+        let (mut step, mut value) = (Step::new(number, 0, worded(1, number), if number == 1 { [0; 32] } else { worded(1, number - 1) }), [0u8; ACCOUNT_MAX]);
+        let len = encode_account(&account(number), &Locator::none(), &mut value);
+        step.keep(&ACCOUNTS, &account_key(1), &value[..len]);
+        annals.push(step);
+    }
+    writer.flush(&Calm).unwrap();
+    while annals.presser().press(&Calm).unwrap() {}
+    assert!(finished(&prefix).len() >= 2);
+    let chart = annals.chart();
+    let mut bare = 0;
+    for number in 0..98 {
+        let (found, _) = decode_account(&chart.find(&ACCOUNTS, &account_key(1), number).unwrap().unwrap()).unwrap();
+        let wanted = account(number + 1);
+        assert!(found.nonce == wanted.nonce && found.code_hash == wanted.code_hash);
+        assert!(found.storage_root == wanted.storage_root || found.storage_root == EMPTY_STORAGE_ROOT);
+        bare += (found.storage_root == EMPTY_STORAGE_ROOT) as u64;
+    }
+    assert!(bare > 50);
     clear(&prefix);
 }

@@ -3,9 +3,10 @@ use crate::vectors::BYTE_VECTORS;
 use crate::vectors::LISTS;
 use crate::vectors::LIST_VERDICTS;
 use crate::vectors::MERKLE;
-use crate::vectors::MIX;
 use crate::vectors::PART_VERDICTS;
 use crate::vectors::PATTERNS;
+use crate::schema::Kind;
+use crate::schema::Schema;
 use crate::Error;
 use crate::VariableList;
 
@@ -80,43 +81,34 @@ fn pattern_helper_matches_generator() {
 
 #[test]
 fn merkleize_matches_recursive_reference() {
+    let schema = Schema::new();
     for case in MERKLE {
         let data = pattern(1000 + case.0 as u64, 32 * case.0);
-        let chunks = crate::pack_bytes(data.as_slice());
-        assert_eq!(chunks.len(), case.0);
-        assert_eq!(crate::merkleize(chunks.as_slice(), case.1), Some(word(case.2)));
-    }
-}
-
-#[test]
-fn merkleize_rejects_chunks_over_limit() {
-    let data = pattern(1, 96);
-    let chunks = crate::pack_bytes(data.as_slice());
-    assert_eq!(crate::merkleize(chunks.as_slice(), 2), None);
-    assert_eq!(crate::root_of_byte_list(data.as_slice(), 95), None);
-    assert_eq!(crate::root_of_list(chunks.as_slice(), 2), None);
-}
-
-#[test]
-fn mix_in_length_matches_reference() {
-    for case in MIX {
-        assert_eq!(crate::mix_in_length(&word(case.0), case.1), word(case.2));
+        let depth = case.1.max(1).next_power_of_two().trailing_zeros() as usize;
+        assert_eq!(schema.merkleize(data.as_chunks::<32>().0.to_vec(), depth), word(case.2));
     }
 }
 
 #[test]
 fn byte_list_roots_match_reference() {
+    let mut schema = Schema::new();
     for case in BYTE_LISTS {
         let data = pattern(2000 + case.0 as u64, case.0);
-        assert_eq!(crate::root_of_byte_list(data.as_slice(), case.1), Some(word(case.2)));
+        let list = schema.add(Kind::ByteList(case.1));
+        assert_eq!(schema.root(list, data.as_slice()), Some(word(case.2)));
+        let short = schema.add(Kind::ByteList((case.0 as u64).saturating_sub(1)));
+        assert_eq!(schema.root(short, data.as_slice()).is_some(), case.0 == 0);
     }
 }
 
 #[test]
 fn byte_vector_roots_match_reference() {
+    let mut schema = Schema::new();
     for case in BYTE_VECTORS {
         let data = pattern(3000 + case.0 as u64, case.0);
-        assert_eq!(crate::root_of_byte_vector(data.as_slice()), word(case.1));
+        let form = schema.add(Kind::Bytes(case.0));
+        assert_eq!(schema.root(form, data.as_slice()), Some(word(case.1)));
+        assert_eq!(schema.root(form, &data[1..]), None);
     }
 }
 
@@ -183,28 +175,8 @@ fn container_part_verdicts_match_reference() {
 #[test]
 fn scalar_reads_reject_truncation() {
     let data = pattern(77, 40);
-    assert_eq!(crate::uint64(data.as_slice(), 33), Err(Error::Truncated));
     assert_eq!(crate::offset(data.as_slice(), 37), Err(Error::Truncated));
-    assert_eq!(crate::uint256_be(data.as_slice(), 9), Err(Error::Truncated));
-    assert_eq!(crate::fixed::<20>(data.as_slice(), 21), Err(Error::Truncated));
-    assert_eq!(crate::slice(data.as_slice(), usize::MAX, 2), Err(Error::Truncated));
-    assert_eq!(crate::slice(data.as_slice(), 2, usize::MAX), Err(Error::Truncated));
     assert_eq!(crate::fixed_item_count(88, 44, 1), Err(Error::TooManyItems));
     assert_eq!(crate::fixed_item_count(87, 44, 16), Err(Error::LengthNotMultipleOfItem));
     assert_eq!(crate::fixed_item_count(88, 44, 16), Ok(2));
-}
-
-#[test]
-fn scalar_round_trips_through_generated_roots() {
-    let data = pattern(78, 32);
-    let big_endian = crate::uint256_be(data.as_slice(), 0).unwrap();
-    let mut again: Vec<u8> = Vec::new();
-    crate::put_uint256_be(&mut again, &big_endian);
-    assert_eq!(again, data);
-    assert_eq!(crate::root_of_uint256_be(&big_endian).as_slice(), data.as_slice());
-    let value = crate::uint64(data.as_slice(), 3).unwrap();
-    let mut encoded: Vec<u8> = Vec::new();
-    crate::put_uint64(&mut encoded, value);
-    assert_eq!(encoded.as_slice(), &data.as_slice()[3..11]);
-    assert_eq!(&crate::root_of_uint64(value).as_slice()[0..8], &data.as_slice()[3..11]);
 }

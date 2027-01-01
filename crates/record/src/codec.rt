@@ -142,11 +142,6 @@ pub fn inline_blob(bytes: &[u8]) -> Option<&[u8]> {
 }
 
 #[inline]
-pub fn packed_blob(kind: u8, bytes: &[u8]) -> Option<&[u8]> {
-    if kind == LOCATOR_INLINE { inline_blob(bytes) } else { Some(bytes) }
-}
-
-#[inline]
 pub fn decode_account(bytes: &[u8]) -> Option<(AccountValue, Locator)> {
     let len = wire::account_end(bytes)?;
     let inline = (bytes[0] >> 2) & 3 == LOCATOR_INLINE;

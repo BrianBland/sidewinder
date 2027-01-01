@@ -1,16 +1,12 @@
 #![dialect(Rust)]
 use crate::Error;
-use crate::fse::{
-    FseTable, LITERAL_LENGTH_CODES, LITERAL_LENGTH_LOG, MATCH_LENGTH_CODES, MATCH_LENGTH_LOG, MAX_SYMBOLS, OFFSET_CODES,
-    OFFSET_LOG, read_description,
-};
+use crate::fse::{FseTable, Kind, MAX_SYMBOLS, literal_lengths, match_lengths, offsets, read_description};
 use crate::huffman::{HuffmanTable, read_table};
 use crate::le32;
 
 pub const DICTIONARY_MAGIC: u32 = 0xEC30A437;
 
 pub struct Dictionary {
-    pub id: u32,
     pub has_entropy: bool,
     pub huffman: HuffmanTable,
     pub offsets: FseTable,
@@ -20,13 +16,13 @@ pub struct Dictionary {
     pub content: Vec<u8>,
 }
 
-fn read_fse(table: &mut FseTable, bytes: &[u8], at: usize, max_log: u32, limit: usize) -> Result<usize, Error> {
+fn read_fse(table: &mut FseTable, bytes: &[u8], at: usize, kind: &Kind) -> Result<usize, Error> {
     let mut counts = [0i16; MAX_SYMBOLS];
     let rest = match bytes.get(at..) {
         Some(rest) => rest,
         None => return Err(Error::Truncated),
     };
-    let description = read_description(rest, max_log, limit, &mut counts)?;
+    let description = read_description(rest, kind.max_log, kind.codes, &mut counts)?;
     let known = match counts.get(..description.symbols) {
         Some(known) => known,
         None => return Err(Error::Corrupt),
@@ -36,29 +32,30 @@ fn read_fse(table: &mut FseTable, bytes: &[u8], at: usize, max_log: u32, limit: 
 }
 
 impl Dictionary {
-    pub fn parse(bytes: &[u8]) -> Result<Dictionary, Error> {
-        let mut dictionary = Dictionary {
-            id: 0,
+    pub fn raw(content: Vec<u8>) -> Dictionary {
+        Dictionary {
             has_entropy: false,
             huffman: HuffmanTable::new(),
             offsets: FseTable::new(),
             match_lengths: FseTable::new(),
             literal_lengths: FseTable::new(),
             repeat: [1, 4, 8],
-            content: Vec::new(),
-        };
-        if bytes.len() < 8 || le32(bytes, 0) != DICTIONARY_MAGIC {
-            dictionary.content.extend_from_slice(bytes);
-            return Ok(dictionary);
+            content,
         }
-        dictionary.id = le32(bytes, 4);
+    }
+
+    pub fn parse(bytes: &[u8]) -> Result<Dictionary, Error> {
+        if bytes.len() < 8 || le32(bytes, 0) != DICTIONARY_MAGIC {
+            return Ok(Dictionary::raw(bytes.to_vec()));
+        }
+        let mut dictionary = Dictionary::raw(Vec::new());
         dictionary.has_entropy = true;
         let mut scratch = FseTable::new();
         let mut at: usize = 8;
         at = at.saturating_add(read_table(&mut dictionary.huffman, &bytes[at..], &mut scratch)?);
-        at = read_fse(&mut dictionary.offsets, bytes, at, OFFSET_LOG, OFFSET_CODES)?;
-        at = read_fse(&mut dictionary.match_lengths, bytes, at, MATCH_LENGTH_LOG, MATCH_LENGTH_CODES)?;
-        at = read_fse(&mut dictionary.literal_lengths, bytes, at, LITERAL_LENGTH_LOG, LITERAL_LENGTH_CODES)?;
+        at = read_fse(&mut dictionary.offsets, bytes, at, &offsets())?;
+        at = read_fse(&mut dictionary.match_lengths, bytes, at, &match_lengths())?;
+        at = read_fse(&mut dictionary.literal_lengths, bytes, at, &literal_lengths())?;
         let tail = match bytes.get(at..) {
             Some(tail) if tail.len() >= 12 => tail,
             _ => return Err(Error::Truncated),

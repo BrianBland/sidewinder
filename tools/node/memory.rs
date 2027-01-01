@@ -4,31 +4,161 @@ use sysraw::numbers::{MADV_COLLAPSE, MADV_HUGEPAGE};
 const MB: u64 = 1 << 20;
 const LEAST_ARENA: u64 = 64 * MB;
 const REST: u64 = 512 * MB;
-const EACH_BLOCK_AHEAD: u64 = 48 * MB;
 const LEAST_IDLE: u64 = 64 * MB;
 const MOST_IDLE: u64 = 512 * MB;
 const LEAST_QUEUE: u64 = 128 * MB;
 const MOST_QUEUE: u64 = 512 * MB;
 const MOST_MARGIN: u64 = 4096 * MB;
 
+const MOST_ARENA: usize = 48 << 10;
+const MOST_HALVINGS: u32 = 5;
+const JIT_AT_VISITS: u16 = 16;
+
+#[derive(Clone, Copy)]
+pub enum Kind {
+    Base,
+    Ethereum,
+}
+
+#[derive(Clone, Default)]
+pub struct Sizes {
+    pub memory: u64,
+    pub jobs: usize,
+    pub root_lanes: usize,
+    pub arena_mb: usize,
+    pub pool_mb: usize,
+    pub value_mb: usize,
+    pub memo_mb: usize,
+    pub jit: u16,
+    pub jit_mb: usize,
+    pub rpc_workers: usize,
+    pub rpc_history_mb: usize,
+    pub rpc_history_gb: u64,
+    pub state_history_gb: u64,
+    pub txpool_mb: usize,
+    pub txpool_blob_mb: usize,
+}
+
+#[cfg(engine_fixtures)]
+pub type Exact = fn(&mut Sizes, usize);
+
+#[cfg(engine_fixtures)]
+pub fn exact(name: &str) -> Option<Exact> {
+    Some(match name {
+        "--root-lanes" => |sizes, count| sizes.root_lanes = count,
+        "--arena-mb" => |sizes, count| sizes.arena_mb = count,
+        "--pool-mb" => |sizes, count| sizes.pool_mb = count,
+        "--value-mb" => |sizes, count| sizes.value_mb = count,
+        "--root-memo-mb" => |sizes, count| sizes.memo_mb = count,
+        "--jit" => |sizes, count| sizes.jit = count as u16,
+        "--jit-mb" => |sizes, count| sizes.jit_mb = count,
+        "--rpc-workers" => |sizes, count| sizes.rpc_workers = count,
+        "--rpc-history-mb" => |sizes, count| sizes.rpc_history_mb = count,
+        "--txpool-mb" => |sizes, count| sizes.txpool_mb = count,
+        "--txpool-blob-mb" => |sizes, count| sizes.txpool_blob_mb = count,
+        _ => return None,
+    })
+}
+
+#[derive(Default)]
+pub struct Asked {
+    pub memory: Option<u64>,
+    pub jobs: Option<usize>,
+    pub rpc_history_gb: Option<u64>,
+    pub state_history_gb: Option<u64>,
+    #[cfg(engine_fixtures)]
+    pub exact: Vec<(Exact, usize)>,
+}
+
+impl Asked {
+    fn sizes(&self, kind: Kind, halvings: u32) -> Sizes {
+        let memory = self.memory.unwrap_or_else(available);
+        let (megabytes, gigabytes, cores) = ((memory >> 20) as usize, memory >> 30, cores());
+        let part = |of: usize, least: usize, most: usize| ((megabytes / of).min(most) >> halvings).max(least);
+        let (jobs, txpool_mb, txpool_blob_mb) = match kind {
+            Kind::Base => ((cores / 4).clamp(2, 8), 0, 0),
+            Kind::Ethereum => ((cores / 2).clamp(2, 16), part(32, 32, 256), part(16, 64, 1024)),
+        };
+        let sizes = Sizes {
+            memory,
+            jobs: self.jobs.unwrap_or(jobs),
+            root_lanes: (cores / 2).clamp(1, 8),
+            arena_mb: MOST_ARENA,
+            pool_mb: part(8, 1024, 16 << 10),
+            value_mb: part(32, 64, 2048),
+            memo_mb: part(64, 64, 768),
+            jit: JIT_AT_VISITS,
+            jit_mb: part(64, 64, 512),
+            rpc_workers: (cores / 4).clamp(2, 4),
+            rpc_history_mb: part(32, 64, 1024),
+            rpc_history_gb: self.rpc_history_gb.unwrap_or(gigabytes.clamp(4, 64)),
+            state_history_gb: self.state_history_gb.unwrap_or((gigabytes / 2).clamp(4, 32)),
+            txpool_mb,
+            txpool_blob_mb,
+        };
+        #[cfg(engine_fixtures)]
+        let sizes = self.exact.iter().fold(sizes, |mut sizes, (set, count)| {
+            set(&mut sizes, *count);
+            sizes
+        });
+        sizes
+    }
+
+    pub fn fit(&self, kind: Kind, wants: impl Fn(&Sizes) -> Wants) -> Result<(Sizes, Plan), String> {
+        let mut refusal = String::new();
+        for halvings in 0..=MOST_HALVINGS {
+            let mut sizes = self.sizes(kind, halvings);
+            match check(sizes.memory, &wants(&sizes)) {
+                Ok(plan) => {
+                    sizes.arena_mb = (plan.arena >> 20) as usize;
+                    return Ok((sizes, plan));
+                }
+                Err(reason) => refusal = reason,
+            }
+        }
+        Err(refusal)
+    }
+}
+
+pub fn cores() -> usize {
+    std::thread::available_parallelism().map_or(1, |count| count.get())
+}
+
 pub struct Wants {
-    pub pool: u64,
-    pub checkpoint: u64,
-    pub arena: u64,
     pub roots_on_disk: u64,
-    pub values: u64,
-    pub sieve: u64,
-    pub code: u64,
-    pub jit: u64,
-    pub memo: u64,
     pub fetches: bool,
     pub rpc: u64,
     pub l1: u64,
-    pub txpool: u64,
     pub peers: u64,
-    pub blocks_ahead: u64,
     pub blocks_kept: u64,
-    pub may_use: u64,
+    pub parts: Vec<(&'static str, u64)>,
+    pub arena: u64,
+}
+
+impl Wants {
+    pub fn of(sizes: &Sizes, checkpoint_pages: usize) -> Wants {
+        let bytes = |megabytes: usize| (megabytes as u64) << 20;
+        let parts = vec![
+            ("pool", bytes(sizes.pool_mb)),
+            ("checkpoint", coil::checkpoint_bytes(sizes.pool_mb << 20, checkpoint_pages) as u64),
+            ("values", bytes(sizes.value_mb)),
+            ("jit", if sizes.jit > 0 { bytes(sizes.jit_mb) } else { 0 }),
+            ("trie_memo", bytes(sizes.memo_mb)),
+            ("code", crate::run::CODE_CACHE as u64),
+            ("txpool", bytes(sizes.txpool_mb + sizes.txpool_blob_mb)),
+        ];
+        Wants { roots_on_disk: 0, fetches: true, rpc: 0, l1: 0, peers: 0, blocks_kept: 0, parts, arena: bytes(sizes.arena_mb) }
+    }
+}
+
+pub fn roots_on_disk(persist: &str, roots: &str) -> u64 {
+    let size = |prefix: &str| [".fpages", ".fpages1"].map(|suffix| std::fs::metadata(format!("{}{}", prefix, suffix)).map_or(0, |file| file.len()));
+    size(persist).into_iter().chain(size(roots)).max().unwrap_or(0)
+}
+
+pub fn settle(plan: &Plan) {
+    println!("I\tmemory_mb\t{}\ttotal={}\tmachine={}\tcode_pages={}", plan.parts.join("\t"), plan.total_mb, plan.have_mb, widen_code());
+    granary::allow_idle(plan.idle as usize);
 }
 
 pub fn number_after(text: &str, name: &str) -> Option<u64> {
@@ -66,52 +196,71 @@ pub fn widen_code() -> usize {
     (start..end).step_by(PAGE_2M).filter(|at| unsafe { sysraw::memory::madvise(*at, PAGE_2M, MADV_COLLAPSE) }.is_ok()).count()
 }
 
-fn have(may_use: u64) -> u64 {
-    if may_use == 0 { available() } else { may_use }
+pub fn queue(memory: u64) -> u64 {
+    (memory / 64).clamp(LEAST_QUEUE, MOST_QUEUE)
 }
 
-pub fn queue(may_use: u64) -> u64 {
-    (have(may_use) / 64).clamp(LEAST_QUEUE, MOST_QUEUE)
+impl Plan {
+    pub fn words(&self) -> String {
+        format!("{} MB of {} MB planned", self.total_mb, self.have_mb)
+    }
 }
 
 pub struct Plan {
-    pub line: String,
-    pub arena: u64,
-    pub idle: u64,
+    parts: Vec<String>,
+    total_mb: u64,
+    have_mb: u64,
+    arena: u64,
+    idle: u64,
 }
 
-pub fn check(wants: &Wants) -> Result<Plan, String> {
-    let have = have(wants.may_use);
+fn check(have: u64, wants: &Wants) -> Result<Plan, String> {
     let idle = (have / 32).clamp(LEAST_IDLE, MOST_IDLE);
-    let others = [
-        ("pool", wants.pool, "--pool-gb"),
-        ("checkpoint", wants.checkpoint, "--checkpoint-pages"),
-        ("values", wants.values, "--value-mb"),
-        ("filters", wants.sieve, "--sieve-mb"),
-        ("jit", wants.jit, "--jit-mb"),
-        ("trie_memo", wants.memo, "--root-memo-mb"),
-        ("code", wants.code, "code cache"),
-        ("waiting_blocks", if wants.fetches { 3 * queue(have) } else { 0 }, "waiting blocks"),
-        ("rpc", wants.rpc, "--rpc-history-mb"),
-        ("l1", wants.l1, "--l1 network"),
-        ("txpool", wants.txpool, "--txpool-blob-mb"),
-        ("peers", wants.peers, "answers to peers"),
-        ("idle_heap", idle, "idle heap"),
-        ("margin", (have / 16).min(MOST_MARGIN), "margin"),
-        ("rest", REST + wants.blocks_ahead.saturating_mul(EACH_BLOCK_AHEAD).saturating_add(wants.blocks_kept), "rest"),
-    ];
+    let mut others = wants.parts.clone();
+    others.extend([
+        ("waiting_blocks", if wants.fetches { 3 * queue(have) } else { 0 }),
+        ("rpc", wants.rpc),
+        ("l1", wants.l1),
+        ("peers", wants.peers),
+        ("idle_heap", idle),
+        ("margin", (have / 16).min(MOST_MARGIN)),
+        ("rest", REST.saturating_add(wants.blocks_kept)),
+    ]);
     let spent = others.iter().fold(0u64, |sum, part| sum.saturating_add(part.1));
     let least = wants.roots_on_disk.max(LEAST_ARENA);
     if wants.arena < least {
-        return Err(format!("the saved tops of the state trie take {} MB and --arena-gb allows {} MB: raise --arena-gb", least.div_ceil(MB), wants.arena / MB));
+        return Err(format!("the saved tops of the state trie take {} MB and the trie arena is capped at {} MB", least.div_ceil(MB), wants.arena / MB));
     }
     let arena = wants.arena.min(have.saturating_sub(spent));
-    let list: Vec<String> = [("trie", arena.max(least), "")].iter().chain(others.iter()).map(|(name, bytes, _)| format!("{}={}", name, bytes / MB)).collect();
+    let list: Vec<String> = [("trie", arena.max(least))].iter().chain(others.iter()).map(|(name, bytes)| format!("{}={}", name, bytes / MB)).collect();
     if arena < least {
-        let mut order: Vec<&(&str, u64, &str)> = others.iter().filter(|part| part.2.starts_with("--")).collect();
-        order.sort_by_key(|part| std::cmp::Reverse(part.1));
-        let flags: Vec<&str> = order.iter().take(2).map(|part| part.2).collect();
-        return Err(format!("the node may need {} MB of memory and this machine gives it {} MB ({}): lower {}", spent.saturating_add(least) / MB, have / MB, list.join(" "), flags.join(" or ")));
+        return Err(format!("the node needs {} MB of memory and this machine gives it {} MB ({})", spent.saturating_add(least) / MB, have / MB, list.join(" ")));
     }
-    Ok(Plan { line: format!("I\tmemory_mb\t{}\ttotal={}\tmachine={}", list.join("\t"), (spent + arena) / MB, have / MB), arena, idle })
+    Ok(Plan { parts: list, total_mb: (spent + arena) / MB, have_mb: have / MB, arena, idle })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Asked, Kind, Wants};
+
+    fn fits(kind: Kind, gigabytes: u64, tops_mb: u64) -> bool {
+        let asked = Asked { memory: Some(gigabytes << 30), ..Asked::default() };
+        asked.fit(kind, |sizes| Wants { roots_on_disk: tops_mb << 20, rpc: 2 << 30, ..Wants::of(sizes, 0) }).is_ok()
+    }
+
+    #[test]
+    fn caches_shrink_until_the_tops_of_the_trie_fit() {
+        assert!(fits(Kind::Base, 8, 0));
+        assert!(!fits(Kind::Base, 2, 0));
+        assert!(fits(Kind::Base, 64, 20_000));
+        assert!(!fits(Kind::Ethereum, 8, 6_000));
+        assert!(fits(Kind::Ethereum, 32, 6_000));
+    }
+
+    #[test]
+    fn what_is_asked_for_is_not_shrunk() {
+        let asked = Asked { memory: Some(8 << 30), jobs: Some(3), rpc_history_gb: Some(500), ..Asked::default() };
+        let Ok((sizes, _)) = asked.fit(Kind::Base, |sizes| Wants::of(sizes, 0)) else { panic!("8 GB are enough") };
+        assert_eq!((sizes.jobs, sizes.rpc_history_gb), (3, 500));
+    }
 }

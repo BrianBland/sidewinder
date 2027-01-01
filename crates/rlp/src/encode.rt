@@ -230,13 +230,6 @@ impl Encoder {
     }
 
     #[total]
-    pub fn from_vec(out: Vec<u8>) -> Encoder
-        ensures { result ≡ out }
-    {
-        Encoder { out: out }
-    }
-
-    #[total]
     pub fn into_vec(self) -> Vec<u8>
         ensures { result ≡ self }
     {
@@ -276,13 +269,6 @@ impl Encoder {
         ensures { self.new ≡ self.old ++ specs.string (specs.scalar value) }
     {
         encode_u64(&mut self.out, value);
-    }
-
-    #[total]
-    pub fn put_bool(&mut self, value: bool)
-        ensures { self.new ≡ self.old ++ specs.string (specs.scalar (cond value 1 0)) }
-    {
-        encode_bool(&mut self.out, value);
     }
 
     #[total]

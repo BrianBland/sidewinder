@@ -1,5 +1,6 @@
 #![dialect(Rust)]
 
+use beacon::signing::signing_root;
 use beaconstate::BeaconState;
 use beaconstate::bytes::root_at;
 use beaconstate::place::blob;
@@ -14,8 +15,8 @@ use crate::refusal::Refusal;
 use crate::refusal::add;
 use crate::refusal::div;
 use crate::refusal::ensure;
-use crate::refusal::refuse;
 use crate::refusal::rem;
+use crate::refusal::there;
 use crate::signatures;
 use crate::signatures::Signatures;
 use crate::views;
@@ -33,10 +34,7 @@ pub fn process_slot(ctx: &Context, state: &mut BeaconState) -> Result<(), Refusa
     let header = state.blob(blob::LATEST_BLOCK_HEADER);
     if root_at(header, 48) == [0u8; 32] {
         let mut filled = header.to_vec();
-        match filled.get_mut(48..80) {
-            Some(part) => part.copy_from_slice(&previous),
-            None => return refuse("the block header is not well formed"),
-        }
+        there(filled.get_mut(48..80), "the block header is not well formed")?.copy_from_slice(&previous);
         state.set_blob(blob::LATEST_BLOCK_HEADER, filled.as_slice());
     }
     let block_root = state.blob_root(blob::LATEST_BLOCK_HEADER);
@@ -61,7 +59,7 @@ pub fn process_slots(ctx: &mut Context, state: &mut BeaconState, slot: u64) -> R
             epoch::process_epoch(ctx, state)?;
         }
         state.set_scalar(scalar::SLOT, next);
-        if starts && !state.fork().is_gloas() && div(next, ctx.preset().slots_per_epoch)? == ctx.config.gloas_fork_epoch {
+        if starts && !state.fork().is_gloas() && div(next, ctx.preset().slots_per_epoch)? == ctx.config.forks.gloas.epoch {
             crate::gloas::upgrade(ctx, state)?;
         }
     }
@@ -71,14 +69,14 @@ pub fn process_slots(ctx: &mut Context, state: &mut BeaconState, slot: u64) -> R
 fn block_part(ctx: &mut Context, state: &mut BeaconState, block: &views::Block, signature: [u8; 96], checks: &Checks) -> Result<(), Refusal>
     panics_only_if { specs.Unmarked }
 {
-    ctx.drop_votes();
+    ctx.take_votes();
     ensure(block.fork == state.fork(), "the block was read as one of another fork")?;
     let mut sets = Signatures::new(checks.signatures && ctx.verify);
     if sets.wanted {
         ensure(block.proposer_index < state.validator_count() as u64, "no such validator")?;
         let epoch = access::current_epoch(ctx.preset(), state);
         let domain = access::domain(state, &access::DOMAIN_BEACON_PROPOSER, epoch);
-        sets.validator(block.proposer_index as usize, access::signing_root(&block.root, &domain), signature);
+        sets.validator(block.proposer_index as usize, signing_root(&block.root, &domain), signature);
     }
     block::process_block(ctx, state, block, &mut sets, checks.execution_valid)?;
     if checks.state_root {
@@ -87,31 +85,30 @@ fn block_part(ctx: &mut Context, state: &mut BeaconState, block: &views::Block, 
     ensure(signatures::verify(ctx, state, &sets), "a signature does not hold")
 }
 
-fn transition(ctx: &mut Context, state: &mut BeaconState, signed: &[u8], checks: &Checks, slots: bool) -> Result<(), Refusal>
+fn go_to_slot(ctx: &mut Context, state: &mut BeaconState, slot: u64) -> Result<(), Refusal>
     panics_only_if { specs.Unmarked }
 {
-    if slots {
-        let slot = match slot_of(state, signed) {
-            Some(slot) => slot,
-            None => return refuse("the signed block is not well formed"),
-        };
-        process_slots(ctx, state, slot)?;
-    } else {
-        ctx.refresh(state);
+    if access::slot(state) < slot {
+        return process_slots(ctx, state, slot);
     }
+    ctx.refresh(state);
+    Ok(())
+}
+
+fn read_and_applied(ctx: &mut Context, state: &mut BeaconState, signed: &[u8], checks: &Checks) -> Result<(), Refusal>
+    panics_only_if { specs.Unmarked }
+{
+    let slot = there(slot_of(state, signed), "the signed block is not well formed")?;
+    go_to_slot(ctx, state, slot)?;
     let forms = state.forms().clone();
     let (block, signature) = views::parse_signed(forms.as_ref(), signed)?;
     block_part(ctx, state, &block, signature, checks)
 }
 
-fn parsed(ctx: &mut Context, state: &mut BeaconState, block: &views::Block, signature: &[u8; 96], checks: &Checks) -> Result<(), Refusal>
+fn applied(ctx: &mut Context, state: &mut BeaconState, block: &views::Block, signature: &[u8; 96], checks: &Checks) -> Result<(), Refusal>
     panics_only_if { specs.Unmarked }
 {
-    if access::slot(state) < block.slot {
-        process_slots(ctx, state, block.slot)?;
-    } else {
-        ctx.refresh(state);
-    }
+    go_to_slot(ctx, state, block.slot)?;
     block_part(ctx, state, block, *signature, checks)
 }
 
@@ -119,7 +116,7 @@ fn settled(ctx: &mut Context, state: &mut BeaconState, mark: usize, outcome: Res
     if outcome.is_err() {
         state.undo_to(mark);
         ctx.refresh(state);
-        ctx.drop_votes();
+        ctx.take_votes();
     }
     outcome
 }
@@ -128,15 +125,7 @@ pub fn state_transition(ctx: &mut Context, state: &mut BeaconState, signed: &[u8
     panics_only_if { specs.Unmarked }
 {
     let mark = state.mark();
-    let outcome = transition(ctx, state, signed, checks, true);
-    settled(ctx, state, mark, outcome)
-}
-
-pub fn block_transition(ctx: &mut Context, state: &mut BeaconState, signed: &[u8], checks: &Checks) -> Result<(), Refusal>
-    panics_only_if { specs.Unmarked }
-{
-    let mark = state.mark();
-    let outcome = transition(ctx, state, signed, checks, false);
+    let outcome = read_and_applied(ctx, state, signed, checks);
     settled(ctx, state, mark, outcome)
 }
 
@@ -144,12 +133,12 @@ pub fn parsed_transition(ctx: &mut Context, state: &mut BeaconState, block: &vie
     panics_only_if { specs.Unmarked }
 {
     let mark = state.mark();
-    let outcome = parsed(ctx, state, block, signature, checks);
+    let outcome = applied(ctx, state, block, signature, checks);
     settled(ctx, state, mark, outcome)
 }
 
 pub fn slot_of(state: &BeaconState, signed: &[u8]) -> Option<u64> {
-    let parts = state.forms().schema.fields(state.forms().signed_block, signed)?;
+    let parts = state.forms().types.schema.fields(state.forms().types.blocks.signed_block, signed)?;
     let message = parts.first()?.of(signed);
     if message.len() < 8 { None } else { Some(beaconstate::bytes::u64_at(message, 0)) }
 }

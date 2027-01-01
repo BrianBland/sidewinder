@@ -23,19 +23,16 @@ pub record Padded (code : List ℕ) : Type 0 where
 abbrev pub turn_pc : Turn → ℕ
 turn_pc (Turn.On _ n _) = n
 turn_pc (Turn.Open _ n _) = n
-turn_pc (Turn.Warm _ n _) = n
 turn_pc _ = 0
 
 abbrev pub settled_pc : Option (ℕ × ℕ × ℕ) → Ended → ℕ
 settled_pc (Some (_, n, _)) _ = n
 settled_pc None (Ended.Open _ n _) = n
-settled_pc None (Ended.Warm _ n _) = n
 settled_pc None _ = 0
 
 abbrev pub ended_pc : Ended → ℕ
 ended_pc (Ended.Once _ n _) = n
 ended_pc (Ended.Open _ n _) = n
-ended_pc (Ended.Warm _ n _) = n
 ended_pc _ = 0
 
 pub record Ground (padded : List ℕ) (size : ℕ) (rules : Spec) (table : List OpInfo) (starts blocks : List ℕ) : Type 0 where
@@ -97,8 +94,6 @@ Opened code table starts compiled pc height gas _ = ⊥
 abbrev pub Leapt : List ℕ → List OpInfo → List ℕ → (compiled : Bool) → (target height gas : ℕ) → Turn → Type 0
 Leapt code table starts compiled target height gas (Turn.Open h next left) =
     Destination code target × (h ≡ height) × (next ≡ target) × (left ≡ gas)
-Leapt code table starts compiled target height gas (Turn.Warm h next left) =
-    Destination code target × (h ≡ height) × (next ≡ target) × (left ≡ gas)
 Leapt code table starts compiled target height gas (Turn.On h next left) =
     Destination code target × (compiled ≡ false) × (h ≡ height) × Entering code table starts target height gas next left
 Leapt code table starts compiled target height gas (Turn.Halt _) =
@@ -118,7 +113,6 @@ machine base memory slots sp pc gas = record { gas = gas; pc = pc; memory = drop
 abbrev pub Told : {S : Type 0} → Does S → (S → Step) → (op base extra : ℕ) (mu : Machine) (s t : S) (memory : List ℕ) (slots : List U256) → Reached × ℕ × ℕ → Type 0
 Told does way op base extra mu s t memory slots (Reached.On, sp, gas) =
     does op mu s (goes (machine base memory slots sp (mu.pc + 1) (gas + extra)) t) × (ends op ≡ true → op ≡ 0x55)
-Told does way op base extra mu s t memory slots (Reached.Pause, sp, gas) = does op mu s (goes (machine base memory slots sp (mu.pc + 1) (gas + extra)) t)
 Told {S = S} does way op base extra mu s t memory slots (Reached.Halt _, sp, gas) =
     does op mu s halts ⊎ ((nu : Machine) × (u : S) × does op mu s (goes nu u) × (nu.gas < extra))
 Told does way op base extra mu s t memory slots (Reached.Leave, sp, gas) =
@@ -149,9 +143,7 @@ mod _ (code : List ℕ) (rules : Spec) (table : List OpInfo) (starts : List ℕ)
   -- the middle of the frame: before a block, or behind an instruction.
   abbrev pub Walked : (memory : List ℕ) (slots : List U256) (s : S) → Ended → Type 0
   Walked memory slots s (Ended.Once sp pc gas) = (rest : List ℕ) × At memory slots s sp pc gas rest × Fresh code pc rest × Dark starts pc rest
-  Walked memory slots s (Ended.Pause sp pc gas) = (rest : List ℕ) × At memory slots s sp pc gas rest × Dark starts pc rest
   Walked memory slots s (Ended.Open sp pc gas) = At memory slots s sp pc gas []
-  Walked memory slots s (Ended.Warm sp pc gas) = At memory slots s sp pc gas [] × (lit starts pc ≡ true)
   Walked memory slots s (Ended.Halt _) = Runs code rules Stop does from first halts
   Walked memory slots s (Ended.Stop sp pc gas) = Runs code rules Stop does from first (leaves Stop (machine base memory slots sp pc gas) s)
   Walked memory slots s (Ended.Leave sp pc gas) = Runs code rules Stop does from first (leaves (way s) (machine base memory slots sp pc gas) s)
@@ -173,8 +165,6 @@ pub record Stands {S : Type 0} (rule : S → Type 0) (bottom : S → ℕ) (base 
 abbrev pub Settled : (old new : Ended) → Turn → Option (ℕ × ℕ × ℕ) → Type 0
 Settled old new (Turn.On sp pc gas) result = (new ≡ old) × (result ≡ Some (sp, pc, gas))
 Settled old new (Turn.Open sp pc gas) result = (new ≡ Ended.Open sp pc gas) × (result ≡ None)
-Settled old new (Turn.Warm sp pc gas) result = (new ≡ Ended.Warm sp pc gas) × (result ≡ None)
-Settled old new (Turn.Pause sp pc gas) result = (new ≡ Ended.Pause sp pc gas) × (result ≡ None)
 Settled old new (Turn.Halt reason) result = (new ≡ Ended.Halt reason) × (result ≡ None)
 Settled old new (Turn.Stop sp pc gas) result = (new ≡ Ended.Stop sp pc gas) × (result ≡ None)
 Settled old new (Turn.Leave sp pc gas) result = (new ≡ Ended.Leave sp pc gas) × (result ≡ None)
@@ -182,7 +172,6 @@ Settled old new Turn.Astray result = (new ≡ Ended.Astray) × (result ≡ None)
 
 abbrev pub answered : (sp pc gas : ℕ) → Reached → Turn
 answered sp pc gas Reached.On = Turn.On sp pc gas
-answered sp pc gas Reached.Pause = Turn.Pause sp pc gas
 answered sp pc gas (Reached.Halt reason) = Turn.Halt reason
 answered sp pc gas Reached.Leave = Turn.Leave sp pc gas
 

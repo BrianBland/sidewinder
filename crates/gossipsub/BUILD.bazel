@@ -3,8 +3,8 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 rattle_library(
     name = "gossipsub",
     crate_features = ["rattle"],
-    unproved_tests = ["tests", "vectors"],
-    deps = ["@rattle//library/std", "//crates/keyed", "//crates/protobuf", "//crates/sha256", "//crates/snappy"],
+    unproved_tests = ["tests", "vectors", "protobuf_tests", "protobuf_vectors"],
+    deps = ["@rattle//library/std", "//crates/keyed", "//crates/sha256", "//crates/snappy"],
 )
 
 rattle_test(

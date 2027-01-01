@@ -1,13 +1,8 @@
 from Rattle.rlp.specs use Framed, Reading, all_encoded, encoded, sequence
 from Rattle.snap.specs.Reading use Shown, number, text
-from Rattle.snap.types use message-GetAccountRange as GetAccountRange, message-HashRequest as HashRequest, message-HeaderRequest as HeaderRequest, message-StorageRequest as StorageRequest
+from Rattle.snap.types use message-GetAccountRange as GetAccountRange, message-HashRequest as HashRequest, message-StorageRequest as StorageRequest
 from RattleGenerated.Prelude use List, None, Option, Some, [], cond, eqb, length, ℕ, ◌++◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌
 from native.List use replicate
-
--- caps/snap.md: the ids of snap/1 go from 0 up to that of TrieNodes, those of snap/2 up to that of BlockAccessLists. The ids of the
--- next protocol on the connection begin right behind them.
-abbrev pub last_message : (version : ℕ) → ℕ
-last_message version = cond (eqb version 1) 7 9
 
 -- A list that was opened: nothing of it is read, and every item of it is whole.
 pub record Whole (it : Reading) : Type 0 where
@@ -93,17 +88,9 @@ pub record HashesAsked (bytes : List ℕ) (r : HashRequest Reading) : Type 0 whe
   pub bytes_small : r.bytes < 2 ^ 64
   pub is : bytes ≡ hashes_asked r.request_id r.hashes.payload r.bytes
 
--- [request id, [first block, how many, how many to leave out between two, whether towards the first block]]
-abbrev pub headers_asked : HeaderRequest → List ℕ
-headers_asked r = numbered r.request_id
-    (sequence (encoded (text r.start) ++ (encoded (number r.count) ++ (encoded (number r.skip) ++ encoded (number (cond r.reverse 1 0))))))
-
-pub record HeadersAsked (bytes : List ℕ) (r : HeaderRequest) : Type 0 where
-  pub id_small : r.request_id < 2 ^ 64
-  pub start_size : length r.start ≡ 32
-  pub count_small : r.count < 2 ^ 64
-  pub skip_small : r.skip < 2 ^ 64
-  pub is : bytes ≡ headers_asked r
+-- [request id, [first block, how many, none left out between two, towards the first block]]
+abbrev pub headers_asked : (id : ℕ) (start : List ℕ) (count : ℕ) → List ℕ
+headers_asked id start count = numbered id (sequence (encoded (text start) ++ (encoded (number count) ++ (encoded (number 0) ++ encoded (number 1)))))
 
 -- A bound that is left out is an empty string.
 abbrev pub bound : Option (List ℕ) → List ℕ

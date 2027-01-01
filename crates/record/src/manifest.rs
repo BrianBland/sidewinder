@@ -137,6 +137,19 @@ pub struct Manifest {
     pub alloc: Allocator,
 }
 
+impl Manifest {
+    pub fn empty() -> Manifest {
+        Manifest {
+            head: BlockInfo { number: 0, hash: [0u8; 32], parent_hash: [0u8; 32] },
+            accounts: (Segment::new(0, 0, KIND_ACCOUNT), 0),
+            small: (Segment::new(0, 0, KIND_SMALL), 0),
+            code_len: 0,
+            wal_first: 1,
+            alloc: Allocator::new(),
+        }
+    }
+}
+
 pub fn code_len(bytes: &[u8]) -> Option<u64> {
     Some(get_u64(bytes.first_chunk::<META_FIXED>()?, META_CODE))
 }

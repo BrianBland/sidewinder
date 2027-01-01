@@ -22,7 +22,7 @@ fn bytes_that_are_no_state_of_this_network_are_refused_by_name() {
     assert_eq!(anchor::read(&network, &bytes, 1).err(), Some(Fault::OtherNetwork));
     bytes[8..40].copy_from_slice(&network.genesis_validators_root);
     assert_eq!(anchor::read(&network, &bytes, 1).err(), Some(Fault::OldFork));
-    let slot = network.fork_epoch(beacon::config::Fork::Gloas) * 32;
+    let slot = network.forks.gloas.epoch * 32;
     bytes[40..48].copy_from_slice(&slot.to_le_bytes());
     assert_eq!(anchor::slot_in(&bytes), Some(slot));
     assert_eq!(anchor::read(&network, &bytes, 1).err(), Some(Fault::NotAState));
@@ -47,7 +47,7 @@ fn what_waits_wakes_once_in_order_and_the_oldest_leaves_a_full_room() {
 }
 
 fn record(slot: u64, parent: u8, decisions: [Root; 3]) -> Record {
-    Record { slot: slot, parent: [parent; 32], hash: [0; 32], parent_hash: [0; 32], decisions: decisions, slashed: vec![slot as u32], status: Status::Imported, payload: Payload::NotValidated, offer: None }
+    Record { slot: slot, parent: [parent; 32], hash: [0; 32], parent_hash: [0; 32], decisions: decisions, status: Status::Imported, payload: Payload::NotValidated, offer: None }
 }
 
 #[test]
@@ -83,7 +83,6 @@ fn a_valid_payload_vouches_for_its_ancestors_and_a_refused_block_is_remembered()
     facts.fail(&[5; 32]);
     assert!(facts.has_failed(&[5; 32]) && gossiprules::Chain::status(&facts, &[5; 32]) == Status::Failed);
     assert_eq!(gossiprules::Chain::status(&facts, &[6; 32]), Status::Unknown);
-    assert_eq!((facts.slashed_before(&[4; 32], 0), facts.slashed_before(&[4; 32], 1)), (vec![4], vec![]));
 }
 
 fn held(facts: &Facts, roots: std::ops::RangeInclusive<u8>) -> Vec<u8> {
@@ -92,7 +91,8 @@ fn held(facts: &Facts, roots: std::ops::RangeInclusive<u8>) -> Vec<u8> {
 
 #[test]
 fn a_full_house_of_records_loses_what_lies_beside_the_justified_block_and_then_the_oldest_side_blocks() {
-    let mut facts = Facts::new(8, Checkpoint { epoch: 0, root: [1; 32] }).limited_to(12);
+    let mut facts = Facts::new(8, Checkpoint { epoch: 0, root: [1; 32] });
+    facts.limit(12);
     facts.put([1; 32], record(0, 0, [[1; 32]; 3]));
     for own in 2..=7u8 {
         facts.put([own; 32], record(own as u64 - 1, own - 1, [[1; 32]; 3]));

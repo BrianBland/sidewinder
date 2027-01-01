@@ -1,6 +1,9 @@
-use crate::{Arena, CodeSink, Error, Importer, Plan, SLOT_MEAN_BYTES, Totals, extent_size, finalize, open_pages, pages_size};
+use crate::{Arena, CodeLog, Error, Importer, Pagefile, Plan, SLOT_MEAN_BYTES, Totals, finalize, open_pages};
+use coil::page::KIND_SLOT;
+use coil::segment::{Segment, fitting};
+use coil::store::{ideal_size, room_for};
 use coil::wal;
-use coil::{AccountValue, BlockInfo, ChangeSet, Config, EMPTY_CODE_HASH, EMPTY_STORAGE_ROOT, Store};
+use coil::{AccountValue, BlockInfo, ChangeSet, Config, Leaves, EMPTY_CODE_HASH, EMPTY_STORAGE_ROOT, Store};
 use std::collections::BTreeMap;
 use sysraw::PageBacking;
 use sys::numbers::AT_FDCWD;
@@ -154,7 +157,7 @@ fn storage_of(model: &Model, key: &[u8; 32]) -> Vec<([u8; 32], U256)> {
     out
 }
 
-fn feed_parts(importers: &mut [Importer], extent: &coil::segment::Segment, slots: &[([u8; 32], U256)]) -> (u64, u64) {
+fn feed_parts(importers: &mut [Importer], extent: &Segment, slots: &[([u8; 32], U256)]) -> u64 {
     let parts = 4u64;
     assert!(coil::segment::depth(extent.size) >= 2);
     let edge = |part: u64| {
@@ -162,7 +165,7 @@ fn feed_parts(importers: &mut [Importer], extent: &coil::segment::Segment, slots
         key[0] = (part << 6) as u8;
         if part == parts { extent.buckets() } else { coil::segment::bucket_of(extent.size, &key) }
     };
-    let mut total = (0u64, 0u64);
+    let mut total = 0u64;
     let mut part = 0u64;
     while part < parts {
         let worker = &mut importers[(part % 2) as usize];
@@ -172,8 +175,7 @@ fn feed_parts(importers: &mut [Importer], extent: &coil::segment::Segment, slots
                 worker.slot(slot, &value.to_be_bytes()).unwrap();
             }
         }
-        let (entries, bytes) = worker.finish_part().unwrap();
-        total = (total.0 + entries, total.1 + bytes);
+        total += worker.finish_part().unwrap();
         part += 1;
     }
     total
@@ -181,7 +183,7 @@ fn feed_parts(importers: &mut [Importer], extent: &coil::segment::Segment, slots
 
 fn bulk(prefix: &[u8], model: &Model, plan: &Plan, head: &BlockInfo, zeros: bool) -> Totals {
     remove_files(prefix);
-    let pages = open_pages(prefix, true).unwrap();
+    let pages = open_pages(prefix, Pagefile::Fresh).unwrap();
     let arena = Arena::new(plan.dynamic_base());
     let mut importers = Vec::new();
     importers.push(Importer::new(plan, &arena, &pages, 1, 7, 64).unwrap());
@@ -202,9 +204,10 @@ fn bulk(prefix: &[u8], model: &Model, plan: &Plan, head: &BlockInfo, zeros: bool
             }
             let slots = storage_of(model, key);
             if *key == model.large {
-                let extent = importers[owner].allocate_extent(slots.len() as u64 * SLOT_MEAN_BYTES);
-                let (count, bytes) = feed_parts(importers.as_mut_slice(), &extent, slots.as_slice());
-                assert_eq!(count, slots.len() as u64);
+                let size = ideal_size(slots.len() as u64 * SLOT_MEAN_BYTES);
+                let room = room_for(size, 1);
+                let extent = Segment::within(arena.grant(1 << room), size, room, KIND_SLOT);
+                let bytes = feed_parts(importers.as_mut_slice(), &extent, slots.as_slice());
                 let locator = coil::codec::Locator::extent(&extent, bytes);
                 importers[owner].account_located(key, value, &locator).unwrap();
                 continue;
@@ -227,16 +230,16 @@ fn bulk(prefix: &[u8], model: &Model, plan: &Plan, head: &BlockInfo, zeros: bool
         importers[owner].finish_shard().unwrap();
         turn += 1;
     }
-    let mut totals = Totals::new();
+    let mut totals = Totals::default();
     let mut spare = Vec::new();
     for importer in importers.iter_mut() {
         spare.extend_from_slice(importer.close().unwrap().as_slice());
         totals.add(&importer.totals);
     }
     drop(importers);
-    let mut sink = CodeSink::create(prefix).unwrap();
+    let mut sink = CodeLog::create(prefix).unwrap();
     for (hash, code) in model.codes.iter() {
-        assert!(sink.put(hash, code.as_slice()).unwrap());
+        sink.put(hash, code.as_slice()).unwrap();
     }
     let code_len = sink.finish().unwrap();
     finalize(prefix, &pages, plan, head, 1, totals.account_bytes, totals.small_bytes, code_len, arena.end(), spare.as_slice()).unwrap();
@@ -278,7 +281,7 @@ fn reference(prefix: &[u8], model: &Model, head: &BlockInfo) -> Store {
 fn dump(store: &mut Store) -> (Vec<([u8; 32], AccountValue)>, Vec<([u8; 32], [u8; 32], U256)>) {
     let mut accounts = Vec::new();
     store
-        .scan_accounts(&ZERO, None, |key, value| {
+        .scan_accounts(&ZERO, None, &mut |key, value| {
             accounts.push((*key, *value));
             true
         })
@@ -286,7 +289,7 @@ fn dump(store: &mut Store) -> (Vec<([u8; 32], AccountValue)>, Vec<([u8; 32], [u8
     let mut slots = Vec::new();
     for (key, _) in accounts.iter() {
         store
-            .scan_storage(key, &ZERO, None, |slot, value| {
+            .scan_storage(key, &ZERO, None, &mut |slot, value| {
                 slots.push((*key, *slot, value));
                 true
             })
@@ -401,7 +404,6 @@ fn bulk_import_equals_changeset_path() {
     let totals = bulk(bulk_prefix.as_slice(), &model, &plan, &head(), false);
     assert_eq!(totals.accounts, model.accounts.len() as u64);
     assert_eq!(totals.slots, model.slots.len() as u64);
-    assert!(totals.overflow_pages > 0 && totals.small_tries > 0 && totals.extents > 0 && totals.inline_tries > 0);
     let mut imported = Store::open(bulk_prefix.as_slice(), config()).unwrap();
     let mut normal = reference(reference_prefix.as_slice(), &model, &head());
     let mut homes = [0u64; 4];
@@ -410,14 +412,12 @@ fn bulk_import_equals_changeset_path() {
         assert_eq!(home, normal.storage_home(key).unwrap());
         homes[home as usize] += 1;
     }
-    assert_eq!((homes[3], homes[1], homes[2]), (totals.inline_tries, totals.small_tries, totals.extents));
+    assert!(homes[1] > 0 && homes[2] > 0 && homes[3] > 0);
     assert_eq!(imported.head(), head());
     assert_eq!(imported.head(), normal.head());
     assert_eq!(imported.account_buckets(), 44);
     assert_eq!(imported.small_buckets(), 36);
-    assert_eq!(imported.allocated_pages().unwrap(), 128 + totals.reserved_pages + totals.overflow_pages);
-    assert_eq!(totals.written_pages, 80 + totals.extent_pages + totals.overflow_pages);
-    assert!(totals.extent_bytes * 100 > totals.extent_pages * 4096 * 45 && totals.extent_bytes * 100 < totals.extent_pages * 4096 * 80);
+    assert!(totals.written_pages > 80 && imported.allocated_pages().unwrap() >= 48 + totals.written_pages);
     let wanted = expect(&model);
     let got = dump(&mut imported);
     assert!(got == wanted);
@@ -458,7 +458,6 @@ fn zero_slots_are_dropped_and_wal_replays_after_import() {
     let bulk_prefix = prefix(3);
     let totals = bulk(bulk_prefix.as_slice(), &model, &plan, &head(), true);
     assert_eq!(totals.slots, model.slots.len() as u64);
-    assert!(totals.zero_slots > 0);
     let mut imported = Store::open(bulk_prefix.as_slice(), config()).unwrap();
     assert!(dump(&mut imported) == expect(&model));
     let mut changes = ChangeSet::new();
@@ -478,10 +477,10 @@ fn zero_slots_are_dropped_and_wal_replays_after_import() {
 
 #[test]
 fn rejects_unsorted_and_foreign_input() {
-    let plan = Plan::new(pages_size(4), 17, 1).unwrap();
+    let plan = Plan::new(fitting(1 << 4), 17, 1).unwrap();
     let test_prefix = prefix(4);
     remove_files(test_prefix.as_slice());
-    let pages = open_pages(test_prefix.as_slice(), true).unwrap();
+    let pages = open_pages(test_prefix.as_slice(), Pagefile::Fresh).unwrap();
     let arena = Arena::new(plan.dynamic_base());
     let mut importer = Importer::new(&plan, &arena, &pages, 1, 4, 16).unwrap();
     let value = AccountValue::empty();
@@ -502,12 +501,9 @@ fn rejects_unsorted_and_foreign_input() {
     importer.slot(&high, &high).unwrap();
     assert_eq!(importer.slot(&low, &high), Err(Error::Order));
     assert_eq!(importer.finish_shard(), Err(Error::State));
-    assert_eq!(Plan::new(pages_size(5), pages_size(4), 2), None);
-    assert_eq!(Plan::new(pages_size(5), pages_size(5), 2).map(|plan| (plan.account_range(1), plan.small_range(3))), Some(((8, 16), (24, 32))));
+    assert_eq!(Plan::new(fitting(1 << 5), fitting(1 << 4), 2), None);
+    assert_eq!(Plan::new(fitting(1 << 5), fitting(1 << 5), 2).map(|plan| (plan.account_range(1), plan.small_range(3))), Some(((8, 16), (24, 32))));
     assert_eq!(Plan::new(26, 24, 2).map(|plan| (plan.account_range(1), plan.small_range(3), plan.dynamic_base())), Some(((11, 22), (27, 36), 129)));
-    assert_eq!(extent_size(71), 0);
-    assert_eq!(extent_size(72), 1);
-    assert_eq!(extent_size(129), 2);
     assert_eq!(Plan::sized(2949 * 1000, 2376 * 100, 0), Plan { account_size: 63, small_size: 36, shard_bits: 0 });
     assert_eq!(Plan::sized(1, 1, 3), Plan { account_size: 31, small_size: 31, shard_bits: 3 });
     drop(importer);

@@ -1,7 +1,6 @@
 #![dialect(Rust)]
 #![never_panics]
 
-mod bits;
 mod deflate;
 mod huffman;
 
@@ -26,6 +25,12 @@ pub enum Error {
     InvalidDistance,
     ChecksumMismatch,
     OutputLimit,
+}
+
+impl From<lsbits::Truncated> for Error {
+    fn from(_: lsbits::Truncated) -> Error {
+        Error::Truncated
+    }
 }
 
 const ADLER_MODULUS: u32 = 65521;

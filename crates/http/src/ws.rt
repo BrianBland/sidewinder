@@ -1,0 +1,273 @@
+#![dialect(Rust)]
+pub const CLOSE_NORMAL: u16 = 1000;
+pub const CLOSE_PROTOCOL_ERROR: u16 = 1002;
+pub const CLOSE_INVALID_DATA: u16 = 1007;
+pub const CLOSE_MESSAGE_TOO_BIG: u16 = 1009;
+
+pub const MAX_CONTROL_PAYLOAD: usize = 125;
+
+const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+const BASE64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Opcode {
+    Continuation,
+    Text,
+    Binary,
+    Close,
+    Ping,
+    Pong,
+}
+
+impl Opcode {
+    pub fn of(bits: u8) -> Option<Opcode> {
+        match bits {
+            0x0 => Some(Opcode::Continuation),
+            0x1 => Some(Opcode::Text),
+            0x2 => Some(Opcode::Binary),
+            0x8 => Some(Opcode::Close),
+            0x9 => Some(Opcode::Ping),
+            0xA => Some(Opcode::Pong),
+            _ => None,
+        }
+    }
+
+    pub fn bits(self) -> u8 {
+        match self {
+            Opcode::Continuation => 0x0,
+            Opcode::Text => 0x1,
+            Opcode::Binary => 0x2,
+            Opcode::Close => 0x8,
+            Opcode::Ping => 0x9,
+            Opcode::Pong => 0xA,
+        }
+    }
+
+    fn is_control(self) -> bool {
+        matches!(self, Opcode::Close | Opcode::Ping | Opcode::Pong)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Frame {
+    pub fin: bool,
+    pub opcode: Opcode,
+    pub mask: [u8; 4],
+    pub payload_start: usize,
+    pub total_len: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FrameStep {
+    NeedMore,
+    Frame(Frame),
+    Error(u16),
+}
+
+fn sha1_compress(state: &mut [u32; 5], block: &[u8; 64]) {
+    let mut w = [0u32; 80];
+    let mut index: usize = 0;
+    while index < 16 {
+        let at = index * 4;
+        w[index] = u32::from_be_bytes([block[at], block[at + 1], block[at + 2], block[at + 3]]);
+        index += 1;
+    }
+    while index < 80 {
+        w[index] = (w[index - 3] ^ w[index - 8] ^ w[index - 14] ^ w[index - 16]).rotate_left(1);
+        index += 1;
+    }
+    let mut a = state[0];
+    let mut b = state[1];
+    let mut c = state[2];
+    let mut d = state[3];
+    let mut e = state[4];
+    let mut round: usize = 0;
+    while round < 80 {
+        let (f, k) = if round < 20 {
+            ((b & c) | ((!b) & d), 0x5A827999u32)
+        } else if round < 40 {
+            (b ^ c ^ d, 0x6ED9EBA1u32)
+        } else if round < 60 {
+            ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32)
+        } else {
+            (b ^ c ^ d, 0xCA62C1D6u32)
+        };
+        let temp = a
+            .rotate_left(5)
+            .wrapping_add(f)
+            .wrapping_add(e)
+            .wrapping_add(k)
+            .wrapping_add(w[round]);
+        e = d;
+        d = c;
+        c = b.rotate_left(30);
+        b = a;
+        a = temp;
+        round += 1;
+    }
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+    state[4] = state[4].wrapping_add(e);
+}
+
+pub(crate) fn sha1_for_ws_accept_key_not_for_security(input: &[u8]) -> [u8; 20] {
+    let mut state: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let mut offset: usize = 0;
+    while input.len() - offset >= 64 {
+        let mut block = [0u8; 64];
+        block.copy_from_slice(&input[offset..offset + 64]);
+        sha1_compress(&mut state, &block);
+        offset += 64;
+    }
+    let rem = input.len() - offset;
+    let mut tail = [0u8; 64];
+    tail[0..rem].copy_from_slice(&input[offset..input.len()]);
+    tail[rem] = 0x80;
+    if rem >= 56 {
+        sha1_compress(&mut state, &tail);
+        tail = [0u8; 64];
+    }
+    let bit_len = (input.len() as u64).wrapping_mul(8).to_be_bytes();
+    tail[56..64].copy_from_slice(&bit_len);
+    sha1_compress(&mut state, &tail);
+    let mut out = [0u8; 20];
+    let mut index: usize = 0;
+    while index < 5 {
+        let bytes = state[index].to_be_bytes();
+        let at = index * 4;
+        out[at] = bytes[0];
+        out[at + 1] = bytes[1];
+        out[at + 2] = bytes[2];
+        out[at + 3] = bytes[3];
+        index += 1;
+    }
+    out
+}
+
+pub(crate) fn sextet(alphabet: &[u8; 64], byte: u8) -> Option<usize> {
+    alphabet.iter().position(|symbol| *symbol == byte)
+}
+
+pub fn is_valid_key(key: &[u8]) -> bool {
+    match key.split_at_checked(21) {
+        Some((digits, [last, b'=', b'='])) => digits.iter().all(|digit| sextet(BASE64_ALPHABET, *digit).is_some()) && sextet(BASE64_ALPHABET, *last).is_some_and(|value| value & 0x0f == 0),
+        _ => false,
+    }
+}
+
+pub(crate) fn base64_encode(bytes: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(28);
+    for group in bytes.chunks(3) {
+        let byte = |index: usize| group.get(index).copied().unwrap_or(0) as usize;
+        let bits = byte(0) << 16 | byte(1) << 8 | byte(2);
+        out.push(BASE64_ALPHABET[bits >> 18 & 0x3f]);
+        out.push(BASE64_ALPHABET[bits >> 12 & 0x3f]);
+        out.push(if group.len() > 1 { BASE64_ALPHABET[bits >> 6 & 0x3f] } else { b'=' });
+        out.push(if group.len() > 2 { BASE64_ALPHABET[bits & 0x3f] } else { b'=' });
+    }
+    out
+}
+
+pub fn accept_key(client_key: &[u8]) -> Vec<u8> {
+    let mut combined: Vec<u8> = Vec::with_capacity(client_key.len() + WS_GUID.len());
+    combined.extend_from_slice(client_key);
+    combined.extend_from_slice(WS_GUID);
+    base64_encode(sha1_for_ws_accept_key_not_for_security(combined.as_slice()).as_slice())
+}
+
+pub fn is_valid_utf8(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).is_ok()
+}
+
+fn is_valid_close_code(code: u16) -> bool {
+    matches!(code, 1000..=1003 | 1007..=1011 | 3000..=4999)
+}
+
+pub fn close_code(payload: &[u8]) -> u16 {
+    match payload {
+        [] => CLOSE_NORMAL,
+        [high, low, reason @ ..] if is_valid_close_code(u16::from_be_bytes([*high, *low])) => {
+            if is_valid_utf8(reason) { u16::from_be_bytes([*high, *low]) } else { CLOSE_INVALID_DATA }
+        }
+        _ => CLOSE_PROTOCOL_ERROR,
+    }
+}
+
+pub fn parse_frame(input: &[u8], max_payload: usize) -> FrameStep
+    ensures { (frame : _) → result ≡ types.ws-FrameStep.Frame frame → (frame.payload_start ≤ frame.total_len) × (frame.total_len ≤ length input.now) }
+{
+    if input.len() < 2 {
+        return FrameStep::NeedMore;
+    }
+    let (b0, b1) = (input[0], input[1]);
+    let Some(opcode) = Opcode::of(b0 & 0x7f) else {
+        return FrameStep::Error(CLOSE_PROTOCOL_ERROR);
+    };
+    let fin = (b0 & 0x80) != 0;
+    let is_masked = (b1 & 0x80) != 0;
+    let len7 = (b1 & 0x7f) as usize;
+    if !is_masked || (opcode.is_control() && (!fin || len7 > MAX_CONTROL_PAYLOAD)) {
+        return FrameStep::Error(CLOSE_PROTOCOL_ERROR);
+    }
+    let (header_len, payload_len): (usize, u64) = if len7 < 126 {
+        (2, len7 as u64)
+    } else if len7 == 126 {
+        if input.len() < 4 {
+            return FrameStep::NeedMore;
+        }
+        let extended = u16::from_be_bytes([input[2], input[3]]) as u64;
+        if extended < 126 {
+            return FrameStep::Error(CLOSE_PROTOCOL_ERROR);
+        }
+        (4, extended)
+    } else {
+        if input.len() < 10 {
+            return FrameStep::NeedMore;
+        }
+        let extended = u64::from_be_bytes([input[2], input[3], input[4], input[5], input[6], input[7], input[8], input[9]]);
+        if (extended >> 63) != 0 || extended < 65536 {
+            return FrameStep::Error(CLOSE_PROTOCOL_ERROR);
+        }
+        (10, extended)
+    };
+    if !opcode.is_control() && payload_len > max_payload as u64 {
+        return FrameStep::Error(CLOSE_MESSAGE_TOO_BIG);
+    }
+    let payload_start = header_len + 4;
+    let Some(total_len) = payload_start.checked_add(payload_len as usize) else {
+        return FrameStep::Error(CLOSE_MESSAGE_TOO_BIG);
+    };
+    if input.len() < total_len {
+        return FrameStep::NeedMore;
+    }
+    let mask = [input[header_len], input[header_len + 1], input[header_len + 2], input[header_len + 3]];
+    FrameStep::Frame(Frame { fin, opcode, mask, payload_start, total_len })
+}
+
+pub fn unmask(payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
+    payload.iter().enumerate().map(|(index, byte)| *byte ^ mask[index & 3]).collect()
+}
+
+pub fn write_frame_head(out: &mut Vec<u8>, opcode: Opcode, payload_len: usize) {
+    out.push(0x80 | opcode.bits());
+    if payload_len < 126 {
+        out.push(payload_len as u8);
+    } else if payload_len <= 65535 {
+        out.push(126);
+        out.extend_from_slice(&(payload_len as u16).to_be_bytes());
+    } else {
+        out.push(127);
+        out.extend_from_slice(&(payload_len as u64).to_be_bytes());
+    }
+}
+
+pub fn control_frame(opcode: Opcode, payload: &[u8]) -> Vec<u8> {
+    let payload = &payload[..payload.len().min(MAX_CONTROL_PAYLOAD)];
+    let mut out: Vec<u8> = Vec::with_capacity(2 + payload.len());
+    write_frame_head(&mut out, opcode, payload.len());
+    out.extend_from_slice(payload);
+    out
+}

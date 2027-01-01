@@ -1,6 +1,6 @@
-"""A Base follower that reads L1 only from the Ethereum node: batches in calldata and blobs, a deposit, a reorg, finality.
+"""A Base follower with the Ethereum node as its only peer: batches in calldata and blobs, a deposit, a reorg, finality.
 
-It reads once over RPC and the beacon routes, and once as a peer over devp2p, where the test says which blocks are confirmed.
+Blocks and receipts come over devp2p. The test says which blocks are confirmed and lays the blobs down as files, as the light client would.
 
 The L1 chain is made here, block by block, with its own roots, so the node checks all of it.
 The L2 blocks are stand-ins without execution (tools/node/l1_feed.rs); reading and deriving is the code of the Base node.
@@ -20,19 +20,17 @@ import unittest
 import zlib
 
 here = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, here)
+sys.path[:0] = [here, os.path.dirname(here)]
+from ethereum import Key, keccak, rlp_bytes, rlp_list, rlp_uint
 from engine_test import SECRET, ZERO, free_port
 from ethereum_test import EthereumNode
-from keys import keccak
-from ws_test import rlp_bytes, rlp_list, rlp_uint
+from serve_verify import list_root, nibbles, root_of
 
 CHAIN = 1337
 SLOT = 12
+BLOCKS = 5 * SLOT
 GWEI = 10**9
 LIMIT = 30_000_000
-PRIME = 2**256 - 2**32 - 977
-ORDER = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
-POINT = (0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798, 0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8)
 INBOX = bytes.fromhex("ff" + "00" * 17 + "1337")
 PORTAL = bytes.fromhex("a0" * 20)
 MINER = bytes.fromhex("c0" * 20)
@@ -43,72 +41,6 @@ DEPOSITED = keccak(b"TransactionDeposited(address,address,uint256,bytes)")
 PORTAL_CODE = bytes.fromhex("365f5f37" + "5f" + "73") + TARGET + b"\x73" + USER + b"\x7f" + DEPOSITED + bytes.fromhex("365fa400")
 EMPTY_ROOT = keccak(b"\x80")
 NO_CODE = keccak(b"")
-
-
-def add(a, b):
-    if a is None or b is None:
-        return a or b
-    if a[0] == b[0] and (a[1] + b[1]) % PRIME == 0:
-        return None
-    slope = (3 * a[0] * a[0] * pow(2 * a[1], -1, PRIME) if a == b else (b[1] - a[1]) * pow(b[0] - a[0], -1, PRIME)) % PRIME
-    x = (slope * slope - a[0] - b[0]) % PRIME
-    return x, (slope * (a[0] - x) - a[1]) % PRIME
-
-
-def times(point, by):
-    out = None
-    while by:
-        if by & 1:
-            out = add(out, point)
-        point, by = add(point, point), by >> 1
-    return out
-
-
-class Key:
-    def __init__(self, secret):
-        self.secret = secret
-        x, y = times(POINT, secret)
-        self.address = keccak(x.to_bytes(32, "big") + y.to_bytes(32, "big"))[12:]
-
-    def sign(self, digest):
-        once = int.from_bytes(hashlib.sha256(self.secret.to_bytes(32, "big") + digest).digest(), "big") % ORDER
-        x, y = times(POINT, once)
-        r = x % ORDER
-        s = pow(once, -1, ORDER) * (int.from_bytes(digest, "big") + r * self.secret) % ORDER
-        odd = y & 1
-        if s > ORDER // 2:
-            s, odd = ORDER - s, odd ^ 1
-        return [rlp_uint(odd), rlp_uint(r), rlp_uint(s)]
-
-
-def compact(path, leaf):
-    flag = 2 * leaf + len(path) % 2
-    nibbles = ([flag] if len(path) % 2 else [flag, 0]) + path
-    return bytes(nibbles[at] << 4 | nibbles[at + 1] for at in range(0, len(nibbles), 2))
-
-
-def trie_node(items):
-    if len(items) == 1:
-        return rlp_list([rlp_bytes(compact(items[0][0], True)), rlp_bytes(items[0][1])])
-    shared = len(os.path.commonprefix([path for path, _ in items]))
-    if shared:
-        return rlp_list([rlp_bytes(compact(items[0][0][:shared], False)), linked([(path[shared:], value) for path, value in items])])
-    branches = [[(path[1:], value) for path, value in items if path[0] == nibble] for nibble in range(16)]
-    return rlp_list([linked(branch) if branch else b"\x80" for branch in branches] + [b"\x80"])
-
-
-def linked(items):
-    raw = trie_node(items)
-    return raw if len(raw) < 32 else rlp_bytes(keccak(raw))
-
-
-def trie_root(pairs):
-    items = [([nibble for byte in key for nibble in (byte >> 4, byte & 15)], value) for key, value in pairs]
-    return keccak(trie_node(items)) if items else EMPTY_ROOT
-
-
-def list_root(raws):
-    return trie_root([(rlp_uint(at), raw) for at, raw in enumerate(raws)])
 
 
 def bloom_of(parts):
@@ -155,7 +87,7 @@ class Maker:
 
     def state_root(self, accounts):
         held = [(keccak(address), rlp_list([rlp_uint(nonce), rlp_uint(balance), rlp_bytes(EMPTY_ROOT), rlp_bytes(keccak(code) if code else NO_CODE)])) for address, (nonce, balance, code) in accounts.items()]
-        return trie_root(held)
+        return root_of(sorted((nibbles(key), value) for key, value in held))
 
     def header(self, parent, number, time, miner, state, sent, received, bloom, used, mix, base_fee, blob_gas, beacon_root):
         fields = [rlp_bytes(part) for part in (parent, keccak(b"\xc0"), miner, state, sent, received, bloom)]
@@ -171,8 +103,7 @@ class Maker:
         fields = [rlp_uint(value) for value in (CHAIN, nonce, GWEI, 2 * base_fee + GWEI, 2_000_000)] + [rlp_bytes(send.to), rlp_uint(0), rlp_bytes(send.data), rlp_list([])]
         if send.blobs:
             fields += [rlp_uint(GWEI), rlp_list([rlp_bytes(name) for name in send.blobs])]
-        kind = b"\x03" if send.blobs else b"\x02"
-        return kind + rlp_list(fields + self.key.sign(keccak(kind + rlp_list(fields))))
+        return self.key.signed(b"\x03" if send.blobs else b"\x02", fields)
 
     def cost(self, send):
         zeros = send.data.count(0)
@@ -234,22 +165,6 @@ def opaque(mint, value, gas, data):
     return (32).to_bytes(32, "big") + len(inner).to_bytes(32, "big") + inner + bytes(-len(inner) % 32)
 
 
-def store_blobs(directory, slot, root, blobs):
-    table = b"SWBLOB01" + slot.to_bytes(8, "little") + root + len(blobs).to_bytes(4, "little")
-    for place, (name, blob) in enumerate(blobs):
-        table += name + keccak_of_blob(blob) + place.to_bytes(4, "little")
-    path = os.path.join(directory, "blobs", str(slot // 7200))
-    os.makedirs(path, exist_ok=True)
-    with open(os.path.join(path, "%d.blobs" % slot), "wb") as out:
-        out.write(table + keccak(table) + b"".join(blob for _, blob in blobs))
-
-
-def keccak_of_blob(blob, held={}):
-    if blob not in held:
-        held[blob] = keccak(blob)
-    return held[blob]
-
-
 class Layer2:
     def __init__(self, l1, first):
         self.l1, self.first = l1, first
@@ -263,9 +178,9 @@ class Layer2:
     def batches(self, tag, numbers):
         out = []
         for number in numbers:
-            origin = self.l1[number * 2 // SLOT]
-            sent = [b"\x02" + tag + bytes([number]) * 40, b"\x01" + tag + bytes([number])]
-            fields = [rlp_bytes(self.names[number - 1]), rlp_uint(origin.number), rlp_bytes(origin.hash), rlp_uint(self.first.time + 2 * number), rlp_list([rlp_bytes(raw) for raw in sent])]
+            origin = self.l1[number // BLOCKS]
+            sent = [b"\x02" + tag + bytes([number % 256]) * 40, b"\x01" + tag + bytes([number % 256])]
+            fields = [rlp_bytes(self.names[number - 1]), rlp_uint(origin.number), rlp_bytes(origin.hash), rlp_uint(self.first.time + number // 5), rlp_list([rlp_bytes(raw) for raw in sent])]
             out.append(b"\x00" + rlp_list(fields))
             self.name(number, origin)
             self.sent[number] = sent
@@ -336,94 +251,75 @@ class BaseReadsTheEthereumNode(unittest.TestCase):
     def compare(self, layer, numbers, l1):
         for number in numbers:
             name, origin, sent = self.feed.built[number]
-            block = l1[number * 2 // SLOT]
+            block = l1[number // BLOCKS]
             self.assertEqual((name, origin), (text(layer.names[number]), block.number))
             info = block.time.to_bytes(8, "big") + block.number.to_bytes(8, "big") + block.base_fee.to_bytes(32, "big") + (1).to_bytes(32, "big") + block.hash
             self.assertIn(info, sent[0], number)
-            deposits = 1 + (number == 12)
+            deposits = 2 + (number == 2 * BLOCKS)
             self.assertEqual(sent[deposits:], layer.sent.get(number, []), number)
-            if deposits == 2:
-                self.assertIn(b"a deposit on the private chain", sent[1])
-                self.assertIn(USER, sent[1])
+            if deposits == 3:
+                self.assertIn(b"a deposit on the private chain", sent[2])
+                self.assertIn(USER, sent[2])
 
-    def over_rpc(self):
-        beacon = free_port()
-        self.node = EthereumNode(self.binary, self.directory, "node", ["--beacon-listen", "127.0.0.1:%d" % beacon])
-        return lambda: ["--l1", "http://127.0.0.1:%d" % self.node.http, "--l1-beacon", "http://127.0.0.1:%d" % beacon]
-
-    def over_the_network(self):
-        port, own = free_port(), os.path.join(self.directory, "follower")
-        self.node = EthereumNode(self.binary, self.directory, "node", ["--peers", "2", "--p2p-port", str(port)])
-        os.mkdir(own)
-        enode = "enode://%s@127.0.0.1:%s" % self.node.wait_log(r"^I\tp2p\tlistening\t(\w+)\t(\d+)$").groups()
-        return lambda: ["--l1", "network", "--l1-genesis", os.path.join(self.directory, "genesis.json"), "--directory", own, "--l1-peer", enode]
-
-    def follow(self, age, connect, tell, keep):
+    def test_safe_and_final_blocks_come_from_a_peer_and_what_is_confirmed(self):
         now = int(time.time())
-        maker = Maker(now - now % SLOT - age)
+        maker = Maker(now - now % SLOT - 9 * SLOT)
         first = maker.start()
         l1 = [first]
         l1.append(maker.next(l1[-1], b"a", []))
         l1.append(maker.next(l1[-1], b"a", [Send(PORTAL, opaque(5, 3, 100_000, b"a deposit on the private chain"))]))
         l1.append(maker.next(l1[-1], b"a", []))
         layer = Layer2(l1, first)
-        l1.append(maker.next(l1[-1], b"a", [Send(INBOX, frame_of(layer.batches(b"a", range(2, 18))))]))
+        l1.append(maker.next(l1[-1], b"a", [Send(INBOX, frame_of(layer.batches(b"a", range(2, 180))))]))
         l1.append(maker.next(l1[-1], b"a", []))
         shared, names = l1[:6], dict(layer.names)
-        blob = blob_of(frame_of(layer.batches(b"a", range(18, 30))))
+        blob = blob_of(frame_of(layer.batches(b"a", range(180, 300))))
         name = self.blob_name(blob)
         l1.append(maker.next(l1[-1], b"a", [Send(INBOX, b"", [name])]))
         l1.append(maker.next(l1[-1], b"a", []))
         l1.append(maker.next(l1[-1], b"a", []))
-        store_blobs(os.path.join(self.directory, "node"), 6, l1[7].beacon_root, [(name, blob)])
         with open(os.path.join(self.directory, "genesis.json"), "w") as out:
             json.dump(maker.genesis(), out)
         with open(os.path.join(self.directory, "jwt"), "w") as out:
             out.write(SECRET.hex())
-        told = connect()
+        port, own = free_port(), os.path.join(self.directory, "follower")
+        self.node = EthereumNode(self.binary, self.directory, "node", ["--peers", "2", "--p2p-port", str(port)])
         self.addCleanup(self.node.stop)
-        keep(6, l1[7].beacon_root, name, blob)
+        self.node.wait_log(r"^I\tp2p\tlistening\t(\w+)\t(\d+)$")
+        enode = subprocess.run([self.binary, "enode", os.path.join(self.directory, "node"), "127.0.0.1:%d" % port], check=True, capture_output=True, text=True).stdout.strip()
+        os.makedirs(os.path.join(own, "blobs"))
+        with open(os.path.join(own, "blobs", "6-%s-%s" % (l1[7].beacon_root.hex(), name.hex())), "wb") as out:
+            out.write(blob)
         self.assertEqual(self.node.call("eth_getBlockByNumber", "0x0", False, public=True)["hash"], text(first.hash))
         for block in l1[1:]:
             self.give(block)
         self.choose(l1[8], l1[5])
-        self.feed = Feed(self.binary, *told(), "--inbox", text(INBOX), "--batcher", text(maker.key.address), "--portal", text(PORTAL))
+        self.feed = Feed(self.binary, "--l1-genesis", os.path.join(self.directory, "genesis.json"), "--directory", own, "--l1-peer", enode, "--inbox", text(INBOX), "--batcher", text(maker.key.address), "--portal", text(PORTAL))
         self.addCleanup(self.feed.stop)
-        tell("final", l1[5])
-        tell("head", l1[8])
-        self.feed.until("safe", "29", text(layer.names[29]), "6")
+        self.feed.tell("final", l1[5])
+        self.feed.tell("head", l1[8])
+        self.feed.until("safe", "299", text(layer.names[299]), "6")
         self.feed.until("seen", "8")
-        self.compare(layer, range(1, 30), l1)
+        self.compare(layer, range(1, 300), l1)
         other = Layer2(shared, first)
-        other.names = {number: digest for number, digest in names.items() if number < 18}
-        other.sent = {number: sent for number, sent in layer.sent.items() if number < 18}
+        other.names = {number: digest for number, digest in names.items() if number < 180}
+        other.sent = {number: sent for number, sent in layer.sent.items() if number < 180}
         shared.append(maker.next(shared[-1], b"b", []))
-        shared.append(maker.next(shared[-1], b"b", [Send(INBOX, frame_of(other.batches(b"b", range(18, 25))))]))
-        shared.append(maker.next(shared[-1], b"b", [Send(INBOX, frame_of(other.batches(b"b", range(25, 39))))]))
+        shared.append(maker.next(shared[-1], b"b", [Send(INBOX, frame_of(other.batches(b"b", range(180, 250))))]))
+        shared.append(maker.next(shared[-1], b"b", [Send(INBOX, frame_of(other.batches(b"b", range(250, 390))))]))
         shared.append(maker.next(shared[-1], b"b", []))
         for block in shared[6:]:
             self.give(block)
         self.choose(shared[9], shared[5])
-        tell("head", shared[9])
-        self.feed.until("rewound", "17")
-        self.feed.until("safe", "38", text(other.names[38]), "8")
+        self.feed.tell("head", shared[9])
+        self.feed.until("rewound", "179")
+        self.feed.until("safe", "389", text(other.names[389]), "8")
         self.feed.until("seen", "9")
-        self.compare(other, range(1, 39), shared)
+        self.compare(other, range(1, 390), shared)
         self.choose(shared[9], shared[9])
-        tell("final", shared[9])
-        self.feed.until("finalized", "38", text(other.names[38]), patience=90)
+        self.feed.tell("final", shared[9])
+        self.feed.until("finalized", "389", text(other.names[389]), patience=90)
         self.assertFalse([line for line in self.feed.heard if line[0] == "note"], self.feed.heard)
-
-    def test_safe_and_final_blocks_come_from_our_l1_alone(self):
-        self.follow(5000, self.over_rpc, lambda word, block: None, lambda slot, root, name, blob: None)
-
-    def test_safe_and_final_blocks_come_from_a_peer_and_what_is_confirmed(self):
-        def keep(slot, root, name, blob):
-            kept = os.path.join(self.directory, "follower", "blobs")
-            os.mkdir(kept)
-            with open(os.path.join(kept, "%d-%s-%s" % (slot, root.hex(), name.hex())), "wb") as out:
-                out.write(blob)
-        self.follow(9 * SLOT, self.over_the_network, lambda word, block: self.feed.tell(word, block), keep)
 
 
 if __name__ == "__main__":

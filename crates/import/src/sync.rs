@@ -1,18 +1,17 @@
 use crate::arena::{Arena, Pages, Run};
-use crate::finish::{CodeLog, finalize, open_pages, reopen_pages};
+use crate::finish::{CodeLog, Pagefile, finalize, open_pages};
 use crate::importer::{Importer, Totals};
 use crate::plan::{Plan, SLOT_MEAN_BYTES};
 use crate::{Error, from_coil};
 use coil::codec::{ACCOUNT_MAX, LOCATOR_EXTENT, Locator, checksum, compare, decode_account, encode_account, push_u32, push_u64};
-use coil::io::{io, path, read_full, write_all};
-use coil::map::lock;
+use coil::io::{io, locked, path, read_full, write_all};
 use coil::page;
 use coil::page::KIND_SLOT;
 use coil::segment::{self, Segment};
 use coil::store::{ideal_size, room_for};
-use coil::{AccountValue, BlockInfo, ChangeSet, PAGE_SIZE, Store};
+use coil::{AccountValue, BlockInfo, ChangeSet, Leaves, PAGE_SIZE, Store};
 use keyed::HashMap;
-use rootd::RootState;
+use rootd::{Planting, RootState};
 use snap::range::Cell;
 use snap::sync::{Batch, LANE_PARTS, LargeResume, LargeStart, Order, PartSlots, Pivot, Resume};
 use snap::work::slot_value;
@@ -27,20 +26,21 @@ const REC_PLAN: u8 = 1;
 const REC_SEAL: u8 = 2;
 const REC_LARGE: u8 = 3;
 const REC_PART: u8 = 4;
-const REC_LARGE_DONE: u8 = 5;
-const REC_FINISHED: u8 = 6;
-const REC_RUNS: u8 = 7;
-const RUN_BYTES: usize = 16;
+const REC_FINISHED: u8 = 5;
+const REC_RUNS: u8 = 6;
 const CELLS_ACCOUNTS: u8 = 1;
 const CELLS_STORAGE: u8 = 2;
 const CHAIN_HEADER: u8 = 1;
 const CHAIN_LIST: u8 = 2;
 const CHAIN_HEAD: usize = 45;
 const LSN: u64 = 1;
-const ACCOUNT_MEAN_BYTES: u64 = 72;
-const SMALL_SHARE: u64 = 24;
-const SMALL_MEAN_BYTES: u64 = 320;
 const ANY_TRANSACTIONS: usize = 1 << 20;
+
+#[derive(Clone, Copy, Default)]
+struct Region {
+    at: u64,
+    len: u64,
+}
 
 struct Reader<'a> {
     bytes: &'a [u8],
@@ -74,14 +74,13 @@ impl<'a> Reader<'a> {
     }
 
     fn keys(&mut self) -> Option<Vec<[u8; 32]>> {
-        let count = self.u32()? as usize;
-        let mut out = Vec::new();
-        let mut index = 0usize;
-        while index < count {
-            out.push(self.key()?);
-            index += 1;
-        }
-        Some(out)
+        let count = self.u32()?;
+        (0..count).map(|_| self.key()).collect()
+    }
+
+    fn region(&mut self) -> Option<Region> {
+        let region = Region { at: self.u64()?, len: self.u64()? };
+        region.at.checked_add(region.len).map(|_| region)
     }
 }
 
@@ -92,34 +91,23 @@ fn push_keys(out: &mut Vec<u8>, keys: &[[u8; 32]]) {
     }
 }
 
-fn push_cell(out: &mut Vec<u8>, cell: &Cell) -> Result<(), Error> {
-    push_u64(out, cell.prefix);
-    out.push(cell.branch as u8);
-    let mut bytes = [0u8; 32];
-    match cell.node.as_hash() {
-        Some(hash) => {
-            out.push(32);
-            bytes = hash;
-        }
-        None => {
-            let inline = cell.node.inline_node();
-            if inline.len() > 32 {
-                return Err(Error::State);
-            }
-            out.push(inline.len() as u8);
-            for (dst, &src) in bytes.iter_mut().zip(inline.iter()) {
-                *dst = src;
-            }
-        }
-    }
-    out.extend_from_slice(bytes.as_slice());
-    push_u32(out, cell.leaves);
-    Ok(())
+fn push_region(out: &mut Vec<u8>, region: Region) {
+    push_u64(out, region.at);
+    push_u64(out, region.len);
 }
 
 fn push_cells(out: &mut Vec<u8>, cells: &[Cell]) -> Result<(), Error> {
+    push_u32(out, cells.len() as u32);
     for cell in cells.iter() {
-        push_cell(out, cell)?;
+        push_u64(out, cell.prefix);
+        out.push(cell.branch as u8);
+        let hash = cell.node.as_hash();
+        let node = hash.as_ref().map_or(cell.node.inline_node(), |hash| hash.as_slice());
+        let mut bytes = [0u8; 32];
+        bytes.get_mut(0..node.len()).ok_or(Error::State)?.copy_from_slice(node);
+        out.push(node.len() as u8);
+        out.extend_from_slice(bytes.as_slice());
+        push_u32(out, cell.leaves);
     }
     Ok(())
 }
@@ -137,9 +125,6 @@ fn read_cell(reader: &mut Reader) -> Option<Seed> {
     let len = reader.u8()? as usize;
     let bytes = reader.key()?;
     let leaves = reader.u32()? as u64;
-    if len > 32 {
-        return None;
-    }
     let node = if len == 32 { NodeRef::hash(&bytes) } else { NodeRef::of_node(bytes.get(0..len)?) };
     Some(Seed { prefix, node, branch, leaves })
 }
@@ -204,16 +189,13 @@ struct Log {
 }
 
 impl Log {
-    fn append(&mut self, kind: u8, arena_end: u64, body: &[u8]) -> Result<(), Error> {
-        self.write(kind, arena_end, body)?;
+    fn append(&mut self, record: &Record, arena_end: u64) -> Result<(), Error> {
+        self.write(record, arena_end)?;
         from_coil(io(sys::file::fsync(self.fd)))
     }
 
-    fn write(&mut self, kind: u8, arena_end: u64, body: &[u8]) -> Result<(), Error> {
-        let mut inner: Vec<u8> = Vec::with_capacity(body.len() + 9);
-        inner.push(kind);
-        push_u64(&mut inner, arena_end);
-        inner.extend_from_slice(body);
+    fn write(&mut self, record: &Record, arena_end: u64) -> Result<(), Error> {
+        let inner = record.encode(arena_end);
         let mut bytes: Vec<u8> = Vec::with_capacity(inner.len() + 12);
         push_u32(&mut bytes, inner.len() as u32);
         push_u64(&mut bytes, checksum(inner.as_slice()));
@@ -239,57 +221,172 @@ struct Entry {
 struct Chain {
     fd: i32,
     len: u64,
-    headers: HashMap<u64, Entry>,
-    lists: HashMap<u64, Entry>,
+    entries: HashMap<(u8, u64), Entry>,
 }
 
 struct LargeState {
     start: LargeStart,
     segment: Segment,
-    done: Vec<bool>,
-    cells: Vec<(u64, u64)>,
-    entries: u64,
+    parts: Vec<Option<Region>>,
     bytes: u64,
-    closed: bool,
 }
 
-#[derive(Clone, Copy)]
-struct Sealed {
-    shard: u64,
-    cells: (u64, u64),
-}
-
+#[derive(Default)]
 struct State {
     plan: Option<(snap::sync::Plan, Plan)>,
-    seals: Vec<Sealed>,
+    seals: HashMap<u64, Region>,
     larges: Vec<LargeState>,
-    owed: Vec<[u8; 32]>,
-    stored: Vec<[u8; 32]>,
-    accounts: u64,
-    slots: u64,
     account_bytes: u64,
     small_bytes: u64,
-    pages: u64,
+    code_len: u64,
     spare: Vec<(u64, u64)>,
     reached: u64,
     finished: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Counts {
-    pub accounts: u64,
-    pub slots: u64,
-    pub account_bytes: u64,
-    pub small_bytes: u64,
-    pub pages: u64,
-    pub sealed: u64,
-    pub larges: u64,
-    pub end_page: u64,
+impl State {
+    fn take(&mut self, record: &Record) -> Option<()> {
+        match *record {
+            Record::Plan { plan, sized } => {
+                if self.plan.replace((plan, sized)).is_some() {
+                    return None;
+                }
+            }
+            Record::Seal { shard, pivot, account_bytes, small_bytes, code_len, cells, .. } => {
+                if self.seals.insert(shard, cells).is_some() {
+                    return None;
+                }
+                self.reached = self.reached.max(pivot);
+                self.account_bytes += account_bytes;
+                self.small_bytes += small_bytes;
+                self.code_len = code_len;
+            }
+            Record::Large { start, segment } => {
+                if start.id != self.larges.len() as u64 || start.part_bits > 8 {
+                    return None;
+                }
+                self.larges.push(LargeState { start, segment, parts: vec![None; 1usize << start.part_bits], bytes: 0 });
+            }
+            Record::Part { large, part, pivot, bytes, cells } => {
+                let large = self.larges.get_mut(usize::try_from(large).ok()?)?;
+                if large.parts.get_mut(part as usize)?.replace(cells).is_some() {
+                    return None;
+                }
+                large.bytes += bytes;
+                self.reached = self.reached.max(pivot);
+            }
+            Record::Runs(_) => {}
+            Record::Finished => self.finished = true,
+        }
+        Some(())
+    }
+
+    fn regions(&self) -> impl Iterator<Item = &Region> {
+        self.seals.values().chain(self.larges.iter().flat_map(|large| large.parts.iter().flatten()))
+    }
+}
+
+enum Record {
+    Plan { plan: snap::sync::Plan, sized: Plan },
+    Seal { shard: u64, pivot: u64, account_bytes: u64, small_bytes: u64, code_len: u64, cells: Region, owed: Vec<[u8; 32]>, stored: Vec<[u8; 32]> },
+    Large { start: LargeStart, segment: Segment },
+    Part { large: u64, part: u32, pivot: u64, bytes: u64, cells: Region },
+    Runs(Vec<Run>),
+    Finished,
+}
+
+impl Record {
+    fn kind(&self) -> u8 {
+        match self {
+            Record::Plan { .. } => REC_PLAN,
+            Record::Seal { .. } => REC_SEAL,
+            Record::Large { .. } => REC_LARGE,
+            Record::Part { .. } => REC_PART,
+            Record::Runs(_) => REC_RUNS,
+            Record::Finished => REC_FINISHED,
+        }
+    }
+
+    fn encode(&self, arena_end: u64) -> Vec<u8> {
+        let mut out = vec![self.kind()];
+        push_u64(&mut out, arena_end);
+        match self {
+            Record::Plan { plan, sized } => {
+                push_u64(&mut out, plan.first.number);
+                out.extend_from_slice(plan.first.hash.as_slice());
+                push_u64(&mut out, plan.accounts);
+                out.extend_from_slice(&[plan.depth, plan.shard_bits, sized.account_size, sized.small_size]);
+            }
+            Record::Seal { shard, pivot, account_bytes, small_bytes, code_len, cells, owed, stored } => {
+                for number in [shard, pivot, account_bytes, small_bytes, code_len] {
+                    push_u64(&mut out, *number);
+                }
+                push_region(&mut out, *cells);
+                push_keys(&mut out, owed);
+                push_keys(&mut out, stored);
+            }
+            Record::Large { start, segment } => {
+                push_u64(&mut out, start.id);
+                out.extend_from_slice(start.account.as_slice());
+                push_u64(&mut out, start.slots);
+                out.extend_from_slice(&[start.depth, start.part_bits]);
+                push_u64(&mut out, segment.base);
+                out.extend_from_slice(&[segment.size, segment.room]);
+            }
+            Record::Part { large, part, pivot, bytes, cells } => {
+                push_u64(&mut out, *large);
+                push_u32(&mut out, *part);
+                push_u64(&mut out, *pivot);
+                push_u64(&mut out, *bytes);
+                push_region(&mut out, *cells);
+            }
+            Record::Runs(runs) => {
+                push_u32(&mut out, runs.len() as u32);
+                for run in runs.iter() {
+                    push_u64(&mut out, run.first);
+                    push_u32(&mut out, run.slot as u32);
+                    push_u32(&mut out, run.count as u32);
+                }
+            }
+            Record::Finished => {}
+        }
+        out
+    }
+
+    fn decode(kind: u8, reader: &mut Reader) -> Option<Record> {
+        Some(match kind {
+            REC_PLAN => {
+                let first = Pivot { number: reader.u64()?, hash: reader.key()? };
+                let plan = snap::sync::Plan { first, accounts: reader.u64()?, depth: reader.u8()?, shard_bits: reader.u8()? };
+                Record::Plan { plan, sized: Plan::new(reader.u8()?, reader.u8()?, plan.shard_bits)? }
+            }
+            REC_SEAL => Record::Seal {
+                shard: reader.u64()?,
+                pivot: reader.u64()?,
+                account_bytes: reader.u64()?,
+                small_bytes: reader.u64()?,
+                code_len: reader.u64()?,
+                cells: reader.region()?,
+                owed: reader.keys()?,
+                stored: reader.keys()?,
+            },
+            REC_LARGE => {
+                let start = LargeStart { id: reader.u64()?, account: reader.key()?, slots: reader.u64()?, depth: reader.u8()?, part_bits: reader.u8()? };
+                Record::Large { start, segment: Segment::within(reader.u64()?, reader.u8()?, reader.u8()?, KIND_SLOT) }
+            }
+            REC_PART => Record::Part { large: reader.u64()?, part: reader.u32()?, pivot: reader.u64()?, bytes: reader.u64()?, cells: reader.region()? },
+            REC_RUNS => {
+                let count = reader.u32()?;
+                Record::Runs((0..count).map(|_| Some(Run { first: reader.u64()?, slot: reader.u32()? as u64, count: reader.u32()? as u64 })).collect::<Option<Vec<Run>>>()?)
+            }
+            REC_FINISHED => Record::Finished,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Planted {
-    pub cells: u64,
     pub tries: u64,
     pub skipped: u64,
     pub scanned: bool,
@@ -310,24 +407,7 @@ pub struct Shared {
 }
 
 fn held<T>(lock: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, Error> {
-    match lock.lock() {
-        Ok(guard) => Ok(guard),
-        Err(_) => Err(Error::State),
-    }
-}
-
-fn blank_state() -> State {
-    State { plan: None, seals: Vec::new(), larges: Vec::new(), owed: Vec::new(), stored: Vec::new(), accounts: 0, slots: 0, account_bytes: 0, small_bytes: 0, pages: 0, spare: Vec::new(), reached: 0, finished: false }
-}
-
-fn store_plan(plan: &snap::sync::Plan) -> Plan {
-    let account_bytes = plan.accounts.saturating_mul(ACCOUNT_MEAN_BYTES);
-    let small_bytes = plan.accounts / SMALL_SHARE * SMALL_MEAN_BYTES;
-    Plan::sized(account_bytes, small_bytes, plan.shard_bits)
-}
-
-fn large_segment(base: u64, size: u8, room: u8) -> Segment {
-    Segment::within(base, size, room, KIND_SLOT)
+    lock.lock().map_err(|_| Error::State)
 }
 
 fn large_size(start: &LargeStart) -> u8 {
@@ -357,14 +437,8 @@ fn find_account(pages: &Pages, accounts: &Segment, key: &[u8; 32], buffer: &mut 
 }
 
 fn relocate(pages: &Pages, accounts: &Segment, key: &[u8; 32], base: u64, bytes: u64, buffer: &mut [u8]) -> Result<bool, Error> {
-    let (id, index) = match find_account(pages, accounts, key, buffer)? {
-        Some(found) => found,
-        None => return Ok(false),
-    };
-    let (value, mut locator) = match decode_account(page::value_at(buffer, index)) {
-        Some(found) => found,
-        None => return Err(Error::State),
-    };
+    let Some((id, index)) = find_account(pages, accounts, key, buffer)? else { return Ok(false) };
+    let (value, mut locator) = decode_account(page::value_at(buffer, index)).ok_or(Error::State)?;
     if locator.kind != LOCATOR_EXTENT || locator.base != base {
         return Ok(false);
     }
@@ -411,7 +485,7 @@ impl Shared {
             let name = path(prefix, suffix);
             let _ = sys::file::unlinkat(AT_FDCWD, name.as_slice(), 0);
         }
-        let mut pages = open_pages(prefix, true)?;
+        let mut pages = open_pages(prefix, Pagefile::Fresh)?;
         pages.keep_runs();
         let sink = CodeLog::create(prefix)?;
         let log = open_file(prefix, b".sync".as_slice(), true)?.ok_or(Error::State)?;
@@ -427,8 +501,8 @@ impl Shared {
             settling: Mutex::new(()),
             log: Mutex::new(Log { fd: log, len: 0 }),
             codes: Mutex::new(Codes { sink: Some(sink), fresh: Vec::new() }),
-            chain: Mutex::new(Chain { fd: chain, len: 0, headers: HashMap::default(), lists: HashMap::default() }),
-            state: Mutex::new(blank_state()),
+            chain: Mutex::new(Chain { fd: chain, len: 0, entries: HashMap::default() }),
+            state: Mutex::new(State::default()),
         })
     }
 
@@ -438,94 +512,64 @@ impl Shared {
             None => return Ok(None),
         };
         let bytes = read_whole(log)?;
-        let mut state = blank_state();
+        let mut state = State::default();
         let mut arena_end = 0u64;
-        let mut code_len = 0u64;
-        let mut cells_len = 0u64;
-        let mut wire: Vec<(u64, u64)> = Vec::new();
         let mut runs: Vec<Run> = Vec::new();
+        let (mut owed, mut stored) = (Vec::new(), Vec::new());
         let mut at = 0usize;
         while let Some((inner, next_at)) = next_log_record(bytes.as_slice(), at) {
             let mut reader = Reader { bytes: inner, at: 0 };
             let kind = reader.u8().ok_or(Error::Manifest)?;
-            let end = reader.u64().ok_or(Error::Manifest)?;
-            if end > arena_end {
-                arena_end = end;
-            }
-            if kind == REC_RUNS {
-                read_runs(&mut reader, &mut runs).ok_or(Error::Manifest)?;
-            } else {
-                Shared::replay_record(&mut state, kind, &mut reader, &mut code_len, &mut cells_len, &mut wire).ok_or(Error::Manifest)?;
+            arena_end = arena_end.max(reader.u64().ok_or(Error::Manifest)?);
+            let record = Record::decode(kind, &mut reader).ok_or(Error::Manifest)?;
+            state.take(&record).ok_or(Error::Manifest)?;
+            match record {
+                Record::Runs(found) => runs.extend(found),
+                Record::Seal { owed: more, stored: kept, .. } => {
+                    owed.extend(more);
+                    stored.extend(kept);
+                }
+                _ => {}
             }
             at = next_at;
         }
-        let (plan, sized) = match state.plan {
-            Some(plan) => plan,
-            None => {
-                let _ = sys::file::close(log);
-                return Ok(None);
-            }
+        let Some((plan, sized)) = state.plan else {
+            let _ = sys::file::close(log);
+            return Ok(None);
         };
-        for large in state.larges.iter_mut() {
-            if !large.done.iter().any(|done| !*done) {
-                large.closed = true;
-            }
-        }
         drop(bytes);
         from_coil(io(sys::file::ftruncate(log, at as u64)))?;
-        let mut pages = reopen_pages(prefix, !state.finished)?;
+        let mut pages = open_pages(prefix, Pagefile::Kept)?;
         pages.keep_runs();
         for run in runs.iter() {
             pages.lay(run)?;
         }
-        let sink = if state.finished { None } else { Some(CodeLog::open(prefix, code_len)?) };
+        let sink = if state.finished { None } else { Some(CodeLog::open(prefix, state.code_len)?) };
         let cells = open_file(prefix, b".cells".as_slice(), false)?.ok_or(Error::Manifest)?;
         let chain = open_file(prefix, b".chain".as_slice(), !state.finished)?.ok_or(Error::Manifest)?;
-        let mut links = Chain { fd: chain, len: 0, headers: HashMap::default(), lists: HashMap::default() };
-        if state.finished {
-            let bytes = read_whole(chain)?;
-            let mut reader = Reader { bytes: bytes.as_slice(), at: 0 };
-            loop {
-                let start = reader.at;
-                let entry = match (reader.u8(), reader.u64(), reader.key(), reader.u32()) {
-                    (Some(kind), Some(number), Some(hash), Some(len)) => (kind, number, hash, len),
-                    _ => break,
-                };
-                if reader.take(entry.3 as usize).is_none() {
-                    break;
-                }
-                let place = Entry { at: (start + CHAIN_HEAD) as u64, len: entry.3, hash: entry.2 };
-                if entry.0 == CHAIN_HEADER {
-                    links.headers.insert(entry.1, place);
-                } else if entry.0 == CHAIN_LIST {
-                    links.lists.insert(entry.1, place);
-                } else {
-                    return Err(Error::Manifest);
-                }
-                links.len = reader.at as u64;
+        let mut links = Chain { fd: chain, len: 0, entries: HashMap::default() };
+        let bytes = read_whole(chain)?;
+        let mut reader = Reader { bytes: bytes.as_slice(), at: 0 };
+        while let Some((kind, number, entry)) = next_link(&mut reader) {
+            if kind != CHAIN_HEADER && kind != CHAIN_LIST {
+                return Err(Error::Manifest);
             }
+            links.entries.insert((kind, number), entry);
+            links.len = reader.at as u64;
         }
-        let mut stored = std::mem::take(&mut state.stored);
         stored.sort();
-        let mut owed = std::mem::take(&mut state.owed);
         owed.sort();
         owed.dedup();
         owed.retain(|key| stored.binary_search(key).is_err());
-        let sealed: Vec<u64> = state.seals.iter().map(|s| s.shard).collect();
-        if state.larges.len() != wire.len() {
-            return Err(Error::Manifest);
-        }
-        let mut larges: Vec<LargeResume> = Vec::with_capacity(state.larges.len());
-        for (large, &(slots, bytes)) in state.larges.iter().zip(wire.iter()) {
-            larges.push(LargeResume { start: large.start, done: large.done.clone(), slots, bytes });
-        }
+        let sealed: Vec<u64> = state.seals.keys().copied().collect();
+        let larges = state.larges.iter().map(|large| LargeResume { start: large.start, done: large.parts.iter().map(Option::is_some).collect() }).collect();
         let resume = Resume { plan, sealed, owed, codes: stored, larges, reached: state.reached };
-        let dynamic = sized.dynamic_base();
+        let cells_len = state.regions().map(|region| region.at + region.len).fold(0, u64::max);
         let shared = Shared {
             prefix: prefix.to_vec(),
             pages,
             patch: Mutex::new(page_scratch()?),
-            arena: Arena::new(if arena_end > dynamic { arena_end } else { dynamic }),
+            arena: Arena::new(arena_end.max(sized.dynamic_base())),
             cells_fd: cells,
             cells_len: AtomicU64::new(cells_len),
             settling: Mutex::new(()),
@@ -537,104 +581,13 @@ impl Shared {
         Ok(Some((shared, resume)))
     }
 
-    fn replay_record(state: &mut State, kind: u8, reader: &mut Reader, code_len: &mut u64, cells_len: &mut u64, wire: &mut Vec<(u64, u64)>) -> Option<()> {
-        if kind == REC_PLAN {
-            let number = reader.u64()?;
-            let hash = reader.key()?;
-            let accounts = reader.u64()?;
-            let account_bytes = reader.u64()?;
-            let depth = reader.u8()?;
-            let shard_bits = reader.u8()?;
-            let account_size = reader.u8()?;
-            let small_size = reader.u8()?;
-            let plan = snap::sync::Plan { first: Pivot { number, hash }, accounts, account_bytes, depth, shard_bits };
-            state.plan = Some((plan, Plan::new(account_size, small_size, shard_bits)?));
-        } else if kind == REC_SEAL {
-            let shard = reader.u64()?;
-            let _low = reader.u64()?;
-            let high = reader.u64()?;
-            if high > state.reached {
-                state.reached = high;
-            }
-            state.accounts += reader.u64()?;
-            state.slots += reader.u64()?;
-            state.account_bytes += reader.u64()?;
-            state.small_bytes += reader.u64()?;
-            state.pages += reader.u64()?;
-            *code_len = reader.u64()?;
-            let cells_at = reader.u64()?;
-            let cells = reader.u64()?;
-            let cells_end = cells_at.checked_add(cells)?;
-            if cells_end > *cells_len {
-                *cells_len = cells_end;
-            }
-            let owed = reader.keys()?;
-            let stored = reader.keys()?;
-            state.owed.extend_from_slice(owed.as_slice());
-            state.stored.extend_from_slice(stored.as_slice());
-            state.seals.push(Sealed { shard, cells: (cells_at, cells) });
-        } else if kind == REC_LARGE {
-            let id = reader.u64()?;
-            let shard = reader.u64()?;
-            let account = reader.key()?;
-            let slots = reader.u64()?;
-            let bytes = reader.u64()?;
-            let depth = reader.u8()?;
-            let part_bits = reader.u8()?;
-            let base = reader.u64()?;
-            let size = reader.u8()?;
-            let room = reader.u8()?;
-            if id != state.larges.len() as u64 || part_bits > 8 {
-                return None;
-            }
-            let start = LargeStart { id, shard, account, slots, bytes, depth, part_bits };
-            let parts = 1usize << part_bits as u32;
-            state.larges.push(LargeState { start, segment: large_segment(base, size, room), done: vec![false; parts], cells: vec![(0u64, 0u64); parts], entries: 0, bytes: 0, closed: false });
-            wire.push((0, 0));
-        } else if kind == REC_PART {
-            let large = usize::try_from(reader.u64()?).ok()?;
-            let part = reader.u32()? as usize;
-            let pivot = reader.u64()?;
-            let entries = reader.u64()?;
-            let bytes = reader.u64()?;
-            let slots = reader.u64()?;
-            let wire_bytes = reader.u64()?;
-            let cells_at = reader.u64()?;
-            let cells = reader.u64()?;
-            let cells_end = cells_at.checked_add(cells)?;
-            let large_state = state.larges.get_mut(large)?;
-            let done_slot = large_state.done.get_mut(part)?;
-            if *done_slot {
-                return None;
-            }
-            let cell_slot = large_state.cells.get_mut(part)?;
-            let wire_slot = wire.get_mut(large)?;
-            if cells_end > *cells_len {
-                *cells_len = cells_end;
-            }
-            if pivot > state.reached {
-                state.reached = pivot;
-            }
-            *done_slot = true;
-            *cell_slot = (cells_at, cells);
-            large_state.entries += entries;
-            large_state.bytes += bytes;
-            wire_slot.0 += slots;
-            wire_slot.1 += wire_bytes;
-        } else if kind == REC_LARGE_DONE {
-            let large = usize::try_from(reader.u64()?).ok()?;
-            state.larges.get_mut(large)?.closed = true;
-        } else if kind == REC_FINISHED {
-            state.finished = true;
-        } else {
-            return None;
-        }
-        Some(())
+    fn record(&self, record: &Record) -> Result<(), Error> {
+        held(&self.state)?.take(record).ok_or(Error::State)?;
+        held(&self.log)?.append(record, self.arena.end())
     }
 
     fn plans(&self) -> Result<(snap::sync::Plan, Plan), Error> {
-        let state = held(&self.state)?;
-        state.plan.ok_or(Error::State)
+        held(&self.state)?.plan.ok_or(Error::State)
     }
 
     pub fn finished(&self) -> Result<bool, Error> {
@@ -643,31 +596,12 @@ impl Shared {
 
     pub fn newest_header(&self) -> Result<Option<Pivot>, Error> {
         let chain = held(&self.chain)?;
-        let mut newest: Option<Pivot> = None;
-        for (number, entry) in chain.headers.iter() {
-            if newest.map_or(true, |pivot| pivot.number < *number) {
-                newest = Some(Pivot { number: *number, hash: entry.hash });
-            }
-        }
-        Ok(newest)
+        let headers = chain.entries.iter().filter(|((kind, _), _)| *kind == CHAIN_HEADER);
+        Ok(headers.map(|((_, number), entry)| Pivot { number: *number, hash: entry.hash }).max_by_key(|pivot| pivot.number))
     }
 
     pub fn first(&self) -> Result<Pivot, Error> {
         Ok(self.plans()?.0.first)
-    }
-
-    pub fn counts(&self) -> Result<Counts, Error> {
-        let state = held(&self.state)?;
-        Ok(Counts {
-            accounts: state.accounts,
-            slots: state.slots,
-            account_bytes: state.account_bytes,
-            small_bytes: state.small_bytes,
-            pages: state.pages,
-            sealed: state.seals.len() as u64,
-            larges: state.larges.len() as u64,
-            end_page: self.arena.end(),
-        })
     }
 
     fn settle(&self) -> Result<(), Error> {
@@ -678,49 +612,37 @@ impl Shared {
         let _alone = held(&self.settling)?;
         let runs = self.pages.take_runs();
         sync(self.pages.fd)?;
-        if runs.len() == 0 {
+        if runs.is_empty() {
             return Ok(());
         }
-        let mut body: Vec<u8> = Vec::with_capacity(4 + runs.len() * RUN_BYTES);
-        push_u32(&mut body, runs.len() as u32);
-        for run in runs.iter() {
-            push_u64(&mut body, run.first);
-            push_u32(&mut body, run.slot as u32);
-            push_u32(&mut body, run.count as u32);
-        }
-        held(&self.log)?.write(REC_RUNS, self.arena.end(), body.as_slice())
+        held(&self.log)?.write(&Record::Runs(runs), self.arena.end())
     }
 
     pub fn locator_of(&self, key: &[u8; 32]) -> Result<Option<Locator>, Error> {
         let (_, sized) = self.plans()?;
-        let mut scratch = lock(&self.patch);
+        let mut scratch = locked(self.patch.lock());
         let buffer = unsafe { scratch.as_mut_slice() };
         let page_buf = buffer.get_mut(0..PAGE_SIZE).ok_or(Error::State)?;
-        let index = match find_account(&self.pages, &sized.accounts(), key, page_buf)? {
-            Some((_, index)) => index,
-            None => return Ok(None),
-        };
-        match decode_account(page::value_at(page_buf, index)) {
-            Some((_, locator)) => Ok(Some(locator)),
-            None => Err(Error::State),
-        }
+        let Some((_, index)) = find_account(&self.pages, &sized.accounts(), key, page_buf)? else { return Ok(None) };
+        let (_, locator) = decode_account(page::value_at(page_buf, index)).ok_or(Error::State)?;
+        Ok(Some(locator))
     }
 
-    fn put_cells(&self, cells: &[u8]) -> Result<(u64, u64), Error> {
-        if cells.len() == 0 {
-            return Ok((0, 0));
+    fn put_cells(&self, cells: &[u8]) -> Result<Region, Error> {
+        if cells.is_empty() {
+            return Ok(Region::default());
         }
-        let at = self.cells_len.fetch_add(cells.len() as u64, Ordering::SeqCst);
+        let len = cells.len() as u64;
+        let at = self.cells_len.fetch_add(len, Ordering::SeqCst);
         from_coil(write_all(self.cells_fd, cells, at))?;
         from_coil(io(sys::file::fsync(self.cells_fd)))?;
-        Ok((at, cells.len() as u64))
+        Ok(Region { at, len })
     }
 
     pub fn main(&self, order: Order) -> Result<(), Error> {
         match order {
             Order::Plan(plan) => self.planned(&plan),
             Order::Large(start) => self.large(&start),
-            Order::LargeDone { id, slots: _, bytes: _ } => self.large_done(id),
             Order::Code { hash, code } => self.code(&hash, code.as_slice()),
             Order::Header { number, hash, raw } => self.chained(CHAIN_HEADER, number, &hash, raw.as_slice()),
             Order::List { number, hash, raw } => self.chained(CHAIN_LIST, number, &hash, raw.as_slice()),
@@ -729,85 +651,26 @@ impl Shared {
     }
 
     fn planned(&self, plan: &snap::sync::Plan) -> Result<(), Error> {
-        let sized = store_plan(plan);
-        if Plan::new(sized.account_size, sized.small_size, sized.shard_bits).is_none() {
-            return Err(Error::Plan);
-        }
-        {
-            let mut state = held(&self.state)?;
-            if state.plan.is_some() {
-                return Err(Error::State);
-            }
-            state.plan = Some((*plan, sized));
-        }
+        let sized = Plan::for_accounts(plan.accounts, plan.shard_bits);
+        let sized = Plan::new(sized.account_size, sized.small_size, sized.shard_bits).ok_or(Error::Plan)?;
+        self.record(&Record::Plan { plan: *plan, sized })?;
         self.arena.start(sized.dynamic_base());
-        let mut body: Vec<u8> = Vec::new();
-        push_u64(&mut body, plan.first.number);
-        body.extend_from_slice(plan.first.hash.as_slice());
-        push_u64(&mut body, plan.accounts);
-        push_u64(&mut body, plan.account_bytes);
-        body.push(plan.depth);
-        body.push(plan.shard_bits);
-        body.push(sized.account_size);
-        body.push(sized.small_size);
-        held(&self.log)?.append(REC_PLAN, self.arena.end(), body.as_slice())
+        Ok(())
     }
 
     fn large(&self, start: &LargeStart) -> Result<(), Error> {
-        if start.part_bits > 8 {
-            return Err(Error::Plan);
-        }
         let size = large_size(start);
-        if segment::depth(size) < start.part_bits as u32 {
+        if start.part_bits > 8 || segment::depth(size) < start.part_bits as u32 {
             return Err(Error::Plan);
         }
         let room = room_for(size, 1);
-        let base = self.arena.grant(1u64 << room);
-        let parts = 1usize << start.part_bits as u32;
-        {
-            let mut state = held(&self.state)?;
-            if start.id != state.larges.len() as u64 {
-                return Err(Error::State);
-            }
-            state.larges.push(LargeState { start: *start, segment: large_segment(base, size, room), done: vec![false; parts], cells: vec![(0u64, 0u64); parts], entries: 0, bytes: 0, closed: false });
-        }
-        let mut body: Vec<u8> = Vec::new();
-        push_u64(&mut body, start.id);
-        push_u64(&mut body, start.shard);
-        body.extend_from_slice(start.account.as_slice());
-        push_u64(&mut body, start.slots);
-        push_u64(&mut body, start.bytes);
-        body.push(start.depth);
-        body.push(start.part_bits);
-        push_u64(&mut body, base);
-        body.push(size);
-        body.push(room);
-        held(&self.log)?.append(REC_LARGE, self.arena.end(), body.as_slice())
-    }
-
-    fn large_done(&self, id: u64) -> Result<(), Error> {
-        {
-            let mut state = held(&self.state)?;
-            let at = usize::try_from(id).map_err(|_| Error::State)?;
-            let large = state.larges.get_mut(at).ok_or(Error::State)?;
-            if large.done.iter().any(|done| !*done) {
-                return Err(Error::State);
-            }
-            large.closed = true;
-        }
-        let mut body: Vec<u8> = Vec::new();
-        push_u64(&mut body, id);
-        held(&self.log)?.append(REC_LARGE_DONE, self.arena.end(), body.as_slice())
+        let segment = Segment::within(self.arena.grant(1u64 << room), size, room, KIND_SLOT);
+        self.record(&Record::Large { start: *start, segment })
     }
 
     fn code(&self, hash: &[u8; 32], code: &[u8]) -> Result<(), Error> {
         let mut codes = held(&self.codes)?;
-        match &mut codes.sink {
-            Some(sink) => {
-                sink.put(hash, code)?;
-            }
-            None => return Err(Error::State),
-        }
+        codes.sink.as_mut().ok_or(Error::State)?.put(hash, code)?;
         codes.fresh.push(*hash);
         Ok(())
     }
@@ -823,21 +686,13 @@ impl Shared {
         from_coil(write_all(chain.fd, bytes.as_slice(), chain.len))?;
         let entry = Entry { at: chain.len + CHAIN_HEAD as u64, len: raw.len() as u32, hash: *hash };
         chain.len += bytes.len() as u64;
-        if kind == CHAIN_HEADER {
-            chain.headers.insert(number, entry);
-        } else {
-            chain.lists.insert(number, entry);
-        }
+        chain.entries.insert((kind, number), entry);
         Ok(())
     }
 
     fn chain_entry(&self, kind: u8, number: u64) -> Result<(Vec<u8>, [u8; 32]), Error> {
         let chain = held(&self.chain)?;
-        let found = if kind == CHAIN_HEADER { chain.headers.get(&number) } else { chain.lists.get(&number) };
-        let entry = match found {
-            Some(entry) => *entry,
-            None => return Err(Error::Missing(number)),
-        };
+        let entry = *chain.entries.get(&(kind, number)).ok_or(Error::Missing(number))?;
         let mut raw = vec![0u8; entry.len as usize];
         if from_coil(read_full(chain.fd, raw.as_mut_slice(), entry.at))? != raw.len() {
             return Err(Error::Missing(number));
@@ -847,105 +702,40 @@ impl Shared {
 
     fn locator(&self, large: u64) -> Result<Locator, Error> {
         let state = held(&self.state)?;
-        match state.larges.get(large as usize) {
-            Some(large) => Ok(Locator::extent(&large.segment, large.start.slots.saturating_mul(SLOT_MEAN_BYTES))),
-            None => Err(Error::State),
-        }
+        let large = state.larges.get(large as usize).ok_or(Error::State)?;
+        Ok(Locator::extent(&large.segment, large.start.slots.saturating_mul(SLOT_MEAN_BYTES)))
     }
 
     fn part_range(&self, large: u64, part: u32) -> Result<(Segment, u64, u64), Error> {
         let state = held(&self.state)?;
-        let large = match state.larges.get(large as usize) {
-            Some(large) => large,
-            None => return Err(Error::State),
-        };
-        let bits = large.start.part_bits;
-        let part = part as u64;
-        if part >= 1u64 << bits as u32 || *large.done.get(part as usize).ok_or(Error::State)? {
-            return Err(Error::State);
-        }
-        let size = large.segment.size;
+        let large = state.larges.get(large as usize).ok_or(Error::State)?;
+        let Some(None) = large.parts.get(part as usize) else { return Err(Error::State) };
+        let (size, bits, part) = (large.segment.size, large.start.part_bits, part as u64);
         let first = segment::bucket_of(size, &part_start(part, bits));
-        let end = if part + 1 == 1u64 << bits as u32 { large.segment.buckets() } else { segment::bucket_of(size, &part_start(part + 1, bits)) };
+        let end = if part + 1 == large.parts.len() as u64 { large.segment.buckets() } else { segment::bucket_of(size, &part_start(part + 1, bits)) };
         Ok((large.segment, first, end))
     }
 
-    fn part_done(&self, part: &PartSlots, entries: u64, bytes: u64, slots: u64, wire_bytes: u64, cells: &[u8]) -> Result<(), Error> {
-        let region = self.put_cells(cells)?;
+    fn part_done(&self, part: &PartSlots, bytes: u64, cells: &[u8]) -> Result<(), Error> {
+        let cells = self.put_cells(cells)?;
         self.settle()?;
-        {
-            let mut state = held(&self.state)?;
-            let large = match state.larges.get_mut(part.large as usize) {
-                Some(large) => large,
-                None => return Err(Error::State),
-            };
-            let done_slot = large.done.get_mut(part.part as usize).ok_or(Error::State)?;
-            let cell_slot = large.cells.get_mut(part.part as usize).ok_or(Error::State)?;
-            *done_slot = true;
-            *cell_slot = region;
-            large.entries += entries;
-            large.bytes += bytes;
-        }
-        let mut body: Vec<u8> = Vec::new();
-        push_u64(&mut body, part.large);
-        push_u32(&mut body, part.part);
-        push_u64(&mut body, part.pivot);
-        push_u64(&mut body, entries);
-        push_u64(&mut body, bytes);
-        push_u64(&mut body, slots);
-        push_u64(&mut body, wire_bytes);
-        push_u64(&mut body, region.0);
-        push_u64(&mut body, region.1);
-        held(&self.log)?.append(REC_PART, self.arena.end(), body.as_slice())
+        self.record(&Record::Part { large: part.large, part: part.part, pivot: part.pivot, bytes, cells })
     }
 
-    fn sealed(&self, shard: u64, owed: &[[u8; 32]], cells: &[u8], delta: &Totals, pages: u64, low: u64, high: u64) -> Result<(), Error> {
-        let region = self.put_cells(cells)?;
+    fn sealed(&self, shard: u64, owed: &[[u8; 32]], work: &Work) -> Result<(), Error> {
+        let cells = self.put_cells(work.cells.as_slice())?;
         self.settle()?;
-        let (code_len, fresh) = {
+        let (code_len, stored) = {
             let mut codes = held(&self.codes)?;
-            let len = match &mut codes.sink {
-                Some(sink) => sink.sync()?,
-                None => return Err(Error::State),
-            };
-            (len, std::mem::take(&mut codes.fresh))
+            (codes.sink.as_mut().ok_or(Error::State)?.sync()?, std::mem::take(&mut codes.fresh))
         };
-        {
-            let mut state = held(&self.state)?;
-            if state.seals.iter().any(|sealed| sealed.shard == shard) {
-                return Err(Error::State);
-            }
-            state.seals.push(Sealed { shard, cells: region });
-            state.accounts += delta.accounts;
-            state.slots += delta.slots;
-            state.account_bytes += delta.account_bytes;
-            state.small_bytes += delta.small_bytes;
-            state.pages += pages;
-        }
-        let mut body: Vec<u8> = Vec::new();
-        push_u64(&mut body, shard);
-        push_u64(&mut body, low);
-        push_u64(&mut body, high);
-        push_u64(&mut body, delta.accounts);
-        push_u64(&mut body, delta.slots);
-        push_u64(&mut body, delta.account_bytes);
-        push_u64(&mut body, delta.small_bytes);
-        push_u64(&mut body, pages);
-        push_u64(&mut body, code_len);
-        push_u64(&mut body, region.0);
-        push_u64(&mut body, region.1);
-        push_keys(&mut body, owed);
-        push_keys(&mut body, fresh.as_slice());
-        held(&self.log)?.append(REC_SEAL, self.arena.end(), body.as_slice())
+        let totals = &work.importer.totals;
+        let (account_bytes, small_bytes) = (totals.account_bytes - work.before.account_bytes, totals.small_bytes - work.before.small_bytes);
+        self.record(&Record::Seal { shard, pivot: work.pivot, account_bytes, small_bytes, code_len, cells, owed: owed.to_vec(), stored })
     }
 
-    pub fn finish(&self) -> Result<Counts, Error> {
+    pub fn finish(&self) -> Result<(), Error> {
         let (plan, sized) = self.plans()?;
-        self.finish_with(&plan, &sized)?;
-        self.counts()
-    }
-
-    fn finish_with(&self, plan: &snap::sync::Plan, sized: &Plan) -> Result<(), Error> {
         let accounts = sized.accounts();
         let (account_bytes, small_bytes, spare) = {
             let mut state = held(&self.state)?;
@@ -953,31 +743,24 @@ impl Shared {
                 return Err(Error::State);
             }
             for (open, large) in state.larges.iter().enumerate() {
-                if !large.closed {
+                if large.parts.iter().any(Option::is_none) {
                     return Err(Error::Large(open as u64));
                 }
             }
-            let mut scratch = lock(&self.patch);
+            let mut scratch = locked(self.patch.lock());
             let buffer = unsafe { scratch.as_mut_slice() };
             let page_buf = buffer.get_mut(0..PAGE_SIZE).ok_or(Error::State)?;
-            let mut freed: Vec<(u64, u64)> = Vec::new();
+            let mut spare = state.spare.clone();
             for large in state.larges.iter() {
                 if !relocate(&self.pages, &accounts, &large.start.account, large.segment.base, large.bytes, page_buf)? {
-                    freed.push((large.segment.base, 1u64 << large.segment.room));
+                    spare.push((large.segment.base, 1u64 << large.segment.room));
                 }
             }
-            state.spare.extend_from_slice(freed.as_slice());
             state.finished = true;
-            (state.account_bytes, state.small_bytes, state.spare.clone())
+            (state.account_bytes, state.small_bytes, spare)
         };
         self.settle()?;
-        let code_len = {
-            let mut codes = held(&self.codes)?;
-            match codes.sink.take() {
-                Some(sink) => sink.finish()?,
-                None => return Err(Error::State),
-            }
-        };
+        let code_len = held(&self.codes)?.sink.take().ok_or(Error::State)?.finish()?;
         let parent = match self.chain_entry(CHAIN_HEADER, plan.first.number) {
             Ok((raw, _)) => match snap::header::decode(raw.as_slice()) {
                 Ok(header) => header.parent_hash,
@@ -986,15 +769,15 @@ impl Shared {
             Err(_) => [0u8; 32],
         };
         let head = BlockInfo { number: plan.first.number, hash: plan.first.hash, parent_hash: parent };
-        finalize(self.prefix.as_slice(), &self.pages, sized, &head, LSN, account_bytes, small_bytes, code_len, self.arena.end(), spare.as_slice())?;
+        finalize(self.prefix.as_slice(), &self.pages, &sized, &head, LSN, account_bytes, small_bytes, code_len, self.arena.end(), spare.as_slice())?;
         from_coil(Store::index_code(self.prefix.as_slice()))?;
         from_coil(io(sys::file::fsync(held(&self.chain)?.fd)))?;
-        held(&self.log)?.append(REC_FINISHED, self.arena.end(), &[])
+        held(&self.log)?.append(&Record::Finished, self.arena.end())
     }
 
-    fn read_cells(&self, region: (u64, u64)) -> Result<Vec<u8>, Error> {
-        let mut bytes = vec![0u8; region.1 as usize];
-        if from_coil(read_full(self.cells_fd, bytes.as_mut_slice(), region.0))? != bytes.len() {
+    fn read_cells(&self, region: Region) -> Result<Vec<u8>, Error> {
+        let mut bytes = vec![0u8; region.len as usize];
+        if from_coil(read_full(self.cells_fd, bytes.as_mut_slice(), region.at))? != bytes.len() {
             return Err(Error::Manifest);
         }
         Ok(bytes)
@@ -1002,96 +785,60 @@ impl Shared {
 
     pub fn plant(&self, store: &mut Store, roots: &mut RootState) -> Result<Planted, Error> {
         let (plan, _) = self.plans()?;
-        let (mut seals, larges) = {
-            let state = held(&self.state)?;
-            if !state.finished {
-                return Err(Error::State);
-            }
-            let larges: Vec<(LargeStart, Vec<(u64, u64)>, u64)> = state.larges.iter().map(|l| (l.start, l.cells.clone(), l.entries)).collect();
-            (state.seals.clone(), larges)
-        };
-        seals.sort_by(|left, right| left.shard.cmp(&right.shard));
-        let mut out = Planted { cells: 0, tries: 0, skipped: 0, scanned: false };
+        let state = held(&self.state)?;
+        if !state.finished {
+            return Err(Error::State);
+        }
+        let mut seals: Vec<(u64, Region)> = state.seals.iter().map(|(shard, cells)| (*shard, *cells)).collect();
+        seals.sort_by_key(|(shard, _)| *shard);
+        let mut out = Planted { tries: 0, skipped: 0, scanned: false };
         let mut top = from_root(roots.plant(plan.depth as usize))?;
-        for sealed in seals.iter() {
-            let bytes = self.read_cells(sealed.cells)?;
+        for (_, region) in seals {
+            let bytes = self.read_cells(region)?;
             let mut reader = Reader { bytes: bytes.as_slice(), at: 0 };
             while reader.at < bytes.len() {
-                let kind = reader.u8().ok_or(Error::Manifest)?;
-                if kind == CELLS_ACCOUNTS {
-                    let count = reader.u32().ok_or(Error::Manifest)?;
-                    let mut cell = 0u32;
-                    while cell < count {
-                        let planted = read_cell(&mut reader).ok_or(Error::Manifest)?;
-                        if let Some(planting) = &mut top {
-                            if !roots.plant_cell(planting, planted.prefix, &planted.node, planted.branch, planted.leaves) {
-                                return Err(Error::Cells);
-                            }
-                            out.cells += 1;
+                match reader.u8().ok_or(Error::Manifest)? {
+                    CELLS_ACCOUNTS => plant_cells(roots, &mut top, &mut reader)?,
+                    CELLS_STORAGE => {
+                        let key = reader.key().ok_or(Error::Manifest)?;
+                        let depth = reader.u8().ok_or(Error::Manifest)? as usize;
+                        let mut planting = from_root(roots.plant(depth))?;
+                        plant_cells(roots, &mut planting, &mut reader)?;
+                        let Some(planting) = planting else {
+                            out.skipped += 1;
+                            continue;
+                        };
+                        let stored = from_coil(store.account_hashed(&key))?.ok_or(Error::Cells)?;
+                        let root = from_root(roots.plant_storage(store, &key, planting))?;
+                        if stored.storage_root != root {
+                            return Err(Error::Root(root));
                         }
-                        cell += 1;
+                        out.tries += 1;
                     }
-                } else if kind == CELLS_STORAGE {
-                    let key = reader.key().ok_or(Error::Manifest)?;
-                    let depth = reader.u8().ok_or(Error::Manifest)? as usize;
-                    let count = reader.u32().ok_or(Error::Manifest)?;
-                    let mut planting = from_root(roots.plant(depth))?;
-                    let mut cell = 0u32;
-                    while cell < count {
-                        let planted = read_cell(&mut reader).ok_or(Error::Manifest)?;
-                        if let Some(planting) = &mut planting {
-                            if !roots.plant_cell(planting, planted.prefix, &planted.node, planted.branch, planted.leaves) {
-                                return Err(Error::Cells);
-                            }
-                            out.cells += 1;
-                        }
-                        cell += 1;
-                    }
-                    match planting {
-                        Some(planting) => {
-                            let stored = from_coil(store.account_hashed(&key))?;
-                            let root = from_root(roots.plant_storage(store, &key, planting))?;
-                            match stored {
-                                Some(value) => {
-                                    if value.storage_root != root {
-                                        return Err(Error::Root(root));
-                                    }
-                                }
-                                None => return Err(Error::Cells),
-                            }
-                            out.tries += 1;
-                        }
-                        None => out.skipped += 1,
-                    }
-                } else {
-                    return Err(Error::Manifest);
+                    _ => return Err(Error::Manifest),
                 }
             }
         }
-        for (start, regions, _) in larges.iter() {
-            if from_coil(store.account_hashed(&start.account))?.is_none() {
+        for large in state.larges.iter() {
+            if from_coil(store.account_hashed(&large.start.account))?.is_none() {
                 continue;
             }
-            let mut planting = match from_root(roots.plant(start.depth as usize))? {
-                Some(planting) => planting,
-                None => {
-                    out.skipped += 1;
-                    continue;
-                }
-            };
-            for &region in regions.iter() {
-                let bytes = self.read_cells(region)?;
+            let mut planting = from_root(roots.plant(large.start.depth as usize))?;
+            if planting.is_none() {
+                out.skipped += 1;
+                continue;
+            }
+            for region in large.parts.iter().flatten() {
+                let bytes = self.read_cells(*region)?;
                 let mut reader = Reader { bytes: bytes.as_slice(), at: 0 };
                 while reader.at < bytes.len() {
-                    let planted = read_cell(&mut reader).ok_or(Error::Manifest)?;
-                    if !roots.plant_cell(&mut planting, planted.prefix, &planted.node, planted.branch, planted.leaves) {
-                        return Err(Error::Cells);
-                    }
-                    out.cells += 1;
+                    plant_cells(roots, &mut planting, &mut reader)?;
                 }
             }
-            from_root(roots.plant_storage(store, &start.account, planting))?;
-            out.tries += 1;
+            if let Some(planting) = planting {
+                from_root(roots.plant_storage(store, &large.start.account, planting))?;
+                out.tries += 1;
+            }
         }
         match top {
             Some(planting) => {
@@ -1187,33 +934,33 @@ impl Drop for Shared {
 }
 
 fn from_root<T>(result: Result<T, rootd::Error>) -> Result<T, Error> {
-    match result {
-        Ok(value) => Ok(value),
-        Err(error) => Err(Error::Roots(error)),
-    }
+    result.map_err(Error::Roots)
 }
 
-fn read_runs(reader: &mut Reader, out: &mut Vec<Run>) -> Option<()> {
-    let count = reader.u32()?;
-    let mut index = 0u32;
-    while index < count {
-        let first = reader.u64()?;
-        let slot = reader.u32()? as u64;
-        let count = reader.u32()? as u64;
-        out.push(Run { first, slot, count });
-        index += 1;
+fn next_link(reader: &mut Reader) -> Option<(u8, u64, Entry)> {
+    let (kind, number, hash, len) = (reader.u8()?, reader.u64()?, reader.key()?, reader.u32()?);
+    let at = reader.at as u64;
+    reader.take(len as usize)?;
+    Some((kind, number, Entry { at, len, hash }))
+}
+
+fn plant_cells(roots: &mut RootState, planting: &mut Option<Planting>, reader: &mut Reader) -> Result<(), Error> {
+    for _ in 0..reader.u32().ok_or(Error::Manifest)? {
+        let cell = read_cell(reader).ok_or(Error::Manifest)?;
+        if let Some(planting) = planting {
+            if !roots.plant_cell(planting, cell.prefix, &cell.node, cell.branch, cell.leaves) {
+                return Err(Error::Cells);
+            }
+        }
     }
-    Some(())
+    Ok(())
 }
 
 struct Work<'a> {
     importer: Importer<'a>,
     cells: Vec<u8>,
     before: Totals,
-    low: u64,
-    high: u64,
-    slots: u64,
-    wire: u64,
+    pivot: u64,
 }
 
 pub struct Hand<'a> {
@@ -1247,7 +994,7 @@ impl<'a> Hand<'a> {
             }
         };
         let before = importer.totals;
-        Ok(Work { importer, cells: Vec::new(), before, low: u64::MAX, high: 0, slots: 0, wire: 0 })
+        Ok(Work { importer, cells: Vec::new(), before, pivot: 0 })
     }
 
     pub fn apply(&mut self, lane: u64, order: Order) -> Result<(), Error> {
@@ -1271,16 +1018,8 @@ impl<'a> Hand<'a> {
     fn batch(&mut self, batch: &Batch) -> Result<(), Error> {
         self.shard(batch.shard)?;
         let shared = self.shared;
-        let work = match self.shards.get_mut(&batch.shard) {
-            Some(work) => work,
-            None => return Err(Error::State),
-        };
-        if batch.pivot < work.low {
-            work.low = batch.pivot;
-        }
-        if batch.pivot > work.high {
-            work.high = batch.pivot;
-        }
+        let work = self.shards.get_mut(&batch.shard).ok_or(Error::State)?;
+        work.pivot = work.pivot.max(batch.pivot);
         if batch.keys.len() != batch.accounts.len() {
             return Err(Error::Order);
         }
@@ -1303,17 +1042,13 @@ impl<'a> Hand<'a> {
                     }
                     work.importer.begin_storage(slots.slots.len() as u64)?;
                     for (slot, slot_key) in slots.slots.keys.iter().enumerate() {
-                        let word = match slot_value(slots.slots.value(slot)) {
-                            Some(word) => word,
-                            None => return Err(Error::Value),
-                        };
+                        let word = slot_value(slots.slots.value(slot)).ok_or(Error::Value)?;
                         work.importer.slot(slot_key, &word)?;
                     }
                     if slots.depth > 0 {
                         work.cells.push(CELLS_STORAGE);
                         work.cells.extend_from_slice(key.as_slice());
                         work.cells.push(slots.depth);
-                        push_u32(&mut work.cells, slots.cells.len() as u32);
                         push_cells(&mut work.cells, slots.cells.as_slice())?;
                     }
                     storage += 1;
@@ -1326,7 +1061,6 @@ impl<'a> Hand<'a> {
         }
         if batch.cells.len() > 0 {
             work.cells.push(CELLS_ACCOUNTS);
-            push_u32(&mut work.cells, batch.cells.len() as u32);
             push_cells(&mut work.cells, batch.cells.as_slice())?;
         }
         Ok(())
@@ -1334,22 +1068,9 @@ impl<'a> Hand<'a> {
 
     fn seal(&mut self, shard: u64, owed: &[[u8; 32]]) -> Result<(), Error> {
         self.shard(shard)?;
-        let mut work = match self.shards.remove(&shard) {
-            Some(work) => work,
-            None => return Err(Error::State),
-        };
+        let mut work = self.shards.remove(&shard).ok_or(Error::State)?;
         work.importer.finish_shard()?;
-        let after = work.importer.totals;
-        let mut delta = Totals::new();
-        delta.accounts = after.accounts - work.before.accounts;
-        delta.slots = after.slots - work.before.slots;
-        delta.account_bytes = after.account_bytes - work.before.account_bytes;
-        delta.small_bytes = after.small_bytes - work.before.small_bytes;
-        let pages = after.written_pages - work.before.written_pages;
-        if work.low > work.high {
-            work.low = work.high;
-        }
-        self.shared.sealed(shard, owed, work.cells.as_slice(), &delta, pages, work.low, work.high)?;
+        self.shared.sealed(shard, owed, &work)?;
         self.idle.push(work.importer);
         Ok(())
     }
@@ -1364,33 +1085,21 @@ impl<'a> Hand<'a> {
             work.importer.begin_part(&extent, first, end)?;
             self.parts.insert(lane, work);
         }
-        let work = match self.parts.get_mut(&lane) {
-            Some(work) => work,
-            None => return Err(Error::State),
-        };
+        let work = self.parts.get_mut(&lane).ok_or(Error::State)?;
         if part.slots.len() != part.slots.keys.len() {
             return Err(Error::Value);
         }
         for (slot, slot_key) in part.slots.keys.iter().enumerate() {
-            let body = part.slots.value(slot);
-            let word = match slot_value(body) {
-                Some(word) => word,
-                None => return Err(Error::Value),
-            };
+            let word = slot_value(part.slots.value(slot)).ok_or(Error::Value)?;
             work.importer.slot(slot_key, &word)?;
-            work.wire += 32 + body.len() as u64;
         }
-        work.slots += part.slots.len() as u64;
         push_cells(&mut work.cells, part.cells.as_slice())?;
         if !part.last {
             return Ok(());
         }
-        let mut work = match self.parts.remove(&lane) {
-            Some(work) => work,
-            None => return Err(Error::State),
-        };
-        let (entries, bytes) = work.importer.finish_part()?;
-        self.shared.part_done(part, entries, bytes, work.slots, work.wire, work.cells.as_slice())?;
+        let mut work = self.parts.remove(&lane).ok_or(Error::State)?;
+        let bytes = work.importer.finish_part()?;
+        self.shared.part_done(part, bytes, work.cells.as_slice())?;
         self.idle.push(work.importer);
         Ok(())
     }

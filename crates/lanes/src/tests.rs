@@ -8,7 +8,7 @@ use super::*;
     target_feature = "avx512vbmi",
     target_feature = "avx512vbmi2",
 ))]
-#[path = "differential.rs"]
+#[path = "tests/differential.rs"]
 mod differential;
 
 fn conversions(lanes: [u64; 4]) {

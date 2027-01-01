@@ -1,5 +1,19 @@
 # Conventions (read before writing any crate)
 
+## Simplicity
+
+The smallest program that does the job wins. Before a crate, layer, thread, cache, file format, mode, option or trait is added, say what a user would lose without it; if the answer is a few percent or a test's comfort, leave it out. What has lost its reason is deleted with everything that served it, not switched off.
+
+- **One way to do a thing.** One path for each job, one place for each format. An experiment that lost, and the switch that compared it, go in the commit that decides.
+- **State is an enum whose variants carry their data.** No pair of booleans, no `Option` that is only set in some mode, no string or number that stands for a kind. A state that must not exist cannot be written down. Text is parsed once, at the edge, into such a type.
+- **A `match` names every variant.** No `_` arm over our own enums, so that a new variant is an error wherever it matters.
+- **No quiet defaults.** What is missing or wrong is an `Err` or a refusal, never `0`, an empty list or "go on".
+- **No boolean parameters.** Two functions, or an enum.
+- **Small functions:** at most 60 lines, 5 parameters, 4 levels of nesting. Leave early (`let … else`), put guards into the `match`.
+- **No layer with one user, no trait with one implementation,** unless a proof or a test needs the seam.
+
+`tools/simple.py` holds the line, and the gate runs it: lines, branches, Python lines, options and the findings of some thirty strict lints, counted for each crate and compared with `tools/simple.json`. No count may rise; `--write` takes over the lower ones. `python3 -I tools/simple.py NAME` lists the places of one crate.
+
 ## Crate layout
 
 ```
@@ -44,7 +58,7 @@ Read `.claude/skills/rattle/SKILL.md`, `toolchain/rattle/rattle/docs/GUIDE.md` (
 - `str`, `[T]` and `dyn Trait` are not types. Write `&str`, `&[T]`, `Box<dyn Trait>`. Don't write `impl Trait for [T]` or `impl Trait for str`. Avoid `?Sized` generics.
 - Before calling any library method, grep for it in `toolchain/rattle/rattle/library/{core,alloc,std}/src`. The library lacks many rarer methods, and lookup can silently pick a different method with the same name. Prefer explicit loops and indices over iterator-adapter chains. Prefer free functions and inherent methods over traits. Avoid trait objects.
 - Prefer fixed arrays `[u64; 4]`, `[u8; 32]`, slices and `Vec`. Hash maps and sets come from `crates/keyed` (`keyed::HashMap::default()`); the gate rejects the std ones. std's hasher is SipHash under rustc and a fixed-seed fold under Rattle; `keyed` is a folded multiply with one random seed per process, so callers who pick addresses or slots can't precompute collisions. Never let a result, a wire format or a file depend on its values or on iteration order.
-- The node program (`tools/node`) is outside the proofs. `tools/panic_sites.py`, which the gate runs, counts with clippy where each of its files can panic (indexing, `unwrap`, `expect`, methods like `Vec::remove`) and compares with `tools/node/panic_sites.txt`: a file not in the list has none, and no count may rise. The store's unproved crates (`coil`, `rootd`, `follow`, `import`, `uring`, `granary`, `sysraw`) are counted too and have none left; there, and in `roots`, `record`, `page` and `pagemap`, it also counts the places that go on quietly with a default (`tools/store_silent_sites.txt`), which may not become more either. Prefer `get`, `first_chunk`, `let … else`; logic that reads what others send belongs in a crate.
+- The node program (`tools/node`) and the store's unproved crates are outside the proofs. For them `tools/simple.py` also counts the places that can panic (indexing, `unwrap`, `expect`, methods like `Vec::remove`). Prefer `get`, `first_chunk`, `let … else`; logic that reads what others send belongs in a crate.
 - In a crate with `#![never_panics]` (listed in `tools/never_panics.txt`) the maps and sets come from `keyed::lawful` (`HashMap`, `HashSet`): the dialect's own are proved only safe, and a lookup or an insert in them counts as "may panic". There is no ordered map that is proved: `BTreeMap` and `BTreeSet` may panic by their contract, so keep a sorted `Vec`. A struct or enum used as a key derives `PartialEq`, `Eq`, `Hash` (and `PartialOrd`, `Ord`) with those names imported from `std::lang::rust::native` behind `#[cfg(feature = "rattle")]`, in a `.rs` file of its own with `crate_features = ["rattle"]` in BUILD.bazel (`crates/gossipsub/src/id.rs`): the import holds for every derive in the file. Such a crate cannot read the clock either (`SystemTime::now`, `Instant::now` may panic): take the time as an argument.
 - Integer ops: use `wrapping_*`, `overflowing_*`, `carrying_add`, `borrowing_sub`, `carrying_mul`, `rotate_left`, `from_be_bytes`/`to_be_bytes`, `leading_zeros` and `u128` where the semantics need them. Plain `+`/`-`/`*` abort on overflow.
 - Consts: `const` arrays are fine. Large tables can be `const` arrays or `static` (immutable) arrays. Generating tables at startup is fine too.
@@ -75,7 +89,7 @@ Wave A code must also be valid Rust. Before reporting, copy the crate (and the c
 | `SW_EXECUTION_APIS` | the `tests` directory of ethereum/execution-apis |
 | `EEST_FIXTURES` | the `state_tests` directory of an execution-spec-tests release |
 | `EEST_BLOCKS` | the `blockchain_tests` directory of an execution-specs release that has Amsterdam |
-| `SW_ETHBLOCKS_DIR`, `SW_ETHBUILD_DIR` | where `tools/ethblocks` and `tools/ethbuild` build (default under `/tmp`) |
+| `SW_ETHBLOCKS_DIR` | where `tools/ethblocks` builds (default under `/tmp`) |
 | `EEST_ENGINE` | the `blockchain_tests_engine` directory of the same release |
 | `SW_RETH_DATA`, `SW_RETH_MDBX` | the data directory of a synced Base reth node, and its `db/mdbx.dat` |
 | `SW_COIL_DIR` | where `tools/import` writes snapshots |
@@ -103,4 +117,3 @@ Each agent owns exactly the directories its task names. It touches nothing else,
 - Generate kernels from deterministic generator scripts (schedule + proof), autotune variants by measurement; never hand-maintain long asm.
 - Missing instructions/codegen go into the Rattle fork (`toolchain/` patch), validated byte-exact vs GNU as and differentially vs the CPU.
 - Every perf change records before/after (Rattle O3 proved, rustc release, best-known external) in the owning doc.
-- Binary-only crates (e.g. `evmbench`: `src/main.rs`, `rattle_binary`) are Rattle-gated only; omit them from `tools/rustc_check.py` arguments.

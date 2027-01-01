@@ -4,13 +4,6 @@ use json::Value;
 use crate::steps::StepOptions;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct Families {
-    pub trace: bool,
-    pub state_diff: bool,
-    pub vm_trace: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Prestate {
     pub diff: bool,
     pub disable_code: bool,
@@ -25,7 +18,6 @@ pub enum Tracer {
     Flat { natives: bool, convert: bool },
     Selectors,
     Prestate(Prestate),
-    Parity(Families),
     Noop,
     Mux(Vec<(Vec<u8>, Tracer)>),
 }
@@ -55,6 +47,14 @@ fn count(options: Option<&Value>, name: &[u8]) -> Result<u64, Vec<u8>> {
 
 fn looks_like_script(name: &[u8]) -> bool {
     name.iter().any(|byte| matches!(byte, b'{' | b'(' | b';' | b' ' | b'\n'))
+}
+
+fn shortened(name: &[u8]) -> &[u8] {
+    let mut end = name.len().min(64);
+    while end > 0 && end < name.len() && name[end] & 0xc0 == 0x80 {
+        end -= 1;
+    }
+    &name[..end]
 }
 
 pub fn named(name: &[u8], config: Option<&Value>, depth: usize) -> Result<Tracer, Vec<u8>> {
@@ -106,7 +106,7 @@ pub fn named(name: &[u8], config: Option<&Value>, depth: usize) -> Result<Tracer
         name if looks_like_script(name) => Err(b"JavaScript tracers are not supported".to_vec()),
         name => {
             let mut text = b"tracer not found: ".to_vec();
-            text.extend_from_slice(&name[..name.len().min(64)]);
+            text.extend_from_slice(shortened(name));
             Err(text)
         }
     }
@@ -139,30 +139,9 @@ impl Tracer {
         }))
     }
 
-    pub fn families(kinds: &Value) -> Result<Families, Vec<u8>> {
-        if kinds.kind() != Kind::Array {
-            return Err(b"trace types must be an array".to_vec());
-        }
-        let mut families = Families::default();
-        let mut entries = kinds.iter_array();
-        while let Some(kind) = entries.next() {
-            if kind.str_equals(b"trace") {
-                families.trace = true;
-            } else if kind.str_equals(b"stateDiff") {
-                families.state_diff = true;
-            } else if kind.str_equals(b"vmTrace") {
-                families.vm_trace = true;
-            } else {
-                return Err(b"unknown trace type, want trace, vmTrace or stateDiff".to_vec());
-            }
-        }
-        Ok(families)
-    }
-
     pub fn steps(&self) -> bool {
         match self {
             Tracer::Steps(_) | Tracer::Prestate(_) => true,
-            Tracer::Parity(families) => families.vm_trace,
             Tracer::Mux(parts) => parts.iter().any(|(_, tracer)| tracer.steps()),
             _ => false,
         }

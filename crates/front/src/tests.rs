@@ -4,16 +4,15 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use txpool::Vetted;
-use engine::EnvelopeVersion;
-use payload::Payload;
 use payload::Version;
-use rpc::Chunk;
-use rpc::Connection;
-use rpc::Handler;
-use rpc::Policy;
-use rpc::Reply;
+use rpc::engine::EnvelopeVersion;
+use rpc::Answer;
+use http::Chunk;
+use http::Connection;
+use http::Policy;
+use rpc::Refusal;
 use rpc::Request;
-use rpc::Scope;
+use http::Scope;
 use types::U256;
 
 use crate::bell::Bell;
@@ -80,11 +79,10 @@ fn whole_envelope(version: EnvelopeVersion, number: u64, transactions: &[Vec<u8>
     let raws: Vec<&[u8]> = transactions.iter().map(|raw| raw.as_slice()).collect();
     let mut ssz: Vec<u8> = Vec::new();
     payload::encode_payload(Version::V4, &header, &hash, raws.as_slice(), &mut ssz).unwrap();
-    let payload = Payload::decode(Version::V4, ssz.as_slice()).unwrap();
     let mut writer = json::Writer::new();
     let mut block_value = [0u8; 32];
     block_value[31] = transactions.len() as u8;
-    engine::write_envelope(&mut writer, &engine::Envelope { version, payload, block_value, should_override_builder: false, parent_beacon_block_root: [10u8; 32], execution_requests: &[] });
+    rpc::engine::write_base_envelope(&mut writer, version, ssz.as_slice(), block_value, [10u8; 32]).unwrap();
     writer.into_bytes()
 }
 
@@ -224,9 +222,9 @@ fn a_claim_and_the_publisher_agree_on_one_complete_seal() {
         }
         let (count, body, waited) = verdicts.recv().unwrap();
         assert!(count as usize == contest.accepted);
+        assert!(!waited || count == 1);
         assert!(publisher.track().closed() == Some(count));
         assert!(body == whole_envelope(EnvelopeVersion::V4, round, contest.history[count as usize - 1].as_slice()));
-        assert!(!waited || count == 1);
         if waited {
             parked += 1;
         }
@@ -335,44 +333,42 @@ fn sender_of(raw: &[u8]) -> [u8; 20] {
 struct Ledger {
     pool: Vec<[u8; 32]>,
     calls: u64,
-    text: Vec<u8>,
 }
 
 impl Ledger {
     fn new() -> Ledger {
-        Ledger { pool: Vec::new(), calls: 0, text: Vec::new() }
+        Ledger { pool: Vec::new(), calls: 0 }
     }
-}
 
-impl Handler for Ledger {
-    fn handle<'a>(&'a mut self, request: &Request) -> Reply<'a> {
+    fn handle(&mut self, request: &Request) -> Answer {
         match request {
             Request::SendRawTransaction(raw) => {
                 if raw[0] == 0xff {
-                    return Reply::Error { code: -32000, message: b"rejected Malformed" };
+                    return Answer::Refused(Refusal::new(-32000, "rejected Malformed"));
                 }
                 let hash = keccak::keccak256(raw);
                 self.pool.push(hash);
-                Reply::TransactionHash(hash)
+                Answer::Data(hash.to_vec())
             }
             Request::BlockNumber => {
                 self.calls += 1;
-                let mut digest: Vec<u8> = Vec::new();
-                for hash in self.pool.iter() {
-                    digest.extend_from_slice(hash);
-                }
-                self.text = keccak::keccak256(digest.as_slice()).to_vec();
-                Reply::Data(self.text.as_slice())
+                Answer::Data(keccak::keccak256(self.pool.concat().as_slice()).to_vec())
             }
-            Request::GetPayload { version: _, id: _ } => Reply::Error { code: engine::UNKNOWN_PAYLOAD, message: engine::message_for(engine::UNKNOWN_PAYLOAD) },
-            Request::ChainId => Reply::ChainId(8453),
-            _ => Reply::Null,
+            Request::GetPayload { .. } => Answer::Refused(Refusal::of(rpc::UNKNOWN_PAYLOAD)),
+            Request::ChainId => Answer::Quantity(8453),
+            _ => Answer::Null,
         }
     }
 }
 
+impl http::Desk for Ledger {
+    fn submit(&mut self, _client: u64, scope: Scope, _transport: http::Transport, body: &[u8]) -> http::Submitted {
+        http::Submitted::Now(rpc::decode_body(scope, body, 0).answered(usize::MAX, |request| self.handle(&request)))
+    }
+}
+
 fn policy() -> Policy {
-    Policy::engine(None, http::DEFAULT_LIMITS)
+    Policy { scope: Scope::Engine, max_response_bytes: usize::MAX, ..Policy::public(http::DEFAULT_LIMITS) }
 }
 
 fn request_of(body: &[u8]) -> Vec<u8> {
@@ -390,13 +386,13 @@ fn emptied(connection: &mut Connection, out: &mut Vec<u8>) {
 }
 
 fn exchange(desk: &mut Front<Uneven>, connection: &mut Connection, body: &[u8]) -> Vec<u8> {
-    use rpc::Desk;
-    connection.receive_for(desk, &policy(), 0, request_of(body).as_slice());
+    use http::Desk;
+    connection.receive(desk, &policy(), 0, request_of(body).as_slice());
     let mut out: Vec<u8> = Vec::new();
     let began = std::time::Instant::now();
     loop {
         emptied(connection, &mut out);
-        if !connection.awaiting() {
+        if connection.stage() != http::Stage::Working {
             return out;
         }
         assert!(began.elapsed().as_secs() < 20);
@@ -437,12 +433,9 @@ fn answer_jobs(inbox: &mut Inbox, outbox: &mut Outbox, ledger: &mut Ledger) {
                 let raw = found.tx.raw.as_slice();
                 assert!(found.tx.hash == keccak::keccak256(raw) && found.tx.sender == sender_of(raw) && found.sender_key == keccak::keccak256(&found.tx.sender));
                 ledger.pool.push(found.tx.hash);
-                outbox.verdict(*client, *part, found.tx.hash, None);
+                outbox.queue(*client, *part, Answer::Data(found.tx.hash.to_vec()));
             }
-            Some(Job::Call { client, part, id, silent, request, roll: _ }) => {
-                let body = rpc::render_reply(id.as_slice(), *silent, &ledger.handle(request));
-                outbox.answer(*client, *part, body);
-            }
+            Some(Job::Call { client, part, request, roll: _ }) => outbox.answer(*client, *part, ledger.handle(request)),
             _ => {}
         }
     }
@@ -465,7 +458,7 @@ fn deferred_replies_match_the_same_requests_handled_in_line() {
         })
     };
     let mut desk = Front::new(ends, Uneven, 3);
-    let mut connection = Connection::numbered(41);
+    let mut connection = Connection::new(41);
     let mut reference = Ledger::new();
     let mut state = 23u64;
     let mut sent: Vec<Vec<u8>> = Vec::new();
@@ -479,8 +472,8 @@ fn deferred_replies_match_the_same_requests_handled_in_line() {
             }
             format!("[{}]", calls.join(","))
         };
-        let mut expected = Connection::new();
-        expected.receive_for(&mut rpc::Direct { handler: &mut reference }, &policy(), 0, request_of(body.as_bytes()).as_slice());
+        let mut expected = Connection::new(0);
+        expected.receive(&mut reference, &policy(), 0, request_of(body.as_bytes()).as_slice());
         let mut wanted: Vec<u8> = Vec::new();
         emptied(&mut expected, &mut wanted);
         assert!(exchange(&mut desk, &mut connection, body.as_bytes()) == wanted);
@@ -495,18 +488,18 @@ fn deferred_replies_match_the_same_requests_handled_in_line() {
 fn get_payload_is_served_while_the_engine_is_stuck_and_after_it_is_gone() {
     let (ends, inbox, mut outbox) = link(Arc::new(|| {})).unwrap();
     let mut desk = Front::new(ends, Uneven, 1);
-    let mut control = Connection::numbered(1);
+    let mut control = Connection::new(1);
     let ask = b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"engine_getPayloadV4\",\"params\":[\"0x0102030405060708\"]}";
     let mut state = 29u64;
     let transactions = vec![transaction(&mut state), transaction(&mut state)];
     let mut publisher = outbox.open([1, 2, 3, 4, 5, 6, 7, 8]);
     assert!(publisher.publish(seal(5, false, 0, transactions.as_slice())));
 
-    let mut blocked = Connection::numbered(2);
-    blocked.receive_for(&mut desk, &policy(), 0, request_of(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_blockNumber\",\"params\":[]}").as_slice());
-    use rpc::Desk;
+    let mut blocked = Connection::new(2);
+    blocked.receive(&mut desk, &policy(), 0, request_of(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_blockNumber\",\"params\":[]}").as_slice());
+    use http::Desk;
     let _ = desk.work();
-    assert!(blocked.awaiting());
+    assert!(blocked.stage() == http::Stage::Working);
 
     let mut result: Vec<u8> = b"{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":".to_vec();
     result.extend_from_slice(whole_envelope(EnvelopeVersion::V4, 5, transactions.as_slice()).as_slice());
@@ -542,7 +535,7 @@ fn a_call_is_waiting_until_the_engine_takes_it_and_transactions_never_count() {
     let asked = inbox.asked();
     ends.jobs.push(Job::Transaction { admitted: admitted(&[1], &[1u8; 32], [2u8; 20]), client: 1, part: 0 });
     assert!(!asked.waiting());
-    ends.call(Job::Call { client: 1, part: 0, id: Vec::new(), silent: false, request: Request::ChainId, roll: None });
+    ends.call(Job::Call { client: 1, part: 0, request: Request::ChainId, roll: None });
     assert!(asked.waiting());
     assert!(inbox.next().is_some());
     assert!(asked.waiting());
@@ -560,7 +553,7 @@ impl Intake for Short {
 
 #[test]
 fn a_short_list_from_the_intake_and_a_part_out_of_range_are_refused_and_do_not_crash() {
-    use rpc::Desk;
+    use http::Desk;
     let (ends, mut inbox, mut outbox) = link(Arc::new(|| {})).unwrap();
     let mut desk = Front::new(ends, Short, 0);
     let mut state = 31u64;
@@ -570,10 +563,10 @@ fn a_short_list_from_the_intake_and_a_part_out_of_range_are_refused_and_do_not_c
         "[{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_sendRawTransaction\",\"params\":[\"{}\"]}},{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"eth_sendRawTransaction\",\"params\":[\"{}\"]}},{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"eth_blockNumber\",\"params\":[]}}]",
         first, second
     );
-    assert!(matches!(desk.submit(5, policy().scope, body.as_bytes()), rpc::Submitted::Later));
+    assert!(matches!(desk.submit(5, policy().scope, http::Transport::Http, body.as_bytes()), http::Submitted::Later));
     let _ = desk.work();
     assert!(desk.settle().is_none());
-    outbox.answer(5, 3, b"stray".to_vec());
+    outbox.answer(5, 3, Answer::Null);
     let _ = desk.work();
     assert!(desk.settle().is_none());
     let mut ledger = Ledger::new();

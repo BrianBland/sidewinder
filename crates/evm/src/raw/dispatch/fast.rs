@@ -23,7 +23,6 @@ use crate::precompile::{NativeSet, PrecompileSet};
 use crate::raw::{
     body_calldataload, body_gas, body_jump, body_jumpdest, body_jumpi, body_tell, straight, Action, Hops, State, Visit,
 };
-use crate::runahead::Backdrop;
 use crate::types::{Bytecode, Database, Env, HaltReason, Spec};
 use crate::walk::{Outside, Reached};
 
@@ -54,7 +53,7 @@ pub struct Loop {
     exit: *mut Step,
 }
 
-struct Party<'a, 'b, D, P, N> {
+struct Party<'a, D, P, N> {
     desk: Desk<'a, D>,
     script: Script<'a>,
     code: &'a Bytecode,
@@ -62,7 +61,6 @@ struct Party<'a, 'b, D, P, N> {
     table: &'a [OpInfo; 256],
     precompiles: &'a P,
     natives: &'a N,
-    backdrop: &'a mut Backdrop<'b>,
 }
 
 macro_rules! go {
@@ -485,7 +483,7 @@ unsafe extern "C" fn reached<const OP: u8, D: Database, P: PrecompileSet, N: Nat
         let height = (sp as usize - base as usize) >> 5;
         let next = ip as usize - (*ctx).code as usize + 1;
         let party = &mut *(*ctx).party.cast::<Party<D, P, N>>();
-        let mut around = Around::<D, P, N, false> {
+        let mut around = Around::<D, P, N> {
             frame: &mut *party.desk.frame,
             code: party.code,
             return_data: party.desk.return_data,
@@ -495,7 +493,6 @@ unsafe extern "C" fn reached<const OP: u8, D: Database, P: PrecompileSet, N: Nat
             table: party.table,
             precompiles: party.precompiles,
             natives: party.natives,
-            backdrop: &mut *party.backdrop,
             way: Step::Stop,
         };
         let (reached, height, left) = if matches!(OP, 0x0c | 0x4b | 0xc0..=0xcc | 0xe6..=0xe8) {
@@ -519,7 +516,6 @@ unsafe extern "C" fn reached<const OP: u8, D: Database, P: PrecompileSet, N: Nat
             Reached::Leave => {
                 *(*ctx).exit = around.way;
             }
-            Reached::Pause => *(*ctx).exit = Step::Resume,
         }
         let frame = &mut *party.desk.frame;
         (frame.pc, frame.sp, frame.gas) = (next, height, left);
@@ -693,7 +689,6 @@ pub fn run_raw<D: Database, P: PrecompileSet, N: NativeSet>(
     table: &[OpInfo; 256],
     precompiles: &P,
     natives: &N,
-    backdrop: &mut Backdrop,
     code: &Bytecode,
     text: &[u8],
     analysis: &Analysis,
@@ -720,7 +715,6 @@ pub fn run_raw<D: Database, P: PrecompileSet, N: NativeSet>(
         table,
         precompiles,
         natives,
-        backdrop,
     };
     let (starts, ranks, blocks) = analysis.parts();
     let mut place = MaybeUninit::<Loop>::uninit();

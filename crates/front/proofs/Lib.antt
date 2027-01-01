@@ -12,7 +12,7 @@ from Rattle.front.crate.needs use
     recovery-impl-Helpers-new-closure-1-FnOnce-call_once-assist-allowed-goal,
     recovery-impl-Helpers-new-spawn-spawned-allowed-goal,
     track-impl-Drop-for-Track-drop-drop-value-alarm-allowed-goal,
-    track-impl-Track-close-deref-then-was-eq0-allowed-goal
+    track-impl-Track-claim-deref-then-seen-eq0-allowed-goal
 from Rattle.front.specs use threaded, unmarked
 from Rattle.std.contracts use string-String-read-Hidden as Strings
 from RattleGenerated.Prelude use inr
@@ -41,8 +41,8 @@ recovery-impl-Helpers-new-closure-1-FnOnce-call_once-assist-allowed _ _ = λ _. 
 pub recovery-impl-Helpers-new-spawn-spawned-allowed {𝓁} : ⦃strings : Strings {𝓁}⦄ → recovery-impl-Helpers-new-spawn-spawned-allowed-goal {𝓁}
 recovery-impl-Helpers-new-spawn-spawned-allowed _ _ = λ _. inr threaded
 
-pub track-impl-Track-close-deref-then-was-eq0-allowed {𝓁} : track-impl-Track-close-deref-then-was-eq0-allowed-goal {𝓁}
-track-impl-Track-close-deref-then-was-eq0-allowed _ = λ _. unmarked
+pub track-impl-Track-claim-deref-then-seen-eq0-allowed {𝓁} : track-impl-Track-claim-deref-then-seen-eq0-allowed-goal {𝓁}
+track-impl-Track-claim-deref-then-seen-eq0-allowed _ = λ _. unmarked
 
 pub track-impl-Drop-for-Track-drop-drop-value-alarm-allowed {𝓁} : track-impl-Drop-for-Track-drop-drop-value-alarm-allowed-goal {𝓁}
 track-impl-Drop-for-Track-drop-drop-value-alarm-allowed _ = λ _. unmarked

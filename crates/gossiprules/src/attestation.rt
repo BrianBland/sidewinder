@@ -1,430 +1,203 @@
 #![dialect(Rust)]
 
+use beacon::hash::hash_bytes;
+use beacon::signing::signing_root;
+use beaconstate::bytes::number_chunk;
 use bls12_381::g1::G1Projective;
 
 use crate::chain::Chain;
 use crate::chain::Payload;
-use crate::claim::Claim;
-use crate::claim::Look;
 use crate::claim::claimed;
+use crate::claim::Look;
 use crate::claim::Mark;
 use crate::claim::SignatureSet;
-use crate::clock::subnet_of_committee;
 use crate::epochs::Committees;
 use crate::epochs::Epochs;
-use crate::roots;
+use crate::once::Vote;
 use crate::rules::DOMAIN_AGGREGATE_AND_PROOF;
 use crate::rules::DOMAIN_BEACON_ATTESTER;
 use crate::rules::DOMAIN_SELECTION_PROOF;
 use crate::verdict::Awaited;
 use crate::verdict::MALFORMED;
-use crate::verdict::TOO_OLD;
+use crate::verdict::Refusal;
 use crate::verdict::Verdict;
 use crate::view::View;
 use crate::view::key_of;
 use crate::wire;
-use crate::wire::Data;
-use crate::wire::SingleAttestation;
-use crate::wire::SignedAggregate;
 use crate::wire::Bits;
+use crate::wire::Data;
+use crate::wire::SignedAggregate;
 
 const UNSEEN: &str = "block being voted for has not been seen";
 const FAILED: &str = "block being voted for failed validation";
-const MISMATCH: &str = "attestation epoch does not match target epoch";
 const TARGET: &str = "target block is not an ancestor of LMD vote block";
-const FINALIZED: &str = "finalized checkpoint is not an ancestor of block";
+const PROOF: &str = "invalid selection proof signature";
+const VOTES: &str = "invalid aggregate signature";
+const LENGTH: Refusal = Refusal::Reject("aggregation bits length does not match committee size");
+const RANGE: Refusal = Refusal::Reject("committee index out of range");
 
-fn contains(members: &[u32], validator: u64) -> bool {
-    let mut at: usize = 0;
-    while at < members.len() {
-        if members[at] as u64 == validator {
-            return true;
-        }
-        at += 1;
-    }
-    false
-}
-
-fn timely<C: Chain>(view: &View<C>, data: &Data, future: &'static str, window: &'static str) -> Verdict {
+fn timely<C: Chain>(view: &View<C>, data: &Data) -> Verdict {
     let clock = &view.rules.clock;
+    let epoch = clock.epoch_of(data.slot);
     if clock.is_future_slot(data.slot, view.now_ms) {
-        return Verdict::Wait(future, Awaited::Slot(data.slot));
+        return Err(Refusal::Wait("aggregate slot is from a future slot", Awaited::Slot(data.slot)));
     }
-    if !clock.is_current_or_previous_epoch(clock.epoch_of(data.slot), view.now_ms) {
-        return Verdict::Ignore(window);
+    if !clock.is_current_or_previous_epoch(epoch, view.now_ms) {
+        return Err(Refusal::Ignore("aggregate epoch is not current or previous epoch"));
     }
-    if data.target_epoch != clock.epoch_of(data.slot) {
-        return Verdict::Reject(MISMATCH);
+    if data.target_epoch != epoch {
+        return Err(Refusal::Reject("attestation epoch does not match target epoch"));
     }
-    Verdict::Accept
-}
-
-fn without_shuffling<C: Chain>(view: &View<C>, data: &Data, awaited: Awaited, future: &'static str, window: &'static str) -> Verdict {
-    let timing = timely(view, data, future, window);
-    if !timing.is_accept() {
-        return timing;
-    }
-    Verdict::Wait("the committees of the epoch are not known", awaited)
-}
-
-fn parked(block: &Verdict) -> bool {
-    match block {
-        Verdict::Wait(_, _) => true,
-        _ => false,
-    }
-}
-
-fn asked_of_nobody(block: &Verdict) -> bool {
-    match block {
-        Verdict::Wait(_, Awaited::Block(_)) => true,
-        _ => false,
-    }
-}
-
-fn waiting(sets: Vec<SignatureSet>, block: Verdict, mark: Mark) -> Look {
-    if sets.is_empty() || !asked_of_nobody(&block) {
-        return Look::Done(block);
-    }
-    Look::Claim(Claim { sets: sets, cells: None, after_signatures: block, after_cells: Verdict::Accept, mark: mark })
+    Ok(())
 }
 
 fn after<C: Chain>(view: &View<C>, data: &Data) -> Verdict {
-    match view.checkpoint_block(&data.block_root, data.target_epoch) {
-        Some(found) => {
-            if found != data.target_root {
-                return Verdict::Reject(TARGET);
-            }
-        }
-        None => return Verdict::Reject(TARGET),
+    if view.checkpoint_block(&data.block_root, data.target_epoch) != Some(data.target_root) {
+        return Err(Refusal::Reject(TARGET));
     }
     if !view.finalized_above(&data.block_root) {
-        return Verdict::Ignore(FINALIZED);
+        return Err(Refusal::Ignore("finalized checkpoint is not an ancestor of block"));
     }
-    if view.rules.forms.fork.is_gloas() {
-        return payload_status(view, data);
-    }
-    Verdict::Accept
+    if view.rules.forms.fork.is_gloas() { payload_status(view, data) } else { Ok(()) }
 }
 
 fn payload_status<C: Chain>(view: &View<C>, data: &Data) -> Verdict {
     let root = &data.block_root;
     if view.chain.slot(root) == Some(data.slot) && data.index != 0 {
-        return Verdict::Reject("same-slot attestation must attest with index 0");
+        return Err(Refusal::Reject("same-slot attestation must attest with index 0"));
     }
     if data.index != 1 {
-        return Verdict::Accept;
+        return Ok(());
     }
     if !view.chain.payload_seen(root) {
-        return Verdict::Wait("execution payload envelope has not been seen", Awaited::Payload(*root));
+        return Err(Refusal::Wait("execution payload envelope has not been seen", Awaited::Payload(*root)));
     }
     match view.chain.payload(root) {
-        Payload::NotValidated => Verdict::Ignore("attested payload is optimistic"),
-        Payload::Invalidated => Verdict::Reject("attested payload is invalid"),
-        Payload::Valid => Verdict::Accept,
+        Payload::NotValidated => Err(Refusal::Ignore("attested payload is optimistic")),
+        Payload::Invalidated => Err(Refusal::Reject("attested payload is invalid")),
+        Payload::Valid => Ok(()),
     }
 }
 
-fn index_fault<C: Chain>(view: &View<C>, data: &Data, zero: &'static str, small: &'static str) -> Option<&'static str> {
+fn index_allowed<C: Chain>(view: &View<C>, index: u64) -> Verdict {
     if view.rules.forms.fork.is_gloas() {
-        if data.index > 1 { Some(small) } else { None }
-    } else if data.index != 0 {
-        Some(zero)
+        if index > 1 { Err(Refusal::Reject("aggregate data index must be 0 or 1")) } else { Ok(()) }
+    } else if index != 0 {
+        Err(Refusal::Reject("aggregate data index is non-zero"))
     } else {
-        None
+        Ok(())
     }
 }
 
-fn vote_before_its_block<C: Chain>(view: &View<C>, message: &SingleAttestation, subnet: u64, block: Verdict, future: &'static str, window: &'static str, reason: &'static str) -> Look
-    panics_only_if { specs.Unmarked }
-{
-    let rules = view.rules;
-    let clock = &rules.clock;
-    let data = &message.data;
-    let held = view.known.only(data.target_epoch);
-    if let Some((_, committees)) = held {
-        let per_slot = committees.per_slot();
-        if message.committee_index >= per_slot {
-            return Look::Done(Verdict::Reject("committee index out of range"));
-        }
-        if subnet_of_committee(per_slot, clock.slot_in_epoch(data.slot), message.committee_index, rules.attestation_subnets) != Some(subnet) {
-            return Look::Done(Verdict::Reject("attestation is for wrong subnet"));
-        }
+fn selected<C: Chain>(view: &View<C>, signed: &SignedAggregate, members: &[u32]) -> Verdict {
+    let modulo = (members.len() as u64).checked_div(view.rules.target_aggregators_per_committee).unwrap_or(1).max(1);
+    if wire::number(&hash_bytes(signed.selection_proof), 0) % modulo != 0 {
+        return Err(Refusal::Reject("validator is not selected as aggregator"));
     }
-    let timing = timely(view, data, future, window);
-    if !timing.is_accept() {
-        return Look::Done(timing);
+    if !members.iter().any(|member| *member as u64 == signed.aggregator_index) {
+        return Err(Refusal::Reject("aggregator is not a member of the committee"));
     }
-    if let Some((_, committees)) = held {
-        let members = match committees.committee(clock.slots_per_epoch, data.slot, message.committee_index) {
-            Some(members) => members,
-            None => return Look::Done(Verdict::Reject("committee index out of range")),
-        };
-        if !contains(members, message.attester_index) {
-            return Look::Done(Verdict::Reject("attester is not a member of the committee"));
-        }
-    }
-    let mut sets: Vec<SignatureSet> = Vec::with_capacity(1);
-    if asked_of_nobody(&block) {
-        let head = &view.known.head;
-        if let Some(key) = key_of(head, message.attester_index) {
-            let object = roots::data_root(&rules.zeros, data.bytes);
-            let signed = roots::signing_root(&object, &head.domain(&DOMAIN_BEACON_ATTESTER, data.target_epoch));
-            sets.push(SignatureSet { key: key, message: signed, signature: wire::signature(message.signature, 0), reason: reason });
-        }
-    }
-    waiting(sets, block, Mark::Attestation { epoch: data.target_epoch, validator: message.attester_index })
+    Ok(())
 }
 
-pub fn look_attestation<C: Chain>(view: &View<C>, bytes: &[u8], subnet: u64) -> Look
-    panics_only_if { specs.Unmarked }
-{
-    let rules = view.rules;
-    let clock = &rules.clock;
-    let message = match wire::single_attestation(bytes) {
-        Some(message) => message,
-        None => return Look::Done(Verdict::Reject(MALFORMED)),
-    };
-    let data = &message.data;
-    if view.seen.epoch_forgotten(data.target_epoch) {
-        return Look::Done(Verdict::Ignore(TOO_OLD));
-    }
-    if view.seen.attester(data.target_epoch, message.attester_index) {
-        return Look::Done(Verdict::Ignore("already seen attestation for this epoch and validator"));
-    }
-    if let Some(fault) = index_fault(view, data, "attestation data index is non-zero", "attestation data index must be 0 or 1") {
-        return Look::Done(Verdict::Reject(fault));
-    }
-    let block = view.known_block(&data.block_root, UNSEEN, FAILED);
-    let future = "attestation slot is from a future slot";
-    let window = "attestation epoch is not current or previous epoch";
-    let reason = "invalid attestation signature";
-    if parked(&block) {
-        return vote_before_its_block(view, &message, subnet, block, future, window, reason);
-    }
-    if !block.is_accept() {
-        return Look::Done(block);
-    }
-    let (epochs, committees): (&Epochs, &Committees) = match view.committees(&data.block_root, data.target_epoch) {
-        Ok(found) => found,
-        Err(awaited) => return Look::Done(without_shuffling(view, data, awaited, future, window)),
-    };
-    let per_slot = committees.per_slot();
-    if message.committee_index >= per_slot {
-        return Look::Done(Verdict::Reject("committee index out of range"));
-    }
-    if subnet_of_committee(per_slot, clock.slot_in_epoch(data.slot), message.committee_index, rules.attestation_subnets) != Some(subnet) {
-        return Look::Done(Verdict::Reject("attestation is for wrong subnet"));
-    }
-    if clock.is_future_slot(data.slot, view.now_ms) {
-        return Look::Done(Verdict::Wait(future, Awaited::Slot(data.slot)));
-    }
-    if !clock.is_current_or_previous_epoch(clock.epoch_of(data.slot), view.now_ms) {
-        return Look::Done(Verdict::Ignore(window));
-    }
-    if data.target_epoch != clock.epoch_of(data.slot) {
-        return Look::Done(Verdict::Reject(MISMATCH));
-    }
-    let members = match committees.committee(clock.slots_per_epoch, data.slot, message.committee_index) {
-        Some(members) => members,
-        None => return Look::Done(Verdict::Reject("committee index out of range")),
-    };
-    if !contains(members, message.attester_index) {
-        return Look::Done(Verdict::Reject("attester is not a member of the committee"));
-    }
-    let key = match key_of(epochs, message.attester_index) {
-        Some(key) => key,
-        None => return Look::Done(Verdict::Reject(reason)),
-    };
-    let object = roots::data_root(&rules.zeros, data.bytes);
-    let signed = roots::signing_root(&object, &epochs.domain(&DOMAIN_BEACON_ATTESTER, data.target_epoch));
-    let mut sets: Vec<SignatureSet> = Vec::with_capacity(1);
-    sets.push(SignatureSet { key: key, message: signed, signature: wire::signature(message.signature, 0), reason: reason });
-    claimed(Claim {
-        sets: sets,
-        cells: None,
-        after_signatures: after(view, data),
-        after_cells: Verdict::Accept,
-        mark: Mark::Attestation { epoch: data.target_epoch, validator: message.attester_index },
-    })
-}
-
-const PROOF: &str = "invalid selection proof signature";
-
-fn aggregator_sets<C: Chain>(view: &View<C>, epochs: &Epochs, signed: &SignedAggregate, object: &[u8; 32], aggregator: G1Projective) -> Option<Vec<SignatureSet>> {
-    let rules = view.rules;
+fn aggregator_sets<C: Chain>(view: &View<C>, epochs: &Epochs, signed: &SignedAggregate, key: G1Projective) -> Result<Vec<SignatureSet>, Refusal> {
+    let forms = &view.rules.forms;
     let data = &signed.aggregate.data;
-    let message = match rules.aggregate_and_proof {
-        Some(form) => rules.forms.schema.root(form, signed.message)?,
-        None => {
-            let whole = roots::attestation_root(&rules.zeros, &signed.aggregate, object, rules.bit_depth);
-            roots::aggregate_and_proof_root(&rules.zeros, signed.aggregator_index, &whole, signed.selection_proof)
-        }
+    let object = forms.types.schema.root(forms.types.blocks.aggregate_and_proof, signed.message).ok_or(MALFORMED)?;
+    let set = |domain: &[u8; 4], object: &[u8; 32], signature: &[u8], reason: &'static str| SignatureSet {
+        key,
+        message: signing_root(object, &epochs.domain(domain, data.target_epoch)),
+        signature: wire::signature(signature, 0),
+        reason,
     };
-    let mut sets: Vec<SignatureSet> = Vec::with_capacity(3);
-    sets.push(SignatureSet {
-        key: aggregator,
-        message: roots::signing_root(&roots::chunk_of(data.slot), &epochs.domain(&DOMAIN_SELECTION_PROOF, data.target_epoch)),
-        signature: wire::signature(signed.selection_proof, 0),
-        reason: PROOF,
-    });
-    sets.push(SignatureSet {
-        key: aggregator,
-        message: roots::signing_root(&message, &epochs.domain(&DOMAIN_AGGREGATE_AND_PROOF, data.target_epoch)),
-        signature: wire::signature(signed.signature, 0),
-        reason: "invalid aggregator signature",
-    });
-    Some(sets)
+    Ok(vec![
+        set(&DOMAIN_SELECTION_PROOF, &number_chunk(data.slot), signed.selection_proof, PROOF),
+        set(&DOMAIN_AGGREGATE_AND_PROOF, &object, signed.signature, "invalid aggregator signature"),
+    ])
 }
 
-fn aggregate_before_its_block<C: Chain>(view: &View<C>, signed: &SignedAggregate, index: u64, bits: Option<Bits>, block: Verdict, future: &'static str, window: &'static str) -> Look
+fn voters_set<C: Chain>(view: &View<C>, epochs: &Epochs, committees: &Committees, signed: &SignedAggregate, committee: u64, bits: &Bits) -> Result<Option<SignatureSet>, Refusal>
     panics_only_if { specs.Unmarked }
 {
-    let data = &signed.aggregate.data;
-    let timing = timely(view, data, future, window);
-    if !timing.is_accept() {
-        return Look::Done(timing);
+    let forms = &view.rules.forms;
+    let aggregate = &signed.aggregate;
+    let data = &aggregate.data;
+    let object = forms.types.schema.root(forms.types.blocks.attestation_data, data.bytes).ok_or(MALFORMED)?;
+    let per_epoch = view.rules.clock.slots_per_epoch;
+    let members = committees.committee(per_epoch, data.slot, committee).ok_or(RANGE)?;
+    let Some(key) = epochs.key_sum(members, bits, committees.sum(per_epoch, data.slot, committee)) else { return Ok(None) };
+    let message = signing_root(&object, &epochs.domain(&DOMAIN_BEACON_ATTESTER, data.target_epoch));
+    Ok(Some(SignatureSet { key, message, signature: wire::signature(aggregate.signature, 0), reason: VOTES }))
+}
+
+fn only_committee(chosen: &Bits) -> Result<u64, Refusal> {
+    if chosen.count() != 1 {
+        return Err(Refusal::Reject("aggregate committee bits must specify exactly one committee"));
     }
-    let bits = match bits {
-        Some(bits) => bits,
-        None => return Look::Done(Verdict::Reject("aggregation bits length does not match committee size")),
-    };
-    if bits.count() == 0 {
-        return Look::Done(Verdict::Reject("aggregate has no participants"));
-    }
-    if !asked_of_nobody(&block) {
-        return Look::Done(block);
-    }
-    let head: &Epochs = &view.known.head;
-    let aggregator = match key_of(head, signed.aggregator_index) {
-        Some(key) => key,
-        None => return Look::Done(block),
-    };
-    let object = roots::data_root(&view.rules.zeros, data.bytes);
-    let held = wire::taken::<128>(data.bytes, 0);
-    match aggregator_sets(view, head, signed, &object, aggregator) {
-        Some(sets) => waiting(sets, block, Mark::Aggregate { epoch: data.target_epoch, aggregator: signed.aggregator_index, data: held, committee: index, bits: bits }),
-        None => Look::Done(Verdict::Reject(MALFORMED)),
-    }
+    (0..chosen.len as usize).find(|at| chosen.get(*at)).map(|at| at as u64).ok_or(MALFORMED)
 }
 
 pub fn look_aggregate<C: Chain>(view: &View<C>, bytes: &[u8]) -> Look
     panics_only_if { specs.Unmarked }
 {
     let rules = view.rules;
-    let clock = &rules.clock;
-    let preset = &rules.config.preset;
-    let signed = match wire::signed_aggregate(bytes, preset.max_committees_per_slot as usize, rules.bit_limit()) {
-        Some(signed) => signed,
-        None => return Look::Done(Verdict::Reject(MALFORMED)),
-    };
+    let slots = rules.config.preset.max_committees_per_slot as usize;
+    let signed = wire::signed_aggregate(bytes, slots, rules.bit_limit()).ok_or(MALFORMED)?;
     let aggregate = &signed.aggregate;
     let data = &aggregate.data;
-    if let Some(fault) = index_fault(view, data, "aggregate data index is non-zero", "aggregate data index must be 0 or 1") {
-        return Look::Done(Verdict::Reject(fault));
-    }
-    let one = "aggregate committee bits must specify exactly one committee";
-    let chosen = match wire::bitvector(aggregate.committee_bits, preset.max_committees_per_slot as usize) {
-        Some(chosen) => chosen,
-        None => return Look::Done(Verdict::Reject(MALFORMED)),
-    };
-    if chosen.count() != 1 {
-        return Look::Done(Verdict::Reject(one));
-    }
-    let mut index: u64 = 0;
-    while index < chosen.len as u64 && !chosen.get(index as usize) {
-        index += 1;
-    }
-    if view.seen.epoch_forgotten(data.target_epoch) {
-        return Look::Done(Verdict::Ignore(TOO_OLD));
-    }
+    let chosen = wire::bitvector(aggregate.committee_bits, slots).ok_or(MALFORMED)?;
+    index_allowed(view, data.index)?;
+    let committee = only_committee(&chosen)?;
     let bits = wire::bits_of(aggregate.bits, aggregate.bit_count);
-    if let Some(bits) = &bits {
-        if view.seen.aggregate_covered(data.target_epoch, data.bytes, index, bits) {
-            return Look::Done(Verdict::Ignore("already seen aggregate for this data"));
-        }
-    }
-    if view.seen.aggregator(data.target_epoch, signed.aggregator_index) {
-        return Look::Done(Verdict::Ignore("already seen aggregate for this epoch and aggregator"));
-    }
+    let vote = Vote { data: wire::taken::<128>(data.bytes, 0), committee };
+    view.seen.first_vote(data.target_epoch, signed.aggregator_index, &vote, bits.as_ref())?;
     let block = view.known_block(&data.block_root, UNSEEN, FAILED);
-    let early = parked(&block);
-    if !early && !block.is_accept() {
-        return Look::Done(block);
-    }
-    let future = "aggregate slot is from a future slot";
-    let window = "aggregate epoch is not current or previous epoch";
-    let found: Option<(&Epochs, &Committees)> = if early {
-        view.known.only(data.target_epoch)
-    } else {
-        match view.committees(&data.block_root, data.target_epoch) {
+    let found = match block {
+        Ok(()) => match view.committees(&data.block_root, data.target_epoch) {
             Ok(found) => Some(found),
-            Err(awaited) => return Look::Done(without_shuffling(view, data, awaited, future, window)),
-        }
+            Err(awaited) => {
+                timely(view, data)?;
+                return Err(Refusal::Wait("the committees of the epoch are not known", awaited));
+            }
+        },
+        Err(Refusal::Wait(_, _)) => view.known.only(data.target_epoch),
+        Err(refusal) => return Err(refusal),
     };
-    let (epochs, committees): (&Epochs, &Committees) = match found {
-        Some(found) => found,
-        None => return aggregate_before_its_block(view, &signed, index, bits, block, future, window),
-    };
-    if index >= committees.per_slot() {
-        return Look::Done(Verdict::Reject("committee index out of range"));
+    if found.is_some_and(|(_, committees)| committee >= committees.per_slot()) {
+        return Err(RANGE);
     }
-    let timing = timely(view, data, future, window);
-    if !timing.is_accept() {
-        return Look::Done(timing);
-    }
-    let members = match committees.committee(clock.slots_per_epoch, data.slot, index) {
-        Some(members) => members,
-        None => return Look::Done(Verdict::Reject("committee index out of range")),
+    timely(view, data)?;
+    let members = match found {
+        Some((_, committees)) => Some(committees.committee(rules.clock.slots_per_epoch, data.slot, committee).ok_or(RANGE)?),
+        None => None,
     };
-    let bits = match bits {
-        Some(bits) => bits,
-        None => return Look::Done(Verdict::Reject("aggregation bits length does not match committee size")),
-    };
-    if bits.len as usize != members.len() {
-        return Look::Done(Verdict::Reject("aggregation bits length does not match committee size"));
+    let bits = bits.ok_or(LENGTH)?;
+    if members.is_some_and(|members| bits.len as usize != members.len()) {
+        return Err(LENGTH);
     }
     if bits.count() == 0 {
-        return Look::Done(Verdict::Reject("aggregate has no participants"));
+        return Err(Refusal::Reject("aggregate has no participants"));
     }
-    let wanted = rules.target_aggregators_per_committee;
-    let each = if wanted == 0 { 0 } else { (members.len() as u64) / wanted };
-    let modulo = if each == 0 { 1 } else { each };
-    if roots::first_eight(signed.selection_proof) % modulo != 0 {
-        return Look::Done(Verdict::Reject("validator is not selected as aggregator"));
+    if let Some(members) = members {
+        selected(view, &signed, members)?;
     }
-    if !contains(members, signed.aggregator_index) {
-        return Look::Done(Verdict::Reject("aggregator is not a member of the committee"));
+    if let Err(Refusal::Wait(reason, Awaited::Import(root))) = block {
+        return Err(Refusal::Wait(reason, Awaited::Import(root)));
     }
-    if early && !asked_of_nobody(&block) {
-        return Look::Done(block);
-    }
-    let aggregator = match key_of(epochs, signed.aggregator_index) {
-        Some(key) => key,
-        None => return Look::Done(Verdict::Reject(PROOF)),
+    let epochs: &Epochs = match found {
+        Some((epochs, _)) => epochs,
+        None => &view.known.head,
     };
-    let object = roots::data_root(&rules.zeros, data.bytes);
-    let mut sets = match aggregator_sets(view, epochs, &signed, &object, aggregator) {
-        Some(sets) => sets,
-        None => return Look::Done(Verdict::Reject(MALFORMED)),
-    };
-    let mut after_signatures = if early { block } else { after(view, data) };
-    match epochs.key_sum(members, &bits, committees.sum(clock.slots_per_epoch, data.slot, index)) {
-        Some(sum) => sets.push(SignatureSet {
-            key: sum,
-            message: roots::signing_root(&object, &epochs.domain(&DOMAIN_BEACON_ATTESTER, data.target_epoch)),
-            signature: wire::signature(aggregate.signature, 0),
-            reason: "invalid aggregate signature",
-        }),
-        None => {
-            if !early {
-                after_signatures = Verdict::Reject("invalid aggregate signature");
-            }
+    let unkeyed = if found.is_some() { Refusal::Reject(PROOF) } else { Refusal::Wait(UNSEEN, Awaited::Block(data.block_root)) };
+    let key = key_of(epochs, signed.aggregator_index).ok_or(unkeyed)?;
+    let mut sets = aggregator_sets(view, epochs, &signed, key)?;
+    if let Some((epochs, committees)) = found {
+        match voters_set(view, epochs, committees, &signed, committee, &bits)? {
+            Some(set) => sets.push(set),
+            None if block.is_ok() => return Err(Refusal::Reject(VOTES)),
+            None => {}
         }
     }
-    let held = wire::taken::<128>(data.bytes, 0);
-    let mark = Mark::Aggregate { epoch: data.target_epoch, aggregator: signed.aggregator_index, data: held, committee: index, bits: bits };
-    if early {
-        return waiting(sets, after_signatures, mark);
-    }
-    claimed(Claim { sets: sets, cells: None, after_signatures: after_signatures, after_cells: Verdict::Accept, mark: mark })
+    let after = if block.is_ok() { after(view, data) } else { block };
+    claimed(sets, None, after, Mark::Aggregate { epoch: data.target_epoch, aggregator: signed.aggregator_index, vote, bits })
 }

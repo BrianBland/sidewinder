@@ -48,16 +48,3 @@ pub fn within_slots(genesis_ms: u64, slot_ms: u64, disparity_ms: u64, first: u12
     }
     (genesis_ms as u128) + count * (slot_ms as u128) + (disparity_ms as u128) >= now_ms as u128
 }
-
-pub fn subnet_of_committee(committees_per_slot: u64, slot_in_epoch: u64, committee: u64, subnets: u64) -> Option<u64>
-    total_if { ⊤ }
-    panics_only_if { ⊥ }
-    ensures value { result ≡ specs.subnet committees_per_slot slot_in_epoch committee subnets }
-    ensures below { (found : ℕ) → result ≡ Some found → found < subnets }
-{
-    if subnets == 0 {
-        return None;
-    }
-    let before = (committees_per_slot as u128) * (slot_in_epoch as u128) + (committee as u128);
-    Some((before % (subnets as u128)) as u64)
-}

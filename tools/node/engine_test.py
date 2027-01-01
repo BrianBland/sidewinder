@@ -1,6 +1,4 @@
-import base64
 import hashlib
-import hmac
 import http.client
 import json
 import os
@@ -12,12 +10,14 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from keys import address_of, signed
-from ws_test import node_binary, rlp_bytes, rlp_list, rlp_uint
+here = os.path.dirname(os.path.abspath(__file__))
+sys.path[:0] = [here, os.path.dirname(here)]
+from ethereum import Key, keccak, rlp_bytes, rlp_list, rlp_uint, token
+from ws_test import node_binary
 
 SECRET = bytes(range(32))
 ZERO = "0x" + "00" * 32
@@ -88,9 +88,9 @@ class Node:
 
     def command(self, engine_port, http_port, genesis=None, extra=None):
         return [
-            self.binary, "--genesis", os.path.join(self.directory, genesis or self.genesis), "--datadir", os.path.join(self.directory, self.name),
+            self.binary, "run", "--genesis", os.path.join(self.directory, genesis or self.genesis), "--datadir", os.path.join(self.directory, self.name),
             "--block-time", "2", "--engine-listen", str(engine_port), "--rpc-listen", str(http_port), "--engine-jwt", os.path.join(self.directory, "jwt"),
-            "--pool-mb", "64", "--arena-gb", "1", "--duration-ms", "600000",
+            "--pool-mb", "64", "--arena-mb", "1024", "--duration-ms", "600000", "--jobs", "1", "--jit", "0", 
         ] + (self.extra if extra is None else list(extra))
 
     def start(self):
@@ -140,14 +140,9 @@ class Node:
             time.sleep(0.02)
         raise AssertionError("no %r in %s log:\n%s" % (pattern, self.name, self.since_start()[-2000:]))
 
-    def token(self):
-        text = lambda data: base64.urlsafe_b64encode(data).rstrip(b"=")
-        signed = text(b'{"typ":"JWT","alg":"HS256"}') + b"." + text(json.dumps({"iat": int(time.time())}).encode())
-        return (signed + b"." + text(hmac.new(SECRET, signed, hashlib.sha256).digest())).decode()
-
     def post(self, port, body):
         payload = json.dumps(body).encode()
-        headers = {"Content-Type": "application/json", "Authorization": "Bearer " + self.token()}
+        headers = {"Content-Type": "application/json", "Authorization": "Bearer " + token(SECRET)}
         for attempt in range(2):
             link = self.links.get(port)
             if link is None:
@@ -185,20 +180,21 @@ class Node:
 
 
 class Wallets:
-    def __init__(self, addresses, seed):
-        self.addresses, self.random = addresses, random.Random(seed)
-        self.nonces = [0] * len(addresses)
+    def __init__(self, keys, seed):
+        self.keys, self.random = keys, random.Random(seed)
+        self.nonces = [0] * len(keys)
         self.sent, self.tips = {}, {}
 
     def next(self, who, kind=None):
         to, value, data, gas = [
-            ("%040x" % (0xEE << 100 | self.random.randrange(4)), 1 + self.random.randrange(1000), b"", 21_000),
-            (KEEPER, 0, self.random.randrange(6).to_bytes(32, "big") + self.random.randrange(1, 1 << 64).to_bytes(32, "big"), 200_000),
-            (self.addresses[self.random.randrange(len(self.addresses))], 5, b"", 21_000),
+            (bytes.fromhex("%040x" % (0xEE << 100 | self.random.randrange(4))), 1 + self.random.randrange(1000), b"", 21_000),
+            (bytes.fromhex(KEEPER), 0, self.random.randrange(6).to_bytes(32, "big") + self.random.randrange(1, 1 << 64).to_bytes(32, "big"), 200_000),
+            (self.keys[self.random.randrange(len(self.keys))].address, 5, b"", 21_000),
         ][self.random.randrange(3) if kind is None else kind]
         tip = 1 + self.random.randrange(10 ** 6)
-        raw, name = signed(who + 1, 13371337, self.nonces[who], tip, 10 ** 9, gas, to, value, data)
-        self.sent[raw], self.tips[raw] = name, tip
+        body = self.keys[who].transfer(13371337, self.nonces[who], tip, 10 ** 9, gas, to, value, data)
+        raw = "0x" + body.hex()
+        self.sent[raw], self.tips[raw] = "0x" + keccak(body).hex(), tip
         self.nonces[who] += 1
         return raw
 
@@ -207,7 +203,8 @@ class EngineEndToEnd(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.binary = node_binary()
-        cls.addresses = [address_of(secret) for secret in range(1, 21)]
+        cls.keys = [Key(secret) for secret in range(1, 21)]
+        cls.addresses = [key.address.hex() for key in cls.keys]
 
     def setUp(self):
         self.directory = tempfile.mkdtemp(prefix="sw-engine-test-")
@@ -284,6 +281,8 @@ class EngineEndToEnd(unittest.TestCase):
         if upto >= 2:
             self.assertEqual(node.call("eth_getLogs", {"fromBlock": "0x1", "toBlock": hex(upto)}), oracle.call("eth_getLogs", {"fromBlock": "0x1", "toBlock": hex(upto)}))
             self.assertEqual(node.call("eth_feeHistory", hex(min(8, upto)), hex(upto), [10, 50, 90]), oracle.call("eth_feeHistory", hex(min(8, upto)), hex(upto), [10, 50, 90]))
+        proof = ["0x4200000000000000000000000000000000000016", ["0x0"], "latest"]
+        self.assertEqual(node.call("eth_getProof", *proof), oracle.call("eth_getProof", *proof))
         tags = ["latest"] + ([hex(n) for n in range(upto + 1)] if check_past_state else [])
         for tag in tags:
             for contract in (KEEPER, LOGGER):
@@ -309,6 +308,10 @@ class EngineEndToEnd(unittest.TestCase):
             batch = [{"jsonrpc": "2.0", "id": raw, "method": "eth_sendRawTransaction", "params": [raw]} for raw in raws[at:at + 7]]
             for reply in node.post(node.http if at % 2 else node.engine, batch):
                 self.assertIn("result", reply, reply)
+
+    def trickle(self, node, raws):
+        for raw in raws:
+            self.assertIn("result", node.post(node.http, {"jsonrpc": "2.0", "id": 1, "method": "eth_sendRawTransaction", "params": [raw]}))
 
     def from_pool(self, envelope):
         return envelope["executionPayload"]["transactions"][2:]
@@ -340,16 +343,15 @@ class EngineEndToEnd(unittest.TestCase):
             self.assertEqual(node.head()["hash"], nodes[0].head()["hash"])
 
     def test_the_builder_fills_blocks_from_what_users_send(self):
-        followers = [self.node("serial"), self.node("parallel", "--parallel", "4", "--jit", "1", "--jit-mb", "64")]
-        for turn, words in enumerate(([], ["--engine-workers", "0"], ["--engine-inclusion", "exact"], ["--engine-order", "insertion"])):
+        followers = [self.node("lone"), self.node("parallel", "--jobs", "4", "--jit", "1", "--jit-mb", "64")]
+        for turn, words in enumerate(([], ["--engine-workers", "1"], ["--engine-order", "insertion"])):
             with self.subTest(" ".join(words) or "defaults"):
-                builder, wallets, included = self.node("sequencer%d" % turn, *words), Wallets(self.addresses, turn), []
+                builder, wallets, included = self.node("sequencer%d" % turn, *words), Wallets(self.keys, turn), []
                 envelope = self.close_slot(builder, followers, self.open_slot(builder, self.genesis["hash"], 1))
                 in_order = []
                 for number in range(2, 7):
                     sent = [wallets.next(who, 0) for who in range(len(self.addresses))]
                     self.send(builder, sent)
-                    builder.wait_log(r"^E\twarm\t%d\tpool\t" % number)
                     envelope = self.close_slot(builder, followers, self.open_slot(builder, self.hash(envelope), number))
                     wanted = sent if "insertion" in words else sorted(sent, key=lambda raw: -wallets.tips[raw])
                     in_order.append(self.from_pool(envelope) == wanted)
@@ -366,8 +368,24 @@ class EngineEndToEnd(unittest.TestCase):
                 for follower in followers:
                     self.assertEqual(follower.forkchoice(self.genesis["hash"])["payloadStatus"]["status"], "VALID")
 
+    def test_a_block_asked_for_while_the_next_seal_is_made(self):
+        builder, follower, wallets, included = self.node("sequencer"), self.node("follower"), Wallets(self.keys, 9), []
+        envelope, number = self.close_slot(builder, [follower], self.open_slot(builder, self.genesis["hash"], 1)), 2
+        while builder.since_start().count("E\tretreat\t") < 5:
+            self.assertLess(number, 600, "no claim met a seal being made")
+            name = self.open_slot(builder, self.hash(envelope), number)
+            sender = threading.Thread(target=self.trickle, args=(builder, [wallets.next(wallets.random.randrange(len(self.addresses))) for _ in range(14)]))
+            sender.start()
+            time.sleep(wallets.random.random() * 0.004)
+            envelope = self.close_slot(builder, [follower], name)
+            sender.join()
+            included += self.from_pool(envelope)
+            number += 1
+        self.drain(builder, [follower], self.hash(envelope), number, wallets, included)
+        self.settled([builder, follower], wallets, included)
+
     def test_a_block_that_is_replaced_gives_its_transactions_back(self):
-        follower, wallets, included = self.node("validator"), Wallets(self.addresses, 9), []
+        follower, wallets, included = self.node("validator"), Wallets(self.keys, 9), []
         parents = [self.genesis["hash"]]
         number = 1
         for turn in range(12):
@@ -392,7 +410,7 @@ class EngineEndToEnd(unittest.TestCase):
         self.settled([self.builder, follower], wallets, included)
 
     def test_a_killed_builder_goes_on_with_the_next_block(self):
-        follower, wallets, included = self.node("validator"), Wallets(self.addresses, 5), []
+        follower, wallets, included = self.node("validator"), Wallets(self.keys, 5), []
         blocks = []
         parent = self.genesis["hash"]
         for number in range(1, 13):
@@ -415,7 +433,7 @@ class EngineEndToEnd(unittest.TestCase):
         self.settled([self.builder, follower], wallets, included)
 
     def test_every_call_after_the_answer_sees_the_block(self):
-        validators = [self.node("serial"), self.node("parallel", "--parallel", "4", "--jit", "1", "--jit-mb", "64")]
+        validators = [self.node("lone"), self.node("parallel", "--jobs", "4", "--jit", "1", "--jit-mb", "64")]
         for number, envelope in enumerate(self.chain(24), 1):
             for validator in validators:
                 self.assertEqual(validator.new_payload(envelope), "VALID")
@@ -495,7 +513,13 @@ class EngineEndToEnd(unittest.TestCase):
         validator.start()
         self.assertEqual(validator.call("eth_blockNumber"), "0x8")
         for call, name in (("eth_getBlockByNumber", "latest"), ("eth_getBlockByHash", hashes[8])):
-            self.assertEqual(validator.raw_call(call, name, False)["error"]["code"], 4444)
+            for full in (False, True):
+                self.assertEqual(validator.raw_call(call, name, full)["result"], self.builder.raw_call("eth_getBlockByHash", hashes[8], full)["result"])
+        for transaction in validator.raw_call("eth_getBlockByNumber", "latest", True)["result"]["transactions"]:
+            self.assertEqual(validator.raw_call("eth_getTransactionByHash", transaction["hash"])["result"], transaction)
+            self.assertEqual(validator.raw_call("eth_getTransactionReceipt", transaction["hash"])["error"]["code"], 4444)
+        for call, asked in (("eth_getBlockReceipts", "latest"), ("eth_getLogs", {"fromBlock": "0x8", "toBlock": "0x8"})):
+            self.assertEqual(validator.raw_call(call, asked)["error"]["code"], 4444)
         for envelope in blocks[8:]:
             self.assertEqual(validator.new_payload(envelope), "VALID")
         self.assertEqual(validator.head()["hash"], hashes[12])
@@ -512,12 +536,12 @@ class EngineEndToEnd(unittest.TestCase):
     def test_goes_back_to_the_last_block_the_history_has(self):
         blocks = self.chain(16, with_logs=True)
         hashes = [self.genesis["hash"]] + [self.hash(envelope) for envelope in blocks]
-        validator = self.node("validator", "--persist-every", "4")
+        validator = self.node("validator", "--persist-every", "4", "--persist-seconds", "0")
         for envelope in blocks[:12]:
             self.assertEqual(validator.new_payload(envelope), "VALID")
         directory = os.path.join(self.directory, "validator", "rpc-history")
         last = 12
-        for lost in (1, 700, 5000):
+        for lost in (1, 3000, 5000):
             validator.stop(signal.SIGTERM)
             path = max(os.path.join(directory, name) for name in os.listdir(directory))
             with open(path, "r+b") as file:
@@ -538,19 +562,22 @@ class EngineEndToEnd(unittest.TestCase):
     def test_killed_at_any_moment(self):
         blocks = self.chain(32, with_logs=True)
         hashes = [self.genesis["hash"]] + [self.hash(envelope) for envelope in blocks]
-        validator = self.node("validator", "--persist-every", "4")
+        validator = self.node("validator", "--persist-every", "4", "--persist-seconds", "0")
         dice = random.Random(6)
         persisted = 0
         resumed_nonzero = False
         unwound_seen = False
         for target in (7, 13, 21, 27):
             current = int(validator.head()["number"], 16)
-            for envelope in blocks[current:target]:
+            for number, envelope in enumerate(blocks[current:target], current + 1):
+                if number == 13:
+                    for begun in re.findall(r"I\tpersist_begin\tblock=(\d+)", validator.since_start()):
+                        validator.wait_log(r"I\tpersist_done\tblock=%s\b" % begun)
                 self.assertEqual(validator.new_payload(envelope), "VALID")
                 if dice.random() < 0.35:
                     time.sleep(0.03)
             if target == 13:
-                validator.wait_log(r"I\tpersist_done\tblock=(?:[89]|1\d)\b")
+                validator.wait_log(r"I\tpersist_done\tblock=\d+")
             done = [int(block) for block in re.findall(r"I\tpersist_done\tblock=(\d+)", validator.since_start())]
             if done:
                 persisted = max(persisted, max(done))
@@ -577,7 +604,7 @@ class EngineEndToEnd(unittest.TestCase):
     def test_killed_during_build(self):
         blocks = self.chain(16, with_logs=True)
         hashes = [self.genesis["hash"]] + [self.hash(envelope) for envelope in blocks]
-        validator = self.node("validator", "--persist-every", "4")
+        validator = self.node("validator", "--persist-every", "4", "--persist-seconds", "0")
         self.save_all(validator, blocks[:8], 4)
         timestamp = int(self.genesis["timestamp"], 16)
         for wait_for_seal in (False, True):
@@ -602,7 +629,7 @@ class EngineEndToEnd(unittest.TestCase):
     def test_killed_between_new_payload_and_commit(self):
         blocks = self.chain(16, with_logs=True)
         hashes = [self.genesis["hash"]] + [self.hash(envelope) for envelope in blocks]
-        validator = self.node("validator", "--persist-every", "4")
+        validator = self.node("validator", "--persist-every", "4", "--persist-seconds", "0")
         self.save_all(validator, blocks[:8], 4)
         kept = 0
         for upto in (9, 10, 11, 12):
@@ -626,14 +653,14 @@ class EngineEndToEnd(unittest.TestCase):
     def test_killed_during_checkpoint(self):
         blocks = self.chain(24, with_logs=True)
         hashes = [self.genesis["hash"]] + [self.hash(envelope) for envelope in blocks]
-        validator = self.node("validator", "--checkpoint-pages", "1", "--checkpoint-pace-mb-s", "1", "--persist-every", "4")
+        validator = self.node("validator", "--checkpoint-pages", "1", "--persist-every", "4", "--persist-seconds", "0")
         persisted = 0
-        for target in (6, 12, 18):
+        for target in (4, 8, 12, 16, 20):
             current = int(validator.head()["number"], 16)
-            for envelope in blocks[current:target]:
+            for number, envelope in enumerate(blocks[current:target], current + 1):
                 self.assertEqual(validator.new_payload(envelope), "VALID")
-            if target == 12:
-                validator.wait_log(r"I\tpersist_done\tblock=(?:[89]|1\d)\b")
+                if number % 4 == 0:
+                    validator.wait_log(r"I\tpersist_%s\tblock=%d\b" % ("done" if number < target else "begin", number))
             done = [int(block) for block in re.findall(r"I\tpersist_done\tblock=(\d+)", validator.since_start())]
             if done:
                 persisted = max(persisted, max(done))
@@ -652,7 +679,7 @@ class EngineEndToEnd(unittest.TestCase):
     def test_reorg_past_persisted_block_then_kill_and_restart(self):
         blocks = self.chain(8, with_logs=True)
         hashes = [self.genesis["hash"]] + [self.hash(envelope) for envelope in blocks]
-        validator = self.node("validator", "--persist-every", "2")
+        validator = self.node("validator", "--persist-every", "2", "--persist-seconds", "0")
         self.save_all(validator, blocks, 2)
         parent = blocks[5]["executionPayload"]
         self.assertEqual(self.builder.forkchoice(parent["blockHash"])["payloadStatus"]["status"], "VALID")

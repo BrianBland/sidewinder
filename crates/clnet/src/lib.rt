@@ -2,20 +2,31 @@
 #![never_panics]
 pub mod bootnodes;
 pub mod connection;
+pub mod der;
 pub mod ethereum_bootnodes;
+pub mod multistream;
 pub mod node;
+pub mod noise;
+pub mod peer;
 pub mod reactor;
 pub mod record;
+pub mod stream;
 pub mod swarm;
 
+#[cfg(test)]
+mod multistream_vectors;
+#[cfg(test)]
+mod noise_tests;
+#[cfg(test)]
+mod noise_vectors;
+#[cfg(test)]
+mod stream_tests;
 #[cfg(test)]
 mod tests;
 
 pub use connection::ConnEvent;
 pub use connection::Connection;
 pub use connection::ConnectionOf;
-pub use connection::Failure;
-pub use connection::Keys;
 pub use node::Action;
 pub use node::Block;
 pub use node::CloseReason;
@@ -25,6 +36,7 @@ pub use node::Node;
 pub use node::NodeOf;
 pub use node::Now;
 pub use node::Stats;
+pub use peer::PeerId;
 pub use reactor::Reactor;
 pub use swarm::Swarm;
 pub use swarm::SwarmOf;

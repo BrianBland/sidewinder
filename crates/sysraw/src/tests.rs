@@ -1,12 +1,12 @@
-use std::sync::atomic::AtomicU32;
-
 use crate::errno::Errno;
 use sys::file;
 use crate::memory::{self, HugeArena, Mapping, PAGE_2M, PAGE_4K, PageBacking};
 use crate::numbers::*;
 use crate::signal;
 use crate::thread;
-use sys::time;
+
+const SYS_TGKILL: i64 = 234;
+const SIGUSR1: u32 = 10;
 
 fn fails_with<T>(result: Result<T, Errno>, code: i32) -> bool {
     match result {
@@ -37,20 +37,6 @@ fn anonymous_mapping_starts_zeroed_and_keeps_writes() {
         assert!(bytes[j] == pattern(j));
         j += 1;
     }
-}
-
-#[test]
-fn madvise_dontneed_discards_private_pages() {
-    let len = 4 * PAGE_4K;
-    let mut mapping = Mapping::anonymous(len, MAP_POPULATE).unwrap();
-    {
-        let bytes = unsafe { mapping.as_mut_slice() };
-        bytes[0] = 0xa5;
-        bytes[len - 1] = 0x5a;
-    }
-    mapping.advise(MADV_DONTNEED).unwrap();
-    let bytes = unsafe { mapping.as_slice() };
-    assert!(bytes[0] == 0 && bytes[len - 1] == 0);
 }
 
 #[test]
@@ -92,59 +78,8 @@ fn raw_mmap_and_munmap_round_trip() {
     assert!(fails_with(unsafe { memory::mmap(0, 0, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) }, EINVAL));
 }
 
-#[test]
-fn mremap_grows_and_keeps_contents() {
-    let len = 2 * PAGE_4K;
-    let mut mapping = Mapping::anonymous(len, 0).unwrap();
-    {
-        let bytes = unsafe { mapping.as_mut_slice() };
-        let mut i = 0;
-        while i < len {
-            bytes[i] = pattern(i);
-            i += 1;
-        }
-    }
-    mapping.grow(64 * PAGE_4K).unwrap();
-    assert!(mapping.len() == 64 * PAGE_4K);
-    let bytes = unsafe { mapping.as_mut_slice() };
-    let mut j = 0;
-    while j < len {
-        assert!(bytes[j] == pattern(j));
-        j += 1;
-    }
-    assert!(bytes[64 * PAGE_4K - 1] == 0);
-    bytes[64 * PAGE_4K - 1] = 1;
-}
-
-#[test]
-fn mprotect_read_only_makes_kernel_writes_fault() {
-    let len = PAGE_4K;
-    let fd = file::memfd_create(b"sys_protect\0", MFD_CLOEXEC).unwrap();
-    assert!(file::write(fd, &[7u8; 64]).unwrap() == 64);
-    let mut mapping = Mapping::anonymous(len, 0).unwrap();
-    {
-        let bytes = unsafe { mapping.as_mut_slice() };
-        assert!(file::pread(fd, &mut bytes[0..64], 0).unwrap() == 64);
-        assert!(bytes[63] == 7);
-    }
-    unsafe { mapping.protect(PROT_READ) }.unwrap();
-    {
-        let bytes = unsafe { mapping.as_mut_slice() };
-        assert!(fails_with(file::pread(fd, &mut bytes[0..64], 0), EFAULT));
-    }
-    unsafe { mapping.protect(PROT_READ | PROT_WRITE) }.unwrap();
-    {
-        let bytes = unsafe { mapping.as_mut_slice() };
-        assert!(file::pread(fd, &mut bytes[64..128], 0).unwrap() == 64);
-        assert!(bytes[127] == 7);
-    }
-    file::close(fd).unwrap();
-}
-
 fn check_arena(mut arena: HugeArena, min_len: usize) {
     assert!(arena.len() >= min_len);
-    assert!(arena.len() % PAGE_2M == 0);
-    assert!(arena.mapping().address() % PAGE_2M == 0);
     let len = arena.len();
     let bytes = unsafe { arena.as_mut_slice() };
     assert!(bytes[0] == 0 && bytes[min_len - 1] == 0);
@@ -155,26 +90,14 @@ fn check_arena(mut arena: HugeArena, min_len: usize) {
 }
 
 #[test]
-fn huge_arena_falls_back_to_a_usable_mapping() {
-    let min_len = 3 * PAGE_2M + 5;
-    let arena = HugeArena::new(min_len).unwrap();
-    check_arena(arena, min_len);
-}
-
-#[test]
-fn huge_arena_fallback_tiers_report_what_they_are() {
+fn an_arena_has_the_page_size_asked_for() {
     let min_len = PAGE_2M + 1;
     let transparent = HugeArena::starting_at(min_len, PageBacking::Transparent).unwrap();
-    let backing = transparent.backing();
-    assert!(backing == PageBacking::Transparent || backing == PageBacking::Base);
-    assert!(transparent.len() == 2 * PAGE_2M);
+    assert!(transparent.len() == 2 * PAGE_2M && transparent.mapping().address() % PAGE_2M == 0);
     check_arena(transparent, min_len);
-    let explicit = HugeArena::starting_at(min_len, PageBacking::Huge2M).unwrap();
-    assert!(explicit.backing() != PageBacking::Huge1G);
-    check_arena(explicit, min_len);
     let base = HugeArena::starting_at(min_len, PageBacking::Base).unwrap();
-    assert!(base.backing() == PageBacking::Base);
     assert!(base.len() == PAGE_2M + PAGE_4K);
+    check_arena(base, min_len);
     assert!(HugeArena::starting_at(0, PageBacking::Base).is_err());
 }
 
@@ -215,78 +138,45 @@ fn collapsing_keeps_every_byte() {
 }
 
 #[test]
-fn pinning_to_the_current_cpu_holds() {
+fn a_thread_bound_to_one_cpu_stays_bound() {
     let mut saved = [0u64; 16];
     let written = thread::sched_getaffinity(0, &mut saved).unwrap();
     assert!(written > 0 && written <= 128);
-    let (cpu, _) = thread::getcpu().unwrap();
-    thread::pin_to_cpu(cpu as usize).unwrap();
-    let mut pinned = [0u64; 16];
-    thread::sched_getaffinity(0, &mut pinned).unwrap();
-    let mut i = 0;
-    while i < 16 {
-        let expected = if i == (cpu as usize) / 64 { 1u64 << (cpu % 64) } else { 0 };
-        assert!(pinned[i] == expected);
-        i += 1;
-    }
-    assert!(thread::getcpu().unwrap().0 == cpu);
+    let word = saved.iter().position(|bits| *bits != 0).unwrap();
+    let mut one = [0u64; 16];
+    one[word] = saved[word] & saved[word].wrapping_neg();
+    thread::sched_setaffinity(0, &one).unwrap();
+    let mut bound = [0u64; 16];
+    thread::sched_getaffinity(0, &mut bound).unwrap();
+    assert_eq!(bound, one);
     thread::sched_setaffinity(0, &saved[0..written / 8]).unwrap();
 }
 
-#[test]
-fn thread_name_round_trips_through_the_kernel() {
-    let original = thread::thread_name().unwrap();
-    thread::set_thread_name(b"sw-sys-test-name-too-long").unwrap();
-    let name = thread::thread_name().unwrap();
-    let expected = b"sw-sys-test-nam";
-    let mut i = 0;
-    while i < 15 {
-        assert!(name[i] == expected[i]);
-        i += 1;
-    }
-    assert!(name[15] == 0);
-    let mut len = 0;
-    while len < 16 && original[len] != 0 {
-        len += 1;
-    }
-    thread::set_thread_name(&original[0..len]).unwrap();
-    assert!(thread::gettid() > 0 && thread::getpid() > 0);
+fn policy(tid: i32) -> u64 {
+    thread::sched_attr(tid).unwrap()[0] >> 32
 }
 
 #[test]
-fn futex_wait_checks_value_and_times_out() {
-    let word = AtomicU32::new(4);
-    assert!(thread::futex_wake(&word, 1).unwrap() == 0);
-    assert!(fails_with(thread::futex_wait(&word, 5, None), EAGAIN));
-    let before = time::monotonic_nanos();
-    assert!(fails_with(thread::futex_wait(&word, 4, Some((0, 2_000_000))), ETIMEDOUT));
-    assert!(time::monotonic_nanos() - before >= 2_000_000);
-}
-
-
-#[test]
-fn a_thread_can_shorten_its_own_scheduler_slice_and_restore_the_default() {
+fn a_thread_that_turns_nicer_keeps_its_policy_and_its_slice() {
     let tid = thread::gettid();
-    if thread::sched_policy(tid).unwrap() != 0 {
+    if policy(tid) != 0 {
         return;
     }
-    let default = thread::sched_slice(tid).unwrap();
-    thread::set_sched_slice(tid, 200_000).unwrap();
-    assert_eq!(thread::sched_slice(tid).unwrap(), 200_000);
-    thread::set_sched_slice(tid, 0).unwrap();
+    let slice = thread::sched_attr(tid).unwrap()[3];
     thread::set_nice(tid, 7).unwrap();
-    assert_eq!((thread::nice(tid).unwrap(), thread::sched_policy(tid).unwrap()), (7, 0));
-    assert_eq!(thread::sched_slice(tid).unwrap(), default);
+    assert_eq!((thread::nice(tid).unwrap(), policy(tid)), (7, 0));
+    assert_eq!(thread::sched_attr(tid).unwrap()[3], slice);
 }
 
 #[test]
 fn a_blocked_signal_waits_to_be_taken_once() {
-    let watched = [signal::SIGUSR1, signal::SIGTERM];
+    let watched = [SIGUSR1, signal::SIGTERM];
     signal::block(&watched).unwrap();
     assert!(signal::take(&watched).unwrap().is_none());
-    signal::send_to_thread(thread::gettid(), signal::SIGUSR1).unwrap();
+    let own = [sys::thread::getpid() as i64, thread::gettid() as i64, SIGUSR1 as i64];
+    crate::errno::check_unit(unsafe { crate::raw::syscall3(SYS_TGKILL, own[0], own[1], own[2]) }).unwrap();
     assert!(signal::take(&[signal::SIGTERM]).unwrap().is_none());
-    assert!(signal::take(&watched).unwrap() == Some(signal::SIGUSR1));
+    assert!(signal::take(&watched).unwrap() == Some(SIGUSR1));
     assert!(signal::take(&watched).unwrap().is_none());
     assert!(fails_with(signal::block(&[0]), EINVAL));
     assert!(fails_with(signal::take(&[65]), EINVAL));

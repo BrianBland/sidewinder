@@ -5,9 +5,7 @@ use evm::AccountRead;
 use evm::Address;
 use evm::Database;
 use evm::Journal;
-use evm::Predicate;
 use evm::ReadSet;
-use evm::Test;
 use evm::FIELD_BALANCE;
 use evm::FIELD_CODE;
 use evm::FIELD_LIVE;
@@ -15,7 +13,6 @@ use evm::FIELD_NONCE;
 use evm::KECCAK_EMPTY;
 use u256::U256;
 
-use crate::speculative::SlotGuard;
 
 #[total]
 #[inline(always)]
@@ -29,6 +26,14 @@ pub(crate) fn same_bytes<const N: usize>(left: &[u8; N], right: &[u8; N]) -> boo
         i += 1;
     }
     same
+}
+
+#[total]
+#[inline(always)]
+pub fn same_address(left: &Address, right: &Address) -> bool
+    ensures { result ≡ specs.same left.now right.now }
+{
+    left[19] == right[19] && same_bytes(left, right)
 }
 
 #[total]
@@ -78,23 +83,6 @@ pub fn account_read_holds(seen: &Option<AccountInfo>, now: &Option<AccountInfo>,
         return false;
     }
     !after.balance.lt(floor)
-}
-
-#[total]
-#[inline]
-pub fn guard_holds(guard: &Predicate, slot: U256) -> bool
-    ensures sound { result ≡ true → specs.Upheld guard.now (specs.value slot) }
-    ensures complete { specs.Upheld guard.now (specs.value slot) → result ≡ true }
-{
-    let left = slot.add(guard.offset);
-    let right = if guard.same { slot.add(guard.operand) } else { guard.operand };
-    let outcome = match guard.test {
-        Test::Lt => left.lt(right),
-        Test::Gt => right.lt(left),
-        Test::Eq => left.eq(right),
-        Test::IsZero => left.is_zero(),
-    };
-    outcome == guard.holds
 }
 
 #[inline(always)]
@@ -164,17 +152,6 @@ fn word_now<D: Database>(journal: &mut Journal<D>, account: Option<usize>, addre
     }
 }
 
-pub fn reads_hold<D: Database>(journal: &mut Journal<D>, reads: &ReadSet) -> bool
-    ensures {
-        (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it
-          → (result ≡ true → specs.Stands it.now journal.old.world reads.now)
-            × (specs.Stands it.now journal.old.world reads.now → result ≡ true)
-            × (D-Database.state journal.new.db ≡ Some it)
-    }
-{
-    reads_hold_checked(journal, reads, false)
-}
-
 pub(crate) fn reads_hold_checked<D: Database>(journal: &mut Journal<D>, reads: &ReadSet, same_base: bool) -> bool
     ensures world { journal.new.world ≡ journal.old.world }
     ensures holds {
@@ -204,28 +181,6 @@ pub(crate) fn reads_hold_checked<D: Database>(journal: &mut Journal<D>, reads: &
             return false;
         }
         at += 1;
-    }
-    true
-}
-
-pub fn guards_hold<D: Database>(journal: &mut Journal<D>, guards: &[SlotGuard]) -> bool
-    ensures {
-        (it : specs.Behind) → D-Database.state journal.old.db ≡ Some it
-          → (result ≡ true → specs.Every_one (specs.Guarded it.now journal.old.world) guards.now)
-            × (specs.Every_one (specs.Guarded it.now journal.old.world) guards.now → result ≡ true)
-            × (D-Database.state journal.new.db ≡ Some it)
-    }
-{
-    let mut cached: Option<(Address, Option<usize>)> = None;
-    let mut index: usize = 0;
-    while index < guards.len() {
-        let guard = &guards[index];
-        let account = place_of(journal, &mut cached, &guard.address);
-        let value = word_now(journal, account, &guard.address, guard.key, None);
-        if !guard_holds(&guard.predicate, value) {
-            return false;
-        }
-        index += 1;
     }
     true
 }

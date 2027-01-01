@@ -39,29 +39,14 @@ impl Track {
     fn gather(&self, count: u32) -> Option<Vec<Arc<Node<Seal>>>> {
         let mut reader = self.origin.fork();
         let mut seals: Vec<Arc<Node<Seal>>> = Vec::new();
-        let mut index: u32 = 0;
-        while index < count {
+        for _ in 0..count {
             let node = reader.advance()?;
             if node.value()?.restart {
                 seals.clear();
             }
             seals.push(node);
-            index += 1;
         }
         Some(seals)
-    }
-
-    pub fn close(&self) -> Option<u32>
-        panics_only_if { specs.Unmarked }
-    {
-        if self.state.load(Ordering::Acquire) & COUNT == 0 {
-            return None;
-        }
-        let was = self.state.fetch_or(CLOSED, Ordering::AcqRel);
-        if was & CLOSED == 0 {
-            (self.alarm)();
-        }
-        Some((was & COUNT) as u32)
     }
 
     #[never_panics]
@@ -74,23 +59,22 @@ impl Track {
     {
         let mut seen = self.state.load(Ordering::Acquire);
         loop {
-            match self.close() {
-                Some(count) => {
-                    return match self.gather(count) {
-                        Some(seals) => Claim::Served { seals, count },
-                        None => Claim::Failed,
-                    }
-                }
-                None => {}
-            }
-            if seen & FAILED != 0 {
+            let sealed = seen & COUNT != 0;
+            if !sealed && seen & FAILED != 0 {
                 return Claim::Failed;
             }
-            match self.state.compare_exchange(seen, seen | WANTED, Ordering::AcqRel, Ordering::Acquire) {
+            let mark = if sealed { CLOSED } else { WANTED };
+            match self.state.compare_exchange(seen, seen | mark, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) if sealed => break,
                 Ok(_) => return Claim::Waiting,
                 Err(now) => seen = now,
             }
         }
+        if seen & CLOSED == 0 {
+            (self.alarm)();
+        }
+        let count = (seen & COUNT) as u32;
+        if let Some(seals) = self.gather(count) { Claim::Served { seals, count } } else { Claim::Failed }
     }
 }
 
@@ -113,27 +97,20 @@ impl Publisher {
     }
 
     pub fn publish(&mut self, seal: Seal) -> bool {
-        let mut seen = self.track.state.load(Ordering::Acquire);
-        if seen & (CLOSED | FAILED) != 0 {
-            return false;
-        }
         self.seals.push(seal);
-        loop {
-            if seen & (CLOSED | FAILED) != 0 {
-                return false;
-            }
+        let mut seen = self.track.state.load(Ordering::Acquire);
+        while seen & CLOSED == 0 {
             let wanted = seen & WANTED != 0;
             let next = ((seen & COUNT) + 1) | if wanted { CLOSED } else { 0 };
-            match self.track.state.compare_exchange(seen, next, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => {
-                    if wanted {
-                        self.bell.ring();
-                    }
-                    return true;
+            let Err(now) = self.track.state.compare_exchange(seen, next, Ordering::AcqRel, Ordering::Acquire) else {
+                if wanted {
+                    self.bell.ring();
                 }
-                Err(now) => seen = now,
-            }
+                return true;
+            };
+            seen = now;
         }
+        false
     }
 }
 

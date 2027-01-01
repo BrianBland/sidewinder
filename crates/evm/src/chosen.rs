@@ -1,5 +1,5 @@
 #[cfg(all(test, not(feature = "rattle")))]
-#[path = "contest.rs"]
+#[path = "tests/contest.rs"]
 pub mod contest;
 #[cfg(all(test, not(feature = "rattle")))]
 #[path = "watch_tests.rs"]
@@ -24,12 +24,11 @@ pub fn run_raw<D: crate::types::Database, P: crate::precompile::PrecompileSet, N
     table: &[crate::opcode::OpInfo; 256],
     precompiles: &P,
     natives: &N,
-    backdrop: &mut crate::runahead::Backdrop,
     code: &crate::types::Bytecode,
     text: &[u8],
     analysis: &crate::analysis::Analysis,
 ) -> crate::host::Step {
-    crate::raw::dispatch::fast::run_raw(frame, room, memory, return_data, journal, env, spec, table, precompiles, natives, backdrop, code, text, analysis)
+    crate::raw::dispatch::fast::run_raw(frame, room, memory, return_data, journal, env, spec, table, precompiles, natives, code, text, analysis)
 }
 
 #[cfg(not(all(not(any(feature = "rattle", debug_assertions)), target_arch = "x86_64", target_feature = "avx512vl", target_feature = "avx512vbmi", target_feature = "avx512vbmi2")))]
@@ -45,7 +44,6 @@ pub fn run_raw<D: crate::types::Database, P: crate::precompile::PrecompileSet, N
     _table: &[crate::opcode::OpInfo; 256],
     _precompiles: &P,
     _natives: &N,
-    _backdrop: &mut crate::runahead::Backdrop,
     _code: &crate::types::Bytecode,
     _text: &[u8],
     _analysis: &crate::analysis::Analysis,
@@ -67,11 +65,6 @@ pub mod slots {
     }
 
     #[inline(always)]
-    pub fn words(slots: &[Slot]) -> &[U256] {
-        slots
-    }
-
-    #[inline(always)]
     pub fn room(slots: &mut [Slot]) -> Option<&mut [U256; STACK_ROOM]> {
         slots.first_chunk_mut::<STACK_ROOM>()
     }
@@ -90,11 +83,6 @@ pub mod slots {
     #[inline(always)]
     pub fn slot(word: U256) -> Slot {
         Slot(word)
-    }
-
-    #[inline(always)]
-    pub fn words(slots: &[Slot]) -> &[U256] {
-        unsafe { core::slice::from_raw_parts(slots.as_ptr().cast(), slots.len()) }
     }
 
     #[inline(always)]
@@ -135,7 +123,4 @@ pub(crate) mod choice {
     pub(crate) fn get() -> Choice {
         Choice::Natural
     }
-
-    #[inline(always)]
-    pub(crate) fn set(_mode: Choice) {}
 }

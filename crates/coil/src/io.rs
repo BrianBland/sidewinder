@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use sys::Errno;
-use sys::numbers::{AT_FDCWD, EINTR, EIO, O_CLOEXEC, O_DIRECTORY, O_RDONLY};
+use sys::numbers::{AT_FDCWD, EINTR, EINVAL, EIO, ENOENT, O_CLOEXEC, O_CREAT, O_DIRECT, O_DIRECTORY, O_RDONLY, O_RDWR};
 
 #[derive(Clone)]
 pub struct Fault {
@@ -58,43 +58,33 @@ pub enum Error {
     Exists,
     Lent,
     Unsettled,
+    Superseded,
     OldStoreSyncOrImportAgain,
     Full,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Stats {
     pub page_hits: u64,
     pub page_misses: u64,
     pub page_waits: u64,
     pub page_reads: u64,
-    pub page_rereads: u64,
     pub read_retries: u64,
-    pub read_ticks: u64,
-    pub read_max_ticks: u64,
-    pub read_lag_max_ticks: u64,
     pub page_writes: u64,
     pub page_prefetches: u64,
     pub page_evictions: u64,
-    pub ring_enters: u64,
-    pub direct_writes: u64,
     pub overflow_pages: u64,
     pub spills: u64,
-    pub rebuilds: u64,
     pub front_steps: u64,
-    pub wal_records: u64,
     pub wal_bytes: u64,
-    pub wal_syncs: u64,
     pub checkpoints: u64,
-    pub background_checkpoints: u64,
     pub background_checkpoint_nanos: u64,
     pub hot_account_hits: u64,
     pub hot_account_misses: u64,
     pub hot_slot_hits: u64,
     pub hot_slot_misses: u64,
-    pub inline_slot_reads: u64,
-    pub small_slot_reads: u64,
-    pub extent_slot_reads: u64,
+    pub hot_restored: u64,
+    pub hot_refused: u64,
     pub code_reads: u64,
     pub code_fills: u64,
     pub code_writes: u64,
@@ -104,75 +94,15 @@ pub struct Stats {
     pub ready_nanos: u64,
     pub record_nanos: u64,
     pub apply_nanos: u64,
-    pub table_loads: u64,
     pub frozen_copies: u64,
-    pub frozen_waits: u64,
-    pub frozen_wait_nanos: u64,
     pub checkpoint_syncs: u64,
-    pub checkpoint_writes: u64,
-    pub checkpoint_bytes: u64,
     pub checkpoint_pages: u64,
     pub checkpoint_reused: u64,
-    pub checkpoint_appended: u64,
     pub folds: u64,
 }
 
-impl Stats {
-    pub fn new() -> Stats {
-        Stats {
-            page_hits: 0,
-            page_misses: 0,
-            page_waits: 0,
-            page_reads: 0,
-            page_rereads: 0,
-            read_retries: 0,
-            read_ticks: 0,
-            read_max_ticks: 0,
-            read_lag_max_ticks: 0,
-            page_writes: 0,
-            page_prefetches: 0,
-            page_evictions: 0,
-            ring_enters: 0,
-            direct_writes: 0,
-            overflow_pages: 0,
-            spills: 0,
-            rebuilds: 0,
-            front_steps: 0,
-            wal_records: 0,
-            wal_bytes: 0,
-            wal_syncs: 0,
-            checkpoints: 0,
-            background_checkpoints: 0,
-            background_checkpoint_nanos: 0,
-            hot_account_hits: 0,
-            hot_account_misses: 0,
-            hot_slot_hits: 0,
-            hot_slot_misses: 0,
-            inline_slot_reads: 0,
-            small_slot_reads: 0,
-            extent_slot_reads: 0,
-            code_reads: 0,
-            code_fills: 0,
-            code_writes: 0,
-            settle_nanos: 0,
-            checkpoint_join_nanos: 0,
-            start_nanos: 0,
-            ready_nanos: 0,
-            record_nanos: 0,
-            apply_nanos: 0,
-            table_loads: 0,
-            frozen_copies: 0,
-            frozen_waits: 0,
-            frozen_wait_nanos: 0,
-            checkpoint_syncs: 0,
-            checkpoint_writes: 0,
-            checkpoint_bytes: 0,
-            checkpoint_pages: 0,
-            checkpoint_reused: 0,
-            checkpoint_appended: 0,
-            folds: 0,
-        }
-    }
+pub fn locked<G>(entered: std::sync::LockResult<G>) -> G {
+    entered.unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 pub fn io<T>(result: Result<T, Errno>) -> Result<T, Error> {
@@ -218,15 +148,51 @@ pub fn write_all(fd: i32, data: &[u8], offset: u64) -> Result<(), Error> {
     Ok(())
 }
 
+pub const READ: i64 = O_RDONLY;
+pub const WRITE: i64 = O_RDWR | O_CREAT;
+
+pub struct File(pub i32);
+
+impl Drop for File {
+    fn drop(&mut self) {
+        let _ = sys::file::close(self.0);
+    }
+}
+
+impl File {
+    pub fn open(prefix: &[u8], suffix: &[u8], flags: i64) -> Result<Option<File>, Error> {
+        match sysraw::file::openat(AT_FDCWD, path(prefix, suffix).as_slice(), flags | O_CLOEXEC, 0o644) {
+            Ok(fd) => Ok(Some(File(fd))),
+            Err(Errno(ENOENT)) => Ok(None),
+            Err(Errno(EINVAL)) if flags & O_DIRECT != 0 => File::open(prefix, suffix, flags & !O_DIRECT),
+            Err(Errno(errno)) => Err(Error::Io(errno)),
+        }
+    }
+
+    pub fn made(prefix: &[u8], suffix: &[u8]) -> Result<File, Error> {
+        File::open(prefix, suffix, WRITE)?.ok_or(Error::Io(ENOENT))
+    }
+
+    pub fn write(prefix: &[u8], suffix: &[u8], bytes: &[u8]) -> Result<(), Error> {
+        let file = File::made(prefix, suffix)?;
+        io(sys::file::ftruncate(file.0, 0))?;
+        write_all(file.0, bytes, 0)?;
+        file.sync()
+    }
+
+    pub fn cut(&self, length: u64) -> Result<(), Error> {
+        io(sys::file::ftruncate(self.0, length))?;
+        self.sync()
+    }
+
+    pub fn sync(&self) -> Result<(), Error> {
+        io(sys::file::fsync(self.0))
+    }
+}
+
 pub fn sync_directory(prefix: &[u8]) -> Result<(), Error> {
-    let name = match prefix.rsplitn(2, |byte| *byte == b'/').nth(1) {
-        Some(folder) if !folder.is_empty() => path(folder, b""),
-        _ => path(b".", b""),
-    };
-    let fd = io(sys::file::openat(AT_FDCWD, name.as_slice(), O_RDONLY | O_CLOEXEC | O_DIRECTORY, 0))?;
-    let synced = io(sys::file::fsync(fd));
-    let _ = sys::file::close(fd);
-    synced
+    let folder = prefix.rsplitn(2, |byte| *byte == b'/').nth(1).filter(|folder| !folder.is_empty()).unwrap_or(b".");
+    File::open(folder, b"", O_RDONLY | O_DIRECTORY)?.ok_or(Error::Io(ENOENT))?.sync()
 }
 
 pub fn path(prefix: &[u8], suffix: &[u8]) -> Vec<u8> {
@@ -238,6 +204,11 @@ pub fn path(prefix: &[u8], suffix: &[u8]) -> Vec<u8> {
 }
 
 #[inline(always)]
+pub(crate) fn bits(word: u64) -> impl Iterator<Item = u64> {
+    let some = |word: u64| (word != 0).then_some(word);
+    std::iter::successors(some(word), move |word| some(word & (word - 1))).map(|word| word.trailing_zeros() as u64)
+}
+
 pub(crate) fn copy_bytes(dst: &mut [u8], src: &[u8]) -> Option<()> {
     if dst.len() != src.len() {
         return None;

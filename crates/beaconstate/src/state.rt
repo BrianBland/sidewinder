@@ -7,15 +7,15 @@ use beacon::schema::Schema;
 use beacon::schema::TypeId;
 use bls12_381::g1::G1Affine;
 use hashtree::ByteColumn;
-use hashtree::RootColumn;
+use hashtree::Cell;
+use hashtree::Column;
 use hashtree::Shape;
-use hashtree::U64Column;
 
 use crate::bytes::depth_for;
 use crate::bytes::number_chunk;
 use crate::bytes::root_at;
 use crate::bytes::u64_at;
-use crate::config::Fork;
+use beacon::Fork;
 use crate::forms::Forms;
 use crate::forms::VALIDATOR_BYTES;
 use crate::journal::Journal;
@@ -34,19 +34,24 @@ struct Blob {
     root: Option<[u8; 32]>,
 }
 
-struct Numbers {
-    column: U64Column,
+struct Held<T: Cell> {
+    column: Column<T>,
     listed: bool,
 }
 
-struct Flags {
-    column: ByteColumn,
-    listed: bool,
-}
+impl<T: Cell> Held<T> {
+    fn blank() -> Held<T> {
+        Held { column: Column::new(Shape::Fixed { depth: 0 }, Vec::new()), listed: false }
+    }
 
-struct Roots {
-    column: RootColumn,
-    listed: bool,
+    fn read(schema: &Schema, form: TypeId, each: u64, values: Vec<T>) -> Option<Held<T>> {
+        let frame = frame(schema, form, each)?;
+        if fits(&frame, values.len()) { Some(Held { column: Column::new(frame.shape, values), listed: frame.listed }) } else { None }
+    }
+
+    fn root(&mut self, threads: usize) -> [u8; 32] {
+        if self.listed { self.column.list_root(threads) } else { self.column.root(threads) }
+    }
 }
 
 struct FlagsBefore {
@@ -66,7 +71,6 @@ enum Entry {
     FlagPush(u8),
     Turnover(Box<ByteColumn>),
     Root(u8, u32, Box<[u8; 32]>),
-    RootPush(u8),
     Record(u8, u32, Box<[u8]>),
     RecordPush(u8),
     RecordAll(u8, Box<[u8]>),
@@ -75,7 +79,6 @@ enum Entry {
     ValidatorEffective(u32, u64),
     ValidatorSlashed(u32, bool),
     ValidatorCredentials(u32, Box<[u8; 32]>),
-    EffectiveSwap(Box<Vec<u64>>),
     Upgrade(Box<BeaconState>),
 }
 
@@ -85,9 +88,9 @@ pub struct BeaconState {
     scalars: [u64; place::scalar::COUNT],
     sides: [u64; place::side::COUNT],
     blobs: Vec<Blob>,
-    numbers: Vec<Numbers>,
-    flags: Vec<Flags>,
-    roots: Vec<Roots>,
+    numbers: Vec<Held<u64>>,
+    flags: Vec<Held<u8>>,
+    roots: Vec<Held<[u8; 32]>>,
     records: Vec<Records>,
     validators: Validators,
     journal: Journal<Entry>,
@@ -136,16 +139,19 @@ fn fits(frame: &Frame, count: usize) -> bool {
 }
 
 fn state_fields(forms: &Forms) -> Vec<TypeId> {
-    match forms.schema.kind(forms.state) {
-        Kind::Container(fields) => fields.clone(),
-        Kind::ProgressiveContainer(fields) => fields.clone(),
+    match forms.types.schema.kind(forms.state) {
+        Kind::Container(fields) | Kind::ProgressiveContainer(fields) => fields.clone(),
         _ => Vec::new(),
     }
 }
 
+fn blanks<T, F: Fn() -> T>(count: usize, blank: F) -> Vec<T> {
+    std::iter::repeat_with(blank).take(count).collect()
+}
+
 impl BeaconState {
     pub fn decode(forms: &Arc<Forms>, bytes: &[u8], threads: usize) -> Option<BeaconState> {
-        let schema = &forms.schema;
+        let schema = &forms.types.schema;
         let layout = place::layout(forms.fork);
         let fields = state_fields(forms);
         if fields.len() != layout.len() {
@@ -153,46 +159,16 @@ impl BeaconState {
         }
         let spans = schema.fields(forms.state, bytes)?;
         let mut scalars = [0u64; place::scalar::COUNT];
-        let mut blobs: Vec<Blob> = Vec::with_capacity(place::blob::COUNT);
-        let mut numbers: Vec<Numbers> = Vec::with_capacity(place::numbers::COUNT);
-        let mut flags: Vec<Flags> = Vec::with_capacity(place::flags::COUNT);
-        let mut roots: Vec<Roots> = Vec::with_capacity(place::roots::COUNT);
-        let mut records: Vec<Records> = Vec::with_capacity(place::records::COUNT);
         let plain = Shape::Fixed { depth: 0 };
-        let mut index: usize = 0;
-        while index < place::blob::COUNT {
-            blobs.push(Blob { form: forms.root, bytes: Vec::new(), root: None });
-            index += 1;
-        }
-        index = 0;
-        while index < place::numbers::COUNT {
-            numbers.push(Numbers { column: U64Column::new(plain, Vec::new()), listed: false });
-            index += 1;
-        }
-        index = 0;
-        while index < place::flags::COUNT {
-            flags.push(Flags { column: ByteColumn::new(plain, Vec::new()), listed: false });
-            index += 1;
-        }
-        index = 0;
-        while index < place::roots::COUNT {
-            roots.push(Roots { column: RootColumn::new(plain, Vec::new()), listed: false });
-            index += 1;
-        }
-        index = 0;
-        while index < place::records::COUNT {
-            records.push(Records::new(1, forms.root, plain, false));
-            index += 1;
-        }
+        let mut blobs: Vec<Blob> = blanks(place::blob::COUNT, || Blob { form: forms.types.hash, bytes: Vec::new(), root: None });
+        let mut numbers: Vec<Held<u64>> = blanks(place::numbers::COUNT, Held::blank);
+        let mut flags: Vec<Held<u8>> = blanks(place::flags::COUNT, Held::blank);
+        let mut roots: Vec<Held<[u8; 32]>> = blanks(place::roots::COUNT, Held::blank);
+        let mut records: Vec<Records> = blanks(place::records::COUNT, || Records::new(1, forms.types.hash, plain, false));
         let mut validators = Validators::new(plain);
-        index = 0;
-        while index < layout.len() {
-            let (form, span, place) = match (fields.get(index), spans.get(index), layout.get(index)) {
-                (Some(form), Some(span), Some(place)) => (*form, span, *place),
-                _ => return None,
-            };
+        for ((place, form), span) in layout.iter().zip(fields).zip(spans.iter()) {
             let part = span.of(bytes);
-            match place {
+            match *place {
                 Place::Scalar(id) => {
                     if part.len() != 8 {
                         return None;
@@ -204,21 +180,13 @@ impl BeaconState {
                     *blobs.get_mut(id)? = Blob { form: form, bytes: part.to_vec(), root: Some(root) };
                 }
                 Place::Numbers(id) => {
-                    let frame = frame(schema, form, 4)?;
-                    if part.len() % 8 != 0 || !fits(&frame, part.len() / 8) {
+                    if part.len() % 8 != 0 {
                         return None;
                     }
-                    let mut values: Vec<u64> = Vec::with_capacity(part.len() / 8);
-                    for chunk in part.chunks_exact(8) {
-                        values.push(u64_at(chunk, 0));
-                    }
-                    *numbers.get_mut(id)? = Numbers { column: U64Column::new(frame.shape, values), listed: frame.listed };
+                    let values: Vec<u64> = part.chunks_exact(8).map(|chunk| u64_at(chunk, 0)).collect();
+                    *numbers.get_mut(id)? = Held::read(schema, form, 4, values)?;
                 }
                 Place::Flags(id) => {
-                    let frame = frame(schema, form, 32)?;
-                    if !fits(&frame, part.len()) {
-                        return None;
-                    }
                     if let Kind::BitVector(bits) = schema.kind(form) {
                         if let Some(last) = part.last() {
                             if *bits % 8 != 0 && *last >> (*bits % 8) != 0 {
@@ -226,18 +194,14 @@ impl BeaconState {
                             }
                         }
                     }
-                    *flags.get_mut(id)? = Flags { column: ByteColumn::new(frame.shape, part.to_vec()), listed: frame.listed };
+                    *flags.get_mut(id)? = Held::read(schema, form, 32, part.to_vec())?;
                 }
                 Place::Roots(id) => {
-                    let frame = frame(schema, form, 1)?;
-                    if part.len() % 32 != 0 || !fits(&frame, part.len() / 32) {
+                    if part.len() % 32 != 0 {
                         return None;
                     }
-                    let mut values: Vec<[u8; 32]> = Vec::with_capacity(part.len() / 32);
-                    for chunk in part.chunks_exact(32) {
-                        values.push(root_at(chunk, 0));
-                    }
-                    *roots.get_mut(id)? = Roots { column: RootColumn::new(frame.shape, values), listed: frame.listed };
+                    let values: Vec<[u8; 32]> = part.chunks_exact(32).map(|chunk| root_at(chunk, 0)).collect();
+                    *roots.get_mut(id)? = Held::read(schema, form, 1, values)?;
                 }
                 Place::Records(id) => {
                     let frame = frame(schema, form, 1)?;
@@ -258,7 +222,6 @@ impl BeaconState {
                     validators = Validators::decode(frame.shape, part, frame.limit, threads)?;
                 }
             }
-            index += 1;
         }
         Some(BeaconState {
             forms: forms.clone(),
@@ -317,42 +280,30 @@ impl BeaconState {
 
     pub fn encode(&self) -> Vec<u8> {
         let fields = state_fields(self.forms.as_ref());
-        let schema = &self.forms.schema;
+        let schema = &self.forms.types.schema;
+        let sizes: Vec<Option<usize>> = fields.iter().map(|field| schema.fixed_size(*field)).collect();
         let mut head: usize = 0;
-        let mut total: usize = 0;
-        let mut at: usize = 0;
-        while at < fields.len() {
-            match schema.fixed_size(fields[at]) {
-                Some(size) => {
-                    head = head.saturating_add(size);
-                    total = total.saturating_add(size);
-                }
-                None => {
-                    head = head.saturating_add(OFFSET_BYTES);
-                    total = total.saturating_add(OFFSET_BYTES).saturating_add(self.field_len(at));
-                }
+        let mut tail: usize = 0;
+        for (at, size) in sizes.iter().enumerate() {
+            head = head.saturating_add(size.unwrap_or(OFFSET_BYTES));
+            if size.is_none() {
+                tail = tail.saturating_add(self.field_len(at));
             }
-            at += 1;
         }
-        let mut out: Vec<u8> = Vec::with_capacity(total);
+        let mut out: Vec<u8> = Vec::with_capacity(head.saturating_add(tail));
         let mut next = head;
-        at = 0;
-        while at < fields.len() {
-            match schema.fixed_size(fields[at]) {
-                Some(_) => self.write_field(at, &mut out),
-                None => {
-                    out.extend_from_slice(&(next as u32).to_le_bytes());
-                    next = next.saturating_add(self.field_len(at));
-                }
+        for (at, size) in sizes.iter().enumerate() {
+            if size.is_some() {
+                self.write_field(at, &mut out);
+            } else {
+                out.extend_from_slice(&(next as u32).to_le_bytes());
+                next = next.saturating_add(self.field_len(at));
             }
-            at += 1;
         }
-        at = 0;
-        while at < fields.len() {
-            if schema.fixed_size(fields[at]).is_none() {
+        for (at, size) in sizes.iter().enumerate() {
+            if size.is_none() {
                 self.write_field(at, &mut out);
             }
-            at += 1;
         }
         out
     }
@@ -362,59 +313,22 @@ impl BeaconState {
         match place {
             Place::Scalar(id) => number_chunk(self.scalar(id)),
             Place::Blob(id) => self.blob_root(id),
-            Place::Numbers(id) => match self.numbers.get_mut(id) {
-                Some(held) => {
-                    if held.listed { held.column.list_root(threads) } else { held.column.root(threads) }
-                }
-                None => [0u8; 32],
-            },
-            Place::Flags(id) => match self.flags.get_mut(id) {
-                Some(held) => {
-                    if held.listed { held.column.list_root(threads) } else { held.column.root(threads) }
-                }
-                None => [0u8; 32],
-            },
-            Place::Roots(id) => match self.roots.get_mut(id) {
-                Some(held) => {
-                    if held.listed { held.column.list_root(threads) } else { held.column.root(threads) }
-                }
-                None => [0u8; 32],
-            },
-            Place::Records(id) => match self.records.get_mut(id) {
-                Some(held) => held.root(&self.forms.schema, threads),
-                None => [0u8; 32],
-            },
+            Place::Numbers(id) => self.numbers.get_mut(id).map_or([0u8; 32], |held| held.root(threads)),
+            Place::Flags(id) => self.flags.get_mut(id).map_or([0u8; 32], |held| held.root(threads)),
+            Place::Roots(id) => self.roots.get_mut(id).map_or([0u8; 32], |held| held.root(threads)),
+            Place::Records(id) => self.records.get_mut(id).map_or([0u8; 32], |held| held.root(&self.forms.types.schema, threads)),
             Place::Validators => self.validators.root(threads),
         }
     }
 
-    fn field_root(&mut self, at: usize) -> [u8; 32] {
-        match self.layout.get(at) {
-            Some(place) => {
-                let place = *place;
-                self.place_root(place)
-            }
-            None => [0u8; 32],
-        }
-    }
-
     fn field_roots(&mut self) -> Vec<[u8; 32]> {
-        let mut out: Vec<[u8; 32]> = Vec::with_capacity(self.layout.len().saturating_add(1));
-        let mut at: usize = 0;
-        while at < self.layout.len() {
-            let root = self.field_root(at);
-            out.push(root);
-            at += 1;
-        }
-        out
+        let layout = self.layout.clone();
+        layout.into_iter().map(|place| self.place_root(place)).collect()
     }
 
     pub fn root(&mut self) -> [u8; 32] {
         let roots = self.field_roots();
-        match self.forms.schema.joined(self.forms.state, roots) {
-            Some(root) => root,
-            None => [0u8; 32],
-        }
+        self.forms.types.schema.joined(self.forms.state, roots).unwrap_or([0u8; 32])
     }
 
     pub fn prove(&mut self, path: &[usize]) -> Option<([u8; 32], Vec<[u8; 32]>)> {
@@ -430,19 +344,19 @@ impl BeaconState {
             match self.layout.get(field) {
                 Some(Place::Blob(id)) => {
                     let blob = self.blobs.get(*id)?;
-                    self.forms.schema.prove(blob.form, blob.bytes.as_slice(), path.get(1..)?, &mut branch)?
+                    self.forms.types.schema.prove(blob.form, blob.bytes.as_slice(), path.get(1..)?, &mut branch)?
                 }
                 _ => return None,
             }
         };
-        if !self.forms.schema.push_field_siblings(self.forms.state, roots.as_slice(), field, &mut branch) {
+        if !self.forms.types.schema.push_field_siblings(self.forms.state, roots.as_slice(), field, &mut branch) {
             return None;
         }
         Some((leaf, branch))
     }
 
     pub fn proof_index(&self, path: &[usize]) -> Option<u64> {
-        self.forms.schema.proof_index(self.forms.state, path)
+        self.forms.types.schema.proof_index(self.forms.state, path)
     }
 
     pub fn forms(&self) -> &Arc<Forms> {
@@ -470,10 +384,7 @@ impl BeaconState {
     }
 
     pub fn scalar(&self, id: usize) -> u64 {
-        match self.scalars.get(id) {
-            Some(held) => *held,
-            None => 0,
-        }
+        self.scalars.get(id).copied().unwrap_or(0)
     }
 
     pub fn set_scalar(&mut self, id: usize, value: u64) {
@@ -486,17 +397,11 @@ impl BeaconState {
     }
 
     pub fn blob(&self, id: usize) -> &[u8] {
-        match self.blobs.get(id) {
-            Some(blob) => blob.bytes.as_slice(),
-            None => &[],
-        }
+        self.blobs.get(id).map_or(&[], |blob| blob.bytes.as_slice())
     }
 
     pub fn side(&self, id: usize) -> u64 {
-        match self.sides.get(id) {
-            Some(held) => *held,
-            None => 0,
-        }
+        self.sides.get(id).copied().unwrap_or(0)
     }
 
     pub fn set_side(&mut self, id: usize, value: u64) {
@@ -526,24 +431,11 @@ impl BeaconState {
             Some(blob) => blob,
             None => return [0u8; 32],
         };
-        match blob.root {
-            Some(root) => root,
-            None => {
-                let root = match self.forms.schema.root(blob.form, blob.bytes.as_slice()) {
-                    Some(root) => root,
-                    None => [0u8; 32],
-                };
-                blob.root = Some(root);
-                root
-            }
-        }
+        *blob.root.get_or_insert_with(|| self.forms.types.schema.root(blob.form, blob.bytes.as_slice()).unwrap_or([0u8; 32]))
     }
 
     pub fn numbers(&self, id: usize) -> &[u64] {
-        match self.numbers.get(id) {
-            Some(held) => held.column.as_slice(),
-            None => &[],
-        }
+        self.numbers.get(id).map_or(&[], |held| held.column.as_slice())
     }
 
     pub fn set_number(&mut self, id: usize, index: usize, value: u64) {
@@ -573,10 +465,7 @@ impl BeaconState {
     }
 
     pub fn flags(&self, id: usize) -> &[u8] {
-        match self.flags.get(id) {
-            Some(held) => held.column.as_slice(),
-            None => &[],
-        }
+        self.flags.get(id).map_or(&[], |held| held.column.as_slice())
     }
 
     pub fn set_flag(&mut self, id: usize, index: usize, value: u8) {
@@ -597,10 +486,8 @@ impl BeaconState {
             return false;
         }
         let len = column.len();
-        for index in indices.iter() {
-            if *index as usize >= len {
-                return false;
-            }
+        if indices.iter().any(|index| *index as usize >= len) {
+            return false;
         }
         let mut before = FlagsBefore { indices: Vec::with_capacity(indices.len()), values: Vec::with_capacity(indices.len()) };
         for (index, value) in indices.iter().zip(values.iter()) {
@@ -627,18 +514,8 @@ impl BeaconState {
 
     fn shape_of(&self, wanted: Place, each: u64) -> Shape {
         let fields = state_fields(self.forms.as_ref());
-        let mut at: usize = 0;
-        while at < self.layout.len() {
-            if let (Some(place), Some(field)) = (self.layout.get(at), fields.get(at)) {
-                if *place == wanted {
-                    if let Some(frame) = frame(&self.forms.schema, *field, each) {
-                        return frame.shape;
-                    }
-                }
-            }
-            at += 1;
-        }
-        Shape::Fixed { depth: 0 }
+        let found = self.layout.iter().zip(fields).find(|(place, _)| **place == wanted).and_then(|(_, field)| frame(&self.forms.types.schema, field, each));
+        found.map_or(Shape::Fixed { depth: 0 }, |frame| frame.shape)
     }
 
     pub fn turn_participation_over(&mut self) {
@@ -656,10 +533,7 @@ impl BeaconState {
     }
 
     pub fn roots(&self, id: usize) -> &[[u8; 32]] {
-        match self.roots.get(id) {
-            Some(held) => held.column.as_slice(),
-            None => &[],
-        }
+        self.roots.get(id).map_or(&[], |held| held.column.as_slice())
     }
 
     pub fn set_root(&mut self, id: usize, index: usize, value: [u8; 32]) {
@@ -671,41 +545,16 @@ impl BeaconState {
         }
     }
 
-    pub fn push_root(&mut self, id: usize, value: [u8; 32]) -> bool {
-        match self.roots.get_mut(id) {
-            Some(held) if held.column.len() < INDEX_LIMIT => held.column.push(value),
-            _ => return false,
-        }
-        self.journal.push(Entry::RootPush(id as u8));
-        true
-    }
-
     pub fn record_count(&self, id: usize) -> usize {
-        match self.records.get(id) {
-            Some(held) => held.len(),
-            None => 0,
-        }
+        self.records.get(id).map_or(0, |held| held.len())
     }
 
     pub fn record(&self, id: usize, index: usize) -> &[u8] {
-        match self.records.get(id) {
-            Some(held) => held.get(index),
-            None => &[],
-        }
+        self.records.get(id).map_or(&[], |held| held.get(index))
     }
 
     pub fn record_bytes(&self, id: usize) -> &[u8] {
-        match self.records.get(id) {
-            Some(held) => held.as_bytes(),
-            None => &[],
-        }
-    }
-
-    pub fn record_width(&self, id: usize) -> usize {
-        match self.records.get(id) {
-            Some(held) => held.width(),
-            None => 0,
-        }
+        self.records.get(id).map_or(&[], |held| held.as_bytes())
     }
 
     pub fn set_record(&mut self, id: usize, index: usize, record: &[u8]) {
@@ -758,7 +607,7 @@ impl BeaconState {
         if count == 0 && added.is_empty() {
             return true;
         }
-        let old = held.drop_front(&self.forms.schema, count, added);
+        let old = held.drop_front(&self.forms.types.schema, count, added);
         self.journal.push(Entry::RecordAll(id as u8, old.into_boxed_slice()));
         true
     }
@@ -847,15 +696,6 @@ impl BeaconState {
         }
     }
 
-    pub fn swap_effective_balances(&mut self, values: Vec<u64>) -> bool {
-        if values.len() != self.validators.len() {
-            return false;
-        }
-        let old = self.validators.swap_effective_balances(values);
-        self.journal.push(Entry::EffectiveSwap(Box::new(old)));
-        true
-    }
-
     pub fn push_validator(&mut self, validator: &Validator) -> bool {
         if !self.validators.push(validator) {
             return false;
@@ -866,10 +706,6 @@ impl BeaconState {
 
     pub fn mark(&self) -> usize {
         self.journal.mark()
-    }
-
-    pub fn oldest_mark(&self) -> usize {
-        self.journal.floor()
     }
 
     pub fn forget(&mut self) {
@@ -960,12 +796,6 @@ impl BeaconState {
                         held.column.set(index as usize, *old);
                     }
                 }
-                Entry::RootPush(id) => {
-                    if let Some(held) = self.roots.get_mut(id as usize) {
-                        let len = held.column.len();
-                        held.column.truncate(len.saturating_sub(1));
-                    }
-                }
                 Entry::Record(id, index, old) => {
                     if let Some(held) = self.records.get_mut(id as usize) {
                         held.set(index as usize, &old);
@@ -994,9 +824,6 @@ impl BeaconState {
                 }
                 Entry::ValidatorCredentials(index, old) => {
                     self.validators.set_credentials(index as usize, *old);
-                }
-                Entry::EffectiveSwap(old) => {
-                    self.validators.swap_effective_balances(*old);
                 }
                 Entry::Upgrade(old) => {
                     let mut earlier = *old;

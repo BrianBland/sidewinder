@@ -1,207 +1,141 @@
+use rlp::ListCursor;
 use rlp::Rlp;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Fault {
     Malformed,
-    HeaderNumber,
-    HeaderLink,
-    AnchorMismatch,
-    TransactionsRoot,
-    OmmersHash,
-    Withdrawals,
+    Header,
+    Body,
+    Receipts,
+    AccessList,
     TooManyItems,
-    UnknownRequest,
+    Unasked,
+}
+
+impl From<rlp::Error> for Fault {
+    fn from(_: rlp::Error) -> Fault {
+        Fault::Malformed
+    }
+}
+
+impl From<ethwire::Error> for Fault {
+    fn from(_: ethwire::Error) -> Fault {
+        Fault::Malformed
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Roots {
+    pub ommers: [u8; 32],
+    pub transactions: [u8; 32],
+    pub receipts: [u8; 32],
+    pub withdrawals: Option<[u8; 32]>,
+    pub access_list: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct HeaderInfo {
     pub hash: [u8; 32],
-    pub parent_hash: [u8; 32],
-    pub ommers_hash: [u8; 32],
-    pub transactions_root: [u8; 32],
-    pub receipts_root: [u8; 32],
+    pub parent: [u8; 32],
     pub number: u64,
-    pub timestamp: u64,
+    pub roots: Roots,
 }
 
-const HEADER_MIN_FIELDS: usize = 15;
-const HEADER_MAX_FIELDS: usize = 21;
-
-fn hash_field<'a>(item: &Rlp<'a>) -> Result<[u8; 32], Fault> {
-    match item.as_hash() {
-        Ok(hash) => Ok(hash),
-        Err(_) => Err(Fault::Malformed),
-    }
+pub fn read_header(raw: &[u8]) -> Result<HeaderInfo, Fault> {
+    let Ok(header) = types::decode_header(raw) else { return Err(Fault::Malformed) };
+    let roots = Roots {
+        ommers: header.ommers_hash,
+        transactions: header.transactions_root,
+        receipts: header.receipts_root,
+        withdrawals: header.withdrawals_root,
+        access_list: header.block_access_list_hash,
+    };
+    Ok(HeaderInfo { hash: keccak::keccak256(raw), parent: header.parent_hash, number: header.number, roots: roots })
 }
 
-fn number_field<'a>(item: &Rlp<'a>) -> Result<u64, Fault> {
-    match item.as_u64() {
-        Ok(value) => Ok(value),
-        Err(_) => Err(Fault::Malformed),
-    }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BodyRoots {
+    pub ommers: [u8; 32],
+    pub transactions: [u8; 32],
+    pub withdrawals: Option<[u8; 32]>,
+    pub withdrawal_count: usize,
+    pub transaction_count: usize,
 }
 
-pub fn parse_header(raw: &[u8]) -> Result<HeaderInfo, Fault> {
-    let item = match rlp::decode_exact(raw) {
-        Ok(item) => item,
-        Err(_) => return Err(Fault::Malformed),
-    };
-    let mut fields = match item.items() {
-        Ok(fields) => fields,
-        Err(_) => return Err(Fault::Malformed),
-    };
-    let mut info = HeaderInfo {
-        hash: keccak::keccak256(raw),
-        parent_hash: [0u8; 32],
-        ommers_hash: [0u8; 32],
-        transactions_root: [0u8; 32],
-        receipts_root: [0u8; 32],
-        number: 0,
-        timestamp: 0,
-    };
-    let mut index: usize = 0;
-    loop {
-        let field = match fields.next() {
-            None => break,
-            Some(Err(_)) => return Err(Fault::Malformed),
-            Some(Ok(field)) => field,
-        };
-        if field.is_list() {
-            return Err(Fault::Malformed);
-        }
-        if index == 0 {
-            info.parent_hash = hash_field(&field)?;
-        } else if index == 1 {
-            info.ommers_hash = hash_field(&field)?;
-        } else if index == 4 {
-            info.transactions_root = hash_field(&field)?;
-        } else if index == 5 {
-            info.receipts_root = hash_field(&field)?;
-        } else if index == 8 {
-            info.number = number_field(&field)?;
-        } else if index == 11 {
-            info.timestamp = number_field(&field)?;
-        }
-        index = index.saturating_add(1);
-    }
-    if index < HEADER_MIN_FIELDS || index > HEADER_MAX_FIELDS {
-        return Err(Fault::Malformed);
-    }
-    Ok(info)
-}
-
-pub fn validate_body<'a>(header: &HeaderInfo, body: &Rlp<'a>) -> Result<usize, Fault> {
-    let decoded = match ethwire::message::decode_block_body(body) {
-        Ok(decoded) => decoded,
-        Err(_) => return Err(Fault::Malformed),
-    };
-    if keccak::keccak256(decoded.ommers.raw()) != header.ommers_hash {
-        return Err(Fault::OmmersHash);
-    }
-    match decoded.withdrawals {
-        Some(list) => {
-            if list.payload().len() != 0 {
-                return Err(Fault::Withdrawals);
-            }
-        }
-        None => {}
-    }
+pub fn read_body<'a>(body: &Rlp<'a>) -> Result<BodyRoots, Fault> {
+    let decoded = ethwire::message::decode_block_body(body)?;
     let mut envelopes: Vec<&[u8]> = Vec::new();
     let mut cursor = decoded.transactions;
-    loop {
-        match cursor.next() {
-            None => break,
-            Some(Err(_)) => return Err(Fault::Malformed),
-            Some(Ok(envelope)) => envelopes.push(envelope),
+    while let Some(envelope) = cursor.next() {
+        envelopes.push(envelope?);
+    }
+    let mut withdrawals: Option<[u8; 32]> = None;
+    let mut items: Vec<&[u8]> = Vec::new();
+    if let Some(list) = decoded.withdrawals {
+        let mut cursor = list.items()?;
+        while let Some(item) = cursor.next() {
+            let item = item?;
+            if !item.is_list() {
+                return Err(Fault::Malformed);
+            }
+            items.push(item.raw());
         }
+        withdrawals = Some(types::ordered_trie_root(items.as_slice()));
     }
-    if types::ordered_trie_root(envelopes.as_slice()) != header.transactions_root {
-        return Err(Fault::TransactionsRoot);
-    }
-    Ok(envelopes.len())
+    Ok(BodyRoots {
+        ommers: keccak::keccak256(decoded.ommers.raw()),
+        transactions: types::ordered_trie_root(envelopes.as_slice()),
+        withdrawals: withdrawals,
+        withdrawal_count: items.len(),
+        transaction_count: envelopes.len(),
+    })
+}
+
+fn field<'a>(fields: &mut ListCursor<'a>) -> Result<Rlp<'a>, Fault> {
+    Ok(fields.next().ok_or(Fault::Malformed)??)
 }
 
 fn add_log_to_bloom<'a>(members: &mut Vec<&'a [u8]>, log: &Rlp<'a>) -> Result<(), Fault> {
-    let mut fields = match log.items() {
-        Ok(fields) => fields,
-        Err(_) => return Err(Fault::Malformed),
-    };
-    let address = match fields.next() {
-        Some(Ok(item)) => match item.as_bytes() {
-            Ok(bytes) => bytes,
-            Err(_) => return Err(Fault::Malformed),
-        },
-        _ => return Err(Fault::Malformed),
-    };
+    let mut fields = log.items()?;
+    let address = field(&mut fields)?.as_bytes()?;
     if address.len() != 20 {
         return Err(Fault::Malformed);
     }
     members.push(address);
-    let mut topics = match fields.next() {
-        Some(Ok(item)) => match item.items() {
-            Ok(topics) => topics,
-            Err(_) => return Err(Fault::Malformed),
-        },
-        _ => return Err(Fault::Malformed),
-    };
-    loop {
-        match topics.next() {
-            None => break,
-            Some(Err(_)) => return Err(Fault::Malformed),
-            Some(Ok(topic)) => {
-                let bytes = match topic.as_bytes() {
-                    Ok(bytes) => bytes,
-                    Err(_) => return Err(Fault::Malformed),
-                };
-                if bytes.len() != 32 {
-                    return Err(Fault::Malformed);
-                }
-                members.push(bytes);
-            }
+    let mut topics = field(&mut fields)?.items()?;
+    while let Some(topic) = topics.next() {
+        let topic = topic?.as_bytes()?;
+        if topic.len() != 32 {
+            return Err(Fault::Malformed);
         }
+        members.push(topic);
     }
-    match fields.next() {
-        Some(Ok(item)) => {
-            if item.is_list() {
-                return Err(Fault::Malformed);
-            }
-        }
-        _ => return Err(Fault::Malformed),
+    if field(&mut fields)?.is_list() || fields.next().is_some() {
+        return Err(Fault::Malformed);
     }
-    match fields.next() {
-        None => Ok(()),
-        _ => Err(Fault::Malformed),
-    }
+    Ok(())
 }
 
 fn logs_bloom<'a>(logs: &Rlp<'a>) -> Result<[u8; 256], Fault> {
     let mut members: Vec<&'a [u8]> = Vec::new();
-    let mut cursor = match logs.items() {
-        Ok(cursor) => cursor,
-        Err(_) => return Err(Fault::Malformed),
-    };
-    loop {
-        match cursor.next() {
-            None => {
-                let mut bloom = [0u8; 256];
-                types::bloom_add_many(&mut bloom, members.as_slice());
-                return Ok(bloom);
-            }
-            Some(Err(_)) => return Err(Fault::Malformed),
-            Some(Ok(log)) => add_log_to_bloom(&mut members, &log)?,
-        }
+    let mut cursor = logs.items()?;
+    while let Some(log) = cursor.next() {
+        add_log_to_bloom(&mut members, &log?)?;
     }
+    let mut bloom = [0u8; 256];
+    types::bloom_add_many(&mut bloom, members.as_slice());
+    Ok(bloom)
 }
 
-fn put_bloomed_receipt<'a>(receipt: &ethwire::message::Receipt<'a>, bloom: &[u8], trailing: &[u8], out: &mut Vec<u8>)
-    ensures grows { length out.old ≤ length out.new }
-{
-    let mut payload: Vec<u8> = Vec::with_capacity(receipt.logs.raw().len().saturating_add(trailing.len()).saturating_add(300));
+fn put_leaf<'a>(receipt: &ethwire::message::Receipt<'a>, bloom: &[u8; 256], out: &mut Vec<u8>) {
+    let mut payload: Vec<u8> = Vec::with_capacity(receipt.logs.raw().len().saturating_add(receipt.trailing.len()).saturating_add(300));
     rlp::encode_bytes(&mut payload, receipt.status_or_state);
     rlp::encode_u64(&mut payload, receipt.cumulative_gas_used);
     rlp::encode_bytes(&mut payload, bloom);
     payload.extend_from_slice(receipt.logs.raw());
-    payload.extend_from_slice(trailing);
+    if receipt.deposit_receipt_version().is_some() {
+        payload.extend_from_slice(receipt.trailing);
+    }
     if receipt.tx_type != 0 {
         out.push(receipt.tx_type);
     }
@@ -221,64 +155,37 @@ fn put_compact_receipt<'a>(receipt: &ethwire::message::Receipt<'a>, out: &mut Ve
 }
 
 pub struct ReceiptEncodings {
-    pub count: usize,
     pub root: [u8; 32],
     pub compact: Vec<u8>,
-    pub legacy: Vec<u8>,
 }
 
-pub fn encode_receipts<'a>(block: &Rlp<'a>, version: u64) -> Result<ReceiptEncodings, Fault> {
-    let mut cursor = match ethwire::message::ReceiptCursor::over(block, version) {
-        Ok(cursor) => cursor,
-        Err(_) => return Err(Fault::Malformed),
-    };
-    let mut consensus: Vec<u8> = Vec::with_capacity(block.raw().len() * 2);
-    let mut ends: Vec<usize> = Vec::new();
-    let mut compact_payload: Vec<u8> = Vec::with_capacity(block.raw().len());
-    let mut legacy_payload: Vec<u8> = Vec::with_capacity(block.raw().len() * 2);
-    loop {
-        let receipt = match cursor.next() {
-            None => break,
-            Some(Err(_)) => return Err(Fault::Malformed),
-            Some(Ok(receipt)) => receipt,
-        };
-        let computed = logs_bloom(&receipt.logs)?;
-        let bloom = match receipt.bloom {
-            Some(bloom) => bloom,
-            None => computed.as_slice(),
-        };
-        let start = consensus.len();
-        if receipt.deposit_receipt_version().is_some() || receipt.trailing.len() == 0 {
-            put_bloomed_receipt(&receipt, bloom, receipt.trailing, &mut consensus);
-            ethwire::message::put_transaction(&mut legacy_payload, &consensus[start..]);
-        } else {
-            put_bloomed_receipt(&receipt, bloom, &[], &mut consensus);
-            let mut noted: Vec<u8> = Vec::with_capacity(consensus.len() - start + receipt.trailing.len());
-            put_bloomed_receipt(&receipt, bloom, receipt.trailing, &mut noted);
-            ethwire::message::put_transaction(&mut legacy_payload, noted.as_slice());
-        }
-        ends.push(consensus.len());
-        put_compact_receipt(&receipt, &mut compact_payload);
+pub fn count_receipts<'a>(block: &Rlp<'a>) -> Result<u64, Fault> {
+    let mut cursor = ethwire::message::ReceiptCursor::of(block)?;
+    let mut count: u64 = 0;
+    while cursor.next().is_some() {
+        count = count.saturating_add(1);
     }
-    let all = consensus.as_slice();
-    let mut items: Vec<&[u8]> = Vec::with_capacity(ends.len());
-    let mut start: usize = 0;
-    let mut index: usize = 0;
-    while index < ends.len() {
-        let end = ends[index];
-        match all.get(start..end) {
-            Some(item) => items.push(item),
-            None => return Err(Fault::Malformed),
-        }
-        start = end;
-        index += 1;
+    Ok(count)
+}
+
+pub fn encode_receipts<'a>(block: &Rlp<'a>) -> Result<ReceiptEncodings, Fault> {
+    let mut cursor = ethwire::message::ReceiptCursor::of(block)?;
+    let mut leaves: Vec<Vec<u8>> = Vec::new();
+    let mut payload: Vec<u8> = Vec::with_capacity(block.raw().len());
+    while let Some(receipt) = cursor.next() {
+        let receipt = receipt?;
+        let bloom = logs_bloom(&receipt.logs)?;
+        let mut leaf: Vec<u8> = Vec::new();
+        put_leaf(&receipt, &bloom, &mut leaf);
+        leaves.push(leaf);
+        put_compact_receipt(&receipt, &mut payload);
     }
-    let root = types::ordered_trie_root(items.as_slice());
-    let mut compact: Vec<u8> = Vec::with_capacity(compact_payload.len() + 4);
-    rlp::encode_list_header(&mut compact, compact_payload.len());
-    compact.extend_from_slice(compact_payload.as_slice());
-    let mut legacy: Vec<u8> = Vec::with_capacity(legacy_payload.len() + 4);
-    rlp::encode_list_header(&mut legacy, legacy_payload.len());
-    legacy.extend_from_slice(legacy_payload.as_slice());
-    Ok(ReceiptEncodings { count: ends.len(), root: root, compact: compact, legacy: legacy })
+    let mut items: Vec<&[u8]> = Vec::with_capacity(leaves.len());
+    for leaf in leaves.iter() {
+        items.push(leaf.as_slice());
+    }
+    let mut compact: Vec<u8> = Vec::with_capacity(payload.len().saturating_add(9));
+    rlp::encode_list_header(&mut compact, payload.len());
+    compact.extend_from_slice(payload.as_slice());
+    Ok(ReceiptEncodings { root: types::ordered_trie_root(items.as_slice()), compact: compact })
 }

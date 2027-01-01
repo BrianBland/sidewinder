@@ -1,7 +1,6 @@
 #![dialect(Rust)]
 #![never_panics]
 
-mod assembly;
 mod block;
 mod body;
 mod context;
@@ -21,17 +20,8 @@ mod unit;
 mod view;
 
 #[cfg(test)]
-mod assembly_tests;
-#[cfg(test)]
 mod tests;
 
-pub use assembly::draft_header;
-pub use assembly::steer_gas_limit;
-pub use assembly::Assembled;
-pub use assembly::Assembly;
-pub use assembly::Intent;
-pub use assembly::Passed;
-pub use assembly::BLOCK_SLACK;
 pub use body::check_body;
 pub use body::EthBlock;
 pub use body::LARGEST_BLOCK;
@@ -45,12 +35,10 @@ pub use fault::BlockError;
 pub use fees::blob_base_fee;
 pub use fees::next_base_fee;
 pub use fees::next_excess_blob_gas;
-pub use groups::REQUEST_CONTRACTS;
 pub use header::check_header;
 pub use header::Rules;
 pub use output::EthOutput;
 pub use requests::requests_hash;
 pub use opening::open_state;
 pub use view::Codes;
-pub use view::StateDb;
 pub use view::UnitDb;

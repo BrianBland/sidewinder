@@ -1,6 +1,5 @@
 #![dialect(Rust)]
 
-use std::cell::Cell;
 use std::rc::Rc;
 use u256::U256;
 
@@ -37,23 +36,9 @@ pub struct Frame {
     pub checkpoint: Checkpoint,
     pub return_offset: usize,
     pub return_len: usize,
-    pub surveyed: Cell<Surveyed>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Surveyed {
-    pub gas: u64,
-    pub vain: u8,
-    pub rest: u8,
-    pub closed: bool,
-}
-
-impl Surveyed {
-    pub const NEVER: Surveyed = Surveyed { gas: u64::MAX, vain: 0, rest: 0, closed: false };
 }
 
 impl Frame {
-    #[never_panics]
     pub fn idle(code: Rc<Bytecode>) -> Frame {
         Frame {
             code,
@@ -77,7 +62,6 @@ impl Frame {
             checkpoint: Checkpoint { undo_len: 0, logs_len: 0 },
             return_offset: 0,
             return_len: 0,
-            surveyed: Cell::new(Surveyed::NEVER),
         }
     }
 }
@@ -118,11 +102,9 @@ pub enum Step {
     Halt(HaltReason),
     Call(CallRequest),
     Create(CreateRequest),
-    Resume,
     Astray,
 }
 
-#[never_panics]
 pub fn access_account<D: Database, P: PrecompileSet, N: NativeSet>(
     journal: &mut Journal<D>,
     precompiles: &P,
@@ -133,15 +115,7 @@ pub fn access_account<D: Database, P: PrecompileSet, N: NativeSet>(
     ensures grew { length journal.old.world.accounts ≤ length journal.new.world.accounts }
     ensures range { (account : _) (cost : _) → result ≡ Some (account, cost) → (cost ≡ 100) ⊎ (cost ≡ 2600) }
 {
-    let account = match journal.held_account(address) {
-        Some(account) => account,
-        None => {
-            if journal.account_count() >= u32::MAX as usize {
-                return None;
-            }
-            journal.fetch_account(address)
-        }
-    };
+    let account = journal.seat(address)?;
     Some((account, access_held(journal, precompiles, natives, account, address)))
 }
 
@@ -165,8 +139,21 @@ pub fn access_held<D: Database, P: PrecompileSet, N: NativeSet>(
     }
 }
 
+pub fn access_slot<D: Database>(journal: &mut Journal<D>, account: usize, key: U256) -> Option<usize>
+    ensures has_slot { (slot : _) → result ≡ Some slot → specs.HasSlot account slot journal.new.world }
+    ensures grew { length journal.old.world.accounts ≤ length journal.new.world.accounts }
+{
+    if account >= journal.account_count() {
+        return None;
+    }
+    match journal.held_slot(account, key) {
+        Some(slot) => Some(slot),
+        None if journal.slot_count(account) >= u32::MAX as usize => None,
+        None => Some(journal.fetch_slot(account, key)),
+    }
+}
+
 #[inline(always)]
-#[never_panics]
 pub fn grow_region(memory: &mut Vec<u8>, base: usize, gas: u64, offset: U256, len: U256) -> Option<(usize, usize, u64)>
     ensures in_bounds { (s : _) (l : _) (g : _) → result ≡ Some (s, l, g) → s + l ≤ length memory.new }
     ensures aligned {
@@ -178,19 +165,4 @@ pub fn grow_region(memory: &mut Vec<u8>, base: usize, gas: u64, offset: U256, le
         return None;
     }
     step::memory::memory_region(memory, base, gas, offset, len)
-}
-
-#[inline(always)]
-#[never_panics]
-pub fn grow_word(memory: &mut Vec<u8>, base: usize, gas: u64, offset: U256) -> Option<(usize, u64)>
-    ensures in_bounds { (s : _) (g : _) → result ≡ Some (s, g) → s + 32 ≤ length memory.new }
-    ensures aligned {
-        base ≤ length memory.old → (length memory.old - base) % 32 ≡ 0
-            → (base ≤ length memory.new) × ((length memory.new - base) % 32 ≡ 0)
-    }
-{
-    if memory.len() < base {
-        return None;
-    }
-    step::memory::memory_word(memory, base, gas, offset)
 }

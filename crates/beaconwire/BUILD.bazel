@@ -10,7 +10,6 @@ rattle_library(
         "//crates/clnet",
         "//crates/keccak",
         "//crates/keyops",
-        "//crates/multiaddr",
         "//crates/snappy",
     ],
 )

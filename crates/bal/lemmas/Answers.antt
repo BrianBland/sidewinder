@@ -106,7 +106,7 @@ mod _ {V U : Type 0} (f : V → U) where
           ∙ (tail ∙ sym (ap (λ t. given f (cond t (Some x.1) (exactly index xs))) is))
 
 -- Where an account and a slot of a parsed list stand.
-mod _ (last : ℕ) (accounts : List AccountEntry) (store : Store) (weights starts : List ℕ) (it : Settled last accounts store weights starts) where
+mod _ (last : ℕ) (accounts : List AccountEntry) (store : Store) (weights : List ℕ) (it : Settled last accounts store weights) where
   pub account-there : (i : ℕ) (entry : AccountEntry) (address : List ℕ) → get_elem? accounts i ≡ Some entry → entry.address ≡ address
       → account_of address (shown store accounts) ≡ Some (account_shown store entry)
   account-there i entry address at same =
@@ -132,13 +132,13 @@ mod _ (last : ℕ) (accounts : List AccountEntry) (store : Store) (weights start
     slot-there j slot after inside there same =
         ap (λ found. changes_of found)
             (named-found (λ (s : Slot). s.key) 0 (account_shown store entry).slots (j - entry.slots.from) (slot_shown store.values slot) key
-                (account-is last accounts store weights starts it i entry at).slot_order (slot-shown-at j slot after inside there) same)
+                (account-is last accounts store weights it i entry at).slot_order (slot-shown-at j slot after inside there) same)
 
     pub slot-rises : (j : ℕ) (slot : SlotEntry) → entry.slots.from ≤ j → j < entry.slots.to → get_elem? store.slots j ≡ Some slot
         → IsSlot last (slot_shown store.values slot)
     slot-rises j slot after inside there =
         all-at (IsSlot last) (account_shown store entry).slots (j - entry.slots.from) (slot_shown store.values slot)
-            (account-is last accounts store weights starts it i entry at).slots (slot-shown-at j slot after inside there)
+            (account-is last accounts store weights it i entry at).slots (slot-shown-at j slot after inside there)
 
     pub slot-missing : ((j : ℕ) (slot : SlotEntry) → entry.slots.from ≤ j → j < entry.slots.to → get_elem? store.slots j ≡ Some slot → value slot.key ≢ key)
         → slot_changes (Some (account_shown store entry)) key ≡ []

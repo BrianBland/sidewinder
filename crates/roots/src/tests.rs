@@ -1,11 +1,10 @@
-use crate::cell::{CellHasher, CellRef};
-use crate::memo::{Leaf, Memo, Seen, SmallMemo, shared_nibbles};
+use crate::lanes::{Climb, Desk, FrontierRead, Write};
+use crate::memo::{Leaf, Memo, Seen, shared_nibbles};
 use crate::sheets::{Sheets, ROWS};
-use crate::spill::{RUN_PAGES, due_nanos, next_run, next_scatter, next_stream, padded_len};
+use crate::spill::{RUN_PAGES, due_nanos, next_run, next_stream, padded_len};
 use crate::strip::Strip;
 use crate::subtrie::{
-    Fold, NODE_BRANCH, NODE_EMPTY, TAG_BRANCH, TAG_EMPTY, TAG_HASH, combine, depth_for, encode_account_leaf, encode_slot_leaf, next_depth, nibble_at, prefix_end, prefix_of, prefix_start, root_of_ref,
-    subtrie_ref,
+    NODE_BRANCH, NODE_EMPTY, TAG_BRANCH, TAG_EMPTY, TAG_HASH, combine, depth_for, encode_account_leaf, encode_slot_leaf, next_depth, nibble_at, prefix_end, prefix_of, prefix_start, root_of_ref,
 };
 use crate::table::{LINE, Table, TrieState, line_of};
 use record::account::AccountValue;
@@ -79,59 +78,30 @@ fn table_grows_and_replaces_lines() {
 
 #[test]
 fn memo_evicts_and_seen_marks() {
-    let mut memo: SmallMemo<U256> = SmallMemo::new(2048);
+    let mut memo: Memo<U256> = Memo::new(2048);
     for i in 0u8..40 {
         let key = [i; 32];
         memo.put(key, vec![Leaf::fresh(key, U256::from_u64(i as u64 + 1))]);
     }
     assert!(memo.bytes() <= 2048);
-    assert!(memo.evictions > 0);
+    assert!(!memo.holds(&[0u8; 32]) && memo.get(&[39u8; 32]).unwrap()[0].value == U256::from_u64(40));
     memo.trim();
-    memo.clear();
-    assert_eq!(memo.bytes(), 0);
+    memo.put([39u8; 32], vec![Leaf::fresh([39u8; 32], U256::ONE); 100]);
+    assert!(!memo.holds(&[39u8; 32]));
+    memo.remove(&[38u8; 32]);
+    assert!(memo.get(&[38u8; 32]).is_none());
     let seen = Seen::new();
     assert!(!seen.again(42));
     assert!(seen.again(42));
 }
 
 #[test]
-fn strip_and_cell_match_fold() {
-    let keys = [[0x10u8; 32], [0x12u8; 32], [0x1fu8; 32], [0x20u8; 32]];
-    let values = [U256::from_u64(1), U256::from_u64(999), U256::from_u64(1 << 40), U256::from_u64(7)];
+fn leaves_with_one_key_break_the_strip() {
     let mut strip: Strip<U256> = Strip::new();
-    for (k, v) in keys.iter().zip(values.iter()) {
-        strip.push(k, *v);
-    }
-    assert_eq!(strip.close(0), keys.len());
-    assert!(strip.hash());
-    let from_strip = strip.root(0).unwrap();
-
-    let mut hasher = CellHasher::new();
-    let mut cells = vec![keys.iter().zip(values.iter()).map(|(k, v)| Leaf::fresh(*k, *v)).collect()];
-    let mut out: Vec<CellRef> = Vec::new();
-    assert!(hasher.hash_cells(&mut cells, &[0], &mut out));
-
-    let mut fold = Fold::new();
-    let encoded: Vec<Vec<u8>> = values.iter().map(|v| {
-        let mut buf = Vec::new();
-        encode_slot_leaf(&mut buf, *v);
-        buf
-    }).collect();
-    let refs: Vec<&[u8]> = encoded.iter().map(|b| b.as_slice()).collect();
-    let from_fold = subtrie_ref(&mut fold, 0, &keys, &refs).unwrap().unwrap();
-    assert_eq!(from_strip.node.as_hash(), from_fold.node.as_hash());
-    assert_eq!(out[0].node.as_hash(), from_fold.node.as_hash());
-    assert_eq!(from_strip.branch, from_fold.branch);
-    assert_eq!(out[0].branch, from_fold.branch);
-
-    let mut dup_strip: Strip<U256> = Strip::new();
-    dup_strip.push(&keys[0], values[0]);
-    dup_strip.push(&keys[0], values[0]);
-    dup_strip.close(0);
-    dup_strip.hash();
-
-    let mut dup_cells = vec![vec![Leaf::fresh(keys[0], values[0]), Leaf::fresh(keys[0], values[0])]];
-    assert!(hasher.hash_cells(&mut dup_cells, &[0], &mut out));
+    strip.push(Leaf::fresh([0x10u8; 32], U256::ONE));
+    strip.push(Leaf::fresh([0x10u8; 32], U256::ONE));
+    strip.close(0);
+    assert!(strip.is_broken() && !strip.hash() && strip.root(0).is_none());
 }
 
 #[test]
@@ -169,7 +139,6 @@ fn subtrie_and_spill_edge_cases() {
     let targets = [0u8, 0, 1, 1];
     assert_eq!(next_run(&pages, &targets, 0), Some((0, 2, 10, 0)));
     assert_eq!(next_run(&pages, &targets, 2), Some((2, 3, 12, 1)));
-    assert_eq!(next_scatter(RUN_PAGES + 5, 0, &|i| i + 100), Some((0, RUN_PAGES, 100)));
 }
 
 #[test]
@@ -199,20 +168,32 @@ fn lookout_rung_and_twig_edge_cases() {
 
 #[test]
 fn state_parsers_and_growth_edge_cases() {
-    use crate::state::{
-        encode_sidecar_fixed, parse_journal_layout, parse_resume_layout, parse_sidecar_len, Growth, JOURNAL_HEADER, JOURNAL_MAGIC, SIDECAR_MAGIC,
+    use crate::state::{encode_sidecar_fixed, parse_resume_layout, Form, Growth, PATCH_TAIL, SIDECAR_TAIL};
+
+    let saved = |form: Form, table_rows: u64, end: u64| {
+        let mut bytes = encode_sidecar_fixed(form.magic(), 1, &[0u8; 32], 1, 8, 0, 0, 0, table_rows, 1, 4097, 0).to_vec();
+        bytes.resize(120 + 48 + 8 + 16, 0);
+        if let Form::Patched { base_pages, .. } = form {
+            bytes.extend_from_slice(&end.to_le_bytes());
+            bytes.extend_from_slice(&(base_pages as u64).to_le_bytes());
+        }
+        bytes.extend_from_slice(&[0u8; SIDECAR_TAIL]);
+        bytes
     };
-
-    let fixed = encode_sidecar_fixed(SIDECAR_MAGIC, 1, &[0u8; 32], 1, 8, 0, 0, 0, 1 << 31, 0, 0, 0);
-    assert!(parse_sidecar_len(&fixed, 128).is_none());
-    let good_fixed = encode_sidecar_fixed(SIDECAR_MAGIC, 1, &[0u8; 32], 1, 8, 0, 0, 0, 2, 1, 0, 0);
-    assert_eq!(parse_sidecar_len(&good_fixed, 120 + 2 * 48 + 8 + 8), Some(120 + 2 * 48 + 8 + 8));
-
-    let mut bad_journal = vec![0u8; JOURNAL_HEADER];
-    bad_journal[0..8].copy_from_slice(&JOURNAL_MAGIC.to_le_bytes());
-    bad_journal[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
-    assert!(parse_journal_layout(&bad_journal).is_none());
-    assert!(parse_resume_layout(&good_fixed).is_none());
+    let (whole, patched) = (Form::Whole { pages: 2 }, Form::Patched { base_pages: 7, end: 8192 });
+    let layout = parse_resume_layout(&saved(whole, 1, 0)).unwrap();
+    assert!((layout.meta_at, layout.slots_at, layout.slots_end) == (176, 192, 192) && layout.form == whole);
+    let bytes = saved(patched, 1, 8192);
+    assert_eq!(bytes.len(), 192 + PATCH_TAIL + SIDECAR_TAIL);
+    assert!(parse_resume_layout(&bytes).unwrap().form == patched);
+    assert!(parse_resume_layout(&saved(patched, 1, 8191)).is_none());
+    assert!(parse_resume_layout(&saved(patched, 1, 1 << 40)).is_none());
+    assert!(parse_resume_layout(&saved(whole, 1 << 31, 0)).is_none());
+    assert!(parse_resume_layout(&bytes[..191]).is_none());
+    let mut other = saved(whole, 1, 0);
+    other[0] ^= 1;
+    assert!(parse_resume_layout(&other).is_none());
+    assert!(whole.patched() == Form::Patched { base_pages: 2, end: 0 });
 
     assert!(Growth::new(None, 0, 1, 8).is_none());
     let mut g = Growth::new(None, 0, 1, 1).unwrap();
@@ -317,6 +298,15 @@ fn reference_subtrie(depth: usize, keys: &[[u8; 32]], encoded: &[Vec<u8>]) -> (t
     (node, branch)
 }
 
+fn encoded_leaves<V: crate::memo::LeafValue>(leaves: &[Leaf<V>], encode_val: &mut impl FnMut(&mut Vec<u8>, &V)) -> (Vec<[u8; 32]>, Vec<Vec<u8>>) {
+    let encode = |leaf: &Leaf<V>| {
+        let mut out = Vec::new();
+        encode_val(&mut out, &leaf.value);
+        out
+    };
+    (leaves.iter().map(|leaf| leaf.key).collect(), leaves.iter().map(encode).collect())
+}
+
 fn check_hashers_kind<V: crate::memo::LeafValue>(
     seeds: u64,
     seed_salt: u64,
@@ -324,15 +314,10 @@ fn check_hashers_kind<V: crate::memo::LeafValue>(
     mut encode_val: impl FnMut(&mut Vec<u8>, &V),
 ) {
     let mut strip: Strip<V> = Strip::new();
-    let mut hasher = CellHasher::new();
-    let mut out: Vec<CellRef> = Vec::new();
     for seed in 0..seeds {
         let mut rng = SeedRng(seed_salt ^ seed.wrapping_mul(0x517c_c1b7_2722_0a95));
         for depth in 0..=crate::subtrie::MAX_DEPTH {
-            strip.clear();
-            let mut batch_cells: Vec<Vec<Leaf<V>>> = Vec::new();
-            let mut batch_depths: Vec<usize> = Vec::new();
-            let mut expected: Vec<(Vec<[u8; 32]>, trie::NodeRef, bool)> = Vec::new();
+            let mut cells: Vec<Vec<Leaf<V>>> = Vec::new();
             for count in 0..=40usize {
                 let base = rng.bytes32();
                 let mut entries: BTreeMap<[u8; 32], V> = BTreeMap::new();
@@ -343,57 +328,28 @@ fn check_hashers_kind<V: crate::memo::LeafValue>(
                     entries.entry(key).or_insert_with(|| make_val(&mut rng));
                     tries += 1;
                 }
-                let keys: Vec<[u8; 32]> = entries.keys().copied().collect();
-                let vals: Vec<V> = entries.values().copied().collect();
-                let mut encoded: Vec<Vec<u8>> = Vec::with_capacity(vals.len());
-                for val in vals.iter() {
-                    let mut buf = Vec::new();
-                    encode_val(&mut buf, val);
-                    encoded.push(buf);
-                }
-                let (want_node, want_branch) = reference_subtrie(depth, keys.as_slice(), encoded.as_slice());
-                for (key, val) in keys.iter().zip(vals.iter()) {
-                    strip.push(key, *val);
-                }
-                assert_eq!(strip.close(depth), keys.len());
-                batch_cells.push(keys.iter().zip(vals.iter()).map(|(k, v)| Leaf::fresh(*k, *v)).collect());
-                batch_depths.push(depth);
-                expected.push((keys, want_node, want_branch));
+                cells.push(entries.iter().map(|(key, value)| Leaf::fresh(*key, *value)).collect());
             }
-            assert!(strip.hash());
-            assert!(hasher.hash_cells(batch_cells.as_mut_slice(), batch_depths.as_slice(), &mut out));
-            assert_eq!(out.len(), expected.len());
-            for (idx, (keys, want_node, want_branch)) in expected.iter().enumerate() {
-                let from_strip = strip.root(idx).unwrap();
-                let from_cell = out[idx];
-                assert!(same_node(&from_strip.node, want_node), "strip mismatch seed={} depth={} leaves={}", seed, depth, keys.len());
-                assert_eq!(from_strip.branch, *want_branch);
-                assert!(same_node(&from_cell.node, want_node), "cell mismatch seed={} depth={} leaves={}", seed, depth, keys.len());
-                assert_eq!(from_cell.branch, *want_branch);
-                let kept = strip.leaves(idx).unwrap();
-                assert_eq!(kept.len(), keys.len());
-                for (leaf, key) in kept.iter().zip(keys.iter()) {
-                    assert_eq!(leaf.key, *key);
+            for round in 0..3 {
+                strip.clear();
+                for cell in cells.iter() {
+                    cell.iter().for_each(|leaf| strip.push(*leaf));
+                    assert_eq!(strip.close(depth), cell.len());
                 }
-            }
-            for cell in batch_cells.iter_mut() {
-                if !cell.is_empty() {
-                    let pick = rng.below(cell.len() as u64) as usize;
-                    cell[pick] = Leaf::fresh(cell[pick].key, make_val(&mut rng));
+                assert!(strip.hash());
+                for (idx, cell) in cells.iter_mut().enumerate() {
+                    let (keys, encoded) = encoded_leaves(cell.as_slice(), &mut encode_val);
+                    let (want_node, want_branch) = reference_subtrie(depth, keys.as_slice(), encoded.as_slice());
+                    let found = strip.root(idx).unwrap();
+                    assert!(same_node(&found.node, &want_node), "seed={} depth={} leaves={} round={}", seed, depth, keys.len(), round);
+                    assert_eq!(found.branch, want_branch);
+                    *cell = strip.leaves(idx).unwrap();
+                    assert!(cell.iter().all(|leaf| leaf.clean) && cell.iter().map(|leaf| leaf.key).eq(keys));
+                    if !cell.is_empty() {
+                        let pick = rng.below(cell.len() as u64) as usize;
+                        cell[pick] = Leaf::fresh(cell[pick].key, make_val(&mut rng));
+                    }
                 }
-            }
-            assert!(hasher.hash_cells(batch_cells.as_mut_slice(), batch_depths.as_slice(), &mut out));
-            for (idx, cell) in batch_cells.iter().enumerate() {
-                let keys: Vec<[u8; 32]> = cell.iter().map(|leaf| leaf.key).collect();
-                let mut encoded: Vec<Vec<u8>> = Vec::with_capacity(cell.len());
-                for leaf in cell.iter() {
-                    let mut buf = Vec::new();
-                    encode_val(&mut buf, &leaf.value);
-                    encoded.push(buf);
-                }
-                let (want_node, want_branch) = reference_subtrie(depth, keys.as_slice(), encoded.as_slice());
-                assert!(same_node(&out[idx].node, &want_node), "incremental cell mismatch seed={} depth={} leaves={}", seed, depth, keys.len());
-                assert_eq!(out[idx].branch, want_branch);
             }
         }
     }
@@ -405,32 +361,32 @@ fn randomized_hashers_match_trie_hash_builder() {
     check_hashers_kind(80, 0xacc0_1234, |rng| rng.account_value(), |out, v| encode_account_leaf(out, v));
 }
 
-#[test]
-fn hash_jobs_rejects_out_of_range_inputs() {
-    use crate::lanes::{Climb, FrontierRead, Write, hash_jobs};
+struct Blank;
 
-    struct EmptyReader;
-    impl FrontierRead for EmptyReader {
-        fn get(&self, _level: usize, _index: usize) -> (u8, [u8; 32]) {
-            (TAG_EMPTY, [0u8; 32])
-        }
-        fn children(&self, _level: usize, _index: usize, tags: &mut [u8; 16], refs: &mut [u8; 512]) {
-            tags.fill(TAG_EMPTY);
-            refs.fill(0);
-        }
+impl FrontierRead for Blank {
+    fn get(&self, _level: usize, _index: usize) -> (u8, [u8; 32]) {
+        (TAG_EMPTY, [0u8; 32])
     }
 
-    let climb = Climb::cells(Some(EmptyReader), 1, 0, vec![Write { level: 1, index: 0, tag: TAG_EMPTY, bytes: [0u8; 32] }]).unwrap();
-    let mut climbs = vec![climb];
-    assert!(!hash_jobs(&[1u8; 4], &[(0, 0, TAG_HASH, 10, 32)], climbs.as_mut_slice()));
-    assert!(climbs[0].error.is_some());
+    fn children(&self, _level: usize, _index: usize, tags: &mut [u8; 16], refs: &mut [u8; 512]) {
+        tags.fill(TAG_EMPTY);
+        refs.fill(0);
+    }
+}
 
-    let climb2 = Climb::cells(Some(EmptyReader), 1, 0, vec![]).unwrap();
-    let mut climbs2 = vec![climb2];
-    assert!(!hash_jobs(&[1u8; 40], &[(0, 5, TAG_HASH, 0, 32)], climbs2.as_mut_slice()));
-    assert!(climbs2[0].error.is_some());
-
-    let climb3 = Climb::cells(Some(EmptyReader), 1, 0, vec![]).unwrap();
-    let mut climbs3 = vec![climb3];
-    assert!(!hash_jobs(&[1u8; 40], &[(9, 0, TAG_HASH, 0, 32)], climbs3.as_mut_slice()));
+#[test]
+fn a_lone_cell_asks_for_its_leaves_to_be_hung_higher() {
+    let write = |level, index, tag| Write { level, index, tag, bytes: [7u8; 32] };
+    assert!(Climb::new(Blank, 1, 2, 0, Vec::new()).is_none() && Climb::new(Blank, 9, 9, 0, Vec::new()).is_none());
+    let mut climbs = vec![Climb::new(Blank, 2, 2, 0, vec![write(2, 0x35, TAG_HASH)]).unwrap()];
+    let mut desk = Desk::new();
+    assert!(desk.climb(&mut climbs, 1));
+    let hang = climbs[0].hangs.pop().unwrap();
+    assert!((hang.cell, hang.base) == (0x35, 1));
+    assert!(climbs[0].place(hang.at, &trie::NodeRef::hash(&[9u8; 32])) && !climbs[0].place(9, &trie::NodeRef::empty()));
+    assert!(desk.climb(&mut climbs, 0));
+    let hang = climbs[0].hangs.pop().unwrap();
+    assert!((hang.cell, hang.base) == (0x35, 0) && climbs[0].hangs.is_empty());
+    let (writes, top) = climbs.pop().unwrap().into_writes();
+    assert!((writes.len(), top) == (3, 2) && writes[1].bytes == [9u8; 32]);
 }

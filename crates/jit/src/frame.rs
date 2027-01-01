@@ -32,7 +32,6 @@ pub const KIND_OP: u64 = 0;
 pub const KIND_BLOCK: u64 = 1;
 pub const KIND_MISS: u64 = 2;
 pub const KIND_BAD_JUMP: u64 = 3;
-pub const KIND_BROKE: u64 = 4;
 
 pub const DONE: u64 = 0;
 pub const REFUSED: u64 = 1;
@@ -70,7 +69,6 @@ pub const HELP_INPUT_WORD: usize = 31;
 pub const HELP_GROW: usize = 32;
 pub const HELP_DIV_BY: usize = 33;
 pub const HELP_MOD_BY: usize = 34;
-pub const HELP_SDIV_BY: usize = 35;
 pub const HELP_SMOD_BY: usize = 36;
 pub const HELP_MULMOD_BY: usize = 37;
 pub const HELP_FITS: usize = 38;

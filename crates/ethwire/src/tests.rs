@@ -1,49 +1,24 @@
+#[path = "tests/receipt_vectors.rs"]
+mod receipt_vectors;
+
 use crate::forkid::{self, ForkId, Reject, Schedule};
-use crate::message::{self, BlockId, BlockRangeUpdate, Error, GetBlockHeaders, Status, Status68, Status69};
+use crate::message::{self, BlockId, BlockRangeUpdate, Error, GetBlockHeaders, Status};
 use crate::vectors::*;
 
-fn hex_digit(digit: u8) -> u8 {
-    if digit >= b'0' && digit <= b'9' {
-        digit - b'0'
-    } else if digit >= b'a' && digit <= b'f' {
-        digit - b'a' + 10
-    } else {
-        panic!("vector holds a character that is not a lowercase hex digit");
-    }
-}
-
 fn unhex(text: &str) -> Vec<u8> {
-    let digits = text.as_bytes();
-    assert!(digits.len() % 2 == 0);
-    let mut bytes = Vec::with_capacity(digits.len() / 2);
-    let mut index = 0;
-    while index < digits.len() {
-        bytes.push(hex_digit(digits[index]) * 16 + hex_digit(digits[index + 1]));
-        index += 2;
-    }
-    bytes
+    text.as_bytes().chunks(2).map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap()).collect()
 }
 
 fn unhex4(text: &str) -> [u8; 4] {
-    let mut fixed = [0u8; 4];
-    fixed.copy_from_slice(unhex(text).as_slice());
-    fixed
+    unhex(text).try_into().unwrap()
 }
 
 fn unhex32(text: &str) -> [u8; 32] {
-    let mut fixed = [0u8; 32];
-    fixed.copy_from_slice(unhex(text).as_slice());
-    fixed
+    unhex(text).try_into().unwrap()
 }
 
 fn unhex32_list(texts: &[&str]) -> Vec<[u8; 32]> {
-    let mut list = Vec::new();
-    let mut index = 0;
-    while index < texts.len() {
-        list.push(unhex32(texts[index]));
-        index += 1;
-    }
-    list
+    texts.iter().map(|text| unhex32(text)).collect()
 }
 
 fn error_name(error: Error) -> &'static str {
@@ -54,9 +29,6 @@ fn error_name(error: Error) -> &'static str {
         Error::LengthMismatch => "LengthMismatch",
         Error::EmptyTypedEnvelope => "EmptyTypedEnvelope",
         Error::EnvelopeType => "EnvelopeType",
-        Error::BloomLength => "BloomLength",
-        Error::CellLength => "CellLength",
-        Error::CellMask => "CellMask",
     }
 }
 
@@ -78,7 +50,12 @@ fn crc32_matches_zlib_one_shot_and_resumed() {
 fn base_mainnet_fork_ids_match_base_chainspec_and_zlib() {
     assert!(forkid::BASE_MAINNET_GENESIS_HASH == unhex32(BASE_GENESIS));
     assert!(forkid::BASE_MAINNET_TIME_FORKS.as_slice() == BASE_FORK_TIMES);
-    let schedule = forkid::base_mainnet();
+    let schedule = Schedule {
+        genesis_hash: forkid::BASE_MAINNET_GENESIS_HASH,
+        genesis_timestamp: forkid::BASE_MAINNET_GENESIS_TIMESTAMP,
+        block_forks: &[],
+        time_forks: &forkid::BASE_MAINNET_TIME_FORKS,
+    };
     let mut cited = 0;
     let mut index = 0;
     while index < BASE_FORK_IDS.len() {
@@ -93,10 +70,9 @@ fn base_mainnet_fork_ids_match_base_chainspec_and_zlib() {
     }
     assert!(cited >= 8);
     let with_genesis_forks = Schedule {
-        genesis_hash: forkid::BASE_MAINNET_GENESIS_HASH,
-        genesis_timestamp: forkid::BASE_MAINNET_GENESIS_TIMESTAMP,
         block_forks: &[0, 0, 0],
         time_forks: &[1_686_789_347, 1_704_992_401, 1_704_992_401, 1_710_374_401],
+        ..schedule
     };
     let (_, hash, next, _) = BASE_FORK_IDS[0];
     assert!(forkid::fork_id(&with_genesis_forks, 9, 0) == ForkId { hash: hash.to_be_bytes(), next: next });
@@ -160,26 +136,9 @@ fn fork_id_validation_matches_the_eip_cases_and_the_python_oracle() {
 #[test]
 fn status_messages_match_the_python_oracle() {
     let mut index = 0;
-    while index < STATUS68.len() {
-        let (version, network_id, difficulty, head, genesis, fork_hash, next, expected) = STATUS68[index];
-        let status = Status68 {
-            version: version,
-            network_id: network_id,
-            total_difficulty: unhex32(difficulty),
-            head_hash: unhex32(head),
-            genesis_hash: unhex32(genesis),
-            fork_id: ForkId { hash: unhex4(fork_hash), next: next },
-        };
-        let mut encoded = Vec::new();
-        message::encode_status68(&status, &mut encoded);
-        assert!(encoded == unhex(expected));
-        assert!(message::decode_status(encoded.as_slice()) == Ok(Status::WithTotalDifficulty(status)));
-        index += 1;
-    }
-    index = 0;
     while index < STATUS69.len() {
         let (version, network_id, genesis, fork_hash, next, earliest, latest, latest_hash, expected) = STATUS69[index];
-        let status = Status69 {
+        let status = Status {
             version: version,
             network_id: network_id,
             genesis_hash: unhex32(genesis),
@@ -189,9 +148,9 @@ fn status_messages_match_the_python_oracle() {
             latest_hash: unhex32(latest_hash),
         };
         let mut encoded = Vec::new();
-        message::encode_status69(&status, &mut encoded);
+        message::encode_status(&status, &mut encoded);
         assert!(encoded == unhex(expected));
-        assert!(message::decode_status(encoded.as_slice()) == Ok(Status::WithBlockRange(status)));
+        assert!(message::decode_status(encoded.as_slice()) == Ok(status));
         index += 1;
     }
 }
@@ -228,30 +187,6 @@ fn hash_requests_and_announcements_match_the_python_oracle() {
         assert!(decoded.hashes.count() == Ok(list.len()));
         let mut cursor = decoded.hashes;
         let mut at = 0;
-        while at < list.len() {
-            assert!(cursor.next() == Some(Ok(list[at])));
-            at += 1;
-        }
-        assert!(cursor.next().is_none());
-        index += 1;
-    }
-    index = 0;
-    while index < NEW_BLOCK_HASHES.len() {
-        let (blocks, expected) = NEW_BLOCK_HASHES[index];
-        let mut list = Vec::new();
-        let mut at = 0;
-        while at < blocks.len() {
-            list.push((unhex32(blocks[at].0), blocks[at].1));
-            at += 1;
-        }
-        let mut encoded = Vec::new();
-        message::encode_new_block_hashes(list.as_slice(), &mut encoded);
-        assert!(encoded == unhex(expected));
-        let mut cursor = match message::decode_new_block_hashes(encoded.as_slice()) {
-            Ok(cursor) => cursor,
-            Err(_) => panic!("block hashes did not decode"),
-        };
-        at = 0;
         while at < list.len() {
             assert!(cursor.next() == Some(Ok(list[at])));
             at += 1;
@@ -314,7 +249,7 @@ fn mainnet_headers_decode_to_the_canonical_block_hashes() {
             Some(Ok(header)) => header,
             _ => panic!("missing header"),
         };
-        assert!(message::block_hash(header.raw()) == unhex32(REAL_HEADERS[index].0));
+        assert!(keccak::keccak256(header.raw()) == unhex32(REAL_HEADERS[index].0));
         let mut fields = header.items().unwrap();
         let mut skipped = 0;
         while skipped < 8 {
@@ -410,8 +345,15 @@ fn transaction_broadcasts_round_trip_typed_and_legacy_envelopes() {
     assert!(pooled_cursor.next().is_none());
 }
 
-fn check_receipts(data: &[u8], version: u64) {
-    let response = match message::decode_response(data) {
+fn nonce_of(receipt: &message::Receipt) -> Option<u64> {
+    let mut fields: message::List<u64> = message::List::over(receipt.trailing);
+    fields.next()?.ok()
+}
+
+#[test]
+fn mainnet_receipts_decode() {
+    let data = unhex(REAL_RECEIPTS69_MESSAGE);
+    let response = match message::decode_response(data.as_slice()) {
         Ok(response) => response,
         Err(_) => panic!("receipts did not decode"),
     };
@@ -424,7 +366,7 @@ fn check_receipts(data: &[u8], version: u64) {
             Some(Ok(block)) => block,
             _ => panic!("missing block receipts"),
         };
-        let mut receipts = match message::ReceiptCursor::over(&block, version) {
+        let mut receipts = match message::ReceiptCursor::of(&block) {
             Ok(receipts) => receipts,
             Err(_) => panic!("block receipts did not decode"),
         };
@@ -441,8 +383,7 @@ fn check_receipts(data: &[u8], version: u64) {
             assert!(receipt.cumulative_gas_used == gas);
             assert!(keccak::keccak256(receipt.logs.raw()) == unhex32(logs_hash));
             assert!(receipt.logs.item_count() == Ok(log_count));
-            assert!(receipt.bloom.is_some() == (version < message::ETH69));
-            match receipt.deposit_nonce() {
+            match nonce_of(&receipt) {
                 Some(nonce) => assert!(nonce as i64 == deposit_nonce),
                 None => assert!(deposit_nonce == -1),
             }
@@ -457,17 +398,6 @@ fn check_receipts(data: &[u8], version: u64) {
     }
 }
 
-#[test]
-fn mainnet_receipts_decode_in_both_eth68_and_eth69_shapes() {
-    check_receipts(unhex(REAL_RECEIPTS68_MESSAGE).as_slice(), message::ETH68);
-    check_receipts(unhex(REAL_RECEIPTS69_MESSAGE).as_slice(), message::ETH69);
-    let wrong_shape = unhex(REAL_RECEIPTS68_MESSAGE);
-    let response = message::decode_response(wrong_shape.as_slice()).unwrap();
-    let mut blocks = response.items;
-    let block = blocks.next().unwrap().unwrap();
-    assert!(message::ReceiptCursor::over(&block, message::ETH69).is_err());
-}
-
 fn decode_kind(kind: &str, data: &[u8]) -> Result<(), Error> {
     if kind == "status" {
         message::decode_status(data)?;
@@ -477,8 +407,6 @@ fn decode_kind(kind: &str, data: &[u8]) -> Result<(), Error> {
         message::decode_hash_request(data)?;
     } else if kind == "response" {
         message::decode_response(data)?;
-    } else if kind == "block_hashes" {
-        message::decode_new_block_hashes(data)?;
     } else if kind == "pooled_hashes" {
         message::decode_new_pooled_transaction_hashes(data)?;
     } else if kind == "range_update" {
@@ -496,13 +424,12 @@ fn decode_kind(kind: &str, data: &[u8]) -> Result<(), Error> {
                 None => break,
             }
         }
-    } else if kind == "receipts68" || kind == "receipts69" {
-        let version = if kind == "receipts68" { message::ETH68 } else { message::ETH69 };
+    } else if kind == "receipts69" {
         let mut items = message::decode_response(data)?.items;
         loop {
             match items.next() {
                 Some(Ok(item)) => {
-                    message::ReceiptCursor::over(&item, version)?;
+                    message::ReceiptCursor::of(&item)?;
                 }
                 Some(Err(error)) => return Err(error),
                 None => break,
@@ -529,7 +456,7 @@ fn malformed_messages_are_rejected_with_the_expected_reason() {
 
 #[test]
 fn every_truncation_of_real_messages_is_rejected() {
-    let cases = [("status", STATUS69[0].8), ("bodies", REAL_BODIES_MESSAGE), ("receipts69", REAL_RECEIPTS69_MESSAGE), ("receipts68", REAL_RECEIPTS68_MESSAGE)];
+    let cases = [("status", STATUS69[0].8), ("bodies", REAL_BODIES_MESSAGE), ("receipts69", REAL_RECEIPTS69_MESSAGE)];
     let mut index = 0;
     while index < cases.len() {
         let data = unhex(cases[index].1);
@@ -574,7 +501,6 @@ fn receipts_of_eth70_say_where_they_start_and_whether_the_last_block_is_whole() 
     let twice = [0xc4u8, 0x09, 0x02, 0xc1, 0xc0];
     assert!(message::decode_receipts(&twice, message::ETH70).is_err());
 
-    assert_eq!(message::message_count(message::ETH68), 17);
     assert_eq!(message::message_count(message::ETH69), 18);
     assert_eq!(message::message_count(message::ETH70), 18);
     assert_eq!(message::message_count(message::ETH71), 20);
@@ -584,7 +510,7 @@ fn receipts_of_eth70_say_where_they_start_and_whether_the_last_block_is_whole() 
     assert_eq!(message::access_list_of(&rlp::decode_exact(&list).unwrap()), &list);
 }
 
-use crate::vectors72::*;
+use receipt_vectors::*;
 
 fn hashes_of(text: &str) -> Vec<[u8; 32]> {
     let bytes = unhex(text);
@@ -597,130 +523,6 @@ fn hashes_of(text: &str) -> Vec<[u8; 32]> {
         at += 32;
     }
     out
-}
-
-#[test]
-fn eth72_counts_two_more_messages_than_eth71() {
-    assert!(message::message_count(message::ETH72) == 22);
-    assert!(message::message_count(message::ETH71) == 20);
-    assert!(message::CELLS == message::message_count(message::ETH72) - 1);
-}
-
-#[test]
-fn announcements_with_a_cell_bitmap_match_the_oracle() {
-    let mut index = 0;
-    while index < POOLED_HASHES72.len() {
-        let (types, sizes, hashes, mask, expected) = POOLED_HASHES72[index];
-        let (kinds, list) = (unhex(types), hashes_of(hashes));
-        let mut encoded = vec![0xaa];
-        assert!(message::encode_new_pooled_transaction_hashes72(kinds.as_slice(), sizes, list.as_slice(), mask, &mut encoded).is_ok());
-        assert!(encoded[0] == 0xaa && encoded[1..] == unhex(expected)[..]);
-        let (decoded, cells) = message::decode_new_pooled_transaction_hashes72(&encoded[1..]).unwrap();
-        assert!(cells == mask && decoded.types == kinds.as_slice());
-        let (mut size_cursor, mut hash_cursor) = (decoded.sizes, decoded.hashes);
-        let mut at = 0;
-        while at < list.len() {
-            assert!(size_cursor.next() == Some(Ok(sizes[at])) && hash_cursor.next() == Some(Ok(list[at])));
-            at += 1;
-        }
-        assert!(size_cursor.next().is_none() && hash_cursor.next().is_none());
-        index += 1;
-    }
-    let mut out = Vec::new();
-    assert!(message::encode_new_pooled_transaction_hashes72(&[3], &[], &[], 1, &mut out) == Err(Error::LengthMismatch));
-    assert!(out.is_empty());
-}
-
-#[test]
-fn cell_requests_and_answers_match_the_oracle() {
-    let mut index = 0;
-    while index < GET_CELLS.len() {
-        let (request, hashes, mask, expected) = GET_CELLS[index];
-        let list = hashes_of(hashes);
-        let mut encoded = Vec::new();
-        message::encode_get_cells(request, list.as_slice(), mask, &mut encoded);
-        assert!(encoded == unhex(expected));
-        let decoded = message::decode_get_cells(encoded.as_slice()).unwrap();
-        assert!(decoded.request_id == request && decoded.cells == mask && decoded.hashes.count() == Ok(list.len()));
-        let mut cursor = decoded.hashes;
-        let mut at = 0;
-        while at < list.len() {
-            assert!(cursor.next() == Some(Ok(list[at])));
-            at += 1;
-        }
-        index += 1;
-    }
-    index = 0;
-    while index < CELLS.len() {
-        let (request, hashes, seeds, per, mask, digest) = CELLS[index];
-        let list = hashes_of(hashes);
-        let mut flat: Vec<Vec<u8>> = Vec::new();
-        for seed in seeds.iter() {
-            let mut group = Vec::new();
-            let mut cell = 0;
-            while cell < per {
-                group.extend_from_slice(&[seed.wrapping_add(cell as u8); message::CELL_BYTES]);
-                cell += 1;
-            }
-            flat.push(group);
-        }
-        let views: Vec<&[u8]> = flat.iter().map(|group| group.as_slice()).collect();
-        let mut encoded = Vec::new();
-        assert!(message::encode_cells(request, list.as_slice(), views.as_slice(), mask, &mut encoded).is_ok());
-        assert!(keccak::keccak256(encoded.as_slice()) == unhex32(digest));
-        let decoded = message::decode_cells(encoded.as_slice()).unwrap();
-        assert!(decoded.request_id == request && decoded.cells == mask);
-        let mut groups = decoded.groups;
-        let mut at = 0;
-        while at < flat.len() {
-            let mut cells = Vec::new();
-            assert!(message::cells_in(groups.next().unwrap().unwrap(), &mut cells) == Ok(per));
-            assert!(cells == flat[at]);
-            at += 1;
-        }
-        assert!(groups.next().is_none());
-        index += 1;
-    }
-    let mut out = Vec::new();
-    let odd = [0u8; 2047];
-    assert!(message::encode_cells(1, &[[0u8; 32]], &[&odd], 0, &mut out) == Err(Error::CellLength));
-    assert!(message::encode_cells(1, &[], &[&odd], 0, &mut out) == Err(Error::LengthMismatch));
-    assert!(out.is_empty());
-    let mut cells = Vec::new();
-    assert!(message::cells_in(unhex(SHORT_CELL).as_slice(), &mut cells) == Err(Error::CellLength));
-}
-
-fn decode_kind72(kind: &str, data: &[u8]) -> Result<(), Error> {
-    if kind == "hashes72" {
-        message::decode_new_pooled_transaction_hashes72(data)?;
-    } else if kind == "get_cells" {
-        message::decode_get_cells(data)?;
-    } else {
-        let mut groups = message::decode_cells(data)?.groups;
-        let mut cells = Vec::new();
-        loop {
-            match groups.next() {
-                None => break,
-                Some(group) => {
-                    message::cells_in(group?, &mut cells)?;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn malformed_eth72_messages_are_refused_with_the_named_error() {
-    let mut index = 0;
-    while index < REJECTED72.len() {
-        let (kind, name, data) = REJECTED72[index];
-        match decode_kind72(kind, unhex(data).as_slice()) {
-            Ok(()) => panic!("{} {} was accepted", kind, index),
-            Err(error) => assert!(error_name(error) == name, "{} {} gave {:?}", kind, index, error),
-        }
-        index += 1;
-    }
 }
 
 #[test]
@@ -747,11 +549,11 @@ fn receipts_without_bloom_are_written_as_the_oracle_writes_them() {
             deposit_receipt_version: if version < 0 { None } else { Some(version as u64) },
         };
         let mut encoded = Vec::new();
-        message::put_receipt69(&mut encoded, &facts);
+        message::put_receipt(&mut encoded, &facts);
         assert!(encoded == unhex(expected));
         let item = rlp::decode_exact(encoded.as_slice()).unwrap();
-        let read = message::decode_receipt69(&item).unwrap();
-        assert!(read.succeeded() == ok && read.deposit_nonce() == facts.deposit_nonce && read.deposit_receipt_version() == facts.deposit_receipt_version);
+        let read = message::decode_receipt(&item).unwrap();
+        assert!(read.succeeded() == ok && nonce_of(&read) == facts.deposit_nonce && read.deposit_receipt_version() == facts.deposit_receipt_version);
         let mut seen = 0;
         let mut items = message::ItemCursor::over(encoded_logs.as_slice());
         while let Some(Ok(_)) = items.next() {
@@ -767,7 +569,7 @@ fn receipts_without_bloom_are_written_as_the_oracle_writes_them() {
     }
     let views: Vec<&[u8]> = blocks.iter().map(|block| block.as_slice()).collect();
     let mut message69 = Vec::new();
-    message::encode_receipts69(77, views.as_slice(), &mut message69);
+    message::encode_response(77, views.as_slice(), &mut message69);
     let read = message::decode_receipts(message69.as_slice(), message::ETH69).unwrap();
     assert!(read.request_id == 77 && !read.last_incomplete && read.blocks.count() == Ok(RECEIPTS69.len()));
     let mut message70 = Vec::new();

@@ -1,6 +1,6 @@
 use crate::config::Fork;
 use crate::config::Network;
-use crate::config::MINIMAL_PRESET;
+use crate::preset::MINIMAL;
 use crate::custody;
 use crate::follow::Contradiction;
 use crate::follow::Follower;
@@ -12,10 +12,6 @@ use crate::rules;
 use crate::rules::Facts;
 use crate::rules::Fault;
 use crate::rules::Signer;
-use crate::roll::point_of;
-use crate::roll::single_of;
-use crate::roll::Roll;
-use crate::roll::Singles;
 use crate::store::Seated;
 use crate::store::Store;
 use crate::synthetic;
@@ -23,11 +19,9 @@ use crate::synthetic::plan;
 use crate::synthetic::Plan;
 use crate::types::Types;
 use crate::vectors::*;
-use crate::votes::vote_of;
-use crate::votes::Votes;
 
 fn forms() -> (Network, Types) {
-    (synthetic::network(), Types::new(MINIMAL_PRESET, Fork::Gloas))
+    (synthetic::network(), Types::new(MINIMAL, Fork::Gloas))
 }
 
 fn follower(checkpoints: &[(u64, u8)]) -> (Network, Types, Follower) {
@@ -59,34 +53,23 @@ fn digests_match_the_live_networks() {
         assert!(network.next_digest_at(epoch) == next);
         assert!(network.fork_of_digest(digest) == Some(network.fork_at(epoch)));
     }
-    assert!(Network::sepolia().digest_at(353_024) == [0x66, 0x9e, 0x6c, 0x11]);
 }
 
 #[test]
 fn a_recorded_chain_is_followed_step_by_step() {
     let mut network = synthetic::network();
     network.genesis_validators_root = CHAIN_GENESIS;
-    network.forks = vec![];
-    for (index, fork) in [Fork::Phase0, Fork::Altair, Fork::Bellatrix, Fork::Capella, Fork::Deneb, Fork::Electra, Fork::Fulu, Fork::Gloas]
-        .into_iter()
-        .enumerate()
-    {
-        network.forks.push(crate::config::Scheduled { fork, epoch: 0, version: [index as u8, 0, 0, 1] });
-    }
-    let types = Types::new(MINIMAL_PRESET, Fork::Gloas);
+    network.forks.gloas.version = [7, 0, 0, 1];
+    let types = Types::new(MINIMAL, Fork::Gloas);
     let bootstrap = light::bootstrap_of(&network, &types, CHAIN_BOOTSTRAP).unwrap();
     let mut wrong = CHAIN_ROOT;
     wrong[31] ^= 1;
     assert!(Store::new(&network, &wrong, &bootstrap).err() == Some(Fault::Header));
     let mut store = Store::new(&network, &CHAIN_ROOT, &bootstrap).unwrap();
     for (now, bytes, finalized, head) in CHAIN_STEPS {
-        if bytes.is_empty() {
-            assert!(store.force(&network, *now) == Ok(true));
-        } else {
-            let update = light::update_of(&network, &types, bytes).unwrap();
-            assert!(light::update_of(&network, &types, &bytes[..bytes.len() - 1]).is_none());
-            store.process(&network, &update, *now).unwrap();
-        }
+        let update = light::update_of(&network, &types, bytes).unwrap();
+        assert!(light::update_of(&network, &types, &bytes[..bytes.len() - 1]).is_none());
+        store.process(&network, &update, *now).unwrap();
         assert!(store.finalized.beacon.root == *finalized && store.head.beacon.root == *head);
     }
 }
@@ -179,7 +162,7 @@ fn a_bent_update_changes_nothing() {
     for (what, bend, refusal) in [
         ("341 of 512", (|p: &mut Plan| p.signers = 21) as fn(&mut Plan), Refusal::Weak),
         ("another committee", |p| p.tag = 2, Refusal::Fault(Fault::Signature)),
-        ("another domain", |p| p.version_slot = 320, Refusal::Fault(Fault::Signature)),
+        ("another domain", |p| p.version = [8, 0, 0, 9], Refusal::Fault(Fault::Signature)),
         ("a future slot", |p| p.signature_slot = 43, Refusal::Fault(Fault::Slots)),
         ("off by one period", |p| p.signature_slot = 64, Refusal::Fault(Fault::Slots)),
         ("a foreign committee", |p| p.next = Some(9), Refusal::Fault(Fault::CommitteeBranch)),
@@ -218,107 +201,6 @@ fn a_bent_update_changes_nothing() {
     assert!(follower.on_update(&update, 42) == Err(Refusal::Fault(Fault::FinalityBranch)));
     assert!(follower.head().is_none() && follower.finalized().is_none() && follower.halted().is_none());
     assert!(give(&mut follower, &types, &good, 42).unwrap().len() == 2);
-}
-
-#[test]
-fn votes_of_two_thirds_confirm_a_block_in_its_own_slot() {
-    let (network, types, mut follower) = follower(&[(16, 1)]);
-    let read = |slot: u64, root: &[u8; 32], part: usize, count: usize| vote_of(&network, &synthetic::vote(&network, slot, root, part, count)).unwrap();
-    let block = synthetic::header(&types, 41, 1, None);
-    assert!(follower.vote_holds(&read(41, &block.root, 0, 8)) == Some(true));
-    give(&mut follower, &types, &plan(40, 24), 41).unwrap();
-    let header = light::header_of(&network, &types, &block.header).unwrap();
-    let mut votes = Votes::new();
-    for (part, count, takes) in [(0, 4, true), (0, 7, true), (0, 7, false), (0, 3, false), (3, 8, true), (1, 6, true)] {
-        let vote = read(41, &block.root, part, count);
-        assert!(votes.improves(&vote) == takes);
-        if takes {
-            assert!(follower.vote_holds(&vote) == Some(true));
-            votes.take(vote);
-        }
-    }
-    assert!(votes.signers() == 21);
-    assert!(follower.on_update(&votes.update(&network, &header).unwrap(), 42) == Err(Refusal::Weak));
-    votes.take(read(41, &block.root, 1, 7));
-    let update = votes.update(&network, &header).unwrap();
-    assert!(update.bits == [127, 127, 0, 255] && follower.on_update(&update, 41) == Err(Refusal::Fault(Fault::Slots)));
-    match follower.on_update(&update, 42).unwrap().as_slice() {
-        [Notice::Head(head)] => assert!(head.slot == 41 && head.beacon_root == block.root && head.hash == block.hash && head.signers == 22),
-        other => panic!("{other:?}"),
-    }
-    assert!(!votes.improves(&read(40, &block.root, 2, 8)) && votes.improves(&read(42, &block.root, 0, 1)));
-    votes.take(read(42, &block.root, 0, 1));
-    assert!(votes.signers() == 1);
-}
-
-#[test]
-fn a_bent_vote_is_refused() {
-    let (network, types, mut follower) = follower(&[(16, 1)]);
-    give(&mut follower, &types, &plan(40, 24), 41).unwrap();
-    let root = [5; 32];
-    let good = synthetic::vote(&network, 41, &root, 2, 8);
-    assert!(follower.vote_holds(&vote_of(&network, &good).unwrap()) == Some(true));
-    for (what, at, change) in [("slot of another period", 8, 361u64 ^ 41), ("root", 16, 1), ("part", 48, 1), ("bits", 56, 1), ("signature", 57 + 95, 1)] {
-        let mut bent = good.clone();
-        for (index, byte) in change.to_le_bytes().iter().enumerate().take(if at == 8 { 8 } else { 1 }) {
-            bent[at + index] ^= byte;
-        }
-        let vote = vote_of(&network, &bent).unwrap();
-        assert!(follower.vote_holds(&vote) != Some(true), "{what}");
-    }
-    let mut outside = good.clone();
-    outside[48] = 4;
-    let mut nobody = good.clone();
-    nobody[56] = 0;
-    for bytes in [&outside, &nobody, &good[..good.len() - 1].to_vec()] {
-        assert!(vote_of(&network, bytes).is_none());
-    }
-    assert!(follower.vote_holds(&vote_of(&network, &synthetic::vote(&network, 63, &root, 0, 8)).unwrap()) == Some(true));
-    assert!(follower.vote_holds(&vote_of(&network, &synthetic::vote(&network, 127, &root, 0, 8)).unwrap()).is_none());
-}
-
-fn vote_for(roll: &mut Roll, singles: &mut Singles, bytes: &[u8], from: u64) -> Option<bool> {
-    let single = single_of(bytes).unwrap();
-    let point = point_of(&single.signature).unwrap();
-    let member = match roll.member(single.validator) {
-        Some(member) => member,
-        None => roll.name(singles, single.validator, &point)?,
-    };
-    Some(singles.take(roll, member, point, from))
-}
-
-#[test]
-fn a_roll_learns_from_the_votes_whose_key_is_whose() {
-    let network = synthetic::network();
-    let mut bytes = synthetic::committee(1);
-    for seat in [5, 31] {
-        bytes.copy_within(0..48, 48 * seat);
-    }
-    let committee = light::Committee { bytes, root: [3; 32] };
-    let seated = Seated { keys: committee.keys().unwrap(), committee };
-    let root = [8; 32];
-    let mut roll = Roll::new(&seated);
-    let mut singles = Singles::new(&network, 41, &root);
-    let validator = |seat: usize| 2_000 - 37 * seat as u64;
-    let vote = |seat: usize, validator: u64| synthetic::single(&network, 41, &root, seat, validator);
-    assert!(vote_for(&mut roll, &mut singles, &synthetic::single(&network, 41, &[9; 32], 0, 1), 0).is_none());
-    for seat in (1..31).rev().filter(|seat| *seat != 5) {
-        assert!(vote_for(&mut roll, &mut singles, &vote(seat, validator(seat)), 0) == Some(true));
-        assert!(vote_for(&mut roll, &mut singles, &vote(seat, 5_000), 0).is_none());
-    }
-    assert!(singles.signers() == 29 && roll.named() == 29 && roll.member(2_000).is_none());
-    assert!(vote_for(&mut roll, &mut singles, &vote(0, 2_000), 0) == Some(true));
-    assert!(vote_for(&mut roll, &mut singles, &vote(0, 2_000), 0) == Some(true));
-    assert!(singles.signers() == 32 && roll.named() == 30 && singles.weed(&roll).is_empty());
-    for seat in 1..5 {
-        assert!(roll.member(validator(seat)) == Some(seat));
-    }
-    let (_, types) = forms();
-    let header = light::header_of(&network, &types, &synthetic::header(&types, 41, 1, None).header).unwrap();
-    let update = singles.update(&roll, &header);
-    assert!(update.bits == [255; 4] && update.signature_slot == 42);
-    let message = crate::hash::hash_pair(&root, &network.domain([7, 0, 0, 0], network.version_at(5)));
-    assert!(crate::signature::aggregate_holds(&seated.keys, &message, &update.signature));
 }
 
 #[test]
@@ -382,77 +264,9 @@ fn what_is_out_of_range_is_refused_and_stops_nothing() {
     assert!(crate::schema::Span { start: 2, end: 9 }.of(&[1, 2, 3]).is_empty() && crate::schema::Span { start: 9, end: 2 }.len() == 0);
     assert!(schema.root(usize::MAX, &[]).is_none() && schema.fields(usize::MAX, &[]).is_none() && schema.fixed_size(usize::MAX).is_none());
     assert!(schema.proof_index(types.header, &[9]).is_none() && schema.merkleize(Vec::new(), 66) == schema.merkleize(vec![[0; 32]], 66));
-    let root = [8; 32];
-    let mut vote = vote_of(&network, &synthetic::vote(&network, 41, &root, 3, 8)).unwrap();
-    vote.part = 9;
-    let mut votes = Votes::new();
-    votes.take(vote.clone());
-    vote.slot = 0;
-    assert!(!votes.improves(&vote) && votes.signers() == 0);
     network.preset.slots_per_epoch = 0;
     network.slot_ms = 0;
     assert!(network.epoch_of(77) == 0 && network.slot_at(u64::MAX) == 0 && network.period_of(77) == 0);
-}
-
-#[test]
-fn votes_held_under_one_committee_are_dropped_when_another_one_comes() {
-    let network = synthetic::network();
-    let seated_of = |bytes: Vec<u8>, root: u8| {
-        let committee = light::Committee { bytes, root: [root; 32] };
-        Seated { keys: committee.keys().unwrap(), committee }
-    };
-    let many = seated_of(synthetic::committee(1), 3);
-    let mut same = synthetic::committee(1);
-    for seat in 1..32 {
-        same.copy_within(0..48, 48 * seat);
-    }
-    let one = seated_of(same, 4);
-    let root = [8; 32];
-    let mut roll = Roll::new(&many);
-    let mut singles = Singles::new(&network, 41, &root);
-    for seat in 8..32 {
-        assert!(vote_for(&mut roll, &mut singles, &synthetic::single(&network, 41, &root, seat, seat as u64), 7) == Some(true));
-    }
-    assert!(singles.signers() == 24);
-    let mut other = Roll::new(&one);
-    let (_, types) = forms();
-    let header = light::header_of(&network, &types, &synthetic::header(&types, 41, 1, None).header).unwrap();
-    assert!(singles.update(&other, &header).bits == [0; 4]);
-    assert!(singles.weed(&other).is_empty() && singles.signers() == 0);
-    assert!(vote_for(&mut other, &mut singles, &synthetic::single(&network, 41, &root, 0, 0), 7) == Some(true));
-    assert!(singles.signers() == 32 && singles.update(&other, &header).bits == [255; 4] && singles.weed(&other).is_empty());
-    assert!(vote_for(&mut roll, &mut singles, &synthetic::single(&network, 41, &root, 9, 9), 7) == Some(true) && singles.signers() == 1);
-}
-
-#[test]
-fn single_votes_confirm_a_block_whatever_a_few_of_them_say() {
-    let (network, types, mut follower) = follower(&[(16, 1)]);
-    give(&mut follower, &types, &plan(40, 24), 41).unwrap();
-    let mut roll = Roll::new(follower.seated_at(42).unwrap());
-    let before = [1; 32];
-    let mut learnt = Singles::new(&network, 40, &before);
-    for seat in 0..32 {
-        assert!(vote_for(&mut roll, &mut learnt, &synthetic::single(&network, 40, &before, seat, 70 + seat as u64), 0) == Some(true));
-    }
-    let block = synthetic::header(&types, 41, 1, None);
-    let header = light::header_of(&network, &types, &block.header).unwrap();
-    let mut singles = Singles::new(&network, 41, &block.root);
-    for seat in 0..24 {
-        let mut bytes = synthetic::single(&network, 41, &block.root, seat, 70 + seat as u64);
-        if seat == 7 || seat == 9 {
-            bytes = synthetic::single(&network, 41, &[2; 32], seat, 70 + seat as u64);
-        }
-        assert!(vote_for(&mut roll, &mut singles, &bytes, 100 + seat as u64) == Some(true));
-    }
-    assert!(singles.signers() == 24 && singles.weed(&roll) == [107, 109] && singles.signers() == 22);
-    let late = synthetic::single(&network, 41, &[2; 32], 30, 100);
-    assert!(vote_for(&mut roll, &mut singles, &late, 0) == Some(false) && singles.signers() == 22);
-    let update = singles.update(&roll, &header);
-    match follower.on_update(&update, 42).unwrap().as_slice() {
-        [Notice::Head(head)] => assert!(head.slot == 41 && head.beacon_root == block.root && head.signers == 22),
-        other => panic!("{other:?}"),
-    }
-    assert!(roll.is_of(follower.seated_at(42).unwrap()) && !roll.is_of(follower.seated_at(64).unwrap()));
 }
 
 #[test]

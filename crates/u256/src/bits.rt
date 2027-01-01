@@ -70,22 +70,6 @@ impl U256 {
 
     #[inline]
     #[total]
-    pub fn lt_u64(self, value: u64) -> bool
-        ensures { result ≡ ltb (specs.value self) value }
-    {
-        (self.0[1] | self.0[2] | self.0[3]) == 0 && self.0[0] < value
-    }
-
-    #[inline]
-    #[total]
-    pub fn gt_u64(self, value: u64) -> bool
-        ensures { result ≡ ltb value (specs.value self) }
-    {
-        (self.0[1] | self.0[2] | self.0[3]) != 0 || self.0[0] > value
-    }
-
-    #[inline]
-    #[total]
     pub fn iszero(self) -> bool
         ensures { result ≡ eqb (specs.value self) 0 }
     {

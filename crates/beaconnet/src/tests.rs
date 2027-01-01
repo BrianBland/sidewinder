@@ -1,9 +1,10 @@
 use beacon::config::BlobLimit;
 use beacon::config::Fork;
 use beacon::config::Network;
+use beacon::config::Forks;
 use beacon::config::Scheduled;
 use beacon::config::FAR_FUTURE_EPOCH;
-use beacon::config::MINIMAL_PRESET;
+use beacon::preset::MINIMAL;
 use beaconwire::wire;
 use beaconwire::wire::Asked;
 use beaconwire::wire::Chunk;
@@ -12,7 +13,10 @@ use beaconwire::wire::Status;
 use clnet::connection::ConnEvent;
 use clnet::connection::Connection;
 use clnet::connection::Keys;
+use clnet::connection::Origin;
+use clnet::connection::Terms;
 use clnet::swarm::Action;
+use keyops::{KeyOps, Native};
 use clnet::swarm::CloseReason;
 use clnet::swarm::Machine;
 use clnet::swarm::Now;
@@ -32,7 +36,6 @@ use crate::node::GOODBYE_FAULT;
 use crate::node::GOODBYE_FULL;
 use crate::quota::Bucket;
 use crate::subnets;
-use crate::vectors::*;
 
 #[test]
 fn a_bucket_refills_at_its_rate() {
@@ -46,49 +49,22 @@ fn a_bucket_refills_at_its_rate() {
 }
 
 #[test]
-fn indices_are_shuffled_as_the_whole_list_is() {
-    for (count, seed, shuffled) in SHUFFLES {
-        for index in 0..*count {
-            assert!(subnets::shuffled_index(index, *count, seed, subnets::SHUFFLE_ROUNDS) == shuffled[index as usize], "{count} {index}");
-        }
-    }
-}
-
-#[test]
-fn a_node_id_names_its_attestation_subnets() {
-    let mut seen = [false; 64];
-    for (node, epoch, nets) in SUBSCRIBED {
-        assert!(subnets::subscribed_subnets(node, *epoch) == *nets, "{epoch}");
-        seen[nets[0] as usize] = true;
-    }
-    assert!(seen.iter().filter(|hit| **hit).count() > 10);
-    assert!(subnets::subnet_bits(&[0, 63]) == 1 | 1 << 63 && subnets::column_bits(&[1, 127, 128]) == 2 | 1 << 127);
-}
-
-#[test]
 fn topics_are_named_and_sized_as_the_network_does() {
     let network = network(0);
-    assert!(Kind::Attestation(7).name() == b"beacon_attestation_7" && Kind::Attestation(63).name() == b"beacon_attestation_63");
     assert!(Kind::Column(0).name() == b"data_column_sidecar_0" && Kind::Column(127).name() == b"data_column_sidecar_127");
     assert!(Kind::Column(100).name() == b"data_column_sidecar_100" && Kind::Column(109).name() == b"data_column_sidecar_109");
-    assert!(kinds::common(Fork::Fulu).len() == 7 && kinds::common(Fork::Gloas).len() == 11);
-    assert!(!kinds::common(Fork::Fulu).contains(&Kind::Payload) && kinds::common(Fork::Gloas).contains(&Kind::Bid));
-    for kind in kinds::common(Fork::Gloas).into_iter().chain([Kind::Attestation(1), Kind::Column(1)]) {
+    assert!(kinds::common(Fork::Fulu).len() == 2 && kinds::common(Fork::Gloas).len() == 4);
+    assert!(!kinds::common(Fork::Fulu).contains(&Kind::Payload) && kinds::common(Fork::Gloas).contains(&Kind::PayloadAttestation));
+    for kind in kinds::common(Fork::Gloas).into_iter().chain([Kind::Column(1)]) {
         assert!(kind.least_bytes() <= kind.most_bytes(&network) && kind.most_bytes(&network) <= wire::MAX_PAYLOAD_BYTES, "{kind:?}");
     }
-    assert!(Kind::Attestation(0).most_bytes(&network) == 240 && Kind::Exit.least_bytes() == 112 && Kind::Contribution.most_bytes(&network) == 360);
     assert!(Kind::Column(0).most_bytes(&network) >= 356 + 6 * 2144);
 }
 
 fn network(gloas: u64) -> Network {
-    let names = [Fork::Phase0, Fork::Altair, Fork::Bellatrix, Fork::Capella, Fork::Deneb, Fork::Electra, Fork::Fulu, Fork::Gloas];
-    let mut forks = Vec::new();
-    for (index, fork) in names.into_iter().enumerate() {
-        let epoch = if fork == Fork::Gloas { gloas } else { 0 };
-        forks.push(Scheduled { fork, epoch, version: [index as u8, 0, 0, 9] });
-    }
+    let forks = Forks { genesis: [0, 0, 0, 9], capella: [3, 0, 0, 9], fulu: Scheduled { epoch: 0, version: [6, 0, 0, 9] }, gloas: Scheduled { epoch: gloas, version: [7, 0, 0, 9] } };
     Network {
-        preset: MINIMAL_PRESET,
+        preset: MINIMAL,
         genesis_time: 1000,
         slot_ms: 12_000,
         genesis_validators_root: [7; 32],
@@ -286,8 +262,8 @@ impl World {
                         let to = ip[1] as usize;
                         if to >= 100 {
                             let tag = ip[1];
-                            let keys = Keys { identity_secret: [tag; 32], noise_static: [tag + 1; 32], noise_ephemeral: [tag + 2; 32] };
-                            let connection = Connection::serving(false, keys, None, &[], b"fake", &SPOKEN);
+                            let keys = Keys { identity_secret: [tag; 32], peer: clnet::PeerId(Native::compress(&Native::public_key(&[tag; 32]).unwrap()).unwrap()), noise_static: [tag + 1; 32], noise_ephemeral: [tag + 2; 32] };
+                            let connection = Connection::new(Terms { origin: Origin::Accepted, keys, remote: ([127, 0, 0, 1], 9000), gossip: &gossipsub::PLAIN, served: &SPOKEN });
                             self.fakes.push(Fake {
                                 net: index,
                                 conn,
@@ -306,7 +282,7 @@ impl World {
                                 self.nets[index].swarm().dial_succeeded(conn, self.now);
                                 self.links.push(Link { a: index, conn_a: conn, b: to, conn_b: other });
                             }
-                            None => self.nets[index].swarm().dial_failed(conn, self.now),
+                            None => self.nets[index].swarm().close(conn, CloseReason::DialFailed, self.now),
                         }
                     }
                     Action::Close { conn } => {
@@ -314,7 +290,7 @@ impl World {
                         if let Some(at) = found {
                             let link = self.links.swap_remove(at);
                             let (other, theirs) = if link.a == index && link.conn_a == conn { (link.b, link.conn_b) } else { (link.a, link.conn_a) };
-                            self.nets[other].swarm().connection_closed(theirs, self.now);
+                            self.nets[other].swarm().close(theirs, CloseReason::RemoteClosed, self.now);
                         }
                         self.fakes.retain(|fake| fake.net != index || fake.conn != conn);
                     }
@@ -537,19 +513,10 @@ fn two_nodes_meet_and_learn_what_the_other_holds() {
         let held = subnets::column_bits(&subnets::custody_columns(world.nets[there].node_id(), groups));
         assert!(custody == Some((groups, held)) && held.count_ones() as u64 == groups, "{here}");
         let friend = &world.nets[here].friends().list[0];
-        assert!(friend.more.attnets == subnets::subnet_bits(&world.nets[there].attestation_nets()) && friend.more.attnets.count_ones() == 2);
-        assert!(friend.agent == clnet::swarm::AGENT);
+        assert!(friend.agent == clnet::connection::AGENT);
     }
     assert!(world.nets[1].sampled().len() == 64 && world.nets[0].sampled().len() == 8);
-    world.nets[1].set_groups(128, world.now);
-    assert!(world.nets[1].metadata().custody == 128 && world.nets[1].metadata().seq == 2);
     world.run(1_000);
-    let last = world.outs[0].iter().rev().find_map(|out| match out {
-        Out::Custody { groups, columns, .. } => Some((*groups, *columns)),
-        _ => None,
-    });
-    assert!(last == Some((128, u128::MAX)));
-    assert!(world.nets[1].topic_names().iter().filter(|name| name.windows(12).any(|part| part == b"data_column_")).count() == 128);
     world.nets[1].set_status(Standing { head_root: [9; 32], head_slot: 77, finalized_root: [8; 32], finalized_epoch: 6, earliest_slot: 5 });
     world.run(6_200);
     let latest = world.outs[0].iter().rev().find_map(|out| match out {
@@ -580,7 +547,7 @@ fn a_peer_that_says_it_is_full_is_tried_again_within_a_minute_then_more_slowly_a
     let mut waits = Vec::new();
     for stay in [0, 0, 700, 0] {
         world.run(stay);
-        world.fakes[fake].connection.ask(&[wire::GOODBYE], vec![wire::request(&GOODBYE_FULL.to_le_bytes())]);
+        world.fakes[fake].connection.ask(vec![(wire::GOODBYE, wire::request(&GOODBYE_FULL.to_le_bytes()))]);
         world.run(10);
         assert!(world.fakes.is_empty() && world.nets[0].friend_count() == 0);
         let left = world.now.mono_ms;
@@ -727,33 +694,6 @@ fn two_asks_with_one_id_keep_their_own_answers_and_are_cancelled_together() {
 }
 
 #[test]
-fn a_node_that_cannot_check_gossip_leaves_its_topics_and_still_asks_and_answers() {
-    let mut world = World::new(&[4, 4], &[(0, 1)], 0, quick());
-    world.run(60);
-    let joined = world.nets[1].topic_names().len();
-    assert!(joined > 10 && world.nets[0].publish(Kind::Block, &block(1, 500), world.now) == 1);
-    world.run(10);
-    assert!(world.arrivals(1).len() == 1);
-    let now = world.now;
-    world.nets[1].set_gossip(false, now);
-    world.run(20);
-    assert!(world.nets[1].topic_names().is_empty() && !world.nets[1].gossips());
-    assert!(world.nets[0].publish(Kind::Block, &block(2, 500), world.now) == 0);
-    world.run(10);
-    assert!(world.nets[1].tally.arrivals[0] == 1 && world.nets[1].net_stats().messages == 1);
-    let id = world.ask(1, Asked::BlocksByRange { start: 0, count: 2 }, &[], 1 << 20);
-    assert!(world.answered(1, id).2 == Outcome::Complete);
-    let id = world.ask(0, Asked::BlocksByRange { start: 0, count: 2 }, &[], 1 << 20);
-    assert!(world.answered(0, id).1.len() == 2 && world.nets[0].friend_count() == 1);
-    let now = world.now;
-    world.nets[1].set_gossip(true, now);
-    world.run(60);
-    assert!(world.nets[1].topic_names().len() == joined && world.nets[0].publish(Kind::Block, &block(3, 500), world.now) == 1);
-    world.run(10);
-    assert!(world.arrivals(1).iter().any(|got| got.3 == block(3, 500)) && world.nets[1].tally.arrivals[0] >= 2, "{:?}", world.nets[1].tally);
-}
-
-#[test]
 fn a_peer_is_never_asked_for_more_than_its_limits_allow() {
     let mut world = World::new(&[4, 4], &[(0, 1)], 0, quick());
     world.run(40);
@@ -790,17 +730,17 @@ fn answers_are_withheld_at_a_peers_rate_and_never_refused_for_it() {
     let mut world = World::new(&[4], &[], 0, quick());
     let fake = world.fake(0, Manner::Honest);
     let body = wire::request(&Asked::BlocksByRange { start: 0, count: 128 }.encode());
-    let first = world.fakes[fake].connection.ask(&[wire::BLOCKS_BY_RANGE], vec![body.clone()]).unwrap();
+    let first = world.fakes[fake].connection.ask(vec![(wire::BLOCKS_BY_RANGE, body.clone())]).unwrap();
     world.run(20);
     assert!(world.fakes[fake].chunks(first).len() == 128 && world.fakes[fake].ended.contains(&(first, true)));
-    let second = world.fakes[fake].connection.ask(&[wire::BLOCKS_BY_RANGE], vec![body.clone()]).unwrap();
-    let third = world.fakes[fake].connection.ask(&[wire::BLOCKS_BY_RANGE], vec![body.clone()]).unwrap();
-    let fourth = world.fakes[fake].connection.ask(&[wire::BLOCKS_BY_RANGE], vec![body]).unwrap();
+    let second = world.fakes[fake].connection.ask(vec![(wire::BLOCKS_BY_RANGE, body.clone())]).unwrap();
+    let third = world.fakes[fake].connection.ask(vec![(wire::BLOCKS_BY_RANGE, body.clone())]).unwrap();
+    let fourth = world.fakes[fake].connection.ask(vec![(wire::BLOCKS_BY_RANGE, body)]).unwrap();
     world.run(40);
     let soon = world.fakes[fake].chunks(second).len() + world.fakes[fake].chunks(third).len();
     assert!(soon >= 20 && soon <= 45, "{soon}");
     assert!(world.fakes[fake].ended.iter().all(|(stream, _)| *stream == first || *stream == fourth));
-    assert!(world.fakes[fake].ended.contains(&(fourth, false)) && world.nets[0].tally.crowded_questions == 1);
+    assert!(world.fakes[fake].ended.contains(&(fourth, false)));
     world.run(400);
     let chunks = world.fakes[fake].chunks(second);
     assert!(chunks.len() == 128 && world.fakes[fake].chunks(third).len() == 128 && world.fakes[fake].ended.contains(&(second, true)));
@@ -832,13 +772,8 @@ fn every_topic_crosses_two_hops_once_it_is_accepted() {
             assert!(got.contains(&(world.conn(net, from), *kind, Fork::Gloas, plain.clone())), "{net} {kind:?}");
         }
     }
-    assert!(world.arrivals(0).is_empty() && world.nets[1].held_count() == 0 && world.nets[1].tally.arrivals.iter().sum::<u64>() == 14);
-    for net in world.nets[1].attestation_nets() {
-        assert!(world.nets[0].publish(Kind::Attestation(net as u8), &block(net, 240), world.now) == 1);
-    }
-    world.run(20);
-    assert!(world.arrivals(1).iter().filter(|got| matches!(got.1, Kind::Attestation(_))).count() == 2);
-    assert!(world.nets[0].publish(Kind::Attestation(0), &block(1, 241), world.now) == 0);
+    assert!(world.arrivals(0).is_empty() && world.nets[1].held_count() == 0 && world.nets[1].tally.arrivals.iter().sum::<u64>() == 7);
+    assert!(world.nets[0].publish(Kind::PayloadAttestation, &block(1, 147), world.now) == 0);
 }
 
 fn accept_held(world: &mut World, net: usize) {
@@ -907,7 +842,7 @@ fn a_reject_that_comes_after_the_time_for_verdicts_still_costs_the_sender() {
     world.nets[1].verdict(tickets[1], Validation::Reject, world.now);
     world.nets[1].verdict(tickets[2], Validation::Reject, world.now);
     world.run(4);
-    assert!(world.nets[1].friend_count() == 1 && world.nets[1].tally.late_rejects == 2 && world.nets[1].net_stats().penalties[1] == 2);
+    assert!(world.nets[1].friend_count() == 1 && world.nets[1].tally.late_rejects == 2);
     world.nets[1].verdict(tickets[3], Validation::Reject, world.now);
     world.run(4);
     assert!(world.nets[1].friend_count() == 0 && world.closed(1, CloseReason::Penalized) == 1 && world.nets[1].tally.late_rejects == 3);
@@ -929,10 +864,10 @@ fn rejected_messages_cost_the_sender_its_place() {
     let mut world = World::new(&[4, 4], &[(0, 1)], 0, quick());
     world.run(80);
     for slot in 0..3 {
-        world.nets[0].publish(Kind::Exit, &block(slot, 112), world.now);
+        world.nets[0].publish(Kind::PayloadAttestation, &block(slot, 146), world.now);
     }
     world.run(10);
-    assert!(world.arrivals(1).len() == 3 && world.nets[1].friend_count() == 1 && world.nets[1].tally.size_rejects == [0; kinds::KINDS]);
+    assert!(world.arrivals(1).len() == 3 && world.nets[1].friend_count() == 1);
 }
 
 #[test]
@@ -944,7 +879,7 @@ fn a_flood_of_messages_or_requests_costs_a_peer_its_place() {
     while world.nets[1].friend_count() == 1 && turns < 200 {
         for _ in 0..600 {
             slot += 1;
-            world.nets[0].publish(Kind::Exit, &block(slot, 112), world.now);
+            world.nets[0].publish(Kind::PayloadAttestation, &block(slot, 146), world.now);
         }
         world.turn();
         turns += 1;
@@ -956,7 +891,7 @@ fn a_flood_of_messages_or_requests_costs_a_peer_its_place() {
     let fake = world.fake(0, Manner::Honest);
     for _ in 0..90 {
         for _ in 0..3 {
-            world.fakes[fake].connection.ask(&[wire::PING], vec![wire::request(&1u64.to_le_bytes())]);
+            world.fakes[fake].connection.ask(vec![(wire::PING, wire::request(&1u64.to_le_bytes()))]);
         }
         world.turn();
         if world.fakes.is_empty() {
@@ -1018,7 +953,7 @@ fn a_peer_that_never_reads_is_dropped_and_holds_nothing() {
     world.serve[0] = Serve::Parts(4);
     let fake = world.fake(0, Manner::Honest);
     let body = wire::request(&Asked::BlocksByRange { start: 0, count: 128 }.encode());
-    world.fakes[fake].connection.ask(&[wire::BLOCKS_BY_RANGE], vec![body]).unwrap();
+    world.fakes[fake].connection.ask(vec![(wire::BLOCKS_BY_RANGE, body)]).unwrap();
     world.run(3);
     world.fakes[fake].deaf = true;
     world.run(200);
@@ -1035,21 +970,21 @@ fn both_sets_of_topics_live_across_a_fork_and_the_old_set_is_left() {
     let old = world.digest();
     let named = |world: &World, digest: [u8; 4]| world.nets[0].topic_names().iter().filter(|name| name.starts_with(&wire::topic(digest, b"")[..15])).count();
     world.run(40);
-    assert!(named(&world, old) == 7 + 2 + 8 && world.nets[0].topic_names().len() == 17);
+    assert!(named(&world, old) == 2 + 8 && world.nets[0].topic_names().len() == 10);
     world.until_slot(9);
     let new = world.network.digest_at(2);
-    assert!(old != new && named(&world, old) == 17 && named(&world, new) == 21 && world.nets[0].digest() == old);
+    assert!(old != new && named(&world, old) == 10 && named(&world, new) == 12 && world.nets[0].digest() == old);
     assert!(world.nets[0].publish(Kind::Block, &block(1, 500), world.now) == 1);
     world.until_slot(16);
     world.run(20);
-    assert!(world.nets[0].digest() == new && world.nets[0].local_status().digest == new && named(&world, old) == 17);
+    assert!(world.nets[0].digest() == new && world.nets[0].local_status().digest == new && named(&world, old) == 10);
     assert!(world.nets[0].publish(Kind::Block, &block(2, 500), world.now) == 1);
     assert!(world.nets[0].publish(Kind::Payload, &block(3, 500), world.now) == 1);
     world.run(20);
     let got = world.arrivals(1);
     assert!(got.len() == 3 && got[0].2 == Fork::Fulu && got[1].2 == Fork::Gloas && got[2].1 == Kind::Payload);
     world.until_slot(33);
-    assert!(named(&world, old) == 0 && named(&world, new) == 21 && world.nets[0].friend_count() == 1 && world.nets[1].friend_count() == 1);
+    assert!(named(&world, old) == 0 && named(&world, new) == 12 && world.nets[0].friend_count() == 1 && world.nets[1].friend_count() == 1);
     world.run(1_300);
     let status = world.outs[0].iter().rev().find_map(|out| if let Out::Status { status, .. } = out { Some(*status) } else { None });
     assert!(status.unwrap().digest == new && world.nets[0].friend_count() == 1);

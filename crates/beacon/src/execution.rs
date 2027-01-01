@@ -1,4 +1,3 @@
-use crate::config::Fork;
 use crate::hash::array32;
 use crate::hash::hash_bytes;
 use crate::hash::same_bytes;
@@ -86,7 +85,7 @@ pub fn hash_of(types: &Types, payload: &[u8], requests: &[u8], parent_beacon_roo
 
 fn built(types: &Types, payload: &[u8], requests: &[u8], parent_beacon_root: &[u8; 32]) -> Option<(Execution, bool)> {
     let spans = types.schema.fields(types.payload, payload)?;
-    let gloas = types.fork.at_least(Fork::Gloas);
+    let gloas = types.fork.is_gloas();
     if spans.len() < if gloas { GLOAS_FIELDS } else { FIELDS } {
         return None;
     }

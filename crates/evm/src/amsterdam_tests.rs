@@ -1,12 +1,15 @@
 use u256::U256;
 
-use crate::amsterdam_vectors::MOVES;
 #[cfg(not(feature = "rattle"))]
 use crate::chosen::contest::{check_case, single};
 use crate::{
     create_address, Address, Authorization, BlockEnv, Env, ExitStatus, FrameResult, IdentityOnly, InMemoryDb, Journal, Log, Machine, Message, NoNatives, Opening, Spec,
     RecoverAuthority, StateDiff, TxEnv, B256,
 };
+use vectors::MOVES;
+
+#[path = "tests/amsterdam_vectors.rs"]
+mod vectors;
 
 pub struct Nobody;
 
@@ -128,7 +131,7 @@ fn every_operand_moves_the_right_words_in_every_engine() {
             assert_eq!(ran.result.status == ExitStatus::Success, !stack.is_empty(), "{op:x} {operand} {height}");
             assert!(ran.result.output == expected, "{op:x} {operand} {height}");
             #[cfg(not(feature = "rattle"))]
-            assert_eq!(check_case(&single(Spec::amsterdam(), code, 1_000_000), false).concat(), "", "{op:x} {operand} {height}");
+            assert_eq!(check_case(&single(Spec::amsterdam(), code, 1_000_000)).concat(), "", "{op:x} {operand} {height}");
         }
     }
 }

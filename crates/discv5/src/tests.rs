@@ -1,24 +1,30 @@
-use crate::contact::Contact;
-use crate::endpoint::{Endpoint, Ip};
-use crate::enr::Enr;
+use crate::contact::{Contact, Seat};
+use sys::net::Endpoint;
 use crate::entropy::Entropy;
-use crate::handshake;
-use crate::keys;
-use crate::lookup::{Lookup, LOOKUP_RESULT_SIZE};
-use crate::message::{Message, RequestId};
-use crate::packet::{self, PacketError, PacketKind, ProtocolIdentity, BASE_V0, DISCV5};
-use crate::service::{lookup_distances, Config, Discv5, Event};
-use crate::table::{InsertOutcome, RoutingTable, BUCKET_SIZE, MAX_REPLACEMENTS};
-use crate::util::{bytes_equal, closer, log_distance};
+use crate::handshake::{self, Party};
+use crate::lookup::{Lookup, LOOKUP_PARALLELISM, LOOKUP_RESULT_SIZE};
+use crate::message::{Body, Message};
+use crate::packet::{self, Packet, PacketKind, ProtocolIdentity, Way, BASE_V0, DISCV5};
+use crate::service::{lookup_distances, Discv5, Event};
+use crate::table::{RoutingTable, BUCKET_SIZE, MAX_REPLACEMENTS};
+use crate::util::{distance, log_distance};
+use enr::Enr;
+use keyops::{KeyOps, Native};
+
+fn bytes_equal(left: &[u8], right: &[u8]) -> bool {
+    left == right
+}
 use crate::vectors::*;
 use aesgcm::Aes128Gcm;
 
 fn identity_of(protocol_id: [u8; 6]) -> ProtocolIdentity {
-    ProtocolIdentity { protocol_id: protocol_id, version: [0, 1] }
+    let mut whole = [0, 0, 0, 0, 0, 0, 0, 1];
+    whole[..6].copy_from_slice(&protocol_id);
+    ProtocolIdentity(whole)
 }
 
 fn id_of_secret(secret: &[u8; 32]) -> [u8; 32] {
-    keys::node_id(&secp256k1::public_key(secret).unwrap())
+    keccak::keccak256_64(&secp256k1::public_key(secret).unwrap())
 }
 
 #[test]
@@ -26,7 +32,7 @@ fn ecdh_yields_the_compressed_shared_point() {
     let mut index: usize = 0;
     while index < ECDH_CASES.len() {
         let (secret, public, shared) = ECDH_CASES[index];
-        assert!(keys::ecdh_compressed(&secret, &public) == Some(shared));
+        assert!(Native::ecdh(&secret, &public) == Some(shared));
         index += 1;
     }
 }
@@ -36,13 +42,13 @@ fn compressed_keys_round_trip_and_invalid_ones_are_rejected() {
     let mut index: usize = 0;
     while index < DECOMPRESS_CASES.len() {
         let (compressed, full) = DECOMPRESS_CASES[index];
-        assert!(keys::decompress(&compressed) == Some(full));
-        assert!(keys::compress(&full) == Some(compressed));
+        assert!(Native::decompress(&compressed) == Some(full));
+        assert!(Native::compress(&full) == Some(compressed));
         index += 1;
     }
     index = 0;
     while index < INVALID_COMPRESSED.len() {
-        assert!(keys::decompress(&INVALID_COMPRESSED[index]) == None);
+        assert!(Native::decompress(&INVALID_COMPRESSED[index]) == None);
         index += 1;
     }
 }
@@ -53,7 +59,7 @@ fn session_keys_match_reference_derivation() {
     while index < KEY_DERIVATION_CASES.len() {
         let (secret, public, initiator_id, recipient_id, challenge, initiator_key, recipient_key) =
             KEY_DERIVATION_CASES[index];
-        let shared = keys::ecdh_compressed(&secret, &public).unwrap();
+        let shared = Native::ecdh(&secret, &public).unwrap();
         let derived = handshake::derive_keys(&shared, challenge, &initiator_id, &recipient_id).unwrap();
         assert!(derived.initiator_key == initiator_key);
         assert!(derived.recipient_key == recipient_key);
@@ -65,27 +71,26 @@ fn session_keys_match_reference_derivation() {
 
 #[test]
 fn id_signatures_match_reference_and_verification_is_strict() {
-    let mut index: usize = 0;
-    while index < ID_SIGNATURE_CASES.len() {
-        let (secret, public, challenge, ephemeral, recipient, signature, high_s) = ID_SIGNATURE_CASES[index];
-        assert!(handshake::sign_id(&secret, challenge, &ephemeral, &recipient) == Some(signature));
-        assert!(handshake::verify_id(&public, &signature, challenge, &ephemeral, &recipient));
-        assert!(!handshake::verify_id(&public, &high_s, challenge, &ephemeral, &recipient));
-        let mut other_recipient = recipient;
+    for (secret, public, challenge, ephemeral, recipient, signature, high_s) in ID_SIGNATURE_CASES {
+        let holds = |signature: &[u8; 64], challenge: &[u8], ephemeral: &[u8; 33], recipient: &[u8; 32]| {
+            Native::verify(&handshake::id_signature_digest(challenge, ephemeral, recipient), signature, public)
+        };
+        let digest = handshake::id_signature_digest(challenge, ephemeral, recipient);
+        assert!(Native::sign(secret, &digest) == Some(*signature));
+        assert!(holds(signature, challenge, ephemeral, recipient));
+        assert!(!Native::is_low_s(high_s.last_chunk().unwrap()));
+        let mut other_recipient = *recipient;
         other_recipient[31] ^= 1;
-        assert!(!handshake::verify_id(&public, &signature, challenge, &ephemeral, &other_recipient));
-        let mut other_ephemeral = ephemeral;
+        assert!(!holds(signature, challenge, ephemeral, &other_recipient));
+        let mut other_ephemeral = *ephemeral;
         other_ephemeral[32] ^= 1;
-        assert!(!handshake::verify_id(&public, &signature, challenge, &other_ephemeral, &recipient));
-        assert!(!handshake::verify_id(&public, &signature, &challenge[1..], &ephemeral, &recipient));
-        let mut bit: usize = 0;
-        while bit < 512 {
-            let mut damaged = signature;
+        assert!(!holds(signature, challenge, &other_ephemeral, recipient));
+        assert!(!holds(signature, &challenge[1..], ephemeral, recipient));
+        for bit in (0..512).step_by(37) {
+            let mut damaged = *signature;
             damaged[bit / 8] ^= 1u8 << (bit % 8);
-            assert!(!handshake::verify_id(&public, &damaged, challenge, &ephemeral, &recipient));
-            bit += 37;
+            assert!(!holds(&damaged, challenge, ephemeral, recipient));
         }
-        index += 1;
     }
 }
 
@@ -104,153 +109,100 @@ fn log_distance_matches_reference() {
 fn spec_node_identities_derive_from_their_keys() {
     assert!(secp256k1::public_key(&NODE_A_KEY) == Some(NODE_A_PUBKEY));
     assert!(secp256k1::public_key(&NODE_B_KEY) == Some(NODE_B_PUBKEY));
-    assert!(keys::node_id(&NODE_A_PUBKEY) == NODE_A_ID);
-    assert!(keys::node_id(&NODE_B_PUBKEY) == NODE_B_ID);
+    assert!(keccak::keccak256_64(&NODE_A_PUBKEY) == NODE_A_ID);
+    assert!(keccak::keccak256_64(&NODE_B_PUBKEY) == NODE_B_ID);
+}
+
+fn way_of(identity: ProtocolIdentity, dest_id: [u8; 32], packet: &Packet) -> Way {
+    Way { identity, dest_id, iv: *packet.authenticated.first_chunk().unwrap(), nonce: packet.nonce }
+}
+
+fn opened(key: &[u8; 16], packet: &Packet) -> Option<Vec<u8>> {
+    let mut plaintext = Vec::new();
+    Aes128Gcm::new(key).open(&packet.nonce, &packet.authenticated, &packet.message, &mut plaintext).ok()?;
+    Some(plaintext)
 }
 
 #[test]
 fn message_packets_decode_decrypt_and_reencode() {
-    let mut index: usize = 0;
-    while index < MESSAGE_PACKETS.len() {
-        let (protocol, src, dest, iv, nonce, key, plaintext, bytes) = MESSAGE_PACKETS[index];
-        let identity = identity_of(protocol);
-        let decoded = match packet::decode(&dest, &identity, bytes) {
-            Ok(value) => value,
-            Err(_) => panic!(),
-        };
-        assert!(decoded.kind == PacketKind::Message { src_id: src });
-        assert!(decoded.nonce == nonce);
-        assert!(decoded.iv() == iv);
-        let cipher = Aes128Gcm::new(&key);
-        let mut opened: Vec<u8> = Vec::new();
-        assert!(cipher.open(&decoded.nonce, decoded.authenticated(), decoded.message(), &mut opened).is_ok());
-        assert!(bytes_equal(opened.as_slice(), plaintext));
-        let rebuilt = packet::encode_message(&identity, &src, &dest, &iv, &nonce, &cipher, plaintext).unwrap();
-        assert!(bytes_equal(rebuilt.as_slice(), bytes));
-        let other = if protocol == DISCV5.protocol_id { BASE_V0 } else { DISCV5 };
-        assert!(packet::decode(&dest, &other, bytes).err() == Some(PacketError::Protocol));
-        assert!(packet::decode(&src, &identity, bytes).is_err());
-        index += 1;
+    for (protocol, src, dest, iv, nonce, key, plaintext, bytes) in MESSAGE_PACKETS {
+        let identity = identity_of(*protocol);
+        let decoded = packet::decode(dest, &identity, bytes).unwrap();
+        assert_eq!((&decoded.kind, &decoded.nonce), (&PacketKind::Message { src_id: *src }, nonce));
+        assert!(decoded.authenticated.starts_with(iv));
+        assert_eq!(opened(key, &decoded).unwrap(), *plaintext);
+        let way = way_of(identity, *dest, &decoded);
+        assert_eq!(way.sealed(&decoded.kind, &Aes128Gcm::new(key), plaintext).unwrap(), *bytes);
+        assert_eq!(way.masked(&way.header(&decoded.kind), &decoded.message), *bytes);
+        let other = if identity == DISCV5 { BASE_V0 } else { DISCV5 };
+        assert!(packet::decode(dest, &other, bytes).is_none() && packet::decode(src, &identity, bytes).is_none());
     }
 }
 
 #[test]
 fn spec_ping_packet_carries_the_documented_ping() {
     let (_, _, dest, _, _, key, _, bytes) = MESSAGE_PACKETS[0];
-    let decoded = match packet::decode(&dest, &DISCV5, bytes) {
-        Ok(value) => value,
-        Err(_) => panic!(),
-    };
-    let mut opened: Vec<u8> = Vec::new();
-    assert!(Aes128Gcm::new(&key).open(&decoded.nonce, decoded.authenticated(), decoded.message(), &mut opened).is_ok());
-    match Message::decode(opened.as_slice()) {
-        Ok(Message::Ping { id, enr_seq }) => {
-            assert!(bytes_equal(id.as_slice(), &[0, 0, 0, 1]));
-            assert!(enr_seq == 2);
-        }
-        _ => panic!(),
-    }
+    let plaintext = opened(&key, &packet::decode(&dest, &DISCV5, bytes).unwrap()).unwrap();
+    let message = Message::decode_by::<Native>(&plaintext).unwrap();
+    assert!(message.id == [0, 0, 0, 1] && matches!(message.body, Body::Ping { enr_seq: 2 }));
 }
 
 #[test]
 fn whoareyou_packets_decode_and_reencode() {
-    let mut index: usize = 0;
-    while index < WHOAREYOU_PACKETS.len() {
-        let (protocol, dest, iv, request_nonce, id_nonce, enr_seq, bytes, challenge) = WHOAREYOU_PACKETS[index];
-        let identity = identity_of(protocol);
-        let decoded = match packet::decode(&dest, &identity, bytes) {
-            Ok(value) => value,
-            Err(_) => panic!(),
-        };
-        assert!(decoded.kind == PacketKind::WhoAreYou { id_nonce: id_nonce, enr_seq: enr_seq });
-        assert!(decoded.nonce == request_nonce);
-        assert!(bytes_equal(decoded.authenticated(), challenge));
-        assert!(decoded.message().len() == 0);
-        let (rebuilt, rebuilt_challenge) =
-            packet::encode_whoareyou(&identity, &dest, &iv, &request_nonce, &id_nonce, enr_seq);
-        assert!(bytes_equal(rebuilt.as_slice(), bytes));
-        assert!(bytes_equal(rebuilt_challenge.as_slice(), challenge));
-        index += 1;
+    for (protocol, dest, iv, request_nonce, id_nonce, enr_seq, bytes, challenge) in WHOAREYOU_PACKETS {
+        let identity = identity_of(*protocol);
+        let decoded = packet::decode(dest, &identity, bytes).unwrap();
+        assert_eq!(decoded.kind, PacketKind::WhoAreYou { id_nonce: *id_nonce, enr_seq: *enr_seq });
+        assert!(decoded.nonce == *request_nonce && decoded.authenticated.starts_with(iv) && decoded.message.is_empty());
+        assert_eq!(decoded.authenticated, *challenge);
+        let way = way_of(identity, *dest, &decoded);
+        assert_eq!(way.header(&decoded.kind), *challenge);
+        assert_eq!(way.masked(challenge, &[]), *bytes);
     }
 }
 
 #[test]
 fn handshake_packets_are_accepted_and_reproduced() {
-    let mut index: usize = 0;
-    while index < HANDSHAKE_PACKETS.len() {
-        let (protocol, src_secret, dest_secret, iv, nonce, challenge, ephemeral, record, initiator_key, recipient_key, plaintext, bytes) =
-            HANDSHAKE_PACKETS[index];
-        let identity = identity_of(protocol);
-        let src_public = secp256k1::public_key(&src_secret).unwrap();
-        let dest_public = secp256k1::public_key(&dest_secret).unwrap();
-        let src_id = keys::node_id(&src_public);
-        let dest_id = keys::node_id(&dest_public);
-        let decoded = match packet::decode(&dest_id, &identity, bytes) {
-            Ok(value) => value,
-            Err(_) => panic!(),
-        };
-        assert!(decoded.nonce == nonce);
-        assert!(bytes_equal(decoded.record(), record));
-        let (signature, ephemeral_pubkey) = match decoded.kind {
-            PacketKind::Handshake { src_id: claimed, signature, ephemeral_pubkey } => {
-                assert!(claimed == src_id);
-                (signature, ephemeral_pubkey)
-            }
-            _ => panic!(),
-        };
-        if record.len() > 0 {
-            let attached = match Enr::decode(record) {
-                Ok(value) => value,
-                Err(_) => panic!(),
-            };
-            assert!(*attached.node_id() == src_id);
-            assert!(*attached.public_key() == src_public);
+    for (protocol, src_secret, dest_secret, _, nonce, challenge, ephemeral, record, initiator_key, recipient_key, plaintext, bytes) in HANDSHAKE_PACKETS {
+        let identity = identity_of(*protocol);
+        let src_public = secp256k1::public_key(src_secret).unwrap();
+        let dest_public = secp256k1::public_key(dest_secret).unwrap();
+        let (src_id, dest_id) = (keccak::keccak256_64(&src_public), keccak::keccak256_64(&dest_public));
+        let decoded = packet::decode(&dest_id, &identity, bytes).unwrap();
+        assert!(decoded.nonce == *nonce);
+        let PacketKind::Handshake { src_id: claimed, signature, ephemeral_pubkey, record: attached } = &decoded.kind else { panic!() };
+        assert!(*claimed == src_id && attached == record);
+        if !record.is_empty() {
+            let attached = Enr::decode_by::<Native>(record).unwrap();
+            assert!(*attached.node_id() == src_id && *attached.public_key() == src_public);
         }
-        let accepted =
-            handshake::accept(&dest_secret, &dest_id, &src_public, &src_id, challenge, &signature, &ephemeral_pubkey)
-                .unwrap();
-        assert!(accepted.initiator_key == initiator_key);
-        assert!(accepted.recipient_key == recipient_key);
-        let mut opened: Vec<u8> = Vec::new();
-        let read = Aes128Gcm::new(&accepted.initiator_key);
-        assert!(read.open(&decoded.nonce, decoded.authenticated(), decoded.message(), &mut opened).is_ok());
-        assert!(bytes_equal(opened.as_slice(), plaintext));
-        assert!(Message::decode(opened.as_slice()).is_ok());
+        let party = Party { secret: dest_secret, id: &dest_id, remote_key: &src_public, remote_id: &src_id };
+        let accepted = party.accept::<Native>(challenge, signature, ephemeral_pubkey).unwrap();
+        assert!(accepted.initiator_key == *initiator_key && accepted.recipient_key == *recipient_key);
+        assert_eq!(opened(initiator_key, &decoded).unwrap(), *plaintext);
+        assert!(Message::decode_by::<Native>(plaintext).is_some());
 
-        let mut other_challenge: Vec<u8> = Vec::new();
-        other_challenge.extend_from_slice(challenge);
-        let last = other_challenge.len() - 1;
-        other_challenge[last] ^= 1;
-        assert!(handshake::accept(
-            &dest_secret, &dest_id, &src_public, &src_id, other_challenge.as_slice(), &signature, &ephemeral_pubkey
-        )
-        .is_none());
-        assert!(handshake::accept(
-            &dest_secret, &dest_id, &dest_public, &src_id, challenge, &signature, &ephemeral_pubkey
-        )
-        .is_none());
+        let mut other_challenge = challenge.to_vec();
+        *other_challenge.last_mut().unwrap() ^= 1;
+        assert!(party.accept::<Native>(&other_challenge, signature, ephemeral_pubkey).is_none());
+        let impostor = Party { remote_key: &dest_public, ..party };
+        assert!(impostor.accept::<Native>(challenge, signature, ephemeral_pubkey).is_none());
 
-        let initiation =
-            handshake::initiate(&src_secret, &src_id, &dest_public, &dest_id, challenge, &ephemeral).unwrap();
-        assert!(initiation.signature == signature);
-        assert!(initiation.ephemeral_pubkey == ephemeral_pubkey);
-        assert!(initiation.keys.initiator_key == initiator_key);
-        assert!(initiation.keys.recipient_key == recipient_key);
-        let rebuilt = packet::encode_handshake(
-            &identity,
-            &src_id,
-            &dest_id,
-            &iv,
-            &nonce,
-            &initiation.signature,
-            &initiation.ephemeral_pubkey,
-            record,
-            &Aes128Gcm::new(&initiation.keys.initiator_key),
-            plaintext,
-        )
-        .unwrap();
-        assert!(bytes_equal(rebuilt.as_slice(), bytes));
-        index += 1;
+        let party = Party { secret: src_secret, id: &src_id, remote_key: &dest_public, remote_id: &dest_id };
+        let initiation = party.initiate::<Native>(challenge, ephemeral).unwrap();
+        assert!(initiation.signature == *signature && initiation.ephemeral_pubkey == *ephemeral_pubkey);
+        assert!(initiation.keys.initiator_key == *initiator_key && initiation.keys.recipient_key == *recipient_key);
+        let rebuilt = way_of(identity, dest_id, &decoded).sealed(&decoded.kind, &Aes128Gcm::new(initiator_key), plaintext);
+        assert_eq!(rebuilt.unwrap(), *bytes);
+    }
+}
+
+#[test]
+fn a_signature_with_a_high_s_is_not_accepted() {
+    for (_, public, challenge, ephemeral, recipient, signature, high_s) in ID_SIGNATURE_CASES {
+        let party = Party { secret: &NODE_B_KEY, id: recipient, remote_key: public, remote_id: &NODE_A_ID };
+        assert!(party.accept::<Native>(challenge, high_s, ephemeral).is_none());
+        assert_eq!(party.accept::<Native>(challenge, signature, ephemeral).is_some(), Native::decompress(ephemeral).is_some());
     }
 }
 
@@ -259,13 +211,13 @@ fn malformed_packets_are_rejected_and_boundary_packets_accepted() {
     let mut index: usize = 0;
     while index < MALFORMED_PACKETS.len() {
         let (_, bytes) = MALFORMED_PACKETS[index];
-        assert!(packet::decode(&MALFORMED_DEST, &DISCV5, bytes).is_err());
+        assert!(packet::decode(&MALFORMED_DEST, &DISCV5, bytes).is_none());
         index += 1;
     }
     index = 0;
     while index < BOUNDARY_PACKETS.len() {
         let (_, bytes) = BOUNDARY_PACKETS[index];
-        assert!(packet::decode(&MALFORMED_DEST, &DISCV5, bytes).is_ok());
+        assert!(packet::decode(&MALFORMED_DEST, &DISCV5, bytes).is_some());
         index += 1;
     }
 }
@@ -273,170 +225,56 @@ fn malformed_packets_are_rejected_and_boundary_packets_accepted() {
 #[test]
 fn truncated_packets_never_authenticate() {
     let (_, _, dest, _, _, key, _, bytes) = MESSAGE_PACKETS[0];
-    let cipher = Aes128Gcm::new(&key);
-    let mut length: usize = 0;
-    while length < bytes.len() {
-        match packet::decode(&dest, &DISCV5, &bytes[0..length]) {
-            Ok(decoded) => {
-                let mut opened: Vec<u8> = Vec::new();
-                assert!(cipher
-                    .open(&decoded.nonce, decoded.authenticated(), decoded.message(), &mut opened)
-                    .is_err());
-            }
-            Err(_) => {}
-        }
-        length += 1;
+    for length in 0..bytes.len() {
+        assert!(packet::decode(&dest, &DISCV5, &bytes[..length]).is_none_or(|decoded| opened(&key, &decoded).is_none()));
     }
-    let (_, _, dest_secret, _, _, _, _, _, _, _, _, handshake_bytes) = HANDSHAKE_PACKETS[1];
+    let (_, _, dest_secret, _, _, _, _, _, _, _, _, bytes) = HANDSHAKE_PACKETS[1];
     let dest_id = id_of_secret(&dest_secret);
-    let full = match packet::decode(&dest_id, &DISCV5, handshake_bytes) {
-        Ok(value) => value,
-        Err(_) => panic!(),
-    };
-    let header_bytes = full.authenticated().len();
-    length = 0;
-    while length < header_bytes {
-        assert!(packet::decode(&dest_id, &DISCV5, &handshake_bytes[0..length]).is_err());
-        length += 1;
+    let header_bytes = packet::decode(&dest_id, &DISCV5, bytes).unwrap().authenticated.len();
+    for length in 0..header_bytes {
+        assert!(packet::decode(&dest_id, &DISCV5, &bytes[..length]).is_none());
     }
 }
 
-fn request_id(bytes: &[u8]) -> RequestId {
-    RequestId::from_slice(bytes).unwrap()
-}
-
-fn encoded(message: &Message) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
-    message.encode(&mut out);
-    out
+fn message_of(bytes: &[u8], id: &[u8]) -> Body {
+    let message = Message::decode_by::<Native>(bytes).unwrap();
+    assert_eq!(message.id, id);
+    assert!(matches!(message.body, Body::TalkRequest | Body::TalkResponse) || message.encode() == bytes);
+    message.body
 }
 
 #[test]
-fn ping_and_pong_messages_match_reference_encodings() {
-    let mut index: usize = 0;
-    while index < PING_CASES.len() {
-        let (id, enr_seq, bytes) = PING_CASES[index];
-        match Message::decode(bytes) {
-            Ok(Message::Ping { id: got_id, enr_seq: got_seq }) => {
-                assert!(bytes_equal(got_id.as_slice(), id));
-                assert!(got_seq == enr_seq);
-            }
-            _ => panic!(),
-        }
-        let built = encoded(&Message::Ping { id: request_id(id), enr_seq: enr_seq });
-        assert!(bytes_equal(built.as_slice(), bytes));
-        index += 1;
+fn messages_match_reference_encodings() {
+    for (id, seq, bytes) in PING_CASES {
+        assert!(matches!(message_of(bytes, id), Body::Ping { enr_seq } if enr_seq == *seq));
     }
-    index = 0;
-    while index < PONG_CASES.len() {
-        let (id, enr_seq, ip, port, bytes) = PONG_CASES[index];
-        let address = Ip::from_slice(ip).unwrap();
-        match Message::decode(bytes) {
-            Ok(Message::Pong { id: got_id, enr_seq: got_seq, ip: got_ip, port: got_port }) => {
-                assert!(bytes_equal(got_id.as_slice(), id));
-                assert!(got_seq == enr_seq);
-                assert!(got_ip == address);
-                assert!(got_port == port);
-            }
-            _ => panic!(),
-        }
-        let built = encoded(&Message::Pong { id: request_id(id), enr_seq: enr_seq, ip: address, port: port });
-        assert!(bytes_equal(built.as_slice(), bytes));
-        index += 1;
+    for (id, seq, address, at, bytes) in PONG_CASES {
+        assert!(matches!(message_of(bytes, id), Body::Pong { enr_seq, ip, port } if enr_seq == *seq && ip == *address && port == *at));
     }
-}
-
-#[test]
-fn findnode_and_nodes_messages_match_reference_encodings() {
-    let mut index: usize = 0;
-    while index < FINDNODE_CASES.len() {
-        let (id, distances, bytes) = FINDNODE_CASES[index];
-        match Message::decode(bytes) {
-            Ok(Message::FindNode { id: got_id, distances: got }) => {
-                assert!(bytes_equal(got_id.as_slice(), id));
-                assert!(got.len() == distances.len());
-                let mut item: usize = 0;
-                while item < got.len() {
-                    assert!(got[item] == distances[item]);
-                    item += 1;
-                }
-            }
-            _ => panic!(),
-        }
-        let mut owned: Vec<u16> = Vec::new();
-        owned.extend_from_slice(distances);
-        let built = encoded(&Message::FindNode { id: request_id(id), distances: owned });
-        assert!(bytes_equal(built.as_slice(), bytes));
-        index += 1;
+    for (id, wanted, bytes) in FINDNODE_CASES {
+        assert!(matches!(message_of(bytes, id), Body::FindNode { distances } if distances == *wanted));
     }
-    index = 0;
-    while index < NODES_CASES.len() {
-        let (id, total, records, bytes) = NODES_CASES[index];
-        match Message::decode(bytes) {
-            Ok(Message::Nodes { id: got_id, total: got_total, records: got }) => {
-                assert!(bytes_equal(got_id.as_slice(), id));
-                assert!(got_total == total);
-                assert!(got.len() == records.len());
-                let mut item: usize = 0;
-                while item < got.len() {
-                    assert!(bytes_equal(got[item].raw(), records[item]));
-                    item += 1;
-                }
-                let built = encoded(&Message::Nodes { id: got_id, total: got_total, records: got });
-                assert!(bytes_equal(built.as_slice(), bytes));
-            }
-            _ => panic!(),
-        }
-        index += 1;
+    for (id, count, raws, bytes) in NODES_CASES {
+        let Body::Nodes { total, records } = message_of(bytes, id) else { panic!() };
+        assert!(total == *count && records.iter().map(|record| record.raw()).eq(raws.iter().copied()));
     }
-}
-
-#[test]
-fn talk_messages_match_reference_encodings() {
-    let mut index: usize = 0;
-    while index < TALK_REQUEST_CASES.len() {
-        let (id, protocol, payload, bytes) = TALK_REQUEST_CASES[index];
-        match Message::decode(bytes) {
-            Ok(Message::TalkRequest { id: got_id, protocol: got_protocol, payload: got_payload }) => {
-                assert!(bytes_equal(got_id.as_slice(), id));
-                assert!(bytes_equal(got_protocol.as_slice(), protocol));
-                assert!(bytes_equal(got_payload.as_slice(), payload));
-                let built =
-                    encoded(&Message::TalkRequest { id: got_id, protocol: got_protocol, payload: got_payload });
-                assert!(bytes_equal(built.as_slice(), bytes));
-            }
-            _ => panic!(),
-        }
-        index += 1;
+    for (id, _, _, bytes) in TALK_REQUEST_CASES {
+        assert!(matches!(message_of(bytes, id), Body::TalkRequest));
     }
-    index = 0;
-    while index < TALK_RESPONSE_CASES.len() {
-        let (id, payload, bytes) = TALK_RESPONSE_CASES[index];
-        match Message::decode(bytes) {
-            Ok(Message::TalkResponse { id: got_id, payload: got_payload }) => {
-                assert!(bytes_equal(got_id.as_slice(), id));
-                assert!(bytes_equal(got_payload.as_slice(), payload));
-                let built = encoded(&Message::TalkResponse { id: got_id, payload: got_payload });
-                assert!(bytes_equal(built.as_slice(), bytes));
-            }
-            _ => panic!(),
-        }
-        index += 1;
+    for (id, payload, bytes) in TALK_RESPONSE_CASES {
+        assert!(matches!(message_of(bytes, id), Body::TalkResponse));
+        assert_eq!(Message { id: id.to_vec(), body: Body::TalkResponse }.encode() == *bytes, payload.is_empty());
     }
 }
 
 #[test]
 fn invalid_messages_are_rejected() {
-    let mut index: usize = 0;
-    while index < INVALID_MESSAGES.len() {
-        assert!(Message::decode(INVALID_MESSAGES[index]).is_err());
-        index += 1;
+    for bytes in INVALID_MESSAGES {
+        assert!(Message::decode_by::<Native>(bytes).is_none());
     }
     let (_, _, _, bytes) = NODES_CASES[NODES_CASES.len() - 1];
-    let mut length: usize = 0;
-    while length < bytes.len() {
-        assert!(Message::decode(&bytes[0..length]).is_err());
-        length += 1;
+    for length in 0..bytes.len() {
+        assert!(Message::decode_by::<Native>(&bytes[..length]).is_none());
     }
 }
 
@@ -445,7 +283,7 @@ fn records_decode_to_reference_fields_and_round_trip_as_text() {
     let mut index: usize = 0;
     while index < ENR_CASES.len() {
         let (text, raw, seq, node_id, public_key, ip, udp, tcp, opstack) = ENR_CASES[index];
-        let record = match Enr::decode(raw) {
+        let record = match Enr::decode_by::<Native>(raw) {
             Ok(value) => value,
             Err(_) => panic!(),
         };
@@ -466,25 +304,18 @@ fn records_decode_to_reference_fields_and_round_trip_as_text() {
         assert!(record.get(b"missing") == None);
         assert!(bytes_equal(record.get_bytes(b"id").unwrap(), b"v4"));
         if ip.len() == 4 && udp != 0 {
-            assert!(record.udp_endpoint() == Some(Endpoint::v4([ip[0], ip[1], ip[2], ip[3]], udp)));
+            assert!(crate::contact::udp_endpoint(&record) == Some(Endpoint { ip: [ip[0], ip[1], ip[2], ip[3]], port: udp }));
         } else {
-            assert!(record.udp_endpoint() == None);
+            assert!(crate::contact::udp_endpoint(&record) == None);
         }
         let mut written: Vec<u8> = Vec::new();
         record.to_text(&mut written);
         assert!(bytes_equal(written.as_slice(), text.as_bytes()));
-        let parsed = match Enr::from_text(text.as_bytes()) {
+        let parsed = match Enr::from_text_by::<Native>(text.as_bytes()) {
             Ok(value) => value,
             Err(_) => panic!(),
         };
         assert!(bytes_equal(parsed.raw(), raw));
-        let mut entry: usize = 1;
-        while entry < record.entry_count() {
-            let (previous, _) = record.entry(entry - 1).unwrap();
-            let (current, _) = record.entry(entry).unwrap();
-            assert!(crate::util::bytes_less(previous, current));
-            entry += 1;
-        }
         index += 1;
     }
 }
@@ -493,12 +324,12 @@ fn records_decode_to_reference_fields_and_round_trip_as_text() {
 fn record_text_rejects_malformed_input() {
     let (text, _, _, _, _, _, _, _, _) = ENR_CASES[0];
     let bytes = text.as_bytes();
-    assert!(Enr::from_text(&bytes[4..]).is_err());
-    assert!(Enr::from_text(&bytes[0..bytes.len() - 1]).is_err());
+    assert!(Enr::from_text_by::<Native>(&bytes[4..]).is_err());
+    assert!(Enr::from_text_by::<Native>(&bytes[0..bytes.len() - 1]).is_err());
     let mut padded: Vec<u8> = Vec::new();
     padded.extend_from_slice(bytes);
     padded.push(b'=');
-    assert!(Enr::from_text(padded.as_slice()).is_err());
+    assert!(Enr::from_text_by::<Native>(padded.as_slice()).is_err());
     let mut standard_alphabet: Vec<u8> = Vec::new();
     standard_alphabet.extend_from_slice(bytes);
     let mut index: usize = 4;
@@ -515,13 +346,13 @@ fn record_text_rejects_malformed_input() {
         index += 1;
     }
     assert!(replaced);
-    assert!(Enr::from_text(standard_alphabet.as_slice()).is_err());
+    assert!(Enr::from_text_by::<Native>(standard_alphabet.as_slice()).is_err());
     let mut dirty_tail: Vec<u8> = Vec::new();
     dirty_tail.extend_from_slice(bytes);
     let last = dirty_tail.len() - 1;
     assert!(dirty_tail[last] == b'8');
     dirty_tail[last] = b'9';
-    assert!(Enr::from_text(dirty_tail.as_slice()).is_err());
+    assert!(Enr::from_text_by::<Native>(dirty_tail.as_slice()).is_err());
 }
 
 #[test]
@@ -546,18 +377,18 @@ fn signing_reproduces_reference_records() {
         if opstack.len() > 0 {
             entries.push((b"opstack", opstack_value.as_slice()));
         }
-        let record = match Enr::sign(&secret, seq, entries.as_slice()) {
+        let record = match Enr::sign_by::<Native>(&secret, seq, entries.as_slice()) {
             Ok(value) => value,
             Err(_) => panic!(),
         };
         assert!(bytes_equal(record.raw(), raw));
         assert!(record.seq() == seq);
         entries.push((b"ip", ip_value.as_slice()));
-        assert!(Enr::sign(&secret, seq, entries.as_slice()).is_err());
+        assert!(Enr::sign_by::<Native>(&secret, seq, entries.as_slice()).is_err());
         index += 1;
     }
     let zero = [0u8; 32];
-    assert!(Enr::sign(&zero, 1, &[]).is_err());
+    assert!(Enr::sign_by::<Native>(&zero, 1, &[]).is_err());
 }
 
 #[test]
@@ -565,18 +396,18 @@ fn invalid_records_are_rejected_and_the_largest_valid_one_accepted() {
     let mut index: usize = 0;
     while index < ENR_INVALID.len() {
         let (_, raw) = ENR_INVALID[index];
-        assert!(Enr::decode(raw).is_err());
+        assert!(Enr::decode_by::<Native>(raw).is_err());
         index += 1;
     }
     assert!(ENR_LARGEST.len() == 300);
-    assert!(Enr::decode(ENR_LARGEST).is_ok());
+    assert!(Enr::decode_by::<Native>(ENR_LARGEST).is_ok());
     let (_, raw, _, _, _, _, _, _, _) = ENR_CASES[0];
     let mut bit: usize = 0;
     while bit < raw.len() * 8 {
         let mut damaged: Vec<u8> = Vec::new();
         damaged.extend_from_slice(raw);
         damaged[bit / 8] ^= 1u8 << (bit % 8);
-        assert!(Enr::decode(damaged.as_slice()).is_err());
+        assert!(Enr::decode_by::<Native>(damaged.as_slice()).is_err());
         bit += 1;
     }
 }
@@ -586,26 +417,25 @@ fn enode_urls_parse_to_reference_contacts() {
     let mut index: usize = 0;
     while index < ENODE_CASES.len() {
         let (url, public_key, node_id, ip, udp, _) = ENODE_CASES[index];
-        let contact = match Contact::from_enode(url.as_bytes()) {
+        let contact = match Contact::from_enode_by::<Native>(url.as_bytes()) {
             Some(value) => value,
             None => panic!(),
         };
         assert!(contact.public_key == public_key);
-        assert!(contact.node_id == node_id);
-        assert!(contact.endpoint == Endpoint::v4(ip, udp));
+        assert!(contact.seat == Seat { node_id, endpoint: Endpoint { ip, port: udp } });
         index += 1;
     }
     let (url, _, _, _, _, _) = ENODE_CASES[0];
     let bytes = url.as_bytes();
     let mut length: usize = 0;
     while length < bytes.len() - 4 {
-        assert!(Contact::from_enode(&bytes[0..length]).is_none());
+        assert!(Contact::from_enode_by::<Native>(&bytes[0..length]).is_none());
         length += 1;
     }
     let mut off_curve: Vec<u8> = Vec::new();
     off_curve.extend_from_slice(bytes);
     off_curve[8 + 127] = if off_curve[8 + 127] == b'0' { b'1' } else { b'0' };
-    assert!(Contact::from_enode(off_curve.as_slice()).is_none());
+    assert!(Contact::from_enode_by::<Native>(off_curve.as_slice()).is_none());
     let rejected: [&[u8]; 6] = [
         b"@256.1.1.1:30303",
         b"@1.1.1:30303",
@@ -619,7 +449,7 @@ fn enode_urls_parse_to_reference_contacts() {
         let mut candidate: Vec<u8> = Vec::new();
         candidate.extend_from_slice(&bytes[0..8 + 128]);
         candidate.extend_from_slice(rejected[item]);
-        assert!(Contact::from_enode(candidate.as_slice()).is_none());
+        assert!(Contact::from_enode_by::<Native>(candidate.as_slice()).is_none());
         item += 1;
     }
 }
@@ -633,25 +463,22 @@ fn test_secret(index: u32) -> [u8; 32] {
     seed[30] = tag[2];
     seed[31] = tag[3];
     let mut entropy = Entropy::new(&seed);
-    let (secret, _) = entropy.secret_key();
+    let (secret, _) = entropy.secret_key_by::<Native>();
     secret
 }
 
 fn test_endpoint(index: u32) -> Endpoint {
-    Endpoint::v4([10, 0, (index >> 8) as u8, index as u8], 30000 + (index as u16))
+    Endpoint { ip: [10, 0, (index >> 8) as u8, index as u8], port: 30000 + (index as u16) }
 }
 
 fn test_record(index: u32, seq: u64) -> Enr {
     let endpoint = test_endpoint(index);
     let mut ip_value: Vec<u8> = Vec::new();
-    match endpoint.ip {
-        Ip::V4(address) => rlp::encode_bytes(&mut ip_value, address.as_slice()),
-        Ip::V6(_) => panic!(),
-    }
+    rlp::encode_bytes(&mut ip_value, endpoint.ip.as_slice());
     let mut udp_value: Vec<u8> = Vec::new();
     rlp::encode_u64(&mut udp_value, endpoint.port as u64);
     let entries: [(&[u8], &[u8]); 2] = [(b"ip", ip_value.as_slice()), (b"udp", udp_value.as_slice())];
-    match Enr::sign(&test_secret(index), seq, &entries) {
+    match Enr::sign_by::<Native>(&test_secret(index), seq, &entries) {
         Ok(value) => value,
         Err(_) => panic!(),
     }
@@ -668,45 +495,30 @@ fn contains_id(records: &Vec<Enr>, id: &[u8; 32]) -> bool {
     false
 }
 
-fn sorted_by_distance(target: &[u8; 32], ids: &Vec<[u8; 32]>) -> Vec<[u8; 32]> {
-    let mut out: Vec<[u8; 32]> = Vec::new();
-    let mut index: usize = 0;
-    while index < ids.len() {
-        let mut slot: usize = 0;
-        while slot < out.len() && !closer(target, &ids[index], &out[slot]) {
-            slot += 1;
-        }
-        out.insert(slot, ids[index]);
-        index += 1;
-    }
-    out
-}
-
 #[test]
 fn routing_table_buckets_evicts_and_orders_by_distance() {
-    let local = test_record(0, 1);
-    let local_id = *local.node_id();
+    let local_id = *test_record(0, 1).node_id();
     let mut table = RoutingTable::new(&local_id);
-    assert!(table.insert(local.clone(), 5, true) == InsertOutcome::Rejected);
+    table.insert(test_record(0, 1));
+    assert_eq!(table.len(), 0);
     let mut far: Vec<Enr> = Vec::new();
     let mut all_ids: Vec<[u8; 32]> = Vec::new();
     let mut index: u32 = 1;
     while far.len() < BUCKET_SIZE + MAX_REPLACEMENTS + 1 {
         let record = test_record(index, 1);
-        let distance = log_distance(&local_id, record.node_id());
-        if distance == 256 {
-            let expected = if far.len() < BUCKET_SIZE { InsertOutcome::Added } else { InsertOutcome::Queued };
-            assert!(table.insert(record.clone(), 10, true) == expected);
-            if far.len() < BUCKET_SIZE {
-                all_ids.push(*record.node_id());
-            }
-            far.push(record);
-        } else {
-            assert!(table.insert(record.clone(), 10, true) == InsertOutcome::Added);
+        let bits = log_distance(&local_id, record.node_id());
+        table.insert(record.clone());
+        table.mark_seen(record.node_id(), 10);
+        let has_room = bits != 256 || far.len() < BUCKET_SIZE;
+        assert_eq!(table.get(record.node_id()).is_some(), has_room);
+        if has_room {
             all_ids.push(*record.node_id());
             let mut found: Vec<Enr> = Vec::new();
-            table.at_distance(distance, 64, &mut found);
+            table.at_distance(bits, 64, &mut found);
             assert!(contains_id(&found, record.node_id()));
+        }
+        if bits == 256 {
+            far.push(record);
         }
         index += 1;
     }
@@ -714,170 +526,116 @@ fn routing_table_buckets_evicts_and_orders_by_distance() {
     let mut bucket: Vec<Enr> = Vec::new();
     table.at_distance(256, 64, &mut bucket);
     assert!(bucket.len() == BUCKET_SIZE);
-    assert!(table.get(far[BUCKET_SIZE].node_id()).is_none());
-    assert!(table.get(far[0].node_id()).is_some());
+    table.at_distance(256, BUCKET_SIZE + 3, &mut bucket);
+    assert!(bucket.len() == BUCKET_SIZE + 3);
 
     let target = *test_record(9000, 1).node_id();
-    let expected = sorted_by_distance(&target, &all_ids);
-    let closest = table.closest(&target, 7);
-    assert!(closest.len() == 7);
-    let mut position: usize = 0;
-    while position < 7 {
-        assert!(*closest[position].node_id() == expected[position]);
-        position += 1;
-    }
+    all_ids.sort_by_key(|id| distance(&target, id));
+    let closest: Vec<[u8; 32]> = table.closest(&target, 7).iter().map(|record| *record.node_id()).collect();
+    assert_eq!(closest, all_ids[..7]);
     assert!(table.closest(&target, 10_000).len() == all_ids.len());
 
     let newer = test_record(1, 2);
-    let older_seq_kept = table.insert(newer.clone(), 20, true) == InsertOutcome::Updated;
-    assert!(older_seq_kept);
+    table.insert(newer.clone());
     assert!(table.get(newer.node_id()).unwrap().seq() == 2);
-    assert!(table.insert(test_record(1, 1), 21, true) == InsertOutcome::Updated);
+    table.insert(test_record(1, 1));
     assert!(table.get(newer.node_id()).unwrap().seq() == 2);
 
     let victim = *far[3].node_id();
     let size_before = table.len();
-    assert!(!table.mark_failed(&victim, 30));
-    assert!(table.mark_seen(&victim, 31));
-    assert!(!table.mark_failed(&victim, 32));
-    assert!(table.mark_failed(&victim, 33));
-    assert!(table.get(&victim).is_none());
-    assert!(table.len() == size_before);
+    table.mark_failed(&victim);
+    table.mark_seen(&victim, 31);
+    table.mark_failed(&victim);
+    assert!(table.get(&victim).is_some());
+    table.mark_failed(&victim);
+    assert!(table.get(&victim).is_none() && table.len() == size_before);
     let promoted = far[BUCKET_SIZE + MAX_REPLACEMENTS].node_id();
-    assert!(table.get(promoted).is_some());
-    assert!(table.get(far[BUCKET_SIZE].node_id()).is_none());
+    assert!(table.get(promoted).is_some() && table.get(far[BUCKET_SIZE].node_id()).is_none());
 
-    let first_due = table.next_ping(1000, 500).unwrap();
-    assert!(first_due.node_id() == promoted);
+    assert!(table.next_ping(1000, 500).unwrap().node_id() == promoted);
     assert!(table.next_ping(100, 500).is_none());
     let mut pinged: usize = 1;
-    loop {
-        match table.next_ping(1000, 500) {
-            Some(_) => pinged += 1,
-            None => break,
-        }
+    while table.next_ping(1000, 500).is_some() {
+        pinged += 1;
     }
     assert!(pinged == table.len());
 }
 
 struct SimulatedNetwork {
-    ids: Vec<[u8; 32]>,
+    records: Vec<Enr>,
     known: Vec<Vec<usize>>,
-    dead: Vec<bool>,
+    dead_every: usize,
 }
 
 fn simulated_network(size: usize, dead_every: usize) -> SimulatedNetwork {
-    let mut entropy = Entropy::new(&[7u8; 32]);
-    let mut ids: Vec<[u8; 32]> = Vec::new();
-    let mut index: usize = 0;
-    while index < size {
-        let mut id = [0u8; 32];
-        entropy.fill(id.as_mut_slice());
-        ids.push(id);
-        index += 1;
-    }
+    let records: Vec<Enr> = (0..size).map(|index| test_record(index as u32, 1)).collect();
     let mut known: Vec<Vec<usize>> = Vec::new();
-    let mut dead: Vec<bool> = Vec::new();
-    index = 0;
-    while index < size {
+    for (index, record) in records.iter().enumerate() {
+        let mut taken = [0usize; 257];
         let mut links: Vec<usize> = Vec::new();
-        let mut distance: u16 = 1;
-        while distance <= 256 {
-            let mut taken: usize = 0;
-            let mut other: usize = 0;
-            while other < size && taken < 3 {
-                if other != index && log_distance(&ids[index], &ids[other]) == distance {
-                    links.push(other);
-                    taken += 1;
-                }
-                other += 1;
+        for (other, far) in records.iter().enumerate() {
+            let bits = log_distance(record.node_id(), far.node_id()) as usize;
+            if other != index && taken[bits] < 3 {
+                taken[bits] += 1;
+                links.push(other);
             }
-            distance += 1;
         }
         known.push(links);
-        dead.push(dead_every != 0 && index % dead_every == 1);
-        index += 1;
     }
-    SimulatedNetwork { ids: ids, known: known, dead: dead }
+    SimulatedNetwork { records, known, dead_every }
 }
 
-fn run_lookup(network: &SimulatedNetwork, target: &[u8; 32], local: usize, seed: usize) -> Vec<[u8; 32]> {
-    let mut lookup = Lookup::new(target, &network.ids[local]);
-    lookup.add_candidate(&network.ids[seed]);
-    let mut waiting: Vec<[u8; 32]> = Vec::new();
-    let mut steps: usize = 0;
-    while !lookup.is_finished() {
-        steps += 1;
-        assert!(steps < 10_000);
-        loop {
-            match lookup.next_query() {
-                Some(peer) => waiting.push(peer),
-                None => break,
-            }
-        }
-        assert!(waiting.len() > 0 && waiting.len() <= crate::lookup::LOOKUP_PARALLELISM);
-        let peer = waiting.remove(waiting.len() - 1);
-        let mut position: usize = 0;
-        while network.ids[position] != peer {
-            position += 1;
-        }
-        if network.dead[position] {
-            lookup.on_failure(&peer);
-            continue;
-        }
-        let wanted = lookup_distances(&peer, target);
-        let mut reply: Vec<[u8; 32]> = Vec::new();
-        let mut link: usize = 0;
-        while link < network.known[position].len() {
-            let other = network.ids[network.known[position][link]];
-            let distance = log_distance(&peer, &other);
-            let mut wanted_index: usize = 0;
-            while wanted_index < wanted.len() {
-                if wanted[wanted_index] == distance {
-                    reply.push(other);
-                }
-                wanted_index += 1;
-            }
-            link += 1;
-        }
-        lookup.on_success(&peer, reply.as_slice());
+impl SimulatedNetwork {
+    fn is_dead(&self, index: usize) -> bool {
+        self.dead_every != 0 && index % self.dead_every == 1
     }
-    lookup.closest()
+
+    fn index_of(&self, id: &[u8; 32]) -> usize {
+        self.records.iter().position(|record| record.node_id() == id).unwrap()
+    }
+
+    fn run_lookup(&self, target: &[u8; 32], local: usize, seed: usize) -> Vec<Enr> {
+        let mut lookup = Lookup::new(1, target, self.records[local].node_id(), &[self.records[seed].clone()]);
+        let mut waiting: Vec<[u8; 32]> = Vec::new();
+        for _ in 0..10_000 {
+            if lookup.is_finished() {
+                return lookup.closest();
+            }
+            while let Some(peer) = lookup.next_query() {
+                waiting.push(*peer.node_id());
+            }
+            assert!(waiting.len() <= LOOKUP_PARALLELISM);
+            let peer = waiting.pop().unwrap();
+            let index = self.index_of(&peer);
+            if self.is_dead(index) {
+                lookup.on_failure(&peer);
+                continue;
+            }
+            let wanted = lookup_distances(&peer, target);
+            let links = self.known[index].iter().map(|other| &self.records[*other]);
+            let reply: Vec<Enr> = links.filter(|other| wanted.contains(&log_distance(&peer, other.node_id()))).cloned().collect();
+            lookup.on_success(&peer, &reply);
+        }
+        panic!("the lookup does not end");
+    }
 }
 
 #[test]
 fn lookup_converges_on_the_target_and_returns_only_live_nodes_in_order() {
     let network = simulated_network(300, 0);
-    let mut trial: usize = 0;
-    while trial < 20 {
-        let target_index = 10 + trial * 13;
-        let target = network.ids[target_index];
-        let result = run_lookup(&network, &target, 0, 1 + trial);
-        assert!(result.len() > 0 && result.len() <= LOOKUP_RESULT_SIZE);
-        assert!(result[0] == target);
-        let mut position: usize = 1;
-        while position < result.len() {
-            assert!(closer(&target, &result[position - 1], &result[position]));
-            assert!(result[position] != network.ids[0]);
-            position += 1;
-        }
-        trial += 1;
+    for trial in 0..20 {
+        let target = *network.records[10 + trial * 13].node_id();
+        let result = network.run_lookup(&target, 0, 1 + trial);
+        assert!(result.len() <= LOOKUP_RESULT_SIZE && *result[0].node_id() == target);
+        assert!(result.is_sorted_by_key(|record| distance(&target, record.node_id())));
+        assert!(!contains_id(&result, network.records[0].node_id()));
     }
     let faulty = simulated_network(300, 4);
-    trial = 0;
-    while trial < 20 {
-        let target = faulty.ids[12 + trial * 8];
-        let result = run_lookup(&faulty, &target, 0, 2 + trial * 4);
-        let mut position: usize = 0;
-        while position < result.len() {
-            let mut at: usize = 0;
-            while faulty.ids[at] != result[position] {
-                at += 1;
-            }
-            assert!(!faulty.dead[at]);
-            position += 1;
+    for trial in 0..20 {
+        let target = *faulty.records[12 + trial * 8].node_id();
+        for record in faulty.run_lookup(&target, 0, 2 + trial * 4) {
+            assert!(!faulty.is_dead(faulty.index_of(record.node_id())));
         }
-        trial += 1;
     }
 }
 
@@ -896,7 +654,7 @@ fn net(count: u32, identities: &[ProtocolIdentity]) -> Net {
         let mut seed = [0u8; 32];
         seed[0] = index as u8;
         seed[1] = 0xee;
-        let node = Discv5::new(&test_secret(index), test_record(index, 1), Config::new(identity), &seed).unwrap();
+        let node = Discv5::new_by::<Native>(&test_secret(index), test_record(index, 1), identity, &seed).unwrap();
         nodes.push(node);
         endpoints.push(test_endpoint(index));
         index += 1;
@@ -920,7 +678,7 @@ fn pump(network: &mut Net, now: u64) {
                 while receiver < network.nodes.len() {
                     if network.endpoints[receiver] == datagrams[item].to {
                         let from = network.endpoints[sender];
-                        network.nodes[receiver].handle_datagram(from, datagrams[item].bytes.as_slice(), now);
+                        network.nodes[receiver].handle_datagram_by::<Native>(from, datagrams[item].bytes.as_slice(), now);
                     }
                     receiver += 1;
                 }
@@ -939,55 +697,34 @@ fn contact_of(network: &Net, index: usize) -> Contact {
 }
 
 #[test]
-fn ping_establishes_a_session_through_the_full_handshake() {
-    let both: [ProtocolIdentity; 2] = [DISCV5, BASE_V0];
-    let mut choice: usize = 0;
-    while choice < 2 {
-        let mut network = net(2, &both[choice..choice + 1]);
+fn a_question_establishes_a_session_through_the_full_handshake() {
+    for identity in [DISCV5, BASE_V0] {
+        let mut network = net(2, &[identity]);
         let target = contact_of(&network, 1);
-        let first = network.nodes[0].ping(&target, 100);
+        let record = network.nodes[1].local_record().raw().to_vec();
+        let is_answer = |event: &Event| matches!(event, Event::Nodes(records) if records.len() == 1 && records[0].raw() == record);
+        network.nodes[0].find_node(&target, &[0], 100);
         pump(&mut network, 100);
         assert!(network.delivered == 4);
         let events = network.nodes[0].take_events();
-        assert!(events.len() == 2);
-        match &events[0] {
-            Event::SessionEstablished { node_id, endpoint } => {
-                assert!(*node_id == target.node_id);
-                assert!(*endpoint == target.endpoint);
-            }
-            _ => panic!(),
-        }
-        match &events[1] {
-            Event::Pong { request_id, node_id, enr_seq, ip, port } => {
-                assert!(*request_id == first);
-                assert!(*node_id == target.node_id);
-                assert!(*enr_seq == 1);
-                assert!(Endpoint { ip: *ip, port: *port } == network.endpoints[0]);
-            }
-            _ => panic!(),
-        }
+        assert!(events.len() == 2 && is_answer(&events[1]));
+        assert!(matches!(events[0], Event::Session(node_id) if node_id == target.seat.node_id));
         let initiator_id = *network.nodes[0].local_id();
         assert!(network.nodes[1].table().get(&initiator_id).is_some());
-        assert!(network.nodes[0].table().get(&target.node_id).is_some());
-        assert!(network.nodes[0].pending_request_count() == 0);
+        assert!(network.nodes[0].table().get(&target.seat.node_id).is_some());
 
-        let second = network.nodes[0].ping(&target, 200);
+        network.nodes[0].find_node(&target, &[0], 200);
         pump(&mut network, 200);
         assert!(network.delivered == 6);
         let events = network.nodes[0].take_events();
-        assert!(events.len() == 1);
-        match &events[0] {
-            Event::Pong { request_id, .. } => assert!(*request_id == second && second != first),
-            _ => panic!(),
-        }
+        assert!(events.len() == 1 && is_answer(&events[0]));
 
         let reverse = contact_of(&network, 0);
         network.nodes[1].take_events();
-        network.nodes[1].ping(&reverse, 300);
+        network.nodes[1].find_node(&reverse, &[0], 300);
         pump(&mut network, 300);
         assert!(network.delivered == 8);
         assert!(network.nodes[1].take_events().len() == 1);
-        choice += 1;
     }
 }
 
@@ -996,22 +733,12 @@ fn nodes_with_different_protocol_ids_ignore_each_other() {
     let mixed: [ProtocolIdentity; 2] = [BASE_V0, DISCV5];
     let mut network = net(2, &mixed);
     let target = contact_of(&network, 1);
-    let request = network.nodes[0].ping(&target, 100);
+    network.nodes[0].find_node(&target, &[0], 100);
     pump(&mut network, 100);
     assert!(network.delivered == 1);
     assert!(network.nodes[0].take_events().len() == 0);
-    network.nodes[0].tick(1099);
-    assert!(network.nodes[0].take_events().len() == 0);
     network.nodes[0].tick(1100);
-    let events = network.nodes[0].take_events();
-    assert!(events.len() == 1);
-    match &events[0] {
-        Event::RequestFailed { request_id, node_id } => {
-            assert!(*request_id == request);
-            assert!(*node_id == target.node_id);
-        }
-        _ => panic!(),
-    }
+    assert!(network.nodes[0].take_events().len() == 0);
     assert!(network.nodes[0].session_count() == 0 && network.nodes[1].session_count() == 0);
 }
 
@@ -1020,12 +747,11 @@ fn an_enode_contact_learns_the_record_after_the_handshake() {
     let base: [ProtocolIdentity; 1] = [BASE_V0];
     let mut network = net(2, &base);
     let record = network.nodes[1].local_record().clone();
-    let bare = Contact::new(record.public_key(), network.endpoints[1]).unwrap();
-    network.nodes[0].ping(&bare, 100);
+    let bare = Contact::new_by::<Native>(record.public_key(), network.endpoints[1]).unwrap();
+    network.nodes[0].find_node(&bare, &[0], 100);
     pump(&mut network, 100);
     let learned = network.nodes[0].table().get(record.node_id()).unwrap();
     assert!(bytes_equal(learned.raw(), record.raw()));
-    assert!(network.nodes[0].pending_request_count() == 0);
 }
 
 #[test]
@@ -1036,16 +762,16 @@ fn findnode_returns_exactly_the_records_at_the_requested_distances() {
     let mut index: usize = 2;
     while index < 40 {
         let record = network.nodes[index].local_record().clone();
-        assert!(network.nodes[1].add_node(record, 50));
+        network.nodes[1].add_node(record);
         index += 1;
     }
     let target = contact_of(&network, 1);
     let wanted: [u16; 3] = [256, 255, 0];
-    let request = network.nodes[0].find_node(&target, &wanted, 100);
+    network.nodes[0].find_node(&target, &wanted, 100);
     let datagrams = network.nodes[0].take_datagrams();
     let mut item: usize = 0;
     while item < datagrams.len() {
-        network.nodes[1].handle_datagram(network.endpoints[0], datagrams[item].bytes.as_slice(), 100);
+        network.nodes[1].handle_datagram_by::<Native>(network.endpoints[0], datagrams[item].bytes.as_slice(), 100);
         item += 1;
     }
     let mut round: usize = 0;
@@ -1054,13 +780,13 @@ fn findnode_returns_exactly_the_records_at_the_requested_distances() {
         item = 0;
         while item < outbound.len() {
             assert!(outbound[item].bytes.len() <= packet::MAX_PACKET_BYTES);
-            network.nodes[0].handle_datagram(network.endpoints[1], outbound[item].bytes.as_slice(), 100);
+            network.nodes[0].handle_datagram_by::<Native>(network.endpoints[1], outbound[item].bytes.as_slice(), 100);
             item += 1;
         }
         let inbound = network.nodes[0].take_datagrams();
         item = 0;
         while item < inbound.len() {
-            network.nodes[1].handle_datagram(network.endpoints[0], inbound[item].bytes.as_slice(), 100);
+            network.nodes[1].handle_datagram_by::<Native>(network.endpoints[0], inbound[item].bytes.as_slice(), 100);
             item += 1;
         }
         round += 1;
@@ -1071,9 +797,7 @@ fn findnode_returns_exactly_the_records_at_the_requested_distances() {
     item = 0;
     while item < events.len() {
         match &events[item] {
-            Event::Nodes { request_id, node_id, records: found } => {
-                assert!(*request_id == request);
-                assert!(*node_id == server_id);
+            Event::Nodes(found) => {
                 records = found.clone();
                 seen = true;
             }
@@ -1102,49 +826,17 @@ fn findnode_returns_exactly_the_records_at_the_requested_distances() {
 }
 
 #[test]
-fn talk_requests_reach_the_application_and_responses_return() {
-    let base: [ProtocolIdentity; 1] = [BASE_V0];
-    let mut network = net(2, &base);
+fn a_talk_request_gets_the_empty_answer_of_an_unknown_protocol() {
+    let mut network = net(2, &[BASE_V0]);
     let target = contact_of(&network, 1);
-    let payload = [0x42u8; 900];
-    let request = network.nodes[0].talk_request(&target, b"portal", payload.as_slice(), 100).unwrap();
-    assert!(network.nodes[0].talk_request(&target, b"portal", &[0u8; 1200], 100).is_none());
+    network.nodes[0].find_node(&target, &[0], 100);
     pump(&mut network, 100);
-    let events = network.nodes[1].take_events();
-    let mut answered = false;
-    let mut item: usize = 0;
-    while item < events.len() {
-        match &events[item] {
-            Event::TalkRequest { node_id, endpoint, request_id, protocol, payload: got } => {
-                assert!(node_id == network.nodes[0].local_id());
-                assert!(bytes_equal(protocol.as_slice(), b"portal"));
-                assert!(bytes_equal(got.as_slice(), payload.as_slice()));
-                assert!(network.nodes[1].talk_respond(node_id, *endpoint, *request_id, b"granted", 110));
-                answered = true;
-            }
-            _ => {}
-        }
-        item += 1;
-    }
-    assert!(answered);
+    network.nodes[1].take_events();
+    let before = network.delivered;
+    assert!(network.nodes[0].send_in_session(&target.seat, &Message { id: vec![7], body: Body::TalkRequest }, 110).is_some());
     pump(&mut network, 110);
-    let events = network.nodes[0].take_events();
-    let mut returned = false;
-    item = 0;
-    while item < events.len() {
-        match &events[item] {
-            Event::TalkResponse { request_id, payload: got, .. } => {
-                assert!(*request_id == request);
-                assert!(bytes_equal(got.as_slice(), b"granted"));
-                returned = true;
-            }
-            _ => {}
-        }
-        item += 1;
-    }
-    assert!(returned);
-    let stranger = [9u8; 32];
-    assert!(!network.nodes[1].talk_respond(&stranger, network.endpoints[0], RequestId::from_u64(1), b"x", 120));
+    assert_eq!(network.delivered, before + 2);
+    assert!(network.nodes[1].take_events().is_empty());
 }
 
 #[test]
@@ -1152,29 +844,29 @@ fn undecryptable_packets_are_challenged_once_and_forgeries_change_nothing() {
     let base: [ProtocolIdentity; 1] = [BASE_V0];
     let mut network = net(3, &base);
     let target = contact_of(&network, 1);
-    network.nodes[0].ping(&target, 100);
+    network.nodes[0].find_node(&target, &[0], 100);
     pump(&mut network, 100);
     network.nodes[0].take_events();
     network.nodes[1].take_events();
 
-    network.nodes[0].ping(&target, 200);
+    network.nodes[0].find_node(&target, &[0], 200);
     let mut datagrams = network.nodes[0].take_datagrams();
     assert!(datagrams.len() == 1);
     let last = datagrams[0].bytes.len() - 1;
     datagrams[0].bytes[last] ^= 1;
-    network.nodes[1].handle_datagram(network.endpoints[0], datagrams[0].bytes.as_slice(), 200);
+    network.nodes[1].handle_datagram_by::<Native>(network.endpoints[0], datagrams[0].bytes.as_slice(), 200);
     let challenges = network.nodes[1].take_datagrams();
     assert!(challenges.len() == 1);
     assert!(challenges[0].bytes.len() == 63);
-    network.nodes[1].handle_datagram(network.endpoints[0], datagrams[0].bytes.as_slice(), 201);
+    network.nodes[1].handle_datagram_by::<Native>(network.endpoints[0], datagrams[0].bytes.as_slice(), 201);
     assert!(network.nodes[1].take_datagrams().len() == 0);
     assert!(network.nodes[1].take_events().len() == 0);
     assert!(network.nodes[1].session_count() == 1);
 
-    network.nodes[1].handle_datagram(network.endpoints[2], datagrams[0].bytes.as_slice(), 202);
+    network.nodes[1].handle_datagram_by::<Native>(network.endpoints[2], datagrams[0].bytes.as_slice(), 202);
     let elsewhere = network.nodes[1].take_datagrams();
     assert!(elsewhere.len() == 1 && elsewhere[0].to == network.endpoints[2]);
-    network.nodes[2].handle_datagram(network.endpoints[1], elsewhere[0].bytes.as_slice(), 202);
+    network.nodes[2].handle_datagram_by::<Native>(network.endpoints[1], elsewhere[0].bytes.as_slice(), 202);
     assert!(network.nodes[2].take_datagrams().len() == 0);
 
     let mut entropy = Entropy::new(&[3u8; 32]);
@@ -1183,7 +875,7 @@ fn undecryptable_packets_are_challenged_once_and_forgeries_change_nothing() {
         let mut noise: Vec<u8> = Vec::new();
         noise.resize(size, 0);
         entropy.fill(noise.as_mut_slice());
-        network.nodes[1].handle_datagram(network.endpoints[0], noise.as_slice(), 203);
+        network.nodes[1].handle_datagram_by::<Native>(network.endpoints[0], noise.as_slice(), 203);
         size += 7;
     }
     assert!(network.nodes[1].take_datagrams().len() == 0);
@@ -1191,50 +883,45 @@ fn undecryptable_packets_are_challenged_once_and_forgeries_change_nothing() {
 
     network.nodes[1].tick(1300);
     network.nodes[1].take_datagrams();
-    network.nodes[0].handle_datagram(network.endpoints[1], challenges[0].bytes.as_slice(), 1300);
+    network.nodes[0].handle_datagram_by::<Native>(network.endpoints[1], challenges[0].bytes.as_slice(), 1300);
     pump(&mut network, 1300);
     let events = network.nodes[0].take_events();
-    let mut ponged = false;
+    let mut answered = false;
     let mut item: usize = 0;
     while item < events.len() {
         match &events[item] {
-            Event::Pong { .. } => ponged = true,
+            Event::Nodes(_) => answered = true,
             _ => {}
         }
         item += 1;
     }
-    assert!(!ponged);
+    assert!(!answered);
 }
 
 #[test]
 fn a_stale_session_is_rebuilt_by_a_fresh_handshake() {
-    let base: [ProtocolIdentity; 1] = [BASE_V0];
-    let mut network = net(2, &base);
+    let mut network = net(2, &[BASE_V0]);
     let target = contact_of(&network, 1);
-    network.nodes[0].ping(&target, 100);
+    network.nodes[0].find_node(&target, &[0], 100);
     pump(&mut network, 100);
     network.nodes[0].take_events();
-    let mut seed = [0u8; 32];
-    seed[0] = 0x77;
-    network.nodes[1] = Discv5::new(&test_secret(1), test_record(1, 2), Config::new(BASE_V0), &seed).unwrap();
-    let request = network.nodes[0].ping(&target, 200);
+    network.nodes[1] = Discv5::new_by::<Native>(&test_secret(1), test_record(1, 2), BASE_V0, &[0x77; 32]).unwrap();
+    network.nodes[0].find_node(&target, &[0], 200);
     pump(&mut network, 200);
-    let events = network.nodes[0].take_events();
-    let mut ponged = false;
-    let mut item: usize = 0;
-    while item < events.len() {
-        match &events[item] {
-            Event::Pong { request_id, enr_seq, .. } => {
-                assert!(*request_id == request);
-                assert!(*enr_seq == 2);
-                ponged = true;
-            }
-            _ => {}
-        }
-        item += 1;
-    }
-    assert!(ponged);
-    assert!(network.nodes[0].table().get(&target.node_id).unwrap().seq() == 2);
+    assert!(network.nodes[0].take_events().iter().any(|event| matches!(event, Event::Nodes(records) if records[0].seq() == 2)));
+    assert!(network.nodes[0].table().get(&target.seat.node_id).unwrap().seq() == 2);
+}
+
+#[test]
+fn a_ping_that_tells_of_a_newer_record_makes_the_peer_ask_for_it() {
+    let mut network = net(2, &[BASE_V0]);
+    let target = contact_of(&network, 1);
+    network.nodes[0].find_node(&target, &[0], 100);
+    pump(&mut network, 100);
+    assert!(network.nodes[1].set_local_record(test_record(1, 9)) && !network.nodes[1].set_local_record(test_record(1, 8)));
+    network.nodes[1].tick(40_000);
+    pump(&mut network, 40_000);
+    assert!(network.nodes[0].table().get(&target.seat.node_id).unwrap().seq() == 9);
 }
 
 #[test]
@@ -1247,33 +934,28 @@ fn lookup_finds_a_node_known_only_to_other_peers() {
         while other < 24 {
             if other != holder {
                 let record = network.nodes[other].local_record().clone();
-                network.nodes[holder].add_node(record, 10);
+                network.nodes[holder].add_node(record);
             }
             other += 1;
         }
         holder += 1;
     }
     let bootstrap = network.nodes[1].local_record().clone();
-    assert!(network.nodes[0].add_node(bootstrap, 10));
+    network.nodes[0].add_node(bootstrap);
     let mut wanted: usize = 2;
     while wanted < 24 {
         let target = *network.nodes[wanted].local_id();
-        let lookup = network.nodes[0].start_lookup(&target, 100);
+        network.nodes[0].start_lookup(&target, 100);
         pump(&mut network, 100);
         let events = network.nodes[0].take_events();
         let mut finished = false;
         let mut item: usize = 0;
         while item < events.len() {
             match &events[item] {
-                Event::LookupFinished { lookup_id, closest } => {
-                    assert!(*lookup_id == lookup);
+                Event::LookupFinished(closest) => {
                     assert!(closest.len() > 0);
                     assert!(*closest[0].node_id() == target);
-                    let mut position: usize = 1;
-                    while position < closest.len() {
-                        assert!(closer(&target, closest[position - 1].node_id(), closest[position].node_id()));
-                        position += 1;
-                    }
+                    assert!(closest.is_sorted_by_key(|record| distance(&target, record.node_id())));
                     finished = true;
                 }
                 _ => {}
@@ -1284,7 +966,6 @@ fn lookup_finds_a_node_known_only_to_other_peers() {
         assert!(network.nodes[0].table().get(&target).is_some());
         wanted += 7;
     }
-    assert!(network.nodes[0].pending_request_count() == 0);
 }
 
 #[test]
@@ -1293,8 +974,8 @@ fn tick_revalidates_table_entries_and_drops_dead_ones() {
     let mut network = net(3, &base);
     let live = network.nodes[1].local_record().clone();
     let dead = test_record(77, 1);
-    assert!(network.nodes[0].add_node(live.clone(), 10));
-    assert!(network.nodes[0].add_node(dead.clone(), 10));
+    network.nodes[0].add_node(live.clone());
+    network.nodes[0].add_node(dead.clone());
     let mut now: u64 = 100;
     while now < 3000 {
         network.nodes[0].tick(now);

@@ -5,7 +5,7 @@ use std::sync::Barrier;
 
 use evm::{
     Address, Bytecode, Database, Desk, Env, Flight, FrozenCode, Gate, InMemoryDb, Journal, Landing, NativeCall, NativeSet, NoNatives,
-    PrecompileResult, Script, Spec, B256,
+    NativeResult, Script, Spec, B256,
 };
 
 use jit::{Joints, Plan, Scratch};
@@ -266,7 +266,7 @@ impl NativeSet for Forgetful {
         self.0.contains(address)
     }
 
-    fn run<D: Database>(&self, journal: &mut Journal<D>, env: &Env, spec: &Spec, call: &NativeCall, input: &[u8]) -> PrecompileResult {
+    fn run<D: Database>(&self, journal: &mut Journal<D>, env: &Env, spec: &Spec, call: &NativeCall, input: &[u8]) -> NativeResult {
         self.0.run(journal, env, spec, call, input)
     }
 }
@@ -390,7 +390,7 @@ impl NativeSet for Blueprint {
         false
     }
 
-    fn run<D: Database>(&self, journal: &mut Journal<D>, env: &Env, spec: &Spec, call: &NativeCall, input: &[u8]) -> PrecompileResult {
+    fn run<D: Database>(&self, journal: &mut Journal<D>, env: &Env, spec: &Spec, call: &NativeCall, input: &[u8]) -> NativeResult {
         NoNatives.run(journal, env, spec, call, input)
     }
 }

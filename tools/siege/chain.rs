@@ -148,12 +148,22 @@ fn follow(model: &mut Model, diff: &evm::StateDiff) {
 }
 
 fn attributes_deposit(chain: &chainspec::ChainConfig, number: u64, timestamp: u64) -> Vec<u8> {
-    let header = derive::L1Header { number: 1_000 + number / 6, hash: keccak::keccak256(&(number / 6).to_be_bytes()), parent_hash: [0; 32], timestamp, base_fee: 1_000, excess_blob_gas: Some(0), mix_hash: [0; 32], parent_beacon_block_root: Some([0; 32]) };
-    let mut system = derive::SystemConfig::genesis(chain);
-    system.scalar[0] = 1;
-    system.scalar[31] = 0;
-    let calldata = derive::encode_l1_info_calldata(chain, &derive::ETHEREUM_MAINNET_BLOB_SCHEDULE, &system, number % 6, &header, timestamp - 1, timestamp);
-    derive::l1_info_deposit_tx(chain, calldata.as_slice(), &header.hash, number % 6, timestamp)
+    let header = derive::L1Header { number: 1_000 + number / 6, hash: keccak::keccak256(&(number / 6).to_be_bytes()), parent_hash: [0; 32], timestamp, base_fee: 1_000, excess_blob_gas: 0, mix_hash: [0; 32], parent_beacon_block_root: [0; 32] };
+    let mut scalar = [0u8; 32];
+    (scalar[0], scalar[30]) = (1, 10);
+    let system = derive::SystemConfig {
+        batcher_address: chain.genesis_batcher_address,
+        scalar,
+        gas_limit: 30_000_000,
+        eip1559_denominator: 0,
+        eip1559_elasticity: 0,
+        operator_fee_scalar: 0,
+        operator_fee_constant: 0,
+        min_base_fee: 0,
+        da_footprint_gas_scalar: 0,
+    };
+    let calldata = derive::encode_l1_info_calldata(&system, number % 6, &header);
+    derive::l1_info_deposit_tx(chain, calldata.as_slice(), &header.hash, number % 6)
 }
 
 fn transfer(chain_id: u64, from: u8, nonce: u64, to: &Address, value: u64, gas: u64) -> Vec<u8> {
@@ -220,7 +230,7 @@ fn transactions(chain: &chainspec::ChainConfig, rng: &mut Rng, number: u64, time
     list
 }
 
-fn block_body(transactions: &[&[u8]]) -> Vec<u8> {
+pub fn block_body(transactions: &[&[u8]]) -> Vec<u8> {
     let mut body = Vec::new();
     let outer = rlp::begin_list(&mut body);
     let list = rlp::begin_list(&mut body);
@@ -301,23 +311,18 @@ pub fn make(args: &[String]) {
         let list = transactions(chain, &mut rng, at, timestamp, &mut nonces);
         let refs: Vec<&[u8]> = list.iter().map(|raw| raw.as_slice()).collect();
         let parent_header = builder::ParentHeader { hash: parent, number: above.number, timestamp: above.timestamp, gas_limit: above.gas_limit, gas_used: above.gas_used, base_fee: Some(above.base_fee.low_u64()), blob_gas_used: above.blob_gas_used, extra_data: above.extra_data.as_slice() };
-        let wanted = builder::PayloadAttributes { timestamp, prev_randao: keccak::keccak256(&at.to_be_bytes()), fee_recipient: chain.sequencer_fee_vault, gas_limit: above.gas_limit, eip1559_denominator: 250, eip1559_elasticity: 6, min_base_fee: 0, parent_beacon_block_root: Some(keccak::keccak256(&(at / 6).to_be_bytes())), sequencer_transactions: refs.as_slice(), no_tx_pool: true };
-        let settings = builder::BuildSettings { order: builder::PlanOrder::Insertion, visible_until: u64::MAX, gas_limit_cap: None, max_uncompressed_block_size: None, max_da_tx_size: None, max_da_block_size: None };
+        let wanted = builder::PayloadAttributes { timestamp, prev_randao: keccak::keccak256(&at.to_be_bytes()), fee_recipient: chain.sequencer_fee_vault, gas_limit: above.gas_limit, eip1559_denominator: 250, eip1559_elasticity: 6, min_base_fee: 0, parent_beacon_block_root: Some(keccak::keccak256(&(at / 6).to_be_bytes())), sequencer_transactions: refs.as_slice() };
         let natives = native::BaseNatives::for_chain(chain, timestamp);
-        let result = builder::build(chain, state, &natives, &builder::OpenGate, &mut builder::NoRoots, &builder::NoClock, &parent_header, &wanted, &mut builder::Pool::new(), &settings);
-        let mut built = match result.outcome {
-            builder::Outcome::Sealed(built) => built,
-            builder::Outcome::Failed(error) => panic!("block {} {:?}", at, error),
-            builder::Outcome::Vetoed { .. } => panic!("vetoed"),
-        };
-        state = result.db.unwrap();
+        let site = builder::Site { config: chain, parent: &parent_header, attributes: &wanted, data: builder::DataLimits::default() };
+        let mut built = builder::derive(&site, state, &natives).unwrap_or_else(|error| panic!("block {} {:?}", at, error));
+        state = built.db;
         if spoil == Some(("credit", at)) {
             let credit = built.state.accounts.iter_mut().find(|account| account.address[0..19] == [0x11; 19]).unwrap();
             credit.info.balance.0[0] ^= 1;
         }
         state.apply(&built.state);
         follow(&mut model, &built.state);
-        let mut sealed = built.header;
+        let mut sealed = built.block.header;
         sealed.state_root = root_of(&model);
         sealed.withdrawals_root = trie::EMPTY_ROOT;
         if let Some((kind, from)) = spoil {
@@ -339,8 +344,8 @@ pub fn make(args: &[String]) {
         let hash = keccak::keccak256(header.as_slice());
         state.set_block_hash(at, &hash);
         above = node::parse_header(header.as_slice()).unwrap();
-        (above.gas_limit, above.gas_used, above.timestamp) = (parsed.gas_limit, built.header.gas_used, timestamp);
-        let made = Made { number: at, hash, header, body: block_body(refs.as_slice()), receipts: receipts_of(built.receipts.as_slice()) };
+        (above.gas_limit, above.gas_used, above.timestamp) = (parsed.gas_limit, built.block.header.gas_used, timestamp);
+        let made = Made { number: at, hash, header, body: block_body(refs.as_slice()), receipts: receipts_of(built.block.receipts()) };
         out.write_all(&made.number.to_le_bytes()).unwrap();
         out.write_all(&made.hash).unwrap();
         for part in [&made.header, &made.body, &made.receipts] {

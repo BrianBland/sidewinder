@@ -42,69 +42,43 @@ pub const PAGE_LEAF: u16 = 0x02;
 pub const PAGE_LARGE: u16 = 0x04;
 pub const PAGE_META: u16 = 0x08;
 pub const PAGE_DUPFIX: u16 = 0x20;
-pub const PAGE_SUBPAGE: u16 = 0x40;
 
 pub const NODE_BIG: u8 = 0x01;
 pub const NODE_TREE: u8 = 0x02;
 pub const NODE_DUP: u8 = 0x04;
 
-pub const TABLE_REVERSE_KEY: u16 = 0x02;
 pub const TABLE_DUPSORT: u16 = 0x04;
 pub const TABLE_INTEGER_KEY: u16 = 0x08;
-pub const TABLE_DUPFIXED: u16 = 0x10;
-pub const TABLE_INTEGER_DUP: u16 = 0x20;
-pub const TABLE_REVERSE_DUP: u16 = 0x40;
 pub const TABLE_KNOWN_FLAGS: u16 = 0x7e;
 pub const TABLE_UNSUPPORTED_ORDER: u16 = 0x6a;
 
+fn digits<const N: usize>(bytes: &[u8], at: usize) -> [u8; N] {
+    let mut out = [0u8; N];
+    out.copy_from_slice(&bytes[at..at + N]);
+    out
+}
+
 pub fn le16(bytes: &[u8], at: usize) -> u16 {
-    (bytes[at] as u16) | ((bytes[at + 1] as u16) << 8)
+    u16::from_le_bytes(digits(bytes, at))
 }
 
 pub fn le32(bytes: &[u8], at: usize) -> u32 {
-    (bytes[at] as u32) | ((bytes[at + 1] as u32) << 8) | ((bytes[at + 2] as u32) << 16) | ((bytes[at + 3] as u32) << 24)
+    u32::from_le_bytes(digits(bytes, at))
 }
 
 pub fn le64(bytes: &[u8], at: usize) -> u64 {
-    (le32(bytes, at) as u64) | ((le32(bytes, at + 4) as u64) << 32)
+    u64::from_le_bytes(digits(bytes, at))
 }
 
-pub fn lexical_less(left: &[u8], right: &[u8]) -> bool {
-    let shared = if left.len() < right.len() { left.len() } else { right.len() };
-    let mut at = 0;
-    while at < shared {
-        if left[at] != right[at] {
-            return left[at] < right[at];
-        }
-        at += 1;
-    }
-    left.len() < right.len()
-}
-
-pub fn bytes_equal(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut at = 0;
-    while at < left.len() {
-        if left[at] != right[at] {
-            return false;
-        }
-        at += 1;
-    }
-    true
+pub fn is_page_size(size: usize) -> bool {
+    size.is_power_of_two() && (MIN_PAGE_SIZE..=MAX_PAGE_SIZE).contains(&size)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tree {
     pub flags: u16,
     pub height: u16,
-    pub dupfix_size: u32,
     pub root: u32,
-    pub branch_pages: u32,
-    pub leaf_pages: u32,
-    pub large_pages: u32,
-    pub sequence: u64,
     pub items: u64,
     pub mod_txnid: u64,
 }
@@ -117,12 +91,7 @@ impl Tree {
         Some(Tree {
             flags: le16(bytes, 0),
             height: le16(bytes, 2),
-            dupfix_size: le32(bytes, 4),
             root: le32(bytes, 8),
-            branch_pages: le32(bytes, 12),
-            leaf_pages: le32(bytes, 16),
-            large_pages: le32(bytes, 20),
-            sequence: le64(bytes, 24),
             items: le64(bytes, 32),
             mod_txnid: le64(bytes, 40),
         })
@@ -142,11 +111,7 @@ pub struct Meta {
     pub txnid: u64,
     pub steady: bool,
     pub page_size: usize,
-    pub lower: u32,
-    pub upper: u32,
-    pub now: u32,
     pub first_unallocated: u32,
-    pub gc: Tree,
     pub main: Tree,
 }
 
@@ -168,21 +133,15 @@ impl Meta {
             return Err(Error::NoValidMeta);
         }
         let page_size = le32(body, 44) as usize;
-        if page_size < MIN_PAGE_SIZE || page_size > MAX_PAGE_SIZE || page_size & (page_size - 1) != 0 {
+        if !is_page_size(page_size) {
             return Err(Error::UnsupportedPageSize);
         }
         let txnid = le64(body, 8);
         if txnid != le64(body, 176) || txnid < MIN_TXNID || txnid > MAX_TXNID {
             return Err(Error::NoValidMeta);
         }
-        let gc = match Tree::parse(&body[40..88]) {
-            Some(tree) => tree,
-            None => return Err(Error::NoValidMeta),
-        };
-        let main = match Tree::parse(&body[88..136]) {
-            Some(tree) => tree,
-            None => return Err(Error::NoValidMeta),
-        };
+        let gc = Tree::parse(&body[40..88]).ok_or(Error::NoValidMeta)?;
+        let main = Tree::parse(&body[88..136]).ok_or(Error::NoValidMeta)?;
         if gc.flags & TABLE_KNOWN_FLAGS != TABLE_INTEGER_KEY || main.flags & !TABLE_KNOWN_FLAGS != 0 {
             return Err(Error::NoValidMeta);
         }
@@ -191,7 +150,6 @@ impl Meta {
         }
         let lower = le32(body, 24);
         let upper = le32(body, 28);
-        let now = le32(body, 32);
         let first_unallocated = le32(body, 36);
         if lower < META_COUNT || upper < lower || first_unallocated < META_COUNT || first_unallocated - 1 > MAX_PAGE_NUMBER {
             return Err(Error::NoValidMeta);
@@ -206,11 +164,7 @@ impl Meta {
             txnid,
             steady: le64(body, 168) > SIGN_WEAK,
             page_size,
-            lower,
-            upper,
-            now,
             first_unallocated,
-            gc,
             main,
         })
     }
@@ -302,41 +256,16 @@ pub fn item_key<'a>(bytes: &'a [u8], items: &Leaf, index: usize) -> Result<&'a [
         let at = items.base + PAGE_HEADER_SIZE + index * items.fixed_size;
         return Ok(&bytes[at..at + items.fixed_size]);
     }
-    let node = match node_at(bytes, items, index) {
-        Ok(node) => node,
-        Err(error) => return Err(error),
-    };
+    let node = node_at(bytes, items, index)?;
     Ok(&bytes[node.key_at..node.key_at + node.key_size])
 }
 
-pub fn lower_bound(bytes: &[u8], items: &Leaf, from: usize, key: &[u8]) -> Result<usize, Error> {
+pub fn first_where(bytes: &[u8], items: &Leaf, from: usize, holds: impl Fn(&[u8]) -> bool) -> Result<usize, Error> {
     let mut low = from;
     let mut high = items.count;
     while low < high {
         let middle = low + (high - low) / 2;
-        let candidate = match item_key(bytes, items, middle) {
-            Ok(candidate) => candidate,
-            Err(error) => return Err(error),
-        };
-        if lexical_less(candidate, key) {
-            low = middle + 1;
-        } else {
-            high = middle;
-        }
-    }
-    Ok(low)
-}
-
-pub fn upper_bound(bytes: &[u8], items: &Leaf, from: usize, key: &[u8]) -> Result<usize, Error> {
-    let mut low = from;
-    let mut high = items.count;
-    while low < high {
-        let middle = low + (high - low) / 2;
-        let candidate = match item_key(bytes, items, middle) {
-            Ok(candidate) => candidate,
-            Err(error) => return Err(error),
-        };
-        if lexical_less(key, candidate) {
+        if holds(item_key(bytes, items, middle)?) {
             high = middle;
         } else {
             low = middle + 1;

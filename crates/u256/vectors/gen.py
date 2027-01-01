@@ -21,7 +21,6 @@ SHIFT_RANDOM = 120
 EXTEND_RANDOM = 80
 UNARY_RANDOM = 120
 BYTES_RANDOM = 40
-TEXT_RANDOM = 40
 SEARCH_LIMIT = 4_000_000
 
 EDGES = [
@@ -628,90 +627,6 @@ def bytes_tables(rng, emitter):
     emitter.table("SLICE_VALUE", 4, expected)
 
 
-def text_tables(rng, emitter):
-    values = list(EDGES)
-    for _ in range(TEXT_RANDOM):
-        values.append(random_word(rng))
-
-    decimal_texts = []
-    decimal_values = []
-    for value in values:
-        decimal_texts.append(str(value))
-        decimal_values.append(value)
-    for value in [0, 7, LIMB, MASK // 10]:
-        decimal_texts.append("000" + str(value))
-        decimal_values.append(value)
-    emitter.scalar_table("DEC_TEXT", "&str", ['"%s"' % text for text in decimal_texts])
-    emitter.table("DEC_VALUE", 4, [limb_cells(value) for value in decimal_values])
-
-    hex_texts = []
-    hex_values = []
-    for index, value in enumerate(values):
-        kind = index % 4
-        if kind == 0:
-            text = "%x" % value
-        elif kind == 1:
-            text = "0x%x" % value
-        elif kind == 2:
-            text = "0X%X" % value
-        else:
-            text = "%064x" % value
-        hex_texts.append(text)
-        hex_values.append(value)
-    mixed = 0xABCDEF0123456789_ABCDEF0123456789_ABCDEF0123456789_ABCDEF0123456789
-    hex_texts.append("0xaBcDeF0123456789AbCdEf0123456789abcdef0123456789ABCDEF0123456789")
-    hex_values.append(mixed)
-    emitter.scalar_table("HEX_TEXT", "&str", ['"%s"' % text for text in hex_texts])
-    emitter.table("HEX_VALUE", 4, [limb_cells(value) for value in hex_values])
-
-    rejected_decimal = [
-        "",
-        " ",
-        "-1",
-        "+1",
-        "1 ",
-        " 1",
-        "1_000",
-        "0x10",
-        "12a",
-        "1.0",
-        str(MODULUS),
-        str(MODULUS + 1),
-        str(MODULUS * 10),
-        str(MASK) + "0",
-        str(MASK // 10 + 1) + "0",
-        str((MASK // 10) * 10 + 6),
-        "9" * 78,
-        "1" + "0" * 100,
-    ]
-    for text in rejected_decimal:
-        if text.isdigit() and text.isascii():
-            assert int(text) > MASK, text
-    rejected_hex = [
-        "",
-        "0x",
-        "0X",
-        "x1",
-        "0x0x1",
-        "-1",
-        "0x-1",
-        "g",
-        "0xg",
-        "0x 1",
-        "1 ",
-        "0x1_0",
-        "1" + "0" * 64,
-        "0x1" + "0" * 64,
-        "0x0" + "f" * 64,
-        "f" * 65,
-        "0" * 65,
-    ]
-    emitter.scalar_table("REJECTED_DEC", "&str", ['"%s"' % text for text in rejected_decimal])
-    emitter.count("REJECTED_DEC", len(rejected_decimal))
-    emitter.scalar_table("REJECTED_HEX", "&str", ['"%s"' % text for text in rejected_hex])
-    emitter.count("REJECTED_HEX", len(rejected_hex))
-
-
 def main():
     rng = random.Random(SEED)
     emitter = Emitter()
@@ -724,7 +639,6 @@ def main():
     extend_rows(rng, emitter)
     unary_rows(rng, emitter)
     bytes_tables(rng, emitter)
-    text_tables(rng, emitter)
     text = "".join(emitter.parts).rstrip("\n") + "\n"
     here = os.path.dirname(os.path.abspath(__file__))
     target = os.path.join(here, "..", "src", "vectors.rs")

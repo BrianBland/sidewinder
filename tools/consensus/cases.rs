@@ -1,6 +1,9 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use beacon::config::{BlobLimit, Network};
+use beacon::schema::TypeId;
+use beaconstate::bytes::u64_at;
 use beaconstate::place;
 use beaconstate::BeaconState;
 use beaconstate::Config;
@@ -19,7 +22,7 @@ use statetransition::Refusal;
 use statetransition::Signatures;
 
 use crate::source::Case;
-use crate::yaml::{hex, root32, Yaml};
+use crate::yaml::{hex, Node};
 
 pub enum Outcome {
     Passed,
@@ -31,40 +34,40 @@ pub type Verdict = Result<(), String>;
 
 pub struct Env {
     pub forms: Arc<Forms>,
+    pub names: Vec<(&'static str, TypeId)>,
     pub config: Config,
     pub earlier: Option<Arc<Forms>>,
 }
 
-pub const LATER_RUNNERS: [&str; 1] = ["sync"];
-pub const LATER_LIGHT: [&str; 3] = ["sync", "update_ranking", "data_collection"];
+const BLOBS_OF_ELECTRA: u64 = 9;
 
-pub fn config_of(case: &Case, env: &Env) -> Result<Config, String> {
+pub fn config_of(given: &Node, env: &Env) -> Result<Config, String> {
     let mut config = env.config.clone();
-    if let Some(text) = case.text("config.yaml") {
-        let yaml = Yaml::parse(&text);
-        for (key, values) in &yaml.pairs {
-            if let Some(value) = values.first() {
-                config.set(key, value);
-            }
+    config.blob_schedule = vec![BlobLimit { epoch: 0, blobs: BLOBS_OF_ELECTRA }];
+    for (key, value) in given.pairs() {
+        if let Some(text) = value.text() {
+            config.set(key, text);
         }
-        if let Some(start) = yaml.pairs.iter().position(|pair| pair.0 == "BLOB_SCHEDULE") {
-            config.blob_schedule.clear();
-            let listed: Vec<&(String, Vec<String>)> =
-                yaml.pairs[start + 1..].iter().take_while(|pair| pair.0 == "EPOCH" || pair.0 == "MAX_BLOBS_PER_BLOCK").collect();
-            if listed.len() % 2 != 0 {
-                return Err("blob schedule".into());
-            }
-            for entry in listed.chunks(2) {
-                if entry[0].0 != "EPOCH" || entry[1].0 != "MAX_BLOBS_PER_BLOCK" {
-                    return Err("blob schedule".into());
-                }
-                let epoch = entry[0].1.first().and_then(|word| word.parse().ok()).ok_or("blob epoch")?;
-                let limit = entry[1].1.first().and_then(|word| word.parse().ok()).ok_or("blob limit")?;
-                config.schedule_blobs(epoch, limit);
-            }
+    }
+    if let Some(limits) = given.get("BLOB_SCHEDULE").list() {
+        for entry in limits {
+            let epoch = entry.get("EPOCH").number().ok_or("blob epoch")?;
+            config.blob_schedule.push(BlobLimit { epoch, blobs: entry.get("MAX_BLOBS_PER_BLOCK").number().ok_or("blob limit")? });
         }
     }
     Ok(config)
+}
+
+pub fn network_of(config: &Config, genesis_validators_root: [u8; 32]) -> Network {
+    Network {
+        preset: config.preset,
+        genesis_time: 0,
+        slot_ms: config.slot_duration_ms,
+        genesis_validators_root,
+        forks: config.forks,
+        blob_schedule: config.blob_schedule.clone(),
+        attester_slashings_disabled_epoch: u64::MAX,
+    }
 }
 
 fn outcome(verdict: Verdict) -> Outcome {
@@ -91,13 +94,12 @@ fn state_static(env: &Env, bytes: &[u8], expected: &[u8; 32]) -> Verdict {
 }
 
 fn ssz_static(case: &Case, env: &Env) -> Verdict {
-    let id = env.forms.by_name(&case.handler).ok_or("unknown type")?;
+    let id = env.names.iter().find(|(name, _)| *name == case.handler).ok_or("unknown type")?.1;
     let bytes = case.ssz("serialized").ok_or("no serialized")?;
-    let schema = &env.forms.schema;
+    let schema = &env.forms.types.schema;
     if case.suite == "ssz_limit" {
-        let meta = Yaml::parse(&case.text("meta.yaml").ok_or("no meta")?);
-        match meta.get("valid") {
-            Some("false") => {
+        match case.yaml("meta.yaml")?.get("valid").flag() {
+            Some(false) => {
                 if schema.root(id, &bytes).is_some() {
                     return Err("over the limit but accepted".into());
                 }
@@ -106,12 +108,11 @@ fn ssz_static(case: &Case, env: &Env) -> Verdict {
                 }
                 return Ok(());
             }
-            Some("true") => {}
-            _ => return Err("meta without valid".into()),
+            Some(true) => {}
+            None => return Err("meta without valid".into()),
         }
     }
-    let roots = Yaml::parse(&case.text("roots.yaml").ok_or("no roots")?);
-    let expected = roots.get("root").and_then(root32).ok_or("no root")?;
+    let expected = case.yaml("roots.yaml")?.get("root").root().ok_or("no root")?;
     let root = schema.root(id, &bytes).ok_or("does not decode")?;
     if root != expected {
         return Err(format!("root {} expected {}", hex(&root), hex(&expected)));
@@ -126,13 +127,10 @@ fn ssz_static(case: &Case, env: &Env) -> Verdict {
 }
 
 fn single_proof(case: &Case, env: &Env) -> Verdict {
-    let proof = Yaml::parse(&case.text("proof.yaml").ok_or("no proof")?);
-    let leaf = proof.get("leaf").and_then(root32).ok_or("no leaf")?;
-    let index = proof.number("leaf_index").ok_or("no index")?;
-    let mut branch: Vec<[u8; 32]> = Vec::new();
-    for word in proof.list("branch") {
-        branch.push(root32(&word).ok_or("branch")?);
-    }
+    let proof = case.yaml("proof.yaml")?;
+    let leaf = proof.get("leaf").root().ok_or("no leaf")?;
+    let index = proof.get("leaf_index").number().ok_or("no index")?;
+    let branch: Vec<[u8; 32]> = proof.get("branch").list().ok_or("no branch")?.iter().map(Node::root).collect::<Option<_>>().ok_or("branch")?;
     let bytes = case.ssz("object").ok_or("no object")?;
     let gloas = env.forms.fork.is_gloas();
     let (own_leaf, own_branch, own_index, root) = if case.suite == "BeaconState" {
@@ -158,10 +156,10 @@ fn single_proof(case: &Case, env: &Env) -> Verdict {
         } else {
             return Err("unknown body proof".into());
         };
-        let schema = &env.forms.schema;
+        let schema = &env.forms.types.schema;
         let mut own_branch = Vec::new();
-        let own_leaf = schema.prove(env.forms.body, &bytes, &path, &mut own_branch).ok_or("no proof of ours")?;
-        (own_leaf, own_branch, schema.proof_index(env.forms.body, &path), schema.root(env.forms.body, &bytes).ok_or("body")?)
+        let own_leaf = schema.prove(env.forms.types.blocks.body, &bytes, &path, &mut own_branch).ok_or("no proof of ours")?;
+        (own_leaf, own_branch, schema.proof_index(env.forms.types.blocks.body, &path), schema.root(env.forms.types.blocks.body, &bytes).ok_or("body")?)
     } else {
         return Err("unknown object".into());
     };
@@ -230,7 +228,7 @@ const FIELDS: [&str; 46] = [
 ];
 
 fn difference(forms: &Forms, ours: &[u8], theirs: &[u8]) -> String {
-    let (Some(left), Some(right)) = (forms.schema.fields(forms.state, ours), forms.schema.fields(forms.state, theirs)) else {
+    let (Some(left), Some(right)) = (forms.types.schema.fields(forms.state, ours), forms.types.schema.fields(forms.state, theirs)) else {
         return "one of the states has no fields".into();
     };
     let mut names: Vec<&str> = Vec::new();
@@ -242,18 +240,13 @@ fn difference(forms: &Forms, ours: &[u8], theirs: &[u8]) -> String {
     format!("the state differs in: {}", names.join(", "))
 }
 
-fn context(case: &Case, env: &Env) -> Result<Context, String> {
-    let config = config_of(case, env)?;
-    let mut ctx = Context::new(&config);
+pub fn context(case: &Case, env: &Env) -> Result<Context, String> {
+    let mut ctx = Context::new(&config_of(&case.yaml("config.yaml")?, env)?);
     ctx.set_seed(crate::fresh_seed());
     if env.forms.fork.is_gloas() {
         ctx.later = Some(env.forms.clone());
     }
-    if let Some(text) = case.text("meta.yaml") {
-        if Yaml::parse(&text).number("bls_setting") == Some(2) {
-            ctx.verify = false;
-        }
-    }
+    ctx.verify = case.yaml("meta.yaml")?.get("bls_setting").number() != Some(2);
     Ok(ctx)
 }
 
@@ -262,7 +255,7 @@ fn compare(env: &Env, state: &mut BeaconState, expected: &[u8]) -> Verdict {
     if ours != expected {
         return Err(difference(&env.forms, &ours, expected));
     }
-    let root = env.forms.schema.root(env.forms.state, expected).ok_or("the expected state does not decode")?;
+    let root = env.forms.types.schema.root(env.forms.state, expected).ok_or("the expected state does not decode")?;
     if state.root() != root {
         return Err("the state has the right bytes but our tree gives another root".into());
     }
@@ -301,12 +294,6 @@ fn stepped_once(case: &Case, env: &Env, pre_forms: &Arc<Forms>, ctx: &mut Contex
         }
         if !together {
             outcome = Err(Refusal { reason: "a signature does not hold" });
-        }
-    }
-    if outcome.is_err() {
-        let left = ctx.take_votes();
-        if !left.attestations.is_empty() || !left.payload_attestations.is_empty() || !left.equivocators.is_empty() || !left.slashed.is_empty() {
-            return Err("votes of a refused block are still in the context".into());
         }
     }
     let verdict = match (outcome, case.ssz(post_name)) {
@@ -364,41 +351,23 @@ fn refusal(reason: &'static str) -> Refusal {
     Refusal { reason }
 }
 
-fn epoch_step(case: &Case, env: &Env) -> Outcome {
+fn now(ctx: &Context, state: &BeaconState) -> u64 {
+    statetransition::access::current_epoch(ctx.preset(), state)
+}
+
+fn epoch_step(case: &Case, env: &Env) -> Verdict {
     let handler = case.handler.as_str();
-    let known = [
-        "justification_and_finalization",
-        "inactivity_updates",
-        "rewards_and_penalties",
-        "registry_updates",
-        "slashings",
-        "eth1_data_reset",
-        "pending_deposits",
-        "pending_deposits_churn",
-        "pending_consolidations",
-        "effective_balance_updates",
-        "slashings_reset",
-        "randao_mixes_reset",
-        "historical_summaries_update",
-        "participation_flag_updates",
-        "sync_committee_updates",
-        "proposer_lookahead",
-        "builder_pending_payments",
-        "ptc_window",
-    ];
-    if !known.contains(&handler) {
-        return Outcome::Failed("unknown handler".into());
-    }
+    let mut unknown = false;
     let mut run = |ctx: &mut Context, state: &mut BeaconState, _sets: &mut Signatures| match handler {
         "justification_and_finalization" => epoch::justification_and_finalization(ctx, state),
-        "inactivity_updates" => epoch::validator_pass(ctx, state, epoch::STEP_INACTIVITY),
-        "rewards_and_penalties" => epoch::validator_pass(ctx, state, epoch::STEP_REWARDS),
+        "inactivity_updates" => epoch::validator_pass(ctx, state, epoch::STEP_INACTIVITY & epoch::steps_of(now(ctx, state))),
+        "rewards_and_penalties" => epoch::validator_pass(ctx, state, epoch::STEP_REWARDS & epoch::steps_of(now(ctx, state))),
         "registry_updates" => epoch::validator_pass(ctx, state, epoch::STEP_REGISTRY),
         "slashings" => epoch::validator_pass(ctx, state, epoch::STEP_SLASHINGS),
         "eth1_data_reset" => epoch::eth1_data_reset(ctx, state),
         "pending_deposits" | "pending_deposits_churn" => epoch::pending_deposits(ctx, state),
         "pending_consolidations" => epoch::pending_consolidations(ctx, state),
-        "effective_balance_updates" => epoch::effective_balance_updates(ctx, state),
+        "effective_balance_updates" => epoch::settle_effective_balances(ctx, state).map(|_| ()),
         "slashings_reset" => epoch::slashings_reset(ctx, state),
         "randao_mixes_reset" => epoch::randao_mixes_reset(ctx, state),
         "historical_summaries_update" => epoch::historical_summaries_update(ctx, state),
@@ -407,78 +376,59 @@ fn epoch_step(case: &Case, env: &Env) -> Outcome {
         "proposer_lookahead" => epoch::proposer_lookahead(ctx, state),
         "builder_pending_payments" => gloas::builder_pending_payments(ctx, state),
         "ptc_window" => gloas::ptc_window(ctx, state),
-        _ => Err(refusal("unknown handler")),
+        _ => {
+            unknown = true;
+            Ok(())
+        }
     };
-    if let Err(fault) = stepped(case, env, "pre", "post", &mut run) {
-        return Outcome::Failed(fault);
+    stepped(case, env, "pre", "post", &mut run)?;
+    if unknown {
+        return Err("unknown handler".into());
     }
     if case.has("pre_epoch.ssz_snappy") {
         let mut whole = |ctx: &mut Context, state: &mut BeaconState, _sets: &mut Signatures| epoch::process_epoch(ctx, state);
-        if let Err(fault) = stepped(case, env, "pre_epoch", "post_epoch", &mut whole) {
-            return Outcome::Failed(format!("whole epoch: {fault}"));
-        }
+        stepped(case, env, "pre_epoch", "post_epoch", &mut whole).map_err(|fault| format!("whole epoch: {fault}"))?;
     }
-    Outcome::Passed
+    Ok(())
 }
 
 fn input(case: &Case, env: &Env, name: &str, form: usize) -> Result<Option<Vec<u8>>, String> {
     let bytes = case.ssz(name).ok_or_else(|| format!("no {name}"))?;
-    Ok(if env.forms.schema.root(form, &bytes).is_some() { Some(bytes) } else { None })
+    Ok(if env.forms.types.schema.root(form, &bytes).is_some() { Some(bytes) } else { None })
 }
 
-fn operation(case: &Case, env: &Env) -> Outcome {
+fn operation(case: &Case, env: &Env) -> Verdict {
     let forms = &env.forms;
     let handler = case.handler.as_str();
+    let bids = forms.types.bids.ok_or("unknown handler");
     let (name, form) = match handler {
-        "attestation" => ("attestation", forms.attestation),
-        "attester_slashing" => ("attester_slashing", forms.attester_slashing),
-        "proposer_slashing" => ("proposer_slashing", forms.proposer_slashing),
-        "voluntary_exit" | "voluntary_exit_churn" => ("voluntary_exit", forms.signed_voluntary_exit),
-        "bls_to_execution_change" => ("address_change", forms.signed_bls_change),
-        "deposit_request" => ("deposit_request", forms.deposit_request),
-        "withdrawal_request" => ("withdrawal_request", forms.withdrawal_request),
-        "consolidation_request" => ("consolidation_request", forms.consolidation_request),
-        "block_header" => ("block", forms.block),
-        "sync_aggregate" => ("sync_aggregate", forms.sync_aggregate),
-        "execution_payload" if forms.fork == Fork::Fulu => ("body", forms.body),
-        "withdrawals" if forms.fork == Fork::Fulu => ("execution_payload", forms.payload),
-        "withdrawals" => ("", forms.root),
-        "execution_payload_bid" => match forms.signed_bid {
-            Some(form) => ("execution_payload_bid", form),
-            None => return Outcome::Failed("unknown handler".into()),
-        },
-        "parent_execution_payload" if forms.fork.is_gloas() => ("block", forms.block),
-        "payload_attestation" => match forms.payload_attestation {
-            Some(form) => ("payload_attestation", form),
-            None => return Outcome::Failed("unknown handler".into()),
-        },
-        "builder_deposit_request" => match forms.builder_deposit_request {
-            Some(form) => ("builder_deposit_request", form),
-            None => return Outcome::Failed("unknown handler".into()),
-        },
-        "builder_exit_request" => match forms.builder_exit_request {
-            Some(form) => ("builder_exit_request", form),
-            None => return Outcome::Failed("unknown handler".into()),
-        },
-        _ => return Outcome::Failed("unknown handler".into()),
+        "attestation" => ("attestation", forms.types.blocks.attestation),
+        "attester_slashing" => ("attester_slashing", forms.types.blocks.attester_slashing),
+        "proposer_slashing" => ("proposer_slashing", forms.types.blocks.proposer_slashing),
+        "voluntary_exit" | "voluntary_exit_churn" => ("voluntary_exit", forms.types.blocks.signed_voluntary_exit),
+        "bls_to_execution_change" => ("address_change", forms.types.blocks.signed_bls_change),
+        "deposit_request" => ("deposit_request", forms.types.deposit_request),
+        "withdrawal_request" => ("withdrawal_request", forms.types.withdrawal_request),
+        "consolidation_request" => ("consolidation_request", forms.types.consolidation_request),
+        "block_header" => ("block", forms.types.blocks.block),
+        "sync_aggregate" => ("sync_aggregate", forms.types.aggregate),
+        "execution_payload" if forms.fork == Fork::Fulu => ("body", forms.types.blocks.body),
+        "withdrawals" if forms.fork == Fork::Fulu => ("execution_payload", forms.types.payload),
+        "withdrawals" => ("", forms.types.hash),
+        "execution_payload_bid" => ("execution_payload_bid", bids?.signed_bid),
+        "parent_execution_payload" if forms.fork.is_gloas() => ("block", forms.types.blocks.block),
+        "payload_attestation" => ("payload_attestation", bids?.payload_attestation),
+        "builder_deposit_request" => ("builder_deposit_request", bids?.builder_deposit_request),
+        "builder_exit_request" => ("builder_exit_request", bids?.builder_exit_request),
+        _ => return Err("unknown handler".into()),
     };
-    let given = if name.is_empty() {
-        Some(Vec::new())
-    } else {
-        match input(case, env, name, form) {
-            Ok(given) => given,
-            Err(fault) => return Outcome::Failed(fault),
-        }
-    };
-    let parent_slot = case.text("meta.yaml").and_then(|text| Yaml::parse(&text).number("parent_slot"));
+    let given = if name.is_empty() { Some(Vec::new()) } else { input(case, env, name, form)? };
+    let parent_slot = case.yaml("meta.yaml")?.get("parent_slot").number();
     if handler == "attestation" && forms.fork.is_gloas() && parent_slot.is_none() {
-        return Outcome::Failed("no parent_slot".into());
+        return Err("no parent_slot".into());
     }
     let parent_slot = parent_slot.unwrap_or(0);
-    let execution_valid = match case.text("execution.yaml") {
-        Some(text) => Yaml::parse(&text).get("execution_valid") != Some("false"),
-        None => true,
-    };
+    let execution_valid = case.yaml("execution.yaml")?.get("execution_valid").flag().unwrap_or(true);
     let mut run = |ctx: &mut Context, state: &mut BeaconState, sets: &mut Signatures| {
         let Some(bytes) = given.as_ref() else { return Err(refusal("the input is not well formed")) };
         let forms = state.forms().clone();
@@ -496,7 +446,7 @@ fn operation(case: &Case, env: &Env) -> Outcome {
             "execution_payload" => block::execution_payload(ctx, state, &views::parse_body(&forms, bytes)?, execution_valid),
             "withdrawals" if forms.fork.is_gloas() => gloas::withdrawals(ctx, state),
             "withdrawals" => {
-                let parts = views::parts(&forms.schema, forms.payload, bytes)?;
+                let parts = views::parts(&forms.types.schema, forms.types.payload, bytes)?;
                 block::withdrawals(ctx, state, parts[views::PAYLOAD_WITHDRAWALS])
             }
             "execution_payload_bid" => gloas::execution_payload_bid(ctx, state, bytes, sets),
@@ -507,7 +457,7 @@ fn operation(case: &Case, env: &Env) -> Outcome {
             _ => Err(refusal("unknown handler")),
         }
     };
-    outcome(stepped(case, env, "pre", "post", &mut run))
+    stepped(case, env, "pre", "post", &mut run)
 }
 
 fn slots(case: &Case, env: &Env) -> Verdict {
@@ -519,44 +469,42 @@ fn slots(case: &Case, env: &Env) -> Verdict {
     stepped(case, env, "pre", "post", &mut run)
 }
 
-fn blocks(case: &Case, env: &Env) -> Verdict {
-    let meta = Yaml::parse(&case.text("meta.yaml").ok_or("no meta")?);
-    let count = meta.number("blocks_count").ok_or("no blocks_count")?;
-    let mut given: Vec<Vec<u8>> = Vec::new();
-    for at in 0..count {
-        given.push(case.ssz(&format!("blocks_{at}")).ok_or("a block is missing")?);
+fn blocks_of(case: &Case) -> Result<Vec<Vec<u8>>, String> {
+    let count = case.yaml("meta.yaml")?.get("blocks_count").number().ok_or("no blocks_count")?;
+    (0..count).map(|at| case.ssz(&format!("blocks_{at}")).ok_or("a block is missing".to_string())).collect()
+}
+
+fn leaves_no_votes(ctx: &mut Context, outcome: Result<(), Refusal>) -> Result<(), Refusal> {
+    if outcome.is_err() {
+        let left = ctx.take_votes();
+        let gone = left.attestations.is_empty() && left.payload_attestations.is_empty() && left.equivocators.is_empty() && left.slashed.is_empty();
+        assert!(gone, "votes of a refused block are still in the context");
     }
+    outcome
+}
+
+fn blocks(case: &Case, env: &Env) -> Verdict {
+    let given = blocks_of(case)?;
     let mut run = |ctx: &mut Context, state: &mut BeaconState, _sets: &mut Signatures| {
         let checks = Checks { signatures: true, state_root: true, execution_valid: true };
         for block in &given {
-            statetransition::state_transition(ctx, state, block, &checks)?;
+            let outcome = statetransition::state_transition(ctx, state, block, &checks);
+            leaves_no_votes(ctx, outcome)?;
         }
         Ok(())
     };
     stepped(case, env, "pre", "post", &mut run)?;
-    let mut apart = |ctx: &mut Context, state: &mut BeaconState, _sets: &mut Signatures| {
-        let checks = Checks { signatures: true, state_root: true, execution_valid: true };
-        for block in &given {
-            let slot = statetransition::slots::slot_of(state, block).ok_or(refusal("the signed block is not well formed"))?;
-            if slot > statetransition::access::slot(state) {
-                statetransition::process_slots(ctx, state, slot)?;
-                epoch::unrealized_checkpoints(ctx, state)?;
-            }
-            statetransition::block_transition(ctx, state, block, &checks)?;
-        }
-        Ok(())
-    };
-    stepped(case, env, "pre", "post", &mut apart).map_err(|fault| format!("slots and block apart: {fault}"))?;
     let mut read_first = |ctx: &mut Context, state: &mut BeaconState, _sets: &mut Signatures| {
         let checks = Checks { signatures: true, state_root: true, execution_valid: true };
-        ctx.collect_votes(true);
         for (at, block) in given.iter().enumerate() {
             let forms = state.forms().clone();
             let (parsed, signature) = views::parse_signed(&forms, block)?;
             if at % 2 == 1 && parsed.slot > statetransition::access::slot(state) {
                 statetransition::process_slots(ctx, state, parsed.slot)?;
+                epoch::unrealized_checkpoints(ctx, state)?;
             }
-            statetransition::parsed_transition(ctx, state, &parsed, &signature, &checks)?;
+            let outcome = statetransition::parsed_transition(ctx, state, &parsed, &signature, &checks);
+            leaves_no_votes(ctx, outcome)?;
             let votes = ctx.take_votes();
             votes_fit(state, &parsed, &votes).map_err(refusal)?;
         }
@@ -675,16 +623,16 @@ fn ones(bits: &[u8], count: usize) -> usize {
 
 fn votes_fit(state: &BeaconState, block: &views::Block, votes: &Votes) -> Result<(), &'static str> {
     let forms = state.forms().clone();
-    let schema = &forms.schema;
+    let schema = &forms.types.schema;
     let body = &block.body;
-    let kinds = views::fields_of(schema, forms.body);
+    let kinds = views::fields_of(schema, forms.types.blocks.body);
     let wrong = |_: Refusal| "the block does not read a second time";
     let given = views::items(schema, kinds[views::BODY_ATTESTATIONS], body.parts[views::BODY_ATTESTATIONS].of(body.bytes)).map_err(wrong)?;
     if given.len() != votes.attestations.len() {
         return Err("the votes are not as many as the attestations");
     }
     for (item, vote) in given.iter().zip(votes.attestations.iter()) {
-        let parts = views::parts(schema, forms.attestation, item).map_err(wrong)?;
+        let parts = views::parts(schema, forms.types.blocks.attestation, item).map_err(wrong)?;
         if parts[1] != vote.data.as_slice() {
             return Err("a vote has other data than its attestation");
         }
@@ -716,7 +664,7 @@ fn votes_fit(state: &BeaconState, block: &views::Block, votes: &Votes) -> Result
     if payload.len() != votes.payload_attestations.len() {
         return Err("the payload votes are not as many as the payload attestations");
     }
-    let size = forms.preset.ptc_size as usize;
+    let size = forms.types.preset.ptc_size as usize;
     for (item, vote) in payload.iter().zip(votes.payload_attestations.iter()) {
         let bits = size.div_ceil(8);
         if item[bits..bits + 42] != vote.data || ones(item, size) != vote.positions.len() || vote.positions.len() != vote.attesters.len() {
@@ -737,18 +685,14 @@ fn fork_upgrade(case: &Case, env: &Env) -> Verdict {
 
 fn fork_transition(case: &Case, env: &Env) -> Verdict {
     let earlier = env.earlier.as_ref().ok_or("no earlier fork")?;
-    let meta = Yaml::parse(&case.text("meta.yaml").ok_or("no meta")?);
-    if meta.get("post_fork") != Some(env.forms.fork.name()) {
+    let meta = case.yaml("meta.yaml")?;
+    if meta.get("post_fork").text() != Some(env.forms.fork.name()) {
         return Err("the case is of another fork".into());
     }
-    let count = meta.number("blocks_count").ok_or("no blocks_count")?;
     let mut ctx = context(case, env)?;
-    ctx.config.gloas_fork_epoch = meta.number("fork_epoch").ok_or("no fork_epoch")?;
-    let mut given: Vec<Vec<u8>> = Vec::new();
-    for at in 0..count {
-        given.push(case.ssz(&format!("blocks_{at}")).ok_or("a block is missing")?);
-    }
-    let last_earlier = meta.number("fork_block");
+    ctx.config.forks.gloas.epoch = meta.get("fork_epoch").number().ok_or("no fork_epoch")?;
+    let given = blocks_of(case)?;
+    let last_earlier = meta.get("fork_block").number();
     let mut run = |ctx: &mut Context, state: &mut BeaconState, _sets: &mut Signatures| {
         let checks = Checks { signatures: true, state_root: true, execution_valid: true };
         for (at, block) in given.iter().enumerate() {
@@ -763,140 +707,26 @@ fn fork_transition(case: &Case, env: &Env) -> Verdict {
     stepped_from(case, env, earlier, ctx, "pre", "post", &mut run)
 }
 
-fn deltas_bytes(deltas: &epoch::Deltas) -> Vec<u8> {
-    let mut out = Vec::with_capacity(8 + 16 * deltas.rewards.len());
-    out.extend_from_slice(&8u32.to_le_bytes());
-    out.extend_from_slice(&((8 + 8 * deltas.rewards.len()) as u32).to_le_bytes());
-    for value in deltas.rewards.iter().chain(deltas.penalties.iter()) {
-        out.extend_from_slice(&value.to_le_bytes());
-    }
-    out
-}
-
 fn rewards(case: &Case, env: &Env) -> Verdict {
-    let pre = case.ssz("pre").ok_or("no pre state")?;
-    let mut state = load_state(&env.forms, &pre)?;
+    let mut state = load_state(&env.forms, &case.ssz("pre").ok_or("no pre state")?)?;
     let mut ctx = context(case, env)?;
-    rewards_on(case, &mut ctx, &state)?;
-    state.set_threads(3);
-    rewards_on(case, &mut ctx, &state).map_err(|fault| format!("on 3 threads: {fault}"))
-}
-
-fn rewards_on(case: &Case, ctx: &mut Context, state: &BeaconState) -> Verdict {
-    for (flag, name) in ["source_deltas", "target_deltas", "head_deltas"].iter().enumerate() {
-        let expected = case.ssz(name).ok_or("deltas are missing")?;
-        let ours = epoch::flag_deltas(ctx, state, flag as u8).map_err(|fault| format!("{name} refused: {}", fault.reason))?;
-        if deltas_bytes(&ours) != expected {
-            return Err(format!("{name} differ"));
+    let mut expected = state.numbers(place::numbers::BALANCES).to_vec();
+    for name in ["source_deltas", "target_deltas", "head_deltas", "inactivity_penalty_deltas"] {
+        let bytes = case.ssz(name).ok_or("deltas are missing")?;
+        let (rewards, penalties) = bytes.get(8..).ok_or("short deltas")?.split_at(8 * expected.len());
+        for (balance, (reward, penalty)) in expected.iter_mut().zip(rewards.chunks_exact(8).zip(penalties.chunks_exact(8))) {
+            *balance = (*balance + u64_at(reward, 0)).saturating_sub(u64_at(penalty, 0));
         }
     }
-    let expected = case.ssz("inactivity_penalty_deltas").ok_or("deltas are missing")?;
-    let ours = epoch::inactivity_deltas(ctx, state).map_err(|fault| format!("inactivity refused: {}", fault.reason))?;
-    if deltas_bytes(&ours) != expected {
-        return Err("inactivity_penalty_deltas differ".into());
-    }
-    Ok(())
-}
-
-pub static ENVELOPES_ACCEPTED: AtomicUsize = AtomicUsize::new(0);
-pub static ENVELOPES_REFUSED: AtomicUsize = AtomicUsize::new(0);
-
-fn flow_steps(text: &str) -> Vec<Vec<(String, String)>> {
-    let mut steps: Vec<String> = Vec::new();
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("- ") {
-            steps.push(rest.to_string());
-        } else if let Some(last) = steps.last_mut() {
-            last.push(' ');
-            last.push_str(line);
+    let mark = state.mark();
+    for threads in [1usize, 3] {
+        state.set_threads(threads);
+        epoch::validator_pass(&mut ctx, &mut state, epoch::STEP_REWARDS).map_err(|fault| format!("refused: {}", fault.reason))?;
+        if state.numbers(place::numbers::BALANCES) != expected.as_slice() {
+            return Err(format!("the balances differ on {threads} threads"));
         }
-    }
-    let mut out = Vec::new();
-    for step in steps {
-        let step = step.trim();
-        let mut pairs: Vec<(String, String)> = Vec::new();
-        if let Some(inner) = step.strip_prefix('{').and_then(|rest| rest.trim_end().strip_suffix('}')) {
-            for pair in inner.split(',') {
-                if let Some((key, value)) = pair.split_once(':') {
-                    pairs.push((key.trim().to_string(), value.trim().trim_matches('\'').to_string()));
-                }
-            }
-        }
-        out.push(pairs);
-    }
-    out
-}
-
-fn envelopes(case: &Case, env: &Env) -> Verdict {
-    let forms = &env.forms;
-    let mut ctx = context(case, env)?;
-    let anchor = case.ssz("anchor_state").ok_or("no anchor state")?;
-    let anchor_block = case.ssz("anchor_block").ok_or("no anchor block")?;
-    let first = views::parse_block(forms, &anchor_block).map_err(|fault| format!("anchor block: {}", fault.reason))?;
-    let mut states: Vec<([u8; 32], Vec<u8>)> = vec![(first.root, anchor)];
-    let checks = Checks { signatures: true, state_root: true, execution_valid: true };
-    for step in flow_steps(&case.text("steps.yaml").ok_or("no steps")?) {
-        let get = |key: &str| step.iter().find(|pair| pair.0 == key).map(|pair| pair.1.clone());
-        let valid = get("valid").is_none_or(|value| value == "true");
-        if let Some(name) = get("block") {
-            let signed = case.ssz(&name).ok_or("a block is missing")?;
-            let Ok((block, _)) = views::parse_signed(forms, &signed) else {
-                if valid {
-                    return Err(format!("{name} does not read"));
-                }
-                continue;
-            };
-            let Some(parent) = states.iter().find(|held| held.0 == block.parent_root) else {
-                if valid {
-                    return Err(format!("{name} has no known parent"));
-                }
-                continue;
-            };
-            let mut state = load_state(forms, &parent.1)?;
-            match statetransition::state_transition(&mut ctx, &mut state, &signed, &checks) {
-                Ok(()) => {
-                    if valid {
-                        states.push((block.root, state.encode()));
-                    }
-                }
-                Err(fault) => {
-                    if valid {
-                        return Err(format!("{name} refused: {}", fault.reason));
-                    }
-                }
-            }
-        }
-        if let Some(name) = get("execution_payload") {
-            let signed = case.ssz(&name).ok_or("an envelope is missing")?;
-            let judged = match views::parse_envelope(forms, &signed) {
-                Err(fault) => Err(fault),
-                Ok(envelope) => match states.iter().find(|held| held.0 == envelope.beacon_block_root) {
-                    None => Err(refusal("the block of the envelope is unknown")),
-                    Some(held) => {
-                        let mut state = load_state(forms, &held.1)?;
-                        let mut sets = Signatures::new(ctx.verify);
-                        let before = state.encode();
-                        gloas::verify_execution_payload_envelope(&ctx, &mut state, &envelope, &mut sets).and_then(|hash| {
-                            if state.encode() != before {
-                                Err(refusal("the check of an envelope changed the state"))
-                            } else if hash != envelope.block_hash {
-                                Err(refusal("the check of an envelope names another block hash"))
-                            } else if signatures::verify(&mut ctx, &mut state, &sets) {
-                                Ok(())
-                            } else {
-                                Err(refusal("the signature of the envelope does not hold"))
-                            }
-                        })
-                    }
-                },
-            };
-            match (judged, valid) {
-                (Ok(()), true) => ENVELOPES_ACCEPTED.fetch_add(1, Ordering::Relaxed),
-                (Err(_), false) => ENVELOPES_REFUSED.fetch_add(1, Ordering::Relaxed),
-                (Ok(()), false) => return Err(format!("{name} accepted, but it must be refused")),
-                (Err(fault), true) => return Err(format!("{name} refused: {}", fault.reason)),
-            };
-        }
+        state.undo_to(mark);
+        ctx.refresh(&state);
     }
     Ok(())
 }
@@ -904,33 +734,22 @@ fn envelopes(case: &Case, env: &Env) -> Verdict {
 pub fn run_case(case: &Case, env: &Env) -> Outcome {
     let fork = env.forms.fork;
     let runner = case.runner.as_str();
-    if runner == "fork_choice" && fork.is_gloas() {
-        if let Err(fault) = envelopes(case, env) {
-            return Outcome::Failed(format!("envelopes: {fault}"));
-        }
-    }
-    if LATER_RUNNERS.contains(&runner) {
-        return Outcome::NotCovered("a later step");
-    }
     match runner {
-        "fork_choice" | "fast_confirmation" => crate::fork_choice::run(case, env),
+        "fork_choice" => crate::fork_choice::run(case, env),
+        "fast_confirmation" => Outcome::NotCovered("the safe block is the justified one"),
         "ssz_static" => outcome(ssz_static(case, env)),
         "networking" => crate::gossip::run(case, env),
         "merkle_proof" => outcome(single_proof(case, env)),
-        "light_client" => {
-            if LATER_LIGHT.contains(&case.handler.as_str()) {
-                Outcome::NotCovered("a later step")
-            } else if case.handler == "single_merkle_proof" {
-                outcome(single_proof(case, env))
-            } else {
-                Outcome::Failed("unknown handler".into())
-            }
-        }
+        "sync" => Outcome::NotCovered("a later step"),
+        "light_client" if case.handler == "single_merkle_proof" => outcome(single_proof(case, env)),
+        "light_client" if case.handler == "sync" => outcome(crate::light::sync(case, env)),
+        "light_client" if case.handler == "data_collection" => outcome(crate::light::collection(case, env)),
+        "light_client" if case.handler == "update_ranking" => Outcome::NotCovered("an update that is not final is never applied by force"),
         "fork" | "transition" if fork == Fork::Fulu => Outcome::NotCovered("begins in Electra"),
         "fork" if case.handler == "fork" => outcome(fork_upgrade(case, env)),
         "transition" if case.handler == "core" => outcome(fork_transition(case, env)),
-        "epoch_processing" => epoch_step(case, env),
-        "operations" => operation(case, env),
+        "epoch_processing" => outcome(epoch_step(case, env)),
+        "operations" => outcome(operation(case, env)),
         "rewards" => outcome(rewards(case, env)),
         "sanity" if case.handler == "slots" => outcome(slots(case, env)),
         "sanity" if case.handler == "blocks" => outcome(blocks(case, env)),

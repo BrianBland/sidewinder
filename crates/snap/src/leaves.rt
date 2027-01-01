@@ -110,21 +110,6 @@ impl Leaves {
         }
     }
 
-    pub fn append(&mut self, other: &Leaves)
-        ensures {
-            specs.Formed self.old → specs.Formed other.now → length self.old.bytes + length other.now.bytes < 2 ^ 32
-                → specs.Formed self.new × (self.new.keys ≡ self.old.keys ++ other.now.keys) × (specs.values self.new ≡ specs.values self.old ++ specs.values other.now)
-        }
-        total_if { specs.Formed other.now }
-        panics_only_if { ¬ (specs.Formed other.now) }
-    {
-        let mut index: usize = 0;
-        while index < other.len() {
-            self.push(&other.keys[index], other.value(index));
-            index += 1;
-        }
-    }
-
     pub fn value(&self, index: usize) -> &[u8]
         ensures { specs.Formed self.now → index < length self.now.keys → get_elem? (specs.values self.now) index ≡ Some result.now }
         total_if { specs.Formed self.now × (index < length self.now.keys) }

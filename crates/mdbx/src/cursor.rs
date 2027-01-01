@@ -1,8 +1,8 @@
 use crate::env::{Env, Snapshot};
 use crate::format::{
     Error, INVALID_PAGE, Leaf, MAX_TREE_HEIGHT, META_COUNT, NODE_BIG, NODE_DUP, NODE_TREE, Node, PAGE_HEADER_SIZE,
-    PAGE_LARGE, TABLE_KNOWN_FLAGS, TABLE_UNSUPPORTED_ORDER, Tree, bytes_equal, inline_data, item_key, le16, le32, le64,
-    lexical_less, lower_bound, node_at, parse_items,
+    PAGE_LARGE, TABLE_KNOWN_FLAGS, TABLE_UNSUPPORTED_ORDER, Tree, inline_data, item_key, le16, le32, le64,
+    node_at, parse_items,
 };
 use crate::walker::Walker;
 
@@ -63,30 +63,9 @@ pub fn open_table(env: &Env, snapshot: &Snapshot, name: &[u8]) -> Result<Tree, E
         return Err(Error::NotATable);
     }
     let (_, record) = catalog.entry()?;
-    let tree = match Tree::parse(record) {
-        Some(tree) => tree,
-        None => return Err(Error::NotATable),
-    };
+    let tree = Tree::parse(record).ok_or(Error::NotATable)?;
     check_tree(&tree, snapshot)?;
     Ok(tree)
-}
-
-pub fn tables(env: &Env, snapshot: &Snapshot) -> Result<Vec<(Vec<u8>, Tree)>, Error> {
-    let mut found: Vec<(Vec<u8>, Tree)> = Vec::new();
-    let mut catalog = Cursor::catalog(env, snapshot);
-    let mut more = catalog.first()?;
-    while more {
-        if catalog.node.flags == NODE_TREE {
-            let (name, record) = catalog.entry()?;
-            if let Some(tree) = Tree::parse(record) {
-                let mut owned: Vec<u8> = Vec::with_capacity(name.len());
-                owned.extend_from_slice(name);
-                found.push((owned, tree));
-            }
-        }
-        more = catalog.next_key()?;
-    }
-    Ok(found)
 }
 
 impl<'e, 'a> Cursor<'e, 'a> {
@@ -116,14 +95,6 @@ impl<'e, 'a> Cursor<'e, 'a> {
     pub fn open(env: &'e Env<'a>, snapshot: &Snapshot, name: &[u8]) -> Result<Cursor<'e, 'a>, Error> {
         let tree = open_table(env, snapshot, name)?;
         Ok(Cursor::new(env, snapshot, &tree))
-    }
-
-    pub fn tree(&self) -> &Tree {
-        &self.tree
-    }
-
-    pub fn is_positioned(&self) -> bool {
-        self.state != State::Unset
     }
 
     fn settle(&mut self, found: bool) -> Result<bool, Error> {
@@ -175,10 +146,7 @@ impl<'e, 'a> Cursor<'e, 'a> {
             self.state = State::SubPage;
             return Ok(true);
         }
-        let nested = match Tree::parse(data) {
-            Some(nested) => nested,
-            None => return Err(Error::NodeLayout),
-        };
+        let nested = Tree::parse(data).ok_or(Error::NodeLayout)?;
         if nested.is_empty() || nested.mod_txnid > le64(page, 0) {
             return Err(Error::TreeLayout);
         }
@@ -209,7 +177,7 @@ impl<'e, 'a> Cursor<'e, 'a> {
         if !self.seek(key)? {
             return Ok(false);
         }
-        if bytes_equal(self.key()?, key) {
+        if self.key()? == key {
             return Ok(true);
         }
         self.state = State::Unset;
@@ -223,24 +191,14 @@ impl<'e, 'a> Cursor<'e, 'a> {
         if !self.seek_exact(key)? {
             return Ok(false);
         }
-        let found = match self.state {
-            State::Inline => {
-                let (_, value) = self.entry()?;
-                !lexical_less(value, subkey)
+        if self.state == State::Nested {
+            if !self.inner.seek(self.env, &self.snapshot, subkey)? {
+                self.state = State::DupEnd;
             }
-            State::SubPage => {
-                let (page, _, _) = self.outer.leaf()?;
-                let at = lower_bound(page, &self.sub, 0, subkey)?;
-                self.sub_index = at;
-                at < self.sub.count
-            }
-            State::Nested => self.inner.seek(self.env, &self.snapshot, subkey)?,
-            _ => false,
-        };
-        if !found {
-            self.state = State::Unset;
+        } else {
+            while self.entry()?.1 < subkey && self.next_dup()? {}
         }
-        Ok(found)
+        Ok(self.state != State::DupEnd)
     }
 
     pub fn next_key(&mut self) -> Result<bool, Error> {
@@ -278,26 +236,12 @@ impl<'e, 'a> Cursor<'e, 'a> {
         }
     }
 
-    pub fn next(&mut self) -> Result<bool, Error> {
-        if self.next_dup()? {
-            return Ok(true);
-        }
-        self.next_key()
-    }
-
     pub fn key(&self) -> Result<&[u8], Error> {
         if self.state == State::Unset {
             return Err(Error::NotPositioned);
         }
         let (page, _, _) = self.outer.leaf()?;
         Ok(&page[self.node.key_at..self.node.key_at + self.node.key_size])
-    }
-
-    pub fn is_before(&self, end: &[u8]) -> bool {
-        match self.key() {
-            Ok(key) => lexical_less(key, end),
-            Err(_) => false,
-        }
     }
 
     pub fn dup_count(&self) -> Result<u64, Error> {

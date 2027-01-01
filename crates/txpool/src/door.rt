@@ -9,7 +9,7 @@ use keyed::lawful::HashMap;
 use keyed::lawful::HashSet;
 
 use crate::law::Law;
-use crate::packed::Packed;
+use crate::packed::pooled_len;
 use crate::pool::Account;
 use crate::pool::Cause;
 use crate::pool::Pool;
@@ -17,7 +17,6 @@ use crate::refusal::Fault;
 use crate::refusal::Refusal;
 use crate::shelf::Shelf;
 use crate::sidecar::verify;
-use crate::sidecar::Cells;
 use crate::sidecar::KzgOps;
 use crate::sidecar::Sidecar;
 use crate::vetted::NativeSigners;
@@ -42,7 +41,6 @@ pub type Answer = Result<B256, Refusal>;
 pub struct Arrival {
     pub peer: u64,
     pub raw: Vec<u8>,
-    pub cells: Option<Cells>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -50,7 +48,6 @@ pub struct Note {
     pub hash: B256,
     pub kind: u8,
     pub size: u32,
-    pub columns: u128,
     pub origin: u64,
     pub local: bool,
 }
@@ -77,19 +74,10 @@ pub struct Status {
 pub struct Step {
     pub law: Law,
     pub height: u64,
-    pub head: B256,
     pub finalized: u64,
     pub included: Vec<B256>,
     pub touched: Vec<Address>,
     pub returned: Vec<Vec<u8>>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct Left {
-    pub included: u64,
-    pub replaced: u64,
-    pub evicted: u64,
-    pub dropped: u64,
 }
 
 pub struct Returned {
@@ -102,15 +90,6 @@ pub struct Inbox {
     bytes: usize,
 }
 
-#[never_panics]
-fn weight(arrival: &Arrival) -> usize {
-    let cells = match arrival.cells.as_ref() {
-        Some(cells) => cells.cells.len(),
-        None => 0,
-    };
-    arrival.raw.len().saturating_add(cells)
-}
-
 impl Inbox {
     #[never_panics]
     pub fn new() -> Inbox {
@@ -119,7 +98,7 @@ impl Inbox {
 
     #[never_panics]
     pub fn push(&mut self, arrival: Arrival, hash: Option<B256>) -> bool {
-        let size = weight(&arrival);
+        let size = arrival.raw.len();
         if self.waiting.len() >= MOST_WAITING || self.bytes.saturating_add(size) > MOST_WAITING_BYTES {
             return false;
         }
@@ -133,7 +112,7 @@ impl Inbox {
         let mut taken: Vec<(Arrival, Option<B256>)> = Vec::with_capacity(self.waiting.len().min(most));
         while taken.len() < most {
             let Some(next) = self.waiting.pop_front() else { break };
-            self.bytes = self.bytes.saturating_sub(weight(&next.0));
+            self.bytes = self.bytes.saturating_sub(next.0.raw.len());
             taken.push(next);
         }
         taken
@@ -184,6 +163,8 @@ impl Ring {
 }
 
 pub struct Memory {
+    accepted: u64,
+    refusals: u64,
     coming: HashSet<B256>,
     refused: Ring,
     passing: Ring,
@@ -193,7 +174,7 @@ pub struct Memory {
 impl Memory {
     #[never_panics]
     pub fn new() -> Memory {
-        Memory { coming: HashSet::default(), refused: Ring::bare(), passing: Ring::bare(), mined: Ring::bare() }
+        Memory { accepted: 0, refusals: 0, coming: HashSet::default(), refused: Ring::bare(), passing: Ring::bare(), mined: Ring::bare() }
     }
 
     #[never_panics]
@@ -212,20 +193,19 @@ impl Memory {
     }
 
     #[never_panics]
-    pub fn remember(&mut self, origins: &[Origin], vetted: &[Checked], results: &[Answer]) -> (u64, u64) {
-        let (mut accepted, mut refused) = (0u64, 0u64);
+    pub fn remember(&mut self, origins: &[Origin], vetted: &[Checked], results: &[Answer]) {
         for (((_, coming), tx), result) in origins.iter().zip(vetted.iter()).zip(results.iter()) {
             if let Some(hash) = coming {
                 let _ = self.coming.remove(hash);
             }
             let refusal = match result {
                 Ok(_) => {
-                    accepted = accepted.wrapping_add(1);
+                    self.accepted = self.accepted.wrapping_add(1);
                     continue;
                 }
                 Err(refusal) => refusal,
             };
-            refused = refused.wrapping_add(1);
+            self.refusals = self.refusals.wrapping_add(1);
             let hash = match (coming, tx) {
                 (Some(hash), _) => Some(*hash),
                 (None, Ok(tx)) => Some(tx.hash),
@@ -240,7 +220,6 @@ impl Memory {
                 }
             }
         }
-        (accepted, refused)
     }
 
     #[never_panics]
@@ -260,12 +239,7 @@ impl Memory {
 
 #[never_panics]
 fn note(tx: &Arc<Vetted>, origin: u64, local: bool) -> Note {
-    let columns = match tx.sidecar.as_ref() {
-        Some(sidecar) => sidecar.columns,
-        None => u128::MAX,
-    };
-    let packed = Packed::new(tx.clone());
-    Note { hash: tx.hash, kind: packed.kind(), size: packed.whole_len() as u32, columns, origin, local }
+    Note { hash: tx.hash, kind: tx.kind.type_byte(), size: pooled_len(tx) as u32, origin, local }
 }
 
 #[never_panics]
@@ -288,20 +262,18 @@ pub fn hash_of(raw: &[u8]) -> Option<B256> {
 fn unpack_all<K: KzgOps>(arrivals: Vec<Arrival>, law: &Law, kzg: &K) -> Vec<Result<Draft, Refusal>> {
     let mut drafts: Vec<Result<Draft, Refusal>> = Vec::with_capacity(arrivals.len());
     for arrival in arrivals {
-        drafts.push(unpack(arrival.raw, arrival.cells.as_ref(), law, kzg));
+        drafts.push(unpack(arrival.raw, law, kzg));
     }
-    let mut carrying: Vec<&mut Sidecar> = Vec::new();
-    for draft in drafts.iter_mut() {
-        if let Ok(draft) = draft {
-            if let Some(sidecar) = draft.sidecar.as_mut() {
-                carrying.push(sidecar);
-            }
+    let mut carrying: Vec<&Sidecar> = Vec::new();
+    for draft in drafts.iter() {
+        if let Ok(Draft { sidecar: Some(sidecar), .. }) = draft {
+            carrying.push(sidecar);
         }
     }
     if carrying.is_empty() {
         return drafts;
     }
-    let mut judged = verify(carrying.as_mut_slice(), kzg).into_iter();
+    let mut judged = verify(carrying.as_slice(), kzg).into_iter();
     for draft in drafts.iter_mut() {
         if draft.as_ref().is_ok_and(|draft| draft.sidecar.is_some()) && judged.next() != Some(true) {
             *draft = Err(Refusal::SidecarProof);
@@ -391,17 +363,10 @@ pub fn turned_away(vetted: &[Checked]) -> Vec<Answer> {
 }
 
 #[never_panics]
-pub fn settle<'a>(pool: &mut Pool, shelf: &mut Shelf, added: impl Iterator<Item = &'a Arc<Vetted>>) -> Left {
+pub fn settle<'a>(pool: &mut Pool, shelf: &mut Shelf, added: impl Iterator<Item = &'a Arc<Vetted>>) {
     let height = pool.height();
     let departed = pool.take_departed();
-    let mut left = Left { included: 0, replaced: 0, evicted: 0, dropped: 0 };
     for gone in departed {
-        match gone.cause {
-            Cause::Included => left.included = left.included.wrapping_add(1),
-            Cause::Replaced => left.replaced = left.replaced.wrapping_add(1),
-            Cause::Evicted => left.evicted = left.evicted.wrapping_add(1),
-            _ => left.dropped = left.dropped.wrapping_add(1),
-        }
         if matches!(gone.cause, Cause::Included | Cause::Stale) {
             shelf.rest(gone.tx, height);
         } else {
@@ -414,7 +379,6 @@ pub fn settle<'a>(pool: &mut Pool, shelf: &mut Shelf, added: impl Iterator<Item 
             let _ = shelf.wake(&tx.hash);
         }
     }
-    left
 }
 
 #[never_panics]
@@ -534,24 +498,6 @@ pub fn advance(pool: &mut Pool, step: &Step, now: u64, touched: &[(Address, Acco
 }
 
 #[never_panics]
-pub fn cells_of(tx: &Vetted, mask: u128) -> Option<(u128, Vec<u8>)> {
-    let sidecar = tx.sidecar.as_ref()?;
-    if sidecar.version == 0 {
-        return None;
-    }
-    let found = sidecar.columns & mask;
-    let mut out: Vec<u8> = Vec::with_capacity(sidecar.count().saturating_mul(found.count_ones() as usize).saturating_mul(kzg::cells::BYTES_PER_CELL));
-    for index in 0..sidecar.count() {
-        for column in 0..kzg::cells::COLUMNS {
-            if found >> column & 1 == 1 {
-                out.extend_from_slice(sidecar.cell(index, column)?);
-            }
-        }
-    }
-    Some((found, out))
-}
-
-#[never_panics]
 pub fn ready(pool: &Pool) -> Vec<(i128, Arc<Vetted>, bool)> {
     let mut all: Vec<(i128, Arc<Vetted>, bool)> = Vec::new();
     let law = *pool.law();
@@ -574,26 +520,26 @@ pub fn known(mut all: Vec<(i128, Arc<Vetted>, bool)>, most: usize) -> Vec<Note> 
 }
 
 #[never_panics]
-pub fn status(pool: &Pool, waiting: usize) -> Status {
-    let mut status = Status {
-        pending: 0,
-        queued: 0,
-        blob_txs: 0,
-        bytes: 0,
-        blob_bytes: 0,
-        blobs: 0,
-        resting: 0,
-        waiting: waiting as u64,
-        accepted: 0,
-        refused: 0,
-        replaced: 0,
-        evicted: 0,
-        included: 0,
-        dropped: 0,
-        changes: 0,
-    };
+pub fn status(pool: &Pool, shelf: &Shelf, memory: &Memory, waiting: usize, changes: u64) -> Status {
     let (_, bytes, blob_txs, blob_bytes) = pool.size();
-    pool.each(|_, ready| if ready { status.pending = status.pending.wrapping_add(1) } else { status.queued = status.queued.wrapping_add(1) });
-    (status.bytes, status.blob_txs, status.blob_bytes) = (bytes as u64, blob_txs as u64, blob_bytes as u64);
-    status
+    let counts = pool.counts();
+    let (blobs, resting) = shelf.sizes();
+    let [included, replaced, evicted, stale, unlawful, gapped, old, invalid] = *pool.left();
+    Status {
+        pending: counts.pending as u64,
+        queued: counts.queued as u64,
+        blob_txs: blob_txs as u64,
+        bytes: bytes as u64,
+        blob_bytes: blob_bytes as u64,
+        blobs: blobs as u64,
+        resting: resting as u64,
+        waiting: waiting as u64,
+        accepted: memory.accepted,
+        refused: memory.refusals,
+        replaced,
+        evicted,
+        included,
+        dropped: stale.wrapping_add(unlawful).wrapping_add(gapped).wrapping_add(old).wrapping_add(invalid),
+        changes,
+    }
 }

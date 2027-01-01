@@ -6,7 +6,6 @@ rattle_library(
         "@rattle//library/std",
         "//crates/keyed",
         "//crates/executor",
-        "//crates/sched",
         "//crates/evm",
         "//crates/types",
         "//crates/chainspec",
@@ -14,6 +13,9 @@ rattle_library(
         "//crates/fastlz",
         "//crates/u256",
         "//crates/keccak",
+        "//crates/hex",
+        "//crates/node",
+        "//crates/sched",
         "//crates/txpool",
     ],
 )

@@ -16,8 +16,11 @@ from Rattle.ethereum.crate.needs use
     listed-run_served-closure-3-FnOnce-call_once-serve-allowed-goal,
     listed-run_served-plan-run-allowed-goal,
     listed-run_served-settle-allowed-goal,
-    scheduled-run_crewed-execute_framed_crewed-done-allowed-goal,
-    scheduled-run_scheduled-execute_framed-done-allowed-goal
+    scheduled-run_crewed-execute-allowed-goal,
+    scheduled-run_crewed-new-allowed-goal,
+    scheduled-run_crewed-new-plan-allowed-goal,
+    scheduled-run_scheduled-execute_scoped-allowed-goal,
+    scheduled-run_scheduled-new-plan-allowed-goal
 from Rattle.ethereum.specs use relocked, unmarked
 from Rattle.evm.contracts use types-Bytecode-read-Hidden as Hidden
 from Rattle.std.contracts use
@@ -57,8 +60,17 @@ listed-run_served-plan-run-allowed _ _ = λ _. inr (inr (inl relocked))
 pub listed-run_served-settle-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → listed-run_served-settle-allowed-goal {𝓁}
 listed-run_served-settle-allowed _ _ = λ _. inr (inr (inl relocked))
 
-pub scheduled-run_scheduled-execute_framed-done-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → scheduled-run_scheduled-execute_framed-done-allowed-goal {𝓁}
-scheduled-run_scheduled-execute_framed-done-allowed _ _ = λ _. inr (inl unmarked)
+pub scheduled-run_scheduled-new-plan-allowed {𝓁} : ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → scheduled-run_scheduled-new-plan-allowed-goal {𝓁}
+scheduled-run_scheduled-new-plan-allowed _ _ = λ _. inr (inl unmarked)
 
-pub scheduled-run_crewed-execute_framed_crewed-done-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃deques : Deques {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → scheduled-run_crewed-execute_framed_crewed-done-allowed-goal {𝓁}
-scheduled-run_crewed-execute_framed_crewed-done-allowed _ _ = λ _. inr (inl unmarked)
+pub scheduled-run_scheduled-execute_scoped-allowed {𝓁} : ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → scheduled-run_scheduled-execute_scoped-allowed-goal {𝓁}
+scheduled-run_scheduled-execute_scoped-allowed _ _ = λ _. inr (inl unmarked)
+
+pub scheduled-run_crewed-new-plan-allowed {𝓁} : ⦃deques : Deques {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → scheduled-run_crewed-new-plan-allowed-goal {𝓁}
+scheduled-run_crewed-new-plan-allowed _ _ = λ _. inr (inl unmarked)
+
+pub scheduled-run_crewed-execute-allowed {𝓁} : ⦃deques : Deques {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → scheduled-run_crewed-execute-allowed-goal {𝓁}
+scheduled-run_crewed-execute-allowed _ _ = λ _. inr (inl unmarked)
+
+pub scheduled-run_crewed-new-allowed {𝓁} : ⦃deques : Deques {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃arc : ArcDyn {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → scheduled-run_crewed-new-allowed-goal {𝓁}
+scheduled-run_crewed-new-allowed _ _ = λ _. inr (inl unmarked)

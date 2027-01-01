@@ -28,11 +28,7 @@ impl<T> Journal<T> {
     }
 
     pub fn push(&mut self, entry: T) {
-        let full = match self.chunks.last() {
-            Some(last) => last.len() >= CHUNK,
-            None => true,
-        };
-        if full {
+        if self.chunks.last().is_none_or(|last| last.len() >= CHUNK) {
             self.chunks.push(Vec::with_capacity(CHUNK));
         }
         if let Some(last) = self.chunks.last_mut() {
@@ -60,8 +56,7 @@ impl<T> Journal<T> {
     }
 
     pub fn forget_before(&mut self, mark: usize) {
-        let end = self.mark();
-        let mark = if mark > end { end } else { mark };
+        let mark = mark.min(self.mark());
         if mark <= self.floor {
             return;
         }
@@ -74,21 +69,12 @@ impl<T> Journal<T> {
             } else if chunk.len() <= left {
                 left = left.saturating_sub(chunk.len());
             } else {
-                let mut rest: Vec<T> = Vec::with_capacity(CHUNK);
-                for (at, entry) in chunk.into_iter().enumerate() {
-                    if at >= left {
-                        rest.push(entry);
-                    }
-                }
+                kept.push(chunk.into_iter().skip(left).collect());
                 left = 0;
-                kept.push(rest);
             }
         }
         self.chunks = kept;
         self.held = self.held.saturating_sub(gone);
         self.floor = mark;
-        if self.chunks.is_empty() {
-            self.chunks = Vec::new();
-        }
     }
 }

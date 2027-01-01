@@ -1,23 +1,17 @@
 use std::sync::Arc;
 
-use crate::code::CodeStore;
-use crate::codec::{AccountValue, LOCATOR_EXTENT, LOCATOR_INLINE, LOCATOR_NONE, LOCATOR_SMALL, Locator, PAGE_SIZE, compare, decode_account, decode_word, inline_blob, key32};
-use crate::io::{CORRUPT_BASE, CORRUPT_CODE, CORRUPT_PAGE, CORRUPT_SEGMENT, Error, io, path, read_full};
+use crate::cidx::IndexFile;
+use crate::code::{CodeBase, CodeStore};
+use crate::codec::{AccountValue, PAGE_SIZE};
+use crate::io::{CORRUPT_BASE, CORRUPT_PAGE, CORRUPT_SEGMENT, Error, File, READ, locked, read_full};
 use crate::map::Shared;
 use crate::page;
+use crate::segment::Segment;
+use crate::view::{Cursor, Held, LONGEST_CHAIN, Miss, StoreRead};
 use pagemap::number::{in_base, slot_of};
-use crate::segment::{Layout, Segment, fraction, full_key, head, skip};
-use crate::store::{blob_find, coded_entry};
-use sys::numbers::{AT_FDCWD, ENOENT, O_CLOEXEC, O_RDONLY};
 use u256::U256;
 
-const LONGEST_CHAIN: usize = 1024;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Glance<T> {
-    Ready(T),
-    Superseded,
-}
+const MOST_HELD: usize = 2 * LONGEST_CHAIN + 2;
 
 #[derive(Clone)]
 pub struct CheckpointState {
@@ -28,12 +22,6 @@ pub struct CheckpointState {
     pub(crate) small: Segment,
 }
 
-impl CheckpointState {
-    pub fn settle(&self) -> CheckpointState {
-        self.clone()
-    }
-}
-
 pub enum CheckpointEvent {
     Starting(Arc<CheckpointState>),
     Finished { lsn: u64 },
@@ -41,340 +29,133 @@ pub enum CheckpointEvent {
 
 pub type CheckpointHook = Arc<dyn Fn(CheckpointEvent) + Send + Sync>;
 
-fn open_present(prefix: &[u8], suffix: &[u8], missing: Error) -> Result<i32, Error> {
-    let name = path(prefix, suffix);
-    match sys::file::openat(AT_FDCWD, name.as_slice(), O_RDONLY | O_CLOEXEC, 0) {
-        Ok(fd) => Ok(fd),
-        Err(errno) => Err(if errno.0 == ENOENT { missing } else { Error::Io(errno.0) }),
+pub struct Layer {
+    pub prefix: Vec<u8>,
+    pub pages: File,
+    pub code: File,
+    pub code_len: u64,
+}
+
+impl Layer {
+    pub fn open(prefix: &[u8], code_len: u64, flags: i64) -> Result<Layer, Error> {
+        let pages = File::open(prefix, b".pages", flags)?.ok_or(Error::Corrupt(CORRUPT_BASE))?;
+        let code = File::open(prefix, b".code", READ)?.ok_or(Error::Corrupt(CORRUPT_BASE))?;
+        Ok(Layer { prefix: prefix.to_vec(), pages, code, code_len })
+    }
+
+    pub fn code_base(&self) -> Result<CodeBase, Error> {
+        Ok(CodeBase { fd: self.code.0, len: self.code_len, index: IndexFile::open(self.prefix.as_slice(), READ)? })
     }
 }
 
 pub struct Snapshot {
-    pages_fd: i32,
-    base_pages_fd: i32,
+    pages: File,
     shared: Arc<Shared>,
-    code_fd: i32,
-    base_code_fd: i32,
     code: std::sync::RwLock<CodeStore>,
+    _code_file: File,
+    base: Option<Layer>,
 }
 
-impl Drop for Snapshot {
-    fn drop(&mut self) {
-        if self.pages_fd >= 0 {
-            let _ = sys::file::close(self.pages_fd);
+struct Visit<'a> {
+    snapshot: &'a Snapshot,
+    state: &'a CheckpointState,
+    held: Held,
+}
+
+impl Visit<'_> {
+    fn load(&self, id: u64) -> Result<Box<[u8; PAGE_SIZE]>, Error> {
+        let Snapshot { shared, pages, base, .. } = self.snapshot;
+        let word = shared.word_at(self.state.seq, id);
+        let file = if in_base(word) { base.as_ref().map(|base| &base.pages) } else { Some(pages) };
+        let Some(file) = file.filter(|_| word != 0) else { return Err(Error::Superseded) };
+        let mut bytes = Box::new([0u8; PAGE_SIZE]);
+        let got = read_full(file.0, bytes.as_mut_slice(), slot_of(word) * PAGE_SIZE as u64)?;
+        if got != PAGE_SIZE || !page::verify(bytes.as_slice(), id) || page::lsn(bytes.as_slice()) > self.state.lsn {
+            return Err(Error::Superseded);
         }
-        if self.base_pages_fd >= 0 {
-            let _ = sys::file::close(self.base_pages_fd);
-        }
-        if self.code_fd >= 0 {
-            let _ = sys::file::close(self.code_fd);
-        }
-        if self.base_code_fd >= 0 {
-            let _ = sys::file::close(self.base_code_fd);
+        page::check_entries(bytes.as_slice()).ok_or(Error::Corrupt(CORRUPT_PAGE))?;
+        Ok(bytes)
+    }
+
+    fn settle<T>(&mut self, mut look: impl FnMut(&StoreRead<'_, Held>) -> Result<T, Miss>) -> Result<T, Error> {
+        loop {
+            self.snapshot.shared.check_fault()?;
+            match look(&StoreRead::new(&self.held, self.state.accounts, self.state.small)) {
+                Ok(value) => return Ok(value),
+                Err(Miss::Need(id)) => {
+                    let bytes = self.load(id)?;
+                    if self.held.0.len() >= MOST_HELD {
+                        self.held.0.clear();
+                    }
+                    self.held.0.insert(id, bytes);
+                }
+                Err(Miss::Corrupt) => return Err(Error::Corrupt(CORRUPT_SEGMENT)),
+            }
         }
     }
 }
 
-fn beyond(bytes: &[u8], suffix: &[u8]) -> bool {
-    let count = page::count(bytes);
-    page::next(bytes) != 0 && (count == 0 || compare(suffix, page::key_at(bytes, count - 1)) > 0)
-}
-
 impl Snapshot {
-    pub fn open(prefix: &[u8], base_prefix: Option<&[u8]>, code_len: u64, base_code_len: u64, shared: Arc<Shared>) -> Result<Snapshot, Error> {
-        let mut snapshot = Snapshot {
-            pages_fd: -1,
-            base_pages_fd: -1,
-            shared,
-            code_fd: -1,
-            base_code_fd: -1,
-            code: std::sync::RwLock::new(CodeStore::empty()),
-        };
-        snapshot.pages_fd = open_present(prefix, b".pages".as_slice(), Error::Missing)?;
-        snapshot.code_fd = open_present(prefix, b".code".as_slice(), Error::Missing)?;
-        let mut base_index: Option<Vec<u8>> = None;
-        if let Some(base) = base_prefix {
-            snapshot.base_pages_fd = open_present(base, b".pages".as_slice(), Error::Corrupt(CORRUPT_BASE))?;
-            snapshot.base_code_fd = open_present(base, b".code".as_slice(), Error::Corrupt(CORRUPT_BASE))?;
-            base_index = Some(path(base, b".cidx".as_slice()));
-        }
-        let own_index = path(prefix, b".cidx".as_slice());
-        let base_index = match &base_index {
-            Some(name) => Some(name.as_slice()),
-            None => None,
-        };
-        let code = CodeStore::open_readonly(snapshot.code_fd, code_len, snapshot.base_code_fd, base_code_len, Some(own_index.as_slice()), base_index)?;
-        snapshot.code = std::sync::RwLock::new(code);
-        Ok(snapshot)
+    pub fn open(prefix: &[u8], base: Option<Layer>, code_len: u64, shared: Arc<Shared>) -> Result<Snapshot, Error> {
+        let pages = File::open(prefix, b".pages", READ)?.ok_or(Error::Missing)?;
+        let code_file = File::open(prefix, b".code", READ)?.ok_or(Error::Missing)?;
+        let code_base = base.as_ref().map(Layer::code_base).transpose()?;
+        let mut code = CodeStore::open_over(code_file.0, code_len, IndexFile::open(prefix, READ)?, code_base)?;
+        code.close_indexes();
+        Ok(Snapshot { pages, shared, code: std::sync::RwLock::new(code), _code_file: code_file, base })
     }
 
     pub fn advance_code(&self, new_len: u64) -> Result<(), Error> {
         self.shared.check_fault()?;
-        let mut guard = match self.code.write() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut guard = locked(self.code.write());
         guard.advance_readonly(new_len)
     }
 
     pub fn code(&self, hash: &[u8; 32], out: &mut Vec<u8>) -> Result<bool, Error> {
         self.shared.check_fault()?;
-        let guard = match self.code.read() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let guard = locked(self.code.read());
         guard.get(hash, out)
     }
 
-    fn load_page(&self, state: &CheckpointState, kind: u8, skipped: usize, id: u64, buf: &mut [u8; PAGE_SIZE]) -> Result<bool, Error> {
-        self.shared.check_fault()?;
-        let word = self.shared.word_at(state.seq, id);
-        if word == 0 || (in_base(word) && self.base_pages_fd < 0) {
-            return Ok(false);
-        }
-        let fd = if in_base(word) { self.base_pages_fd } else { self.pages_fd };
-        let offset = slot_of(word) * PAGE_SIZE as u64;
-        let got = read_full(fd, buf.as_mut_slice(), offset)?;
-        if got != PAGE_SIZE {
-            return Ok(false);
-        }
-        if !page::verify(buf.as_slice(), id) {
-            return Ok(false);
-        }
-        if page::lsn(buf.as_slice()) > state.lsn {
-            return Ok(false);
-        }
-        page::check_entries(buf.as_slice()).ok_or(Error::Corrupt(CORRUPT_PAGE))?;
-        if page::kind(buf.as_slice()) != kind || page::skip(buf.as_slice()) != skipped {
-            return Ok(false);
-        }
-        Ok(true)
+    fn visit<'a>(&'a self, state: &'a CheckpointState) -> Visit<'a> {
+        Visit { snapshot: self, state, held: Held::default() }
     }
 
-    fn find(&self, state: &CheckpointState, segment: &Segment, key: &[u8; 32], out: &mut Vec<u8>) -> Result<Glance<bool>, Error> {
-        let (mut id, size) = segment.home(key).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
-        let skipped = skip(size);
-        let suffix = key.get(skipped..).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
-        let mut buf = [0u8; PAGE_SIZE];
-        let mut hops: usize = 0;
-        loop {
-            if hops > LONGEST_CHAIN {
-                return Ok(Glance::Superseded);
-            }
-            hops += 1;
-            if !self.load_page(state, segment.kind, skipped, id, &mut buf)? {
-                return Ok(Glance::Superseded);
-            }
-            let bytes = buf.as_slice();
-            if beyond(bytes, suffix) {
-                id = page::next(bytes);
-                continue;
-            }
-            let (found, index) = page::search_near(bytes, suffix, fraction(size, head(key)));
-            if found {
-                out.clear();
-                out.extend_from_slice(page::value_at(bytes, index));
-                return Ok(Glance::Ready(true));
-            }
-            return Ok(Glance::Ready(false));
-        }
-    }
-
-    fn scan<F: FnMut(&[u8; 32], &[u8]) -> Result<bool, Error>>(&self, state: &CheckpointState, segment: &Segment, start: &[u8; 32], end: Option<&[u8; 32]>, mut visit: F) -> Result<Glance<()>, Error> {
-        let halves = segment.halves(start, end);
-        for half in [halves.old, halves.new] {
-            if let Some((layout, from, to)) = half {
-                match self.scan_layout(state, &layout, &from, to.as_ref(), &mut visit)? {
-                    Glance::Ready(true) => {}
-                    Glance::Ready(false) => return Ok(Glance::Ready(())),
-                    Glance::Superseded => return Ok(Glance::Superseded),
-                }
-            }
-        }
-        Ok(Glance::Ready(()))
-    }
-
-    fn scan_layout<F: FnMut(&[u8; 32], &[u8]) -> Result<bool, Error>>(&self, state: &CheckpointState, layout: &Layout, start: &[u8; 32], end: Option<&[u8; 32]>, visit: &mut F) -> Result<Glance<bool>, Error> {
-        let first = layout.bucket(start);
-        let last = layout.last_bucket(end);
-        let skipped = layout.skip();
-        let mut buf = [0u8; PAGE_SIZE];
-        let mut bucket = first;
-        while bucket <= last {
-            let mut id = layout.base + bucket;
-            let mut hops: usize = 0;
-            'chain: while id != 0 {
-                if hops > LONGEST_CHAIN || !self.load_page(state, layout.kind, skipped, id, &mut buf)? {
-                    return Ok(Glance::Superseded);
-                }
-                hops += 1;
-                let bytes = buf.as_slice();
-                let mut index = if bucket == first {
-                    page::search(bytes, start.get(skipped..).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?).1
-                } else {
-                    0
-                };
-                while index < page::count(bytes) {
-                    let key = full_key(layout.size, bucket, page::key_at(bytes, index)).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
-                    if end.is_some_and(|end| compare(key.as_slice(), end.as_slice()) >= 0) {
-                        break 'chain;
-                    }
-                    if !visit(&key, page::value_at(bytes, index))? {
-                        return Ok(Glance::Ready(false));
-                    }
-                    index += 1;
-                }
-                id = page::next(bytes);
-            }
-            bucket += 1;
-        }
-        Ok(Glance::Ready(true))
-    }
-
-    pub fn accounts_between(&self, state: &CheckpointState, start: &[u8; 32], end: Option<&[u8; 32]>, most: usize) -> Result<Glance<Vec<([u8; 32], AccountValue)>>, Error> {
-        let mut out: Vec<([u8; 32], AccountValue)> = Vec::new();
-        let done = self.scan(state, &state.accounts, start, end, |key, bytes| match decode_account(bytes) {
-            Some((value, _)) => {
-                out.push((*key, value));
-                Ok(out.len() <= most)
-            }
-            None => Err(Error::Corrupt(CORRUPT_SEGMENT)),
+    pub fn accounts_between(&self, state: &CheckpointState, start: &[u8; 32], end: Option<&[u8; 32]>, most: usize) -> Result<Vec<([u8; 32], AccountValue)>, Error> {
+        let (mut out, mut cursor) = (Vec::new(), Cursor::new(start));
+        self.visit(state).settle(|reader| {
+            reader.scan_accounts(&mut cursor, end, |key, value| {
+                out.push((*key, *value));
+                out.len() <= most
+            })
         })?;
-        if out.len() > most {
-            return Err(Error::TooLarge);
-        }
-        Ok(match done {
-            Glance::Ready(()) => Glance::Ready(out),
-            Glance::Superseded => Glance::Superseded,
-        })
+        if out.len() > most { Err(Error::TooLarge) } else { Ok(out) }
     }
 
-    pub fn slots_between(&self, state: &CheckpointState, account_key: &[u8; 32], ranges: &[([u8; 32], Option<[u8; 32]>)], most: usize) -> Result<Glance<Vec<Vec<([u8; 32], U256)>>>, Error> {
-        let mut out: Vec<Vec<([u8; 32], U256)>> = Vec::with_capacity(ranges.len());
-        let locator = match self.account_located(state, account_key)? {
-            Glance::Superseded => return Ok(Glance::Superseded),
-            Glance::Ready(Some((_, locator))) => locator,
-            Glance::Ready(None) => Locator::none(),
-        };
-        let word = |bytes: &[u8]| match decode_word(bytes) {
-            Some(word) => Ok(word),
-            None => Err(Error::Corrupt(CORRUPT_SEGMENT)),
-        };
-        let mut blob: Vec<u8> = Vec::new();
-        if locator.kind == LOCATOR_SMALL || locator.kind == LOCATOR_INLINE {
-            match self.packed(state, locator.kind, account_key, &mut blob)? {
-                Glance::Superseded => return Ok(Glance::Superseded),
-                Glance::Ready(true) => {}
-                Glance::Ready(false) => return Err(Error::Corrupt(CORRUPT_SEGMENT)),
-            }
-        } else if locator.kind != LOCATOR_NONE && locator.kind != LOCATOR_EXTENT {
-            return Err(Error::Corrupt(CORRUPT_SEGMENT));
-        }
-        for (start, end) in ranges.iter() {
-            let mut slots: Vec<([u8; 32], U256)> = Vec::new();
-            let mut at = 0usize;
-            while at < blob.len() {
-                let (_, key, value, next) = match coded_entry(blob.as_slice(), at) {
-                    Some(entry) => entry,
-                    None => return Err(Error::Corrupt(CORRUPT_SEGMENT)),
-                };
-                at = next;
-                if compare(key, start.as_slice()) >= 0 && !end.as_ref().is_some_and(|end| compare(key, end.as_slice()) >= 0) {
-                    slots.push((key32(key), word(value)?));
-                }
-            }
-            if locator.kind == LOCATOR_EXTENT {
-                let segment = locator.segment();
-                let done = self.scan(state, &segment, start, end.as_ref(), |key, bytes| {
-                    slots.push((*key, word(bytes)?));
-                    Ok(slots.len() <= most)
-                })?;
-                if done == Glance::Superseded {
-                    return Ok(Glance::Superseded);
-                }
-            }
+    pub fn slots_between(&self, state: &CheckpointState, account_key: &[u8; 32], ranges: &[([u8; 32], Option<[u8; 32]>)], most: usize) -> Result<Vec<Vec<([u8; 32], U256)>>, Error> {
+        let mut visit = self.visit(state);
+        let mut out = Vec::with_capacity(ranges.len());
+        for (start, end) in ranges {
+            let (mut slots, mut cursor) = (Vec::new(), Cursor::new(start));
+            visit.settle(|reader| {
+                reader.scan_storage(account_key, &mut cursor, end.as_ref(), |key, value| {
+                    slots.push((*key, value));
+                    slots.len() <= most
+                })
+            })?;
             if slots.len() > most {
                 return Err(Error::TooLarge);
             }
             out.push(slots);
         }
-        Ok(Glance::Ready(out))
+        Ok(out)
     }
 
-    fn packed(&self, state: &CheckpointState, kind: u8, account_key: &[u8; 32], blob: &mut Vec<u8>) -> Result<Glance<bool>, Error> {
-        let home = if kind == LOCATOR_INLINE { &state.accounts } else { &state.small };
-        let found = self.find(state, home, account_key, blob)?;
-        if kind == LOCATOR_INLINE && found == Glance::Ready(true) {
-            let inner = match inline_blob(blob.as_slice()) {
-                Some(inner) => inner.to_vec(),
-                None => return Err(Error::Corrupt(CORRUPT_SEGMENT)),
-            };
-            *blob = inner;
-        }
-        Ok(found)
+    pub fn account_hashed(&self, state: &CheckpointState, key: &[u8; 32]) -> Result<Option<AccountValue>, Error> {
+        self.visit(state).settle(|reader| Ok(reader.account(key)?.map(|(value, _)| value)))
     }
 
-    pub fn account_located(&self, state: &CheckpointState, key: &[u8; 32]) -> Result<Glance<Option<(AccountValue, Locator)>>, Error> {
-        self.shared.check_fault()?;
-        let mut raw = Vec::new();
-        match self.find(state, &state.accounts, key, &mut raw)? {
-            Glance::Superseded => Ok(Glance::Superseded),
-            Glance::Ready(false) => Ok(Glance::Ready(None)),
-            Glance::Ready(true) => match decode_account(raw.as_slice()) {
-                Some(found) => Ok(Glance::Ready(Some(found))),
-                None => Err(Error::Corrupt(CORRUPT_SEGMENT)),
-            },
-        }
-    }
-
-    pub fn account(&self, state: &CheckpointState, address: &[u8; 20]) -> Result<Glance<Option<AccountValue>>, Error> {
-        let key = keccak::keccak256_20(address);
-        match self.account_located(state, &key)? {
-            Glance::Superseded => Ok(Glance::Superseded),
-            Glance::Ready(Some((value, _))) => Ok(Glance::Ready(Some(value))),
-            Glance::Ready(None) => Ok(Glance::Ready(None)),
-        }
-    }
-
-    pub fn slot(&self, state: &CheckpointState, address: &[u8; 20], slot: &[u8; 32]) -> Result<Glance<U256>, Error> {
-        let account_key = keccak::keccak256_20(address);
-        let slot_key = keccak::keccak256_32(slot);
-        self.slot_hashed(state, &account_key, &slot_key)
-    }
-
-    pub fn slot_hashed(&self, state: &CheckpointState, account_key: &[u8; 32], slot_key: &[u8; 32]) -> Result<Glance<U256>, Error> {
-        self.shared.check_fault()?;
-        let locator = match self.account_located(state, account_key)? {
-            Glance::Superseded => return Ok(Glance::Superseded),
-            Glance::Ready(Some((_, locator))) => locator,
-            Glance::Ready(None) => return Ok(Glance::Ready(U256::ZERO)),
-        };
-        let mut raw = Vec::new();
-        if locator.kind == LOCATOR_SMALL || locator.kind == LOCATOR_INLINE {
-            match self.packed(state, locator.kind, account_key, &mut raw)? {
-                Glance::Superseded => return Ok(Glance::Superseded),
-                Glance::Ready(false) => return Err(Error::Corrupt(CORRUPT_SEGMENT)),
-                Glance::Ready(true) => match blob_find(raw.as_slice(), slot_key) {
-                    Ok(Some(value)) => match decode_word(value) {
-                        Some(word) => return Ok(Glance::Ready(word)),
-                        None => return Err(Error::Corrupt(CORRUPT_SEGMENT)),
-                    },
-                    Ok(None) => return Ok(Glance::Ready(U256::ZERO)),
-                    Err(_) => return Err(Error::Corrupt(CORRUPT_SEGMENT)),
-                },
-            }
-        }
-        if locator.kind != LOCATOR_EXTENT {
-            return if locator.kind == LOCATOR_NONE { Ok(Glance::Ready(U256::ZERO)) } else { Err(Error::Corrupt(CORRUPT_SEGMENT)) };
-        }
-        let segment = locator.segment();
-        match self.find(state, &segment, slot_key, &mut raw)? {
-            Glance::Superseded => Ok(Glance::Superseded),
-            Glance::Ready(false) => Ok(Glance::Ready(U256::ZERO)),
-            Glance::Ready(true) => match decode_word(raw.as_slice()) {
-                Some(word) => Ok(Glance::Ready(word)),
-                None => Err(Error::Corrupt(CORRUPT_SEGMENT)),
-            },
-        }
+    pub fn slot_hashed(&self, state: &CheckpointState, account_key: &[u8; 32], slot_key: &[u8; 32]) -> Result<U256, Error> {
+        self.visit(state).settle(|reader| reader.slot_hashed(account_key, slot_key))
     }
 }

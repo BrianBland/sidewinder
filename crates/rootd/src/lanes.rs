@@ -1,692 +1,525 @@
-use crate::cell::{CellHasher, CellRef};
-use crate::memo::{Leaf, LeafValue, MemoKey, Shelf};
+use crate::memo::{Leaf, LeafValue, MemoKey, Shelf, cell_key};
 use crate::state::Error;
 use crate::strip::Strip;
 use crate::subtrie::{prefix_end, prefix_start, MAX_DEPTH, TAG_EMPTY};
 use coil::changes::SlotChange;
 use coil::frontier::TrieRead;
-use coil::view::{Miss, StoreRead};
-use coil::AccountValue;
-use roots::lanes::{append_range, climb_all, lay_write, root_ref_of, split_close_core, Climb, FrontierRead};
+use coil::view::{Cursor, Miss, StoreRead};
+use coil::{AccountValue, Leaves};
+use roots::lanes::{Climb, Desk, FrontierRead, Merge};
 use std::sync::atomic::{AtomicUsize, Ordering as Memory};
 use u256::U256;
 
-pub use roots::lanes::{
-    fold_cell, merge_accounts, merge_storage, resolve, split_leaf, AccountMerge, AccountOverlay, SlotMerge, Write, MODE_DELETE, MODE_INHERIT, MODE_SET,
-};
-pub use roots::subtrie::ref_entry;
+pub use roots::lanes::{AccountEntry, Change, Span, Wanted, Write};
 
 const WINDOW: usize = 1 << 14;
+const LARGE: u64 = 1 << 16;
 
 #[derive(Clone, Copy)]
-struct Reader<'a>(TrieRead<'a>);
+pub enum Tops<'a> {
+    Blank,
+    Arena(TrieRead<'a>),
+}
 
-impl FrontierRead for Reader<'_> {
+impl FrontierRead for Tops<'_> {
     fn get(&self, level: usize, index: usize) -> (u8, [u8; 32]) {
-        let (tag, bytes) = self.0.get(level, index);
+        let Tops::Arena(trie) = self else { return (TAG_EMPTY, [0u8; 32]) };
+        let (tag, bytes) = trie.get(level, index);
         match bytes.first_chunk::<32>() {
-            Some(arr) => (tag, *arr),
+            Some(bytes) => (tag, *bytes),
             None => {
-                self.0.trip_fault();
+                trie.trip_fault();
                 (TAG_EMPTY, [0u8; 32])
             }
         }
     }
 
     fn children(&self, level: usize, index: usize, tags: &mut [u8; 16], refs: &mut [u8; 512]) {
-        let (base_tags, base_refs) = self.0.children(level, index);
-        if let (Some(t), Some(r)) = (base_tags.first_chunk::<16>(), base_refs.first_chunk::<512>()) {
-            *tags = *t;
-            *refs = *r;
-        } else {
-            self.0.trip_fault();
-            tags.fill(TAG_EMPTY);
-            refs.fill(0);
+        tags.fill(TAG_EMPTY);
+        refs.fill(0);
+        let Tops::Arena(trie) = self else { return };
+        let (some, bytes) = trie.children(level, index);
+        match (some.first_chunk::<16>(), bytes.first_chunk::<512>()) {
+            (Some(some), Some(bytes)) => {
+                *tags = *some;
+                *refs = *bytes;
+            }
+            _ => trie.trip_fault(),
         }
     }
 }
 
-fn lay_storage(strip: &mut Strip<U256>, reads: &StoreRead, account: &[u8; 32], prefix: usize, depth: usize, slots: &[SlotChange]) -> Result<(u64, u64), Miss> {
-    let mut merge = SlotMerge::new(strip, slots);
-    let scanned = reads.scan_storage(account, &prefix_start(prefix, depth), prefix_end(prefix, depth).as_ref(), |key, value| {
-        merge.leaf(key, value);
-        true
-    });
-    if let Err(miss) = scanned {
-        strip.drop_open();
-        return Err(miss);
-    }
-    Ok(merge.finish(depth))
+pub enum Reads<'a, 'b> {
+    View(&'a StoreRead<'b>),
+    Store(&'a mut dyn Leaves),
 }
 
-fn lay_accounts(strip: &mut Strip<AccountValue>, reads: &StoreRead, prefix: usize, depth: usize, overlay: &mut [AccountOverlay]) -> Result<(u64, u64), Miss> {
-    let mut merge = AccountMerge::new(strip, overlay);
-    let scanned = reads.scan_accounts(&prefix_start(prefix, depth), prefix_end(prefix, depth).as_ref(), |key, value| {
-        merge.leaf(key, value);
-        true
-    });
-    if let Err(miss) = scanned {
-        strip.drop_open();
-        return Err(miss);
+pub enum Halt {
+    Away,
+    Large,
+    Failed(Error),
+}
+
+impl From<Miss> for Halt {
+    fn from(miss: Miss) -> Halt {
+        match miss {
+            Miss::Need(_) => Halt::Away,
+            Miss::Corrupt => Halt::Failed(Error::Corrupt),
+        }
     }
-    Ok(merge.finish(depth))
+}
+
+impl From<coil::Error> for Halt {
+    fn from(error: coil::Error) -> Halt {
+        Halt::Failed(Error::Store(error))
+    }
+}
+
+pub struct Shelves {
+    accounts: Shelf<AccountValue>,
+    slots: Shelf<U256>,
+}
+
+impl Shelves {
+    pub fn new(budget: usize) -> Shelves {
+        Shelves { accounts: Shelf::new(budget / 3), slots: Shelf::new(budget / 3 * 2) }
+    }
+
+    pub fn trim(&self) {
+        self.accounts.trim();
+        self.slots.trim();
+    }
+}
+
+pub trait Kind: LeafValue + 'static {
+    type Change: Change<Self> + 'static;
+    fn account(owner: &[u8; 32]) -> Option<&[u8; 32]>;
+    fn scan<F: FnMut(&[u8; 32], Self) -> bool>(reads: &mut Reads, owner: &[u8; 32], start: &[u8; 32], end: Option<&[u8; 32]>, visit: F) -> Result<(), Halt>;
+    fn strip(lane: &mut Lane) -> &mut Strip<Self>;
+    fn shelf(shelves: &Shelves) -> &Shelf<Self>;
+}
+
+impl Kind for AccountValue {
+    type Change = AccountEntry;
+
+    fn account(_owner: &[u8; 32]) -> Option<&[u8; 32]> {
+        None
+    }
+
+    fn scan<F: FnMut(&[u8; 32], Self) -> bool>(reads: &mut Reads, _owner: &[u8; 32], start: &[u8; 32], end: Option<&[u8; 32]>, mut visit: F) -> Result<(), Halt> {
+        match reads {
+            Reads::View(view) => view.scan_accounts(&mut Cursor::new(start), end, |key, value| visit(key, *value)).map_err(Halt::from),
+            Reads::Store(store) => store.scan_accounts(start, end, &mut |key, value| visit(key, *value)).map_err(Halt::from),
+        }
+    }
+
+    fn strip(lane: &mut Lane) -> &mut Strip<Self> {
+        &mut lane.accounts
+    }
+
+    fn shelf(shelves: &Shelves) -> &Shelf<Self> {
+        &shelves.accounts
+    }
+}
+
+impl Kind for U256 {
+    type Change = SlotChange;
+
+    fn account(owner: &[u8; 32]) -> Option<&[u8; 32]> {
+        Some(owner)
+    }
+
+    fn scan<F: FnMut(&[u8; 32], Self) -> bool>(reads: &mut Reads, owner: &[u8; 32], start: &[u8; 32], end: Option<&[u8; 32]>, mut visit: F) -> Result<(), Halt> {
+        match reads {
+            Reads::View(view) => view.scan_storage(owner, &mut Cursor::new(start), end, visit).map_err(Halt::from),
+            Reads::Store(store) => store.scan_storage(owner, start, end, &mut visit).map_err(Halt::from),
+        }
+    }
+
+    fn strip(lane: &mut Lane) -> &mut Strip<Self> {
+        &mut lane.slots
+    }
+
+    fn shelf(shelves: &Shelves) -> &Shelf<Self> {
+        &shelves.slots
+    }
 }
 
 pub struct Lane {
-    pub cells: CellHasher,
     pub slots: Strip<U256>,
     pub accounts: Strip<AccountValue>,
-    scratch: Vec<u8>,
-    nodes: Vec<u8>,
-    jobs: Vec<(usize, usize, u8, usize, usize)>,
-    refs: Vec<CellRef>,
+    desk: Desk,
 }
 
 impl Lane {
     pub fn new() -> Lane {
-        Lane { cells: CellHasher::new(), slots: Strip::new(), accounts: Strip::new(), scratch: Vec::new(), nodes: Vec::new(), jobs: Vec::new(), refs: Vec::new() }
+        Lane { slots: Strip::new(), accounts: Strip::new(), desk: Desk::new() }
     }
 
     pub fn is_broken(&self) -> bool {
-        self.cells.is_broken() || self.slots.is_broken() || self.accounts.is_broken()
+        self.slots.is_broken() || self.accounts.is_broken()
     }
 
-    pub fn leaves_hashed(&self) -> u64 {
-        self.cells.leaves_hashed + self.slots.leaves_hashed + self.accounts.leaves_hashed
+    fn hashed(&self) -> (u64, u64) {
+        (self.slots.leaves_hashed + self.accounts.leaves_hashed, self.slots.nodes_hashed + self.accounts.nodes_hashed + self.desk.nodes_hashed)
     }
-
-    pub fn nodes_hashed(&self) -> u64 {
-        self.cells.nodes_hashed + self.slots.nodes_hashed + self.accounts.nodes_hashed
-    }
-
-    pub fn fold_cell<V: LeafValue>(&mut self, leaves: Vec<Leaf<V>>, depth: usize) -> Result<(Vec<Leaf<V>>, CellRef, u64), Error> {
-        fold_cell(&mut self.cells, &mut self.refs, leaves, depth).ok_or(Error::Corrupt)
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Held {
-    Ask,
-    Store,
-    Hand,
-}
-
-pub struct SlotWork<V: LeafValue> {
-    pub prefix: usize,
-    pub key: MemoKey,
-    pub old: Vec<Leaf<V>>,
-    pub source: Held,
-    pub weight: usize,
-    pub keep: bool,
-    pub low: usize,
-    pub high: usize,
-}
-
-impl<V: LeafValue> SlotWork<V> {
-    pub fn ask(prefix: usize, key: MemoKey, weight: usize, low: usize, high: usize) -> SlotWork<V> {
-        SlotWork { prefix, key, old: Vec::new(), source: Held::Ask, weight: weight.saturating_add(high.saturating_sub(low)), keep: true, low, high }
-    }
-}
-
-pub struct TrieWork {
-    pub entry: usize,
-    pub account: [u8; 32],
-    pub id: u32,
-    pub depth: usize,
-    pub top: usize,
-    pub count: u64,
-    pub weight: usize,
-    pub items: Vec<SlotWork<U256>>,
-}
-
-pub struct AccountWork {
-    pub first: usize,
-    pub last: usize,
-    pub items: Vec<SlotWork<AccountValue>>,
-    pub early: Vec<SlotWork<AccountValue>>,
-    pub ready: Vec<Write>,
-}
-
-impl AccountWork {
-    pub fn put_off(&mut self, mut late: impl FnMut(&SlotWork<AccountValue>) -> bool) {
-        let (put, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.early).into_iter().partition(|item| late(item));
-        self.early = kept;
-        if !put.is_empty() {
-            self.items.extend(put);
-            self.items.sort_unstable_by_key(|item| item.low);
-        }
-    }
-}
-
-pub struct TrieDone<V: LeafValue> {
-    pub writes: Vec<Write>,
-    pub ranges: [(usize, usize); MAX_DEPTH + 1],
-    pub fresh: Vec<Option<Vec<Leaf<V>>>>,
-    pub lent: Lent<V>,
-    pub before: u64,
-    pub after: u64,
-    pub hashed: u64,
-    pub nodes: u64,
-    pub cell_nodes: u64,
-    pub error: Option<trie::Error>,
-    pub chained: bool,
-    pub scanned: u64,
-    pub found: u64,
-    pub miss: Option<Miss>,
-    pub overlay: Vec<AccountOverlay>,
-}
-
-impl<V: LeafValue> TrieDone<V> {
-    pub fn new() -> TrieDone<V> {
-        TrieDone {
-            writes: Vec::new(),
-            ranges: [(0usize, 0usize); MAX_DEPTH + 1],
-            fresh: Vec::new(),
-            lent: Vec::new(),
-            before: 0,
-            after: 0,
-            hashed: 0,
-            nodes: 0,
-            cell_nodes: 0,
-            error: None,
-            chained: false,
-            scanned: 0,
-            found: 0,
-            miss: None,
-            overlay: Vec::new(),
-        }
-    }
-
-    pub fn absorb(&mut self, other: TrieDone<V>) {
-        self.lent.extend(other.lent);
-        self.before += other.before;
-        self.after += other.after;
-        self.hashed += other.hashed;
-        self.nodes += other.nodes;
-        self.cell_nodes += other.cell_nodes;
-        self.scanned += other.scanned;
-        self.found += other.found;
-    }
-
-    pub fn root_ref(&self) -> Result<(u8, [u8; 32]), Error> {
-        root_ref_of(self.writes.as_slice(), &self.ranges).ok_or(Error::Corrupt)
-    }
-}
-
-fn finish_climbs<V: LeafValue>(climbs: Vec<Climb<Reader>>, dones: &mut [TrieDone<V>], live: &[usize]) -> Result<(), Error> {
-    if climbs.len() != live.len() {
-        return Err(Error::Corrupt);
-    }
-    for (climb, at) in climbs.into_iter().zip(live.iter()) {
-        let done = dones.get_mut(*at).ok_or(Error::Corrupt)?;
-        done.nodes += climb.nodes;
-        if climb.error.is_some() {
-            done.error = climb.error;
-            continue;
-        }
-        if climb.chained {
-            done.chained = true;
-            continue;
-        }
-        done.ranges = climb.view.ranges;
-        done.writes = climb.writes;
-    }
-    Ok(())
 }
 
 #[derive(Clone, Copy)]
-enum Laid {
-    Cell(usize),
-    Range(usize),
+pub enum Kept {
+    Never,
+    Whole,
+    Cells { trie: u32, generation: u32 },
 }
 
-pub type Lent<V> = Vec<(MemoKey, Vec<Leaf<V>>)>;
-
-fn borrow<'a, V: LeafValue>(shelf: &Shelf<V>, item: &'a SlotWork<V>, lent: &'a mut Lent<V>) -> Option<&'a [Leaf<V>]> {
-    match item.source {
-        Held::Hand => return Some(item.old.as_slice()),
-        Held::Store => return None,
-        Held::Ask => {}
-    }
-    lent.push((item.key, shelf.take(&item.key)?));
-    lent.last().map(|last| last.1.as_slice())
+pub struct Part<'a, V: Kind> {
+    pub slot: usize,
+    pub owner: [u8; 32],
+    pub kept: Kept,
+    pub tops: Tops<'a>,
+    pub depth: usize,
+    pub from: usize,
+    pub top: usize,
+    pub changes: &'a [V::Change],
+    pub spans: Vec<Span>,
+    pub ready: Vec<Write>,
 }
 
-fn settle<V: LeafValue>(shelf: &Shelf<V>, items: &[SlotWork<V>], done: &mut TrieDone<V>) -> Result<(), Error> {
-    if done.miss.is_some() || done.chained || done.error.is_some() {
-        return Ok(());
-    }
-    let fresh = std::mem::take(&mut done.fresh);
-    if fresh.len() != items.len() {
-        return Err(Error::Corrupt);
-    }
-    for (item, fresh) in items.iter().zip(fresh) {
-        if let Some(fresh) = fresh {
-            shelf.put(item.key, fresh);
+impl<V: Kind> Part<'_, V> {
+    pub fn memo_key(&self, span: &Span) -> Option<MemoKey> {
+        match self.kept {
+            Kept::Never => None,
+            Kept::Whole => Some(self.owner),
+            Kept::Cells { trie, generation } => Some(cell_key(trie, generation, self.depth, span.from)),
         }
     }
-    if done.lent.iter().map(|lent| lent.1.len()).sum::<usize>() >= WINDOW {
-        done.lent = Vec::new();
-    }
-    Ok(())
-}
 
-struct Laying<'a, V: LeafValue> {
-    cells: Vec<Vec<Leaf<V>>>,
-    depths: Vec<usize>,
-    laid: Vec<(usize, &'a SlotWork<V>, Laid)>,
-    leaves: usize,
-}
-
-impl<'a, V: LeafValue> Laying<'a, V> {
-    fn new(items: usize) -> Laying<'a, V> {
-        Laying { cells: Vec::new(), depths: Vec::new(), laid: Vec::with_capacity(items.min(WINDOW)), leaves: 0 }
+    pub fn cell(&self, cell: usize) -> Span {
+        let low = self.changes.partition_point(|change| crate::subtrie::prefix_of(change.key(), self.depth) < cell);
+        let high = self.changes.partition_point(|change| crate::subtrie::prefix_of(change.key(), self.depth) <= cell);
+        Span { from: cell, to: cell + 1, low, high }
     }
 
-    fn hash(
-        &mut self,
-        cells: &mut CellHasher,
-        refs: &mut Vec<CellRef>,
-        strip: &mut Strip<V>,
-        shelf: &Shelf<V>,
-        mut place: impl FnMut(usize, &SlotWork<V>, CellRef, Option<Vec<Leaf<V>>>) -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        if self.cells.len() != self.depths.len() || !cells.hash_cells(self.cells.as_mut_slice(), self.depths.as_slice(), refs) {
-            return Err(Error::Corrupt);
+    pub fn weight(&self) -> usize {
+        let each = if let Kept::Whole = self.kept { 48 } else { 8 };
+        self.spans.iter().map(|span| each + span.high - span.low).sum()
+    }
+}
+
+pub struct Folded<V: LeafValue> {
+    pub writes: Vec<Write>,
+    pub top_at: usize,
+    pub before: u64,
+    pub after: u64,
+    pub olds: Vec<(usize, Option<V>)>,
+}
+
+impl<V: LeafValue> Folded<V> {
+    fn new() -> Folded<V> {
+        Folded { writes: Vec::new(), top_at: 0, before: 0, after: 0, olds: Vec::new() }
+    }
+
+    pub fn tops(&self) -> Result<&[Write], Error> {
+        self.writes.get(self.top_at..).ok_or(Error::Corrupt)
+    }
+
+    pub fn absorb(&mut self, early: &Folded<V>) {
+        self.before += early.before;
+        self.after += early.after;
+        self.olds.extend_from_slice(early.olds.as_slice());
+    }
+}
+
+pub enum Outcome<V: LeafValue> {
+    Folded(Folded<V>),
+    Away(usize),
+    Large,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Tally {
+    pub cells: u64,
+    pub hits: u64,
+    pub scanned: u64,
+    pub rehung: u64,
+    pub leaves_hashed: u64,
+    pub nodes_hashed: u64,
+}
+
+impl Tally {
+    pub fn absorb(&mut self, other: &Tally) {
+        self.cells += other.cells;
+        self.hits += other.hits;
+        self.scanned += other.scanned;
+        self.rehung += other.rehung;
+        self.leaves_hashed += other.leaves_hashed;
+        self.nodes_hashed += other.nodes_hashed;
+    }
+}
+
+struct Laid {
+    part: usize,
+    range: usize,
+    cells: usize,
+    first: usize,
+    keep: Option<MemoKey>,
+}
+
+struct Rehung {
+    climb: usize,
+    at: usize,
+    range: usize,
+}
+
+struct Work<V: LeafValue> {
+    outcome: Outcome<V>,
+    fresh: Vec<(MemoKey, Vec<Leaf<V>>)>,
+    tally: Tally,
+}
+
+struct Bench<'a, 'b, 'c, 'd, V: Kind> {
+    lane: &'a mut Lane,
+    reads: Reads<'d, 'b>,
+    shelves: &'a Shelves,
+    parts: &'a [Part<'c, V>],
+    works: Vec<Work<V>>,
+    laid: Vec<Laid>,
+}
+
+impl<V: Kind> Bench<'_, '_, '_, '_, V> {
+    fn lay(&mut self, part: usize, span: &Span, base: usize, olds: &mut Vec<(usize, Option<V>)>) -> Result<(Laid, Tally, (u64, u64)), Halt> {
+        let job = self.parts.get(part).ok_or(Halt::Failed(Error::Corrupt))?;
+        let strip = V::strip(self.lane);
+        let shelf = V::shelf(self.shelves);
+        let range = strip.ranges();
+        let key = job.memo_key(span);
+        let held = key.as_ref().and_then(|key| shelf.get(key));
+        let mut merge = Merge::new(strip, job.changes, span, job.depth, base, olds);
+        let mut room = if let Kept::Whole = job.kept { LARGE } else { u64::MAX };
+        match &held {
+            Some(leaves) => leaves.iter().for_each(|leaf| merge.leaf(*leaf)),
+            None => {
+                let end = span.to.checked_sub(1).and_then(|last| prefix_end(last, job.depth));
+                let scanned = V::scan(&mut self.reads, &job.owner, &prefix_start(span.from, job.depth), end.as_ref(), |key, value| {
+                    merge.leaf(Leaf::fresh(*key, value));
+                    room -= 1;
+                    room > 0
+                });
+                if let Err(halt) = scanned.and(if room == 0 { Err(Halt::Large) } else { Ok(()) }) {
+                    merge.abandon();
+                    return Err(halt);
+                }
+            }
         }
+        let (before, after) = merge.finish();
+        let hit = held.is_some();
+        let tally = Tally { cells: 1, hits: (hit && before > 0) as u64, scanned: if hit { 0 } else { before }, ..Tally::default() };
+        let keep = key.filter(|key| hit || shelf.worth_keeping(key));
+        Ok((Laid { part, range, cells: span.to - span.from, first: span.from, keep }, tally, (before, after)))
+    }
+
+    fn lay_parts(&mut self) -> Result<(), Error> {
+        let parts = self.parts;
+        for (at, part) in parts.iter().enumerate() {
+            self.works.push(Work { outcome: Outcome::Folded(Folded::new()), fresh: Vec::new(), tally: Tally::default() });
+            let mut olds = Vec::new();
+            for span in part.spans.iter() {
+                let laid = self.lay(at, span, part.depth, &mut olds);
+                let work = self.works.get_mut(at).ok_or(Error::Corrupt)?;
+                match (laid, &mut work.outcome) {
+                    (Ok((laid, tally, (before, after))), Outcome::Folded(folded)) => {
+                        folded.before += before;
+                        folded.after += after;
+                        work.tally.absorb(&tally);
+                        self.laid.push(laid);
+                    }
+                    (Err(Halt::Away), _) => {
+                        work.outcome = Outcome::Away(span.from);
+                        break;
+                    }
+                    (Err(Halt::Large), _) => {
+                        work.outcome = Outcome::Large;
+                        break;
+                    }
+                    (Err(Halt::Failed(error)), _) => return Err(error),
+                    (Ok(_), Outcome::Away(_) | Outcome::Large) => return Err(Error::Corrupt),
+                }
+                if V::strip(self.lane).open() >= WINDOW {
+                    self.hash()?;
+                }
+            }
+            if let Some(Work { outcome: Outcome::Folded(folded), .. }) = self.works.get_mut(at) {
+                folded.olds = olds;
+            }
+        }
+        self.hash()
+    }
+
+    fn hash(&mut self) -> Result<(), Error> {
+        let strip = V::strip(self.lane);
         if !strip.hash() {
             return Err(Error::Corrupt);
         }
-        for &(owner, item, at) in self.laid.iter() {
-            let (cell, fresh) = match at {
-                Laid::Cell(at) => {
-                    let cell = *refs.get(at).ok_or(Error::Corrupt)?;
-                    let leaves = self.cells.get_mut(at).ok_or(Error::Corrupt)?;
-                    (cell, Some(std::mem::take(leaves)))
-                }
-                Laid::Range(at) => {
-                    let keep = if item.source == Held::Ask { shelf.worth_keeping(&item.key) } else { item.keep };
-                    let root = strip.root(at).ok_or(Error::Corrupt)?;
-                    let leaves = if keep { Some(strip.leaves(at).ok_or(Error::Corrupt)?) } else { None };
-                    (root, leaves)
-                }
-            };
-            place(owner, item, cell, fresh)?;
+        for laid in std::mem::take(&mut self.laid) {
+            let depth = self.parts.get(laid.part).ok_or(Error::Corrupt)?.depth;
+            let work = self.works.get_mut(laid.part).ok_or(Error::Corrupt)?;
+            let Outcome::Folded(folded) = &mut work.outcome else { continue };
+            for at in 0..laid.cells {
+                let cell = strip.root(laid.range + at).ok_or(Error::Corrupt)?;
+                folded.writes.push(Write::of(depth, laid.first + at, &cell));
+            }
+            if let Some(key) = laid.keep {
+                work.fresh.push((key, strip.leaves(laid.range).ok_or(Error::Corrupt)?));
+            }
         }
-        self.laid.clear();
-        self.cells.clear();
-        self.depths.clear();
-        self.leaves = 0;
+        strip.clear();
+        Ok(())
+    }
+
+    fn climb(&mut self) -> Result<(), Error> {
+        let mut climbs: Vec<Climb<Tops>> = Vec::new();
+        let mut owners: Vec<usize> = Vec::new();
+        for (at, (part, work)) in self.parts.iter().zip(self.works.iter_mut()).enumerate() {
+            let Outcome::Folded(folded) = &mut work.outcome else { continue };
+            if !part.ready.is_empty() {
+                folded.writes.extend_from_slice(part.ready.as_slice());
+                folded.writes.sort_unstable_by_key(|write| write.index);
+            }
+            if part.top < part.from {
+                climbs.push(Climb::new(part.tops, part.depth, part.from, part.top, std::mem::take(&mut folded.writes)).ok_or(Error::Corrupt)?);
+                owners.push(at);
+            }
+        }
+        if climbs.is_empty() {
+            return Ok(());
+        }
+        for level in (0..MAX_DEPTH).rev() {
+            if !self.lane.desk.climb(climbs.as_mut_slice(), level) {
+                return Err(Error::Corrupt);
+            }
+            self.rehang(climbs.as_mut_slice(), owners.as_slice())?;
+        }
+        for (climb, owner) in climbs.into_iter().zip(owners) {
+            if let Outcome::Folded(folded) = &mut self.works.get_mut(owner).ok_or(Error::Corrupt)?.outcome {
+                (folded.writes, folded.top_at) = climb.into_writes();
+            }
+        }
+        Ok(())
+    }
+
+    fn rehang(&mut self, climbs: &mut [Climb<Tops>], owners: &[usize]) -> Result<(), Error> {
+        let mut hung: Vec<Rehung> = Vec::new();
+        for (index, climb) in climbs.iter_mut().enumerate() {
+            for hang in std::mem::take(&mut climb.hangs) {
+                let owner = *owners.get(index).ok_or(Error::Corrupt)?;
+                let span = self.parts.get(owner).ok_or(Error::Corrupt)?.cell(hang.cell);
+                let laid = self.lay(owner, &span, hang.base, &mut Vec::new());
+                let work = self.works.get_mut(owner).ok_or(Error::Corrupt)?;
+                match laid {
+                    Ok((laid, some, _)) => {
+                        hung.push(Rehung { climb: index, at: hang.at, range: laid.range });
+                        work.tally.scanned += some.scanned;
+                        work.tally.rehung += 1;
+                    }
+                    Err(Halt::Away) => {
+                        work.outcome = Outcome::Away(hang.cell);
+                        climb.stop();
+                        break;
+                    }
+                    Err(Halt::Large) => return Err(Error::Corrupt),
+                    Err(Halt::Failed(error)) => return Err(error),
+                }
+            }
+        }
+        if hung.is_empty() {
+            return Ok(());
+        }
+        let strip = V::strip(self.lane);
+        if !strip.hash() {
+            return Err(Error::Corrupt);
+        }
+        for one in hung {
+            let cell = strip.root(one.range).filter(|cell| !cell.node.is_empty()).ok_or(Error::Corrupt)?;
+            if !climbs.get_mut(one.climb).is_some_and(|climb| climb.place(one.at, &cell.node)) {
+                return Err(Error::Corrupt);
+            }
+        }
         strip.clear();
         Ok(())
     }
 }
 
-pub fn run_storage(lane: &mut Lane, readers: &[Option<TrieRead>], reads: &StoreRead, shelf: &Shelf<U256>, slots: &[SlotChange], work: &[TrieWork], low: usize, high: usize) -> Result<Vec<(usize, Done)>, Error> {
-    let work = work.get(low..high).ok_or(Error::Corrupt)?;
-    let count = work.len();
-    let mut dones: Vec<TrieDone<U256>> = Vec::with_capacity(count);
-    let mut writes: Vec<Vec<Write>> = Vec::with_capacity(count);
-    let mut laying: Laying<U256> = Laying::new(work.iter().map(|job| job.items.len()).sum());
-    let leaves_before = lane.leaves_hashed();
-    let nodes_before = lane.nodes_hashed();
-    lane.slots.clear();
-    for (task, job) in work.iter().enumerate() {
-        dones.push(TrieDone::new());
-        writes.push(Vec::new());
-        for item in job.items.iter() {
-            let done = dones.get_mut(task).ok_or(Error::Corrupt)?;
-            let changes = slots.get(item.low..item.high).ok_or(Error::Corrupt)?;
-            let (before, after) = match borrow(shelf, item, &mut done.lent) {
-                Some(old) => {
-                    let fresh = merge_storage(old, changes, 0, changes.len()).ok_or(Error::Corrupt)?;
-                    let sizes = (old.len() as u64, fresh.len() as u64);
-                    laying.laid.push((task, item, Laid::Cell(laying.cells.len())));
-                    laying.cells.push(fresh);
-                    laying.depths.push(job.depth);
-                    done.found += !old.is_empty() as u64;
-                    sizes
-                }
-                None => {
-                    laying.laid.push((task, item, Laid::Range(lane.slots.ranges())));
-                    match lay_storage(&mut lane.slots, reads, &job.account, item.prefix, job.depth, changes) {
-                        Ok((before, after)) => {
-                            done.scanned += before;
-                            (before, after)
-                        }
-                        Err(miss) => {
-                            while laying.laid.pop_if(|last| last.0 == task).is_some() {}
-                            done.miss = Some(miss);
-                            break;
-                        }
-                    }
-                }
-            };
-            done.before += before;
-            done.after += after;
-            laying.leaves += after as usize;
-            if laying.leaves >= WINDOW {
-                laying.hash(&mut lane.cells, &mut lane.refs, &mut lane.slots, shelf, |owner, item, cell, fresh| {
-                    let out_writes = writes.get_mut(owner).ok_or(Error::Corrupt)?;
-                    let owner_job = work.get(owner).ok_or(Error::Corrupt)?;
-                    let owner_done = dones.get_mut(owner).ok_or(Error::Corrupt)?;
-                    lay_write(out_writes, owner_job.depth, item.prefix, cell);
-                    owner_done.fresh.push(fresh);
-                    Ok(())
-                })?;
+pub fn run_parts<V: Kind>(lane: &mut Lane, reads: Reads, shelves: &Shelves, parts: &[Part<V>], tally: &mut Tally) -> Result<Vec<(usize, Outcome<V>)>, Error> {
+    let (leaves, nodes) = lane.hashed();
+    V::strip(lane).clear();
+    let mut bench = Bench { lane, reads, shelves, parts, works: Vec::with_capacity(parts.len()), laid: Vec::new() };
+    bench.lay_parts()?;
+    bench.climb()?;
+    let (all_leaves, all_nodes) = bench.lane.hashed();
+    tally.leaves_hashed += all_leaves - leaves;
+    tally.nodes_hashed += all_nodes - nodes;
+    if bench.works.len() != parts.len() {
+        return Err(Error::Corrupt);
+    }
+    let mut out = Vec::with_capacity(parts.len());
+    for (part, work) in parts.iter().zip(bench.works) {
+        if let Outcome::Folded(_) = &work.outcome {
+            tally.absorb(&work.tally);
+            for (key, leaves) in work.fresh {
+                V::shelf(shelves).put(key, leaves);
             }
         }
-    }
-    laying.hash(&mut lane.cells, &mut lane.refs, &mut lane.slots, shelf, |owner, item, cell, fresh| {
-        let out_writes = writes.get_mut(owner).ok_or(Error::Corrupt)?;
-        let owner_job = work.get(owner).ok_or(Error::Corrupt)?;
-        let owner_done = dones.get_mut(owner).ok_or(Error::Corrupt)?;
-        lay_write(out_writes, owner_job.depth, item.prefix, cell);
-        owner_done.fresh.push(fresh);
-        Ok(())
-    })?;
-    if let Some(done) = dones.iter_mut().find(|done| done.miss.is_none()) {
-        done.hashed += lane.leaves_hashed() - leaves_before;
-        done.cell_nodes += lane.nodes_hashed() - nodes_before;
-    }
-    let mut climbs: Vec<Climb<Reader>> = Vec::new();
-    let mut live: Vec<usize> = Vec::new();
-    for (task, list) in writes.into_iter().enumerate() {
-        let done = dones.get(task).ok_or(Error::Corrupt)?;
-        if done.miss.is_some() {
-            continue;
-        }
-        let job = work.get(task).ok_or(Error::Corrupt)?;
-        let reader = if job.depth > 0 { (*readers.get(low + task).ok_or(Error::Corrupt)?).map(Reader) } else { None };
-        climbs.push(Climb::cells(reader, job.depth, job.top, list).ok_or(Error::Corrupt)?);
-        live.push(task);
-    }
-    if !climb_all(&mut lane.nodes, &mut lane.jobs, &mut lane.scratch, climbs.as_mut_slice()) {
-        return Err(Error::Corrupt);
-    }
-    finish_climbs(climbs, dones.as_mut_slice(), live.as_slice())?;
-    if dones.len() != work.len() {
-        return Err(Error::Corrupt);
-    }
-    for (done, job) in dones.iter_mut().zip(work.iter()).filter(|(_, job)| job.depth > 0) {
-        settle(shelf, job.items.as_slice(), done)?;
-    }
-    let mut out = Vec::with_capacity(count);
-    for (task, done) in dones.into_iter().enumerate() {
-        out.push((low + task, Done::Storage(done)));
+        out.push((part.slot, work.outcome));
     }
     Ok(out)
 }
 
-fn hash_accounts(lane: &mut Lane, reads: &StoreRead, shelf: &Shelf<AccountValue>, depth: usize, overlay: &mut [AccountOverlay], items: &[SlotWork<AccountValue>], done: &mut TrieDone<AccountValue>) -> Result<(), Error> {
-    let mut laying: Laying<AccountValue> = Laying::new(items.len());
-    let leaves_before = lane.leaves_hashed();
-    let nodes_before = lane.nodes_hashed();
-    lane.accounts.clear();
-    for (at, item) in items.iter().enumerate() {
-        let (before, after) = match borrow(shelf, item, &mut done.lent) {
-            Some(old) => {
-                let fresh = merge_accounts(old, overlay, item.low, item.high).ok_or(Error::Corrupt)?;
-                let sizes = (old.len() as u64, fresh.len() as u64);
-                laying.laid.push((0, item, Laid::Cell(laying.cells.len())));
-                laying.cells.push(fresh);
-                laying.depths.push(depth);
-                done.found += !old.is_empty() as u64;
-                sizes
-            }
-            None => {
-                laying.laid.push((0, item, Laid::Range(lane.accounts.ranges())));
-                let slice = overlay.get_mut(item.low..item.high).ok_or(Error::Corrupt)?;
-                match lay_accounts(&mut lane.accounts, reads, item.prefix, depth, slice) {
-                    Ok((before, after)) => {
-                        done.scanned += before;
-                        (before, after)
-                    }
-                    Err(miss) => {
-                        done.miss = Some(miss);
-                        return Ok(());
-                    }
-                }
-            }
-        };
-        done.before += before;
-        done.after += after;
-        laying.leaves += after as usize;
-        if laying.leaves >= WINDOW || at + 1 == items.len() {
-            laying.hash(&mut lane.cells, &mut lane.refs, &mut lane.accounts, shelf, |_, item, cell, fresh| {
-                lay_write(&mut done.writes, depth, item.prefix, cell);
-                done.fresh.push(fresh);
-                Ok(())
-            })?;
-        }
-    }
-    done.hashed += lane.leaves_hashed() - leaves_before;
-    done.cell_nodes += lane.nodes_hashed() - nodes_before;
-    Ok(())
+pub struct Batch<'a> {
+    pub storage: Vec<Part<'a, U256>>,
+    pub packs: Vec<(usize, usize)>,
+    pub accounts: Vec<Part<'a, AccountValue>>,
+    pub shelves: &'a Shelves,
 }
 
-fn climb_accounts(lane: &mut Lane, reader: TrieRead, depth: usize, top: usize, mut done: TrieDone<AccountValue>) -> Result<TrieDone<AccountValue>, Error> {
-    let climb = Climb::cells(Some(Reader(reader)), depth, top, std::mem::take(&mut done.writes)).ok_or(Error::Corrupt)?;
-    let mut climbs = vec![climb];
-    if !climb_all(&mut lane.nodes, &mut lane.jobs, &mut lane.scratch, climbs.as_mut_slice()) {
-        return Err(Error::Corrupt);
+impl Batch<'_> {
+    pub fn len(&self) -> usize {
+        self.packs.len() + self.accounts.len()
     }
-    let mut dones = vec![done];
-    finish_climbs(climbs, dones.as_mut_slice(), &[0usize])?;
-    dones.pop().ok_or(Error::Corrupt)
-}
 
-pub fn run_early(lane: &mut Lane, reader: TrieRead, reads: &StoreRead, shelf: &Shelf<AccountValue>, depth: usize, top: usize, overlay: &[AccountOverlay], work: &AccountWork) -> Result<TrieDone<AccountValue>, Error> {
-    let mut done = TrieDone::new();
-    let mut overlay = overlay.get(work.first..work.last).ok_or(Error::Corrupt)?.to_vec();
-    hash_accounts(lane, reads, shelf, depth, overlay.as_mut_slice(), work.early.as_slice(), &mut done)?;
-    done.overlay = overlay;
-    if work.items.is_empty() && done.miss.is_none() {
-        done = climb_accounts(lane, reader, depth, top, done)?;
-    }
-    settle(shelf, work.early.as_slice(), &mut done)?;
-    Ok(done)
-}
-
-pub fn run_accounts(lane: &mut Lane, reader: TrieRead, reads: &StoreRead, shelf: &Shelf<AccountValue>, depth: usize, top: usize, overlay: &[AccountOverlay], work: &AccountWork) -> Result<TrieDone<AccountValue>, Error> {
-    let mut done = TrieDone::new();
-    let mut overlay = overlay.get(work.first..work.last).ok_or(Error::Corrupt)?.to_vec();
-    hash_accounts(lane, reads, shelf, depth, overlay.as_mut_slice(), work.items.as_slice(), &mut done)?;
-    done.overlay = overlay;
-    if done.miss.is_some() {
-        return Ok(done);
-    }
-    if !work.ready.is_empty() {
-        done.writes.extend_from_slice(work.ready.as_slice());
-        done.writes.sort_unstable_by_key(|write| write.index);
-    }
-    let mut done = climb_accounts(lane, reader, depth, top, done)?;
-    settle(shelf, work.items.as_slice(), &mut done)?;
-    Ok(done)
-}
-
-pub fn join_tops<V: LeafValue>(lane: &mut Lane, reader: TrieRead, parts: &[TrieDone<V>], depth: usize, top: usize) -> TrieDone<V> {
-    let mut done = TrieDone::new();
-    if depth > MAX_DEPTH || top > depth {
-        done.error = Some(trie::Error::InvalidNode);
-        return done;
-    }
-    let mut writes: Vec<Write> = Vec::new();
-    let mut ranges = [(0usize, 0usize); MAX_DEPTH + 1];
-    let mut level = depth;
-    loop {
-        let first = writes.len();
-        for part in parts.iter() {
-            let Some(&range) = part.ranges.get(level) else {
-                done.error = Some(trie::Error::InvalidNode);
-                return done;
-            };
-            if !append_range(&mut writes, part.writes.as_slice(), range) {
-                done.error = Some(trie::Error::InvalidNode);
-                return done;
-            }
-        }
-        if let Some(slot) = ranges.get_mut(level) {
-            *slot = (first, writes.len());
+    fn run(&self, lane: &mut Lane, reads: &StoreRead, at: usize, done: &mut Done) -> Result<(), Error> {
+        if let Some(&(low, high)) = self.packs.get(at) {
+            let parts = self.storage.get(low..high).ok_or(Error::Corrupt)?;
+            done.storage.extend(run_parts(lane, Reads::View(reads), self.shelves, parts, &mut done.tally)?);
         } else {
-            done.error = Some(trie::Error::InvalidNode);
-            return done;
+            let part = at.checked_sub(self.packs.len()).and_then(|at| self.accounts.get(at)).ok_or(Error::Corrupt)?;
+            done.accounts.extend(run_parts(lane, Reads::View(reads), self.shelves, std::slice::from_ref(part), &mut done.tally)?);
         }
-        if level == top {
-            break;
-        }
-        level -= 1;
-    }
-    if top == 0 {
-        done.ranges = ranges;
-        done.writes = writes;
-        return done;
-    }
-    let Some(climb) = Climb::for_join(Reader(reader), ranges, depth, top, writes) else {
-        done.error = Some(trie::Error::InvalidNode);
-        return done;
-    };
-    let mut climbs = vec![climb];
-    if !climb_all(&mut lane.nodes, &mut lane.jobs, &mut lane.scratch, climbs.as_mut_slice()) {
-        let mut failed = TrieDone::new();
-        failed.error = Some(trie::Error::InvalidNode);
-        return failed;
-    }
-    let mut dones = vec![done];
-    if finish_climbs(climbs, dones.as_mut_slice(), &[0usize]).is_err() {
-        let mut failed = TrieDone::new();
-        failed.error = Some(trie::Error::InvalidNode);
-        return failed;
-    }
-    match dones.pop() {
-        Some(done) => done,
-        None => {
-            let mut failed = TrieDone::new();
-            failed.error = Some(trie::Error::InvalidNode);
-            failed
-        }
+        Ok(())
     }
 }
 
-pub struct Split {
-    pub low: usize,
-    pub high: usize,
-    pub writes: Vec<Write>,
-    pub miss: Option<Miss>,
-    pub wrong: bool,
-    pub scanned: u64,
-    pub hashed: u64,
-    pub nodes: u64,
+#[derive(Default)]
+pub struct Done {
+    pub storage: Vec<(usize, Outcome<U256>)>,
+    pub accounts: Vec<(usize, Outcome<AccountValue>)>,
+    pub tally: Tally,
 }
 
-pub fn split_close<V: LeafValue>(strip: &mut Strip<V>, reader: &TrieRead, depth: usize, low: usize, high: usize, open: usize, scanned: u64) -> Split {
-    match split_close_core(strip, &Reader(*reader), depth, low, high, open) {
-        Some((writes, wrong, hashed, nodes)) => Split { low, high, writes, miss: None, wrong, scanned, hashed, nodes },
-        None => Split { low, high, writes: Vec::new(), miss: None, wrong: true, scanned, hashed: 0, nodes: 0 },
+impl Done {
+    pub fn absorb(&mut self, other: Done) {
+        self.storage.extend(other.storage);
+        self.accounts.extend(other.accounts);
+        self.tally.absorb(&other.tally);
     }
 }
 
-pub fn run_split(lane: &mut Lane, reader: &TrieRead, reads: &StoreRead, owner: Option<&[u8; 32]>, depth: usize, low: usize, high: usize) -> Split {
-    let Some(last) = high.checked_sub(1) else {
-        return Split { low, high, writes: Vec::new(), miss: None, wrong: true, scanned: 0, hashed: 0, nodes: 0 };
-    };
-    let start = prefix_start(low, depth);
-    let end = prefix_end(last, depth);
-    let mut open = low * 16;
-    let mut scanned = 0u64;
-    let found = match owner {
-        Some(account) => {
-            let strip = &mut lane.slots;
-            strip.clear();
-            reads.scan_storage(account, &start, end.as_ref(), |key, value| {
-                scanned += 1;
-                split_leaf(strip, depth, &mut open, key, value);
-                true
-            })
-        }
-        None => {
-            let strip = &mut lane.accounts;
-            strip.clear();
-            reads.scan_accounts(&start, end.as_ref(), |key, value| {
-                scanned += 1;
-                split_leaf(strip, depth, &mut open, key, *value);
-                true
-            })
-        }
-    };
-    if let Err(miss) = found {
-        return Split { low, high, writes: Vec::new(), miss: Some(miss), wrong: false, scanned: 0, hashed: 0, nodes: 0 };
-    }
-    match owner {
-        Some(_) => split_close(&mut lane.slots, reader, depth, low, high, open, scanned),
-        None => split_close(&mut lane.accounts, reader, depth, low, high, open, scanned),
-    }
-}
-
-#[derive(Clone, Copy)]
-pub struct Beside<'a> {
-    pub reader: TrieRead<'a>,
-    pub shelf: &'a Shelf<AccountValue>,
-    pub depth: usize,
-    pub top: usize,
-    pub overlay: &'a [AccountOverlay],
-    pub work: &'a [AccountWork],
-    pub turn: &'a [usize],
-}
-
-pub enum Batch<'a> {
-    Storage { readers: &'a [Option<TrieRead<'a>>], shelf: &'a Shelf<U256>, slots: &'a [SlotChange], work: &'a [TrieWork], packs: &'a [(usize, usize)], beside: Option<Beside<'a>> },
-    Accounts { reader: TrieRead<'a>, shelf: &'a Shelf<AccountValue>, depth: usize, top: usize, overlay: &'a [AccountOverlay], work: &'a [AccountWork], late: &'a [usize] },
-    Split { reader: TrieRead<'a>, owner: Option<&'a [u8; 32]>, depth: usize, chunks: &'a [(usize, usize)] },
-}
-
-pub enum Done {
-    Storage(TrieDone<U256>),
-    Accounts(TrieDone<AccountValue>),
-    Split(Split),
-}
-
-fn run_one(lane: &mut Lane, reads: &StoreRead, batch: &Batch, at: usize, out: &mut Vec<(usize, Done)>) -> Result<(), Error> {
-    match batch {
-        Batch::Storage { readers, shelf, slots, work, packs, beside } => match (packs.get(at), beside) {
-            (Some((low, high)), _) => out.extend(run_storage(lane, readers, reads, shelf, slots, work, *low, *high)?),
-            (None, Some(side)) => {
-                let offset = at.checked_sub(packs.len()).ok_or(Error::Corrupt)?;
-                let &task = side.turn.get(offset).ok_or(Error::Corrupt)?;
-                let item = side.work.get(task).ok_or(Error::Corrupt)?;
-                out.push((work.len() + task, Done::Accounts(run_early(lane, side.reader, reads, side.shelf, side.depth, side.top, side.overlay, item)?)));
-            }
-            (None, None) => return Err(Error::Corrupt),
-        },
-        Batch::Accounts { reader, shelf, depth, top, overlay, work, late } => {
-            let &task = late.get(at).ok_or(Error::Corrupt)?;
-            let item = work.get(task).ok_or(Error::Corrupt)?;
-            out.push((task, Done::Accounts(run_accounts(lane, *reader, reads, shelf, *depth, *top, overlay, item)?)));
-        }
-        Batch::Split { reader, owner, depth, chunks } => {
-            let &(low, high) = chunks.get(at).ok_or(Error::Corrupt)?;
-            out.push((at, Done::Split(run_split(lane, reader, reads, *owner, *depth, low, high))));
-        }
-    }
-    Ok(())
-}
-
-fn batch_len(batch: &Batch) -> usize {
-    match batch {
-        Batch::Storage { packs, beside, .. } => packs.len() + beside.map_or(0, |side| side.turn.len()),
-        Batch::Accounts { late, .. } => late.len(),
-        Batch::Split { chunks, .. } => chunks.len(),
-    }
-}
-
-pub fn drain(lane: &mut Lane, reads: &StoreRead, batch: &Batch, next: &AtomicUsize) -> Result<Vec<(usize, Done)>, Error> {
-    let mut out: Vec<(usize, Done)> = Vec::new();
-    let total = batch_len(batch);
+pub fn drain(lane: &mut Lane, reads: &StoreRead, batch: &Batch, next: &AtomicUsize) -> Result<Done, Error> {
+    let mut done = Done::default();
     loop {
         let at = next.fetch_add(1, Memory::Relaxed);
-        if at >= total {
-            return Ok(out);
+        if at >= batch.len() {
+            return Ok(done);
         }
-        run_one(lane, reads, batch, at, &mut out)?;
+        batch.run(lane, reads, at, &mut done)?;
     }
 }

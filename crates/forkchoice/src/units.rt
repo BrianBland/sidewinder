@@ -3,10 +3,6 @@
 pub const SLASHED: u16 = 0x4000;
 pub const INACTIVE: u16 = 0x8000;
 pub const RAW: u16 = 0x3fff;
-pub const STAKE_BITS: u32 = 14;
-pub const WHEN_SHIFT: u32 = 40;
-pub const TICKETS: u64 = 0x0400_0000;
-pub const WHENS: u64 = 0x0100_0000;
 pub const INCREMENT_MOST: u64 = 1 << 40;
 pub const PERCENT_MOST: u64 = 1 << 14;
 
@@ -20,51 +16,10 @@ pub fn voting_of(stake: u16) -> u64
 
 #[total]
 #[inline]
-pub fn active_of(stake: u16) -> u64
-    ensures { result ≡ specs.active stake }
-{
-    if stake < INACTIVE { (stake % SLASHED) as u64 } else { 0 }
-}
-
-#[total]
-#[inline]
 pub fn raw_of(stake: u16) -> u64
     ensures { result ≡ specs.raw stake }
 {
     (stake % SLASHED) as u64
-}
-
-#[total]
-#[inline]
-pub fn stake_of(ballot: u64) -> u64
-    ensures { result ≡ specs.stake_in ballot }
-{
-    ballot % (1 << STAKE_BITS)
-}
-
-#[total]
-#[inline]
-pub fn ticket_of(ballot: u64) -> u32
-    ensures { result ≡ specs.ticket_in ballot }
-{
-    ((ballot >> STAKE_BITS) % TICKETS) as u32
-}
-
-#[total]
-#[inline]
-pub fn when_of(ballot: u64) -> u64
-    ensures { result ≡ specs.when_in ballot }
-{
-    ballot >> WHEN_SHIFT
-}
-
-#[inline]
-pub fn word(when: u64, ticket: u32, stake: u64) -> u64
-    total_if { ⊤ }
-    panics_only_if { ⊥ }
-    ensures { when < 2 ^ 24 → ticket < 2 ^ 26 → stake < 2 ^ 14 → result ≡ specs.word when ticket stake }
-{
-    ((when % WHENS) << WHEN_SHIFT) + ((ticket as u64 % TICKETS) << STAKE_BITS) + stake % (1 << STAKE_BITS)
 }
 
 #[total]
@@ -99,12 +54,4 @@ pub fn component(basis_points: u64, slot_ms: u64) -> u64
         },
         None => 0,
     }
-}
-
-pub fn threshold(most: u64, proposer: u64, adversarial: u64, discount: u64) -> u128
-    total_if { ⊤ }
-    panics_only_if { ⊥ }
-    ensures { discount ≤ most → result ≡ specs.threshold most proposer adversarial discount }
-{
-    (most as u128 + proposer as u128 + 2 * adversarial as u128).saturating_sub(discount as u128) / 2
 }

@@ -1,4 +1,3 @@
-mod api;
 #[path = "../../crates/bal/src/vectors.rs"]
 mod bal_vectors;
 mod beacon;
@@ -6,24 +5,19 @@ mod beaconnode;
 #[path = "../../crates/beacon/src/vectors.rs"]
 mod beacon_vectors;
 mod blocks;
-mod building;
 mod chain;
 mod compiled;
 mod eth;
 mod gossip;
 #[path = "../../crates/kzg/src/vectors.rs"]
 mod kzg_vectors;
-mod l1;
-#[path = "../../crates/l1rpc/src/vectors.rs"]
-mod l1_vectors;
 mod network;
 mod peers;
+mod pool;
+mod poolmodel;
 mod serve;
-#[path = "../ethbuild/stage.rs"]
-mod stage;
-#[allow(dead_code)]
-#[path = "../../crates/tls/src/vectors.rs"]
-mod tls_vectors;
+#[path = "../../crates/poolservice/src/tests/signing.rs"]
+mod signing;
 mod traces;
 mod world;
 
@@ -48,7 +42,7 @@ static TARGETS: &[Target] = &[
     items("ethwire", 1, network::ethwire_messages, network::ethwire_seeds),
     items("rlpx-peer", 1, network::rlpx_peer, network::ethwire_seeds),
     bytes("rlpx-auth", network::rlpx_auth, network::rlpx_auth_seeds),
-    items("backfill", 1, network::backfill, network::backfill_seeds),
+    items("block-fetch", 1, network::block_fetch, network::block_fetch_seeds),
     items("discv4", 1, network::discv4_packets, network::discv4_seeds),
     bytes("discv5", network::discv5_packets, network::discv5_seeds),
     bytes("discv5-header", network::discv5_headers, network::discv5_header_seeds),
@@ -66,17 +60,14 @@ static TARGETS: &[Target] = &[
     Target { max_len: 1536, peak_bytes: 8 * MIB, ..bytes("peer-desk", peers::peer_desk, peers::peer_desk_seeds) },
     Target { max_len: 4096, peak_bytes: 8 * MIB, ..bytes("packed-frames", peers::packed_frames, peers::packed_seeds) },
     Target { words: serve::WORDS, ..bytes("http", serve::http_connection, serve::http_seeds) },
-    Target { words: serve::WORDS, ..bytes("download", serve::downloads, serve::download_seeds) },
-    bytes("tls", serve::tls_server, serve::tls_seeds),
     Target { words: serve::WORDS, ..bytes("ws-frame", serve::ws_frames, serve::ws_seeds) },
     Target { words: serve::WORDS, max_len: 16384, ..bytes("rpc-body", serve::rpc_body, serve::rpc_seeds) },
     Target { words: serve::WORDS, ..bytes("json", serve::json_document, serve::rpc_seeds) },
     bytes("jwt", serve::jwt_token, serve::jwt_seeds),
-    Target { words: l1::WORDS, max_len: 65536, ..bytes("l1-reply", l1::replies, l1::reply_seeds) },
     items("transaction", 1, chain::transactions, chain::transaction_seeds),
     items("header", 0, chain::headers, chain::header_seeds),
     Target { peak_bytes: 128 * MIB, ..bytes("compression", chain::compression, chain::compression_seeds) },
-    Target { peak_bytes: 128 * MIB, max_len: 16384, ..bytes("derive-frames", chain::derive_frames, chain::derive_seeds) },
+    Target { peak_bytes: 384 * MIB, cpu_ms: 2000, max_len: 16384, ..bytes("derive-frames", chain::derive_frames, chain::derive_seeds) },
     Target { max_len: 16384, ..bytes("history-record", chain::history_records, chain::history_seeds) },
     Target { max_len: 16384, ..bytes("state-history", chain::state_files, chain::state_file_seeds) },
     items("derive-batch", 1, chain::derive_batch, chain::batch_seeds),
@@ -93,18 +84,15 @@ static TARGETS: &[Target] = &[
     Target { max_len: 32768, peak_bytes: 64 * MIB, cpu_ms: 2000, ..bytes("light-client", beacon::light_client, beacon::light_client_seeds) },
     Target { max_len: 65536, peak_bytes: 32 * MIB, cpu_ms: 500, ..bytes("beacon-wire", beacon::beacon_wire, beacon::beacon_wire_seeds) },
     Target { max_len: 65536, peak_bytes: 128 * MIB, cpu_ms: 2500, ..bytes("columns", beacon::data_columns, beacon::column_seeds) },
-    Target { words: api::WORDS, max_len: 8192, ..bytes("beacon-api-request", api::requests, api::request_seeds) },
-    Target { words: api::WORDS, max_len: 131072, peak_bytes: 64 * MIB, cpu_ms: 500, ..bytes("beacon-api-json", api::json_forms, api::json_seeds) },
     Target { max_len: 8192, peak_bytes: 64 * MIB, cpu_ms: 500, ..bytes("gossip-rules", gossip::gossip_rules, gossip::gossip_rules_seeds) },
     Target { max_len: 16384, peak_bytes: 32 * MIB, cpu_ms: 500, ..bytes("beacon-requests", beaconnode::beacon_requests, beaconnode::beacon_request_seeds) },
     Target { max_len: 1024, peak_bytes: 64 * MIB, cpu_ms: 2000, ..bytes("range-sync", beaconnode::range_sync, beaconnode::range_sync_seeds) },
     Target { max_len: 32768, peak_bytes: 64 * MIB, cpu_ms: 500, ..items("access-list", 4, eth::access_list, eth::access_list_seeds) },
     Target { max_len: 32768, peak_bytes: 64 * MIB, cpu_ms: 500, ..items("ethereum-block", 1, eth::eth_block, eth::eth_block_seeds) },
     Target { words: world::WORDS, max_len: 8192, peak_bytes: 512 * MIB, cpu_ms: 3000, ..bytes("ethereum-blocks", eth::eth_blocks, eth::eth_blocks_seeds) },
-    Target { peak_bytes: 64 * MIB, cpu_ms: 500, ..items("pool-transaction", 2, building::pool_transaction, building::pool_seeds) },
-    Target { max_len: 64, peak_bytes: 64 * MIB, cpu_ms: 500, ..bytes("pool-sidecar", building::pool_sidecar, building::sidecar_seeds) },
-    Target { max_len: 4096, peak_bytes: 64 * MIB, cpu_ms: 2000, ..bytes("pool-model", building::pool_model, building::pool_model_seeds) },
-    Target { max_len: 64, peak_bytes: 1024 * MIB, cpu_ms: 6000, ..bytes("block-building", building::block_building, building::building_seeds) },
+    Target { peak_bytes: 64 * MIB, cpu_ms: 500, ..items("pool-transaction", 2, pool::pool_transaction, pool::pool_seeds) },
+    Target { max_len: 64, peak_bytes: 64 * MIB, cpu_ms: 500, ..bytes("pool-sidecar", pool::pool_sidecar, pool::sidecar_seeds) },
+    Target { max_len: 4096, peak_bytes: 64 * MIB, cpu_ms: 2000, ..bytes("pool-model", pool::pool_model, pool::pool_model_seeds) },
 ];
 
 fn main() {

@@ -2,7 +2,6 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 pub mod Capturing
-pub mod Folding
 pub mod Posting
 pub mod Reads
 
@@ -25,17 +24,12 @@ from Rattle.executor.crate.needs use
     ethereum-execute_ethereum-execute_ethereum_by-allowed-goal,
     simulate-impl-Simulator-a-D-N-execute-execute_by-allowed-goal,
     simulate-impl-Simulator-a-D-N-estimate-estimate_by-allowed-goal,
-    speculative-scout-scout_by-allowed-goal,
     block-begin_block-system_call-allowed-goal,
     block-begin_block-system_call-in-Some-allowed-goal,
     block-impl-BlockExecutor-a-D-N-system_call-system_call-allowed-goal,
     block-impl-BlockExecutor-a-D-N-perform-run_raw-type_byte-allowed-goal,
     block-impl-BlockExecutor-a-D-N-perform_ethereum-execute_ethereum-outcome-allowed-goal,
-    speculative-speculate_absolute-execute_ethereum-executed-allowed-goal,
-    speculative-speculate-execute_ethereum-allowed-goal,
-    watching-run_unit-execute_ethereum-ran-allowed-goal,
-    watching-run_unit-run_transaction-outcome-allowed-goal,
-    transaction-execute_with_fees-run_transaction-allowed-goal
+    speculative-speculate-attempt-done-allowed-goal
 from Rattle.executor.specs.Lemmas.Sealing use gas_next, in_order_next
 from Rattle.executor.crate.needs use
     ending-conclude-returns-clause-behind-goal, ending-conclude-returns-clause-fit-goal, ending-fail_deposit-returns-clause-fit-goal, ending-open_deposit-returns-clause-led-goal,
@@ -2080,9 +2074,6 @@ simulate-impl-Simulator-a-D-N-execute-execute_by-allowed _ _ = λ _. inr unmarke
 pub simulate-impl-Simulator-a-D-N-estimate-estimate_by-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → simulate-impl-Simulator-a-D-N-estimate-estimate_by-allowed-goal {𝓁}
 simulate-impl-Simulator-a-D-N-estimate-estimate_by-allowed _ _ = λ _. inr unmarked
 
-pub speculative-scout-scout_by-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → speculative-scout-scout_by-allowed-goal {𝓁}
-speculative-scout-scout_by-allowed _ _ = λ _. inr unmarked
-
 pub block-begin_block-system_call-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → block-begin_block-system_call-allowed-goal {𝓁}
 block-begin_block-system_call-allowed _ _ = λ _. inr (inr unmarked)
 
@@ -2098,17 +2089,6 @@ block-impl-BlockExecutor-a-D-N-perform-run_raw-type_byte-allowed _ _ = λ _. inr
 pub block-impl-BlockExecutor-a-D-N-perform_ethereum-execute_ethereum-outcome-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → block-impl-BlockExecutor-a-D-N-perform_ethereum-execute_ethereum-outcome-allowed-goal {𝓁}
 block-impl-BlockExecutor-a-D-N-perform_ethereum-execute_ethereum-outcome-allowed _ _ = λ _. inr unmarked
 
-pub speculative-speculate_absolute-execute_ethereum-executed-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → speculative-speculate_absolute-execute_ethereum-executed-allowed-goal {𝓁}
-speculative-speculate_absolute-execute_ethereum-executed-allowed _ _ = λ _. inr unmarked
+pub speculative-speculate-attempt-done-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → speculative-speculate-attempt-done-allowed-goal {𝓁}
+speculative-speculate-attempt-done-allowed _ _ = λ _. inr unmarked
 
-pub speculative-speculate-execute_ethereum-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → speculative-speculate-execute_ethereum-allowed-goal {𝓁}
-speculative-speculate-execute_ethereum-allowed _ _ = λ _. inr unmarked
-
-pub watching-run_unit-execute_ethereum-ran-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → watching-run_unit-execute_ethereum-ran-allowed-goal {𝓁}
-watching-run_unit-execute_ethereum-ran-allowed _ _ = λ _. inr unmarked
-
-pub watching-run_unit-run_transaction-outcome-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → watching-run_unit-run_transaction-outcome-allowed-goal {𝓁}
-watching-run_unit-run_transaction-outcome-allowed _ _ = λ _. inr unmarked
-
-pub transaction-execute_with_fees-run_transaction-allowed {𝓁} : ⦃sets : Sets {𝓁}⦄ ⦃maps : Maps {𝓁}⦄ ⦃code : Hidden {𝓁}⦄ → transaction-execute_with_fees-run_transaction-allowed-goal {𝓁}
-transaction-execute_with_fees-run_transaction-allowed _ _ = λ _. inr unmarked

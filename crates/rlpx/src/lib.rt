@@ -26,11 +26,17 @@ pub enum Error {
     Rlp(rlp::Error),
     MissingField,
     InvalidSignature,
-    EphemeralKeyMismatch,
+    ProtocolVersion,
     FrameTooLarge,
     InvalidFrameHeader,
     InvalidMessageId,
     Snappy(snappy::SnappyError),
     MessageTooLarge,
     InvalidDisconnect,
+}
+
+impl From<rlp::Error> for Error {
+    fn from(error: rlp::Error) -> Error {
+        Error::Rlp(error)
+    }
 }

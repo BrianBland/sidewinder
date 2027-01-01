@@ -1,13 +1,18 @@
 #![dialect(Rust)]
 
+use std::cell::RefCell;
+use std::ops::Range;
+use std::sync::Arc;
+
 use chainspec::ChainConfig;
 use evm::Address;
-use evm::Bytecode;
-use evm::Machine;
+use evm::Database;
 use evm::NativeSet;
 use evm::B256;
-use evm::KECCAK_EMPTY;
+use executor::block_context;
+use executor::l1_info_from_first_transaction;
 use executor::AccountWrite;
+use executor::Base;
 use executor::BlockContext;
 use executor::BlockError;
 use executor::BlockExecutor;
@@ -17,570 +22,290 @@ use executor::Changes;
 use executor::Senders;
 use executor::Speculation;
 use executor::TxError;
-use l1fee::L1BlockInfo;
-
-use keyed::lawful::HashMap;
-use std::cell::RefCell;
-use std::rc::Rc;
-use std::sync::Arc;
 
 use crate::crew::Crew;
-use crate::engine::speculate_served_with;
-use crate::engine::Direct;
-use crate::engine::NoSettler;
+use crate::engine::is_transfer;
+use crate::engine::Cursor;
+use crate::engine::Leg;
 use crate::engine::Report;
-use crate::engine::Serve;
+use crate::engine::Round;
+use crate::engine::Run;
 use crate::engine::Settler;
-use crate::engine::Unserved;
-use crate::memory::Location;
-use crate::park::Glance;
+use crate::engine::Workers;
 use crate::park::Key;
-use crate::park::Parked;
-use crate::park::Server;
-use crate::park::Settled;
 use crate::park::Source;
-use crate::park::Value;
-use crate::shared::Memory;
-use crate::shared::View;
-use crate::state::publish_codes;
-use crate::state::Lane;
-use crate::state::Lanes;
 use crate::state::ReaderDb;
 use crate::state::StateReader;
 
-pub trait Frame<C: StateReader, N> {
-    fn open<'c, 'n>(&mut self, db: ReaderDb<'c, C>, natives: &'n N) -> Result<BlockExecutor<'n, ReaderDb<'c, C>, N>, TxError>;
+const WINDOW: usize = 256;
 
-    fn close(&mut self, _executor: &mut BlockExecutor<'_, ReaderDb<'_, C>, N>) -> Result<(), TxError> {
-        Ok(())
+pub trait Frame<D: Database, N> {
+    fn open<'n>(&mut self, block: usize, db: D, natives: &'n N) -> Result<BlockExecutor<'n, D, N>, TxError>;
+    fn close(&mut self, block: usize, executor: BlockExecutor<'_, D, N>) -> Result<D, TxError>;
+    fn failed(&mut self, _db: &D) {}
+}
+
+enum Stand<'n, D: Database, N> {
+    Between(D),
+    Open(BlockExecutor<'n, D, N>),
+    Failed(TxError),
+}
+
+pub(crate) struct Walk<'n, D: Database, N, F> {
+    frame: F,
+    blocks: &'n [BlockInput<'n>],
+    natives: &'n [N],
+    stand: Stand<'n, D, N>,
+    block: usize,
+    at: usize,
+}
+
+pub struct Fault {
+    pub block: usize,
+    pub error: BlockError,
+}
+
+impl<'n, D: Database, N: NativeSet, F: Frame<D, N>> Walk<'n, D, N, F> {
+    pub(crate) fn new(frame: F, blocks: &'n [BlockInput<'n>], natives: &'n [N], db: D) -> Walk<'n, D, N, F> {
+        let mut walk = Walk { frame, blocks, natives, stand: Stand::Between(db), block: 0, at: 0 };
+        walk.settle();
+        walk
     }
 
-    fn missed(&mut self, _missing: u32) {}
-}
+    fn settle(&mut self) {
+        loop {
+            let left = self.blocks.get(self.block).map(|block| block.transactions.len().saturating_sub(self.at));
+            let stand = std::mem::replace(&mut self.stand, Stand::Failed(TxError::Malformed));
+            let next = match (stand, left) {
+                (Stand::Between(db), Some(_)) => self.frame.open(self.block, db, &self.natives[self.block]).map(Stand::Open),
+                (Stand::Open(executor), Some(0)) => {
+                    let closed = self.frame.close(self.block, executor).map(Stand::Between);
+                    if closed.is_ok() {
+                        self.block += 1;
+                        self.at = 0;
+                    }
+                    closed
+                }
+                (stand, _) => {
+                    self.stand = stand;
+                    return;
+                }
+            };
+            self.stand = next.unwrap_or_else(Stand::Failed);
+        }
+    }
 
-struct BaseFrame<'f> {
-    config: &'f ChainConfig,
-    block: &'f BlockInput<'f>,
-}
+    fn passed(&mut self) {
+        self.at += 1;
+        self.settle();
+    }
 
-impl<C: StateReader, N: NativeSet> Frame<C, N> for BaseFrame<'_> {
-    fn open<'c, 'n>(&mut self, db: ReaderDb<'c, C>, natives: &'n N) -> Result<BlockExecutor<'n, ReaderDb<'c, C>, N>, TxError>
-    {
-        BlockExecutor::new(self.config, db, natives, self.block, l1_info_of(self.block.transactions))
+    fn run(&mut self, sender: Option<&Address>, run: impl FnOnce(&mut BlockExecutor<'n, D, N>, &[u8], Option<&Address>) -> Result<Changes, TxError>) -> Option<Changes> {
+        let Stand::Open(executor) = &mut self.stand else { return None };
+        let raw = *self.blocks.get(self.block)?.transactions.get(self.at)?;
+        match run(executor, raw, sender) {
+            Ok(changes) => {
+                self.passed();
+                Some(changes)
+            }
+            Err(error) => {
+                self.frame.failed(executor.base());
+                self.stand = Stand::Failed(error);
+                None
+            }
+        }
+    }
+
+    pub(crate) fn finish(mut self, prefetch: impl Fn(&BlockInput, Range<usize>)) -> Result<(F, D), (F, Fault)> {
+        for ran in 0usize.. {
+            let Some(block) = self.blocks.get(self.block) else { break };
+            let (senders, at) = (block.senders, self.at);
+            if ran % WINDOW == 0 {
+                prefetch(block, at..at + 2 * WINDOW);
+            }
+            let alone = |executor: &mut BlockExecutor<'n, D, N>, raw: &[u8], sender: Option<&Address>| {
+                executor.execute_prepared(raw, sender, senders.prepared(at)).map(|_| Changes { writes: Vec::new(), codes: Vec::new(), credits: Vec::new() })
+            };
+            if self.run(senders.get(at).as_ref(), alone).is_none() {
+                break;
+            }
+        }
+        match self.stand {
+            Stand::Between(db) => Ok((self.frame, db)),
+            Stand::Open(_) => Err((self.frame, Fault { block: self.block, error: BlockError { transaction_index: self.at, error: TxError::Malformed } })),
+            Stand::Failed(error) => Err((self.frame, Fault { block: self.block, error: BlockError { transaction_index: self.at, error } })),
+        }
     }
 }
 
-const LEAD_GAS: u64 = 3_000_000;
-const TRANSFER_GAS: u64 = 21_000;
-const SCOUT_WINDOW: usize = 128;
-const SCOUT_PAUSE: usize = 896;
+impl<D: Database, N: NativeSet, F: Frame<D, N>> Settler for Walk<'_, D, N, F> {
+    fn commit(&mut self, speculation: Speculation) -> bool {
+        let Stand::Open(executor) = &mut self.stand else { return false };
+        let committed = executor.commit(speculation, Base::Same);
+        if committed {
+            self.passed();
+        }
+        committed
+    }
 
-#[never_panics]
-fn is_transfer(raw: &[u8]) -> bool {
-    types::gas_limit_of(raw).is_some_and(|gas| gas <= TRANSFER_GAS)
-}
-
-#[never_panics]
-fn recipient(raw: &[u8]) -> Option<Address> {
-    match types::transfer_of(raw) {
-        Some(transfer) => Some(transfer.to),
-        None => types::decode(raw).ok()?.to,
+    fn perform(&mut self, sender: Option<&Address>) -> Option<Changes> {
+        self.run(sender, |executor, raw, sender| executor.execute_trailed(raw, sender))
     }
 }
 
 fn busy_end(block: &BlockInput) -> usize {
     match block.senders {
         Senders::Unknown => block.transactions.len(),
-        Senders::Arriving(roll) => roll.busy_end(),
-        Senders::Known(_) => block.transactions.iter().rposition(|raw| !is_transfer(raw)).map_or(0, |last| last.saturating_add(1)),
+        Senders::Arriving(roll) => roll.busy_end().min(block.transactions.len()),
+        Senders::Known(_) => block.transactions.iter().rposition(|raw| !is_transfer(raw)).map_or(0, |last| last + 1),
     }
 }
 
-fn scout<C: StateReader>(serial: &C, block: &BlockInput, from: usize, to: usize) -> bool
-{
-    let mut away = false;
-    let end = to.min(block.transactions.len());
-    for index in from..end {
-        if let Some(sender) = block.senders.get(index) {
-            away |= serial.hint(&sender);
+pub struct Plan<N> {
+    round: Round<N>,
+}
+
+impl<N: NativeSet + Clone> Plan<N> {
+    pub fn new(contexts: Vec<BlockContext>, blocks: &[BlockInput], natives: &[N]) -> Plan<N> {
+        let legs = contexts.into_iter().zip(natives).map(|(context, natives)| Leg { context, natives: natives.clone() }).collect();
+        let mut round = Round::new(legs);
+        for (leg, block) in blocks.iter().enumerate() {
+            let end = if leg + 1 == blocks.len() { busy_end(block) } else { block.transactions.len() };
+            for (at, raw) in block.transactions[..end].iter().enumerate() {
+                round.push(leg, raw, block.senders.get(at), if is_transfer(raw) { Run::InOrder } else { Run::Waiting });
+            }
         }
-        let known = block.senders.prepared(index).and_then(|prepared| prepared.transfer);
-        let to_addr = match known {
-            Some(transfer) => Some(transfer.to),
-            None => block.transactions.get(index).and_then(|raw| recipient(raw)),
-        };
-        if let Some(to) = to_addr {
-            away |= serial.hint(&to);
-        }
+        Plan { round }
     }
-    away
-}
 
-#[never_panics]
-fn l1_info_of(transactions: &[&[u8]]) -> Option<L1BlockInfo> {
-    if transactions.len() == 0 {
-        return None;
-    }
-    let first = match types::decode(transactions[0]) {
-        Ok(first) => first,
-        Err(_) => return None,
-    };
-    if !first.is_deposit() {
-        return None;
-    }
-    match l1fee::parse_l1_info(first.input()) {
-        Ok(info) => Some(info),
-        Err(_) => None,
+    pub(crate) fn suits(&self, blocks: &[BlockInput]) -> bool {
+        self.round.suits(blocks)
     }
 }
 
-#[never_panics]
-pub fn serial_prefix(transactions: &[&[u8]]) -> usize {
-    let mut count: usize = 0;
-    while count < transactions.len() {
-        let raw = transactions[count];
-        if raw.len() == 0 || raw[0] != types::DEPOSIT_TX_TYPE {
-            break;
-        }
-        count += 1;
-    }
-    count
+fn hands_for(workers: usize, transactions: usize) -> usize {
+    if workers <= 1 { 0 } else { workers.min(transactions) }
 }
 
-pub fn execute_block<S: StateReader + Sync, N: NativeSet, L: Lanes + Sync>(
-    config: &ChainConfig,
-    base: &S,
-    natives: &N,
-    lanes: &L,
-    block: &BlockInput,
-    workers: usize,
-) -> Result<(BlockOutput, Report), BlockError>
-{
-    execute_framed(&mut BaseFrame { config, block }, base, natives, lanes, block, workers)
-}
-
-pub fn execute_framed<F: Frame<S, N>, S: StateReader + Sync, N: NativeSet, L: Lanes + Sync>(
-    frame: &mut F,
-    base: &S,
-    natives: &N,
-    lanes: &L,
-    block: &BlockInput,
-    workers: usize,
-) -> Result<(BlockOutput, Report), BlockError>
-{
-    run(frame, base, natives, block, 0, |context, overlay, codes, rest, senders, _, _| {
-        let (speculations, report) =
-            speculate_served_with::<S, L, Unserved, NoSettler>(context, base, lanes, overlay, codes, rest, senders, Vec::new(), 0, workers, None, None);
-        (speculations, report, 0)
+fn parties<'b>(block: &'b BlockInput<'b>, range: Range<usize>) -> impl Iterator<Item = Key> + 'b {
+    let senders = block.senders;
+    block.transactions.iter().enumerate().take(range.end).skip(range.start).flat_map(move |(at, raw)| {
+        let to = types::decode(raw).ok().and_then(|transaction| transaction.to);
+        senders.get(at).into_iter().chain(to).map(Key::Account)
     })
 }
 
-pub fn execute_block_served<S: Source, N: NativeSet, L: Lanes + Sync>(
+fn conclude<D: Database, N: NativeSet, F: Frame<D, N>>(round: &Round<N>, mut cursor: Cursor, mut walk: Walk<'_, D, N, F>, hands: usize, prefetch: impl Fn(&BlockInput, Range<usize>)) -> Result<(F, D, Report), (F, Fault)> {
+    while cursor.step(round, &mut walk, Workers::Gone) {}
+    let report = Report { led: cursor.led, refused: cursor.refused, ..round.report(hands) };
+    walk.finish(prefetch).map(|(frame, db)| (frame, db, report))
+}
+
+pub fn execute<S: Source, D: Database, N: NativeSet + Send + Sync + 'static, F: Frame<D, N>>(
+    crew: &Crew<N>,
+    source: &RefCell<S>,
+    plan: Plan<N>,
+    blocks: &[BlockInput],
+    natives: &[N],
+    frame: F,
+    db: D,
+    workers: usize,
+) -> Result<(F, D, Report), (F, Fault)> {
+    let round = Arc::new(plan.round);
+    let hands = hands_for(workers, round.count());
+    let mut walk = Walk::new(frame, blocks, natives, db);
+    let mut cursor = Cursor::new();
+    if hands > 0 {
+        crew.work(&round, source, hands, &mut || cursor.step(&round, &mut walk, Workers::Busy));
+    }
+    conclude(&round, cursor, walk, hands, |block, range| crew.base().ask_for(source, parties(block, range)))
+}
+
+fn scoped<S: StateReader + Sync, N: NativeSet + Send + Sync>(round: &Round<N>, base: &S, hands: usize) {
+    std::thread::scope(|scope| {
+        for _ in 0..hands {
+            scope.spawn(|| round.work(base));
+        }
+    });
+}
+
+pub fn execute_scoped<S: StateReader + Sync, D: Database, N: NativeSet + Send + Sync, F: Frame<D, N>>(
+    base: &S,
+    plan: Plan<N>,
+    blocks: &[BlockInput],
+    natives: &[N],
+    frame: F,
+    db: D,
+    workers: usize,
+) -> Result<(F, D, Report), (F, Fault)> {
+    let round = &plan.round;
+    let hands = hands_for(workers, round.count());
+    scoped(round, base, hands);
+    conclude(round, Cursor::new(), Walk::new(frame, blocks, natives, db), hands, |_, _| {})
+}
+
+struct Single<'c> {
+    config: &'c ChainConfig,
+    block: &'c BlockInput<'c>,
+    output: Option<BlockOutput>,
+}
+
+impl<'s, S: StateReader, N: NativeSet> Frame<ReaderDb<'s, S>, N> for Single<'_> {
+    fn open<'n>(&mut self, _block: usize, db: ReaderDb<'s, S>, natives: &'n N) -> Result<BlockExecutor<'n, ReaderDb<'s, S>, N>, TxError> {
+        BlockExecutor::new(self.config, db, natives, self.block, l1_info_from_first_transaction(self.block.transactions))
+    }
+
+    fn close(&mut self, _block: usize, executor: BlockExecutor<'_, ReaderDb<'s, S>, N>) -> Result<ReaderDb<'s, S>, TxError> {
+        let (output, db) = executor.finish();
+        db.publish();
+        self.output = Some(output);
+        Ok(db)
+    }
+}
+
+fn single<'c, N: NativeSet + Clone>(config: &'c ChainConfig, block: &'c BlockInput<'c>, natives: &N) -> Result<(Single<'c>, Plan<N>), BlockError> {
+    let context = block_context(config, block, l1_info_from_first_transaction(block.transactions)).map_err(|error| BlockError { transaction_index: 0, error })?;
+    let plan = Plan::new(vec![context], std::slice::from_ref(block), std::slice::from_ref(natives));
+    Ok((Single { config, block, output: None }, plan))
+}
+
+fn output<D>(done: Result<(Single, D, Report), (Single, Fault)>) -> Result<(BlockOutput, Report), BlockError> {
+    match done {
+        Ok((Single { output: Some(output), .. }, _, report)) => Ok((output, report)),
+        Ok((Single { output: None, .. }, ..)) => Err(BlockError { transaction_index: 0, error: TxError::Malformed }),
+        Err((_, fault)) => Err(fault.error),
+    }
+}
+
+pub fn execute_block<S: StateReader + Sync, N: NativeSet + Clone + Send + Sync>(config: &ChainConfig, base: &S, natives: &N, block: &BlockInput, workers: usize) -> Result<(BlockOutput, Report), BlockError> {
+    let (frame, plan) = single(config, block, natives)?;
+    output(execute_scoped(base, plan, std::slice::from_ref(block), std::slice::from_ref(natives), frame, ReaderDb::new(base), workers))
+}
+
+pub fn execute_block_crewed<S: Source, N: NativeSet + Clone + Send + Sync + 'static>(
     config: &ChainConfig,
-    parked: &Parked,
+    crew: &Crew<N>,
     source: &RefCell<S>,
     natives: &N,
-    lanes: &L,
     block: &BlockInput,
     workers: usize,
-    probe_rounds: u32,
-) -> Result<(BlockOutput, Report), BlockError>
-{
-    execute_framed_served(&mut BaseFrame { config, block }, parked, source, natives, lanes, block, workers, probe_rounds)
+) -> Result<(BlockOutput, Report), BlockError> {
+    let (frame, plan) = single(config, block, natives)?;
+    let settled = crew.base().settled(source);
+    output(execute(crew, source, plan, std::slice::from_ref(block), std::slice::from_ref(natives), frame, ReaderDb::new(&settled), workers))
 }
 
-pub fn execute_framed_served<'a, F: Frame<Settled<'a, S>, N>, S: Source, N: NativeSet, L: Lanes + Sync>(
-    frame: &mut F,
-    parked: &'a Parked,
-    source: &'a RefCell<S>,
-    natives: &N,
-    lanes: &L,
-    block: &BlockInput,
+pub fn speculate_all<S: StateReader + Sync, N: NativeSet + Send + Sync>(
+    context: BlockContext,
+    base: &S,
+    natives: N,
+    beneath: (&[AccountWrite], &[(B256, Vec<u8>)]),
+    transactions: &[&[u8]],
+    senders: &[Address],
     workers: usize,
-    probe_rounds: u32,
-) -> Result<(BlockOutput, Report), BlockError>
-{
-    let busy = busy_end(block).min(block.transactions.len());
-    if let Some(slice) = block.transactions.get(..busy) {
-        parked.expect(source, slice, block.senders);
-    }
-    let settled = parked.settled(source);
-    let mut server = Server { parked, source };
-    run(frame, &settled, natives, block, probe_rounds, |context, overlay, codes, rest, senders, probing, settler| {
-        server.probe(probing);
-        server.report(overlay);
-        let mut front = Front::over(settler, parked, source, lanes, context, rest, senders);
-        let (speculations, report) =
-            speculate_served_with(context, parked, lanes, overlay, codes, rest, senders, Vec::new(), 0, workers, Some(&mut server), if probing { None } else { Some(&mut front) });
-        publish_codes(&front.glance, &front.codes);
-        let missed = server.missed();
-        if !probing || missed == 0 {
-            server.probe(false);
-        }
-        (speculations, report, missed)
-    })
-}
-
-struct Front<'e, S: Source, L: Lanes, E: Settler> {
-    executor: &'e mut E,
-    glance: Glance<'e, S>,
-    lane: L::Lane,
-    machine: Machine,
-    codes: HashMap<B256, Rc<Bytecode>>,
-    context: &'e BlockContext,
-    transactions: &'e [&'e [u8]],
-    senders: Option<&'e [Address]>,
-    scouted: usize,
-}
-
-#[derive(Clone, Copy)]
-enum Lookup {
-    Held,
-    Asked,
-    Lost,
-}
-
-impl<'e, S: Source, L: Lanes, E: Settler> Front<'e, S, L, E> {
-    fn over(
-        executor: &'e mut E,
-        parked: &'e Parked,
-        source: &'e RefCell<S>,
-        lanes: &L,
-        context: &'e BlockContext,
-        transactions: &'e [&'e [u8]],
-        senders: Option<&'e [Address]>,
-    ) -> Front<'e, S, L, E> {
-        Front {
-            executor,
-            glance: parked.glance(source),
-            lane: lanes.open(),
-            machine: Machine::new(context.spec),
-            codes: HashMap::default(),
-            context,
-            transactions,
-            senders,
-            scouted: 0,
-        }
-    }
-
-    fn lookup(&self, address: &Address) -> Lookup
-    {
-        let info = match self.glance.get(Key::Account(*address)) {
-            Some(Value::Account(Some(Some(info)))) => info,
-            Some(Value::Account(Some(None))) => return Lookup::Held,
-            Some(_) => return Lookup::Lost,
-            None => return Lookup::Asked,
-        };
-        if info.code_hash == KECCAK_EMPTY || info.code_hash == [0u8; 32] {
-            return Lookup::Held;
-        }
-        match self.glance.get(Key::Code(info.code_hash)) {
-            Some(Value::Code(Some(_))) => Lookup::Held,
-            Some(_) => Lookup::Lost,
-            None => Lookup::Asked,
-        }
-    }
-
-    fn scout(&mut self, tx: u32)
-    {
-        let end = self.transactions.len().min((tx as usize).saturating_add(SCOUT_WINDOW));
-        self.scouted = self.scouted.max((tx as usize).saturating_add(1));
-        while self.scouted < end {
-            let index = self.scouted;
-            self.scouted += 1;
-            if !self.keeps(index) {
-                continue;
-            }
-            if let Some(senders) = self.senders {
-                if let Some(sender) = senders.get(index) {
-                    let _ = self.glance.account(sender);
-                }
-            }
-            if let Some(&raw) = self.transactions.get(index) {
-                if let Some(to) = recipient(raw) {
-                    let _ = self.glance.account(&to);
-                }
-            }
-        }
-    }
-}
-
-impl<S: Source, L: Lanes, E: Settler> Settler for Front<'_, S, L, E> {
-    fn gas(&self) -> u64 {
-        self.executor.gas()
-    }
-
-    fn holds(&mut self, speculation: &Speculation) -> bool {
-        self.executor.holds(speculation)
-    }
-
-    fn holds_same_base(&mut self, speculation: &Speculation) -> bool {
-        self.executor.holds_same_base(speculation)
-    }
-
-    fn apply(&mut self, speculation: Speculation) {
-        self.executor.apply(speculation);
-    }
-
-    fn apply_same_base(&mut self, speculation: Speculation) {
-        self.executor.apply_same_base(speculation);
-    }
-
-    #[never_panics]
-    fn keeps(&self, tx: usize) -> bool {
-        self.transactions.get(tx).is_some_and(|raw| is_transfer(raw))
-    }
-
-    fn direct(&mut self, tx: u32, sender: &Address, memory: Option<&Memory>) -> Direct
-    {
-        let Some(&raw) = self.transactions.get(tx as usize) else {
-            return Direct::Refused;
-        };
-        let Some(version) = tx.checked_add(1) else {
-            return Direct::Refused;
-        };
-        let Some(to) = recipient(raw) else {
-            return Direct::Refused;
-        };
-        match (self.lookup(sender), self.lookup(&to)) {
-            (Lookup::Held, Lookup::Held) => {}
-            (Lookup::Lost, _) | (_, Lookup::Lost) => return Direct::Refused,
-            _ => {
-                self.scout(tx);
-                return Direct::Away;
-            }
-        }
-        let changes = match self.executor.carry_out(raw, Some(sender), memory.is_some()) {
-            Some(changes) => changes,
-            None => return Direct::Refused,
-        };
-        if let Some(memory) = memory {
-            let mut locations: Vec<Location> = Vec::new();
-            memory.record(version, 0, changes.writes.as_slice(), &[], changes.credits.as_slice(), &[], &mut locations);
-        }
-        self.glance.report(&changes);
-        Direct::Done
-    }
-
-    fn perform(&mut self, tx: u32, sender: Option<&Address>) -> Option<Changes>
-    {
-        let raw = *self.transactions.get(tx as usize)?;
-        let changes = self.executor.carry_out(raw, sender, true)?;
-        self.glance.report(&changes);
-        Some(changes)
-    }
-
-    #[never_panics]
-    fn leads(&mut self, tx: u32) -> bool {
-        self.transactions.get(tx as usize).is_some_and(|raw| types::gas_limit_of(raw).is_some_and(|gas| gas <= LEAD_GAS))
-    }
-
-    #[never_panics]
-    fn rests(&self) -> bool {
-        true
-    }
-
-    fn run(&mut self, memory: &Memory, tx: u32, sender: Option<&Address>) -> Option<Speculation>
-    {
-        let raw = *self.transactions.get(tx as usize)?;
-        let version = tx.checked_add(1)?;
-        self.lane.begin();
-        let mut view = View::new(memory, &self.glance);
-        view.swap_codes(&mut self.codes);
-        view.begin(version);
-        let (speculation, mut view) = executor::speculate(&mut self.machine, self.context, &self.lane, view, raw, sender);
-        view.swap_codes(&mut self.codes);
-        let whole = view.missing == 0 && !self.lane.tainted() && view.blocker(&speculation.reads).is_none();
-        if whole {
-            self.glance.wrote(&speculation);
-        }
-        whole.then_some(speculation)
-    }
-}
-
-pub fn execute_block_crewed<S: Source, N: NativeSet, L: Lanes + Clone + Send + Sync + 'static>(
-    config: &ChainConfig,
-    crew: &Crew<Parked, L>,
-    source: &RefCell<S>,
-    natives: &N,
-    lanes: &L,
-    block: &BlockInput,
-    workers: usize,
-    probe_rounds: u32,
-) -> Result<(BlockOutput, Report), BlockError>
-{
-    execute_framed_crewed(&mut BaseFrame { config, block }, crew, source, natives, lanes, block, workers, probe_rounds)
-}
-
-pub fn execute_framed_crewed<'a, F: Frame<Settled<'a, S>, N>, S: Source, N: NativeSet, L: Lanes + Clone + Send + Sync + 'static>(
-    frame: &mut F,
-    crew: &'a Crew<Parked, L>,
-    source: &'a RefCell<S>,
-    natives: &N,
-    lanes: &L,
-    block: &BlockInput,
-    workers: usize,
-    probe_rounds: u32,
-) -> Result<(BlockOutput, Report), BlockError>
-{
-    let parked = crew.base();
-    let busy = busy_end(block).min(block.transactions.len());
-    if let Some(slice) = block.transactions.get(..busy) {
-        parked.expect(source, slice, block.senders);
-    }
-    let settled = parked.settled(source);
-    let mut server = Server { parked, source };
-    let mut bodies: Option<Arc<Vec<Vec<u8>>>> = None;
-    run(frame, &settled, natives, block, probe_rounds, |context, overlay, codes, rest, senders, probing, settler| {
-        if bodies.is_none() {
-            bodies = Some(Arc::new(rest.iter().map(|body| body.to_vec()).collect()));
-        }
-        let shared_bodies = match &bodies {
-            Some(shared_bodies) => shared_bodies.clone(),
-            None => Arc::new(Vec::new()),
-        };
-        server.probe(probing);
-        server.report(overlay);
-        let mut front = Front::over(settler, parked, source, lanes, context, rest, senders);
-        let (speculations, report) =
-            crew.speculate_with(context, lanes.clone(), overlay, codes, &shared_bodies, senders, Vec::new(), 0, workers, &mut server, if probing { None } else { Some(&mut front) });
-        publish_codes(&front.glance, &front.codes);
-        let missed = server.missed();
-        if !probing || missed == 0 {
-            server.probe(false);
-        }
-        (speculations, report, missed)
-    })
-}
-
-fn run<R: Frame<C, N>, C: StateReader, N: NativeSet, F>(
-    frame: &mut R,
-    serial: &C,
-    natives: &N,
-    block: &BlockInput,
-    probe_rounds: u32,
-    mut step: F,
-) -> Result<(BlockOutput, Report), BlockError>
-where
-    F: FnMut(&BlockContext, &[AccountWrite], &[(B256, Vec<u8>)], &[&[u8]], Option<&[Address]>, bool, &mut BlockExecutor<'_, ReaderDb<'_, C>, N>) -> (Vec<Option<Speculation>>, Report, u64),
-{
-    let began = sys::time::monotonic_nanos();
-    let db = ReaderDb::new(serial);
-    let mut executor = match frame.open(db, natives) {
-        Ok(executor) => executor,
-        Err(error) => return Err(BlockError { transaction_index: 0, error }),
-    };
-    let total = block.transactions.len();
-    let prefix = serial_prefix(block.transactions);
-    let mut index: usize = 0;
-    while index < prefix {
-        match executor.execute(block.transactions[index], block.senders.get(index).as_ref()) {
-            Ok(()) => {}
-            Err(error) => {
-                frame.missed(executor.base().missing);
-                return Err(BlockError { transaction_index: index, error });
-            }
-        }
-        index += 1;
-    }
-    let mut rest: Vec<&[u8]> = Vec::with_capacity(total - prefix);
-    index = prefix;
-    while index < total {
-        rest.push(block.transactions[index]);
-        index += 1;
-    }
-    let busy = busy_end(block).min(total).max(prefix) - prefix;
-    let mut busy_senders_vec: Vec<Address> = Vec::with_capacity(busy);
-    let mut all_known = true;
-    for idx in prefix..prefix + busy {
-        match block.senders.get(idx) {
-            Some(sender) => busy_senders_vec.push(sender),
-            None => {
-                all_known = false;
-                break;
-            }
-        }
-    }
-    let busy_senders: Option<Vec<Address>> = if all_known { Some(busy_senders_vec) } else { None };
-    let mut codes: Vec<(B256, Vec<u8>)> = Vec::new();
-    let overlay = executor.overlay(&mut codes);
-    let context = executor.context().clone();
-    let mut round: u32 = 0;
-    let prepared = sys::time::monotonic_nanos();
-    let busy_slice = rest.get(..busy).unwrap_or(rest.as_slice());
-    let (speculations, mut report) = loop {
-        let probing = round < probe_rounds;
-        let (speculations, mut report, missed) = step(
-            &context,
-            overlay.as_slice(),
-            codes.as_slice(),
-            busy_slice,
-            busy_senders.as_deref(),
-            probing,
-            &mut executor,
-        );
-        if !probing || missed == 0 {
-            report.probes = round;
-            break (speculations, report);
-        }
-        round = round.saturating_add(1);
-    };
-    let speculated = sys::time::monotonic_nanos();
-    let mut position = report.settled as usize;
-    let mut pending = speculations.into_iter().skip(position);
-    let mut scouted = busy;
-    while position < rest.len() {
-        if position >= busy && position.saturating_add(SCOUT_WINDOW) > scouted && scouted < rest.len() {
-            let end = rest.len().min(scouted.saturating_add(if scouted == busy { 2 * SCOUT_WINDOW } else { SCOUT_WINDOW }));
-            let away = scout(serial, block, prefix.saturating_add(scouted), prefix.saturating_add(end));
-            scouted = if away { end } else { end.saturating_add(SCOUT_PAUSE) };
-        }
-        let speculation = match pending.next() {
-            Some(speculation) => speculation,
-            None => None,
-        };
-        let mut sender = block.senders.get(prefix + position);
-        let committed = match speculation {
-            Some(speculation) => {
-                match speculation.sender {
-                    Some(recovered) => {
-                        sender = Some(recovered);
-                    }
-                    None => {}
-                }
-                executor.commit(speculation)
-            }
-            None => false,
-        };
-        if !committed {
-            if position < busy {
-                report.fallbacks = report.fallbacks.saturating_add(1);
-            } else {
-                report.led = report.led.saturating_add(1);
-            }
-            match executor.execute_prepared(rest[position], sender.as_ref(), block.senders.prepared(prefix + position)) {
-                Ok(()) => {}
-                Err(error) => {
-                    frame.missed(executor.base().missing);
-                    return Err(BlockError { transaction_index: prefix + position, error });
-                }
-            }
-        }
-        position += 1;
-    }
-    let committed = sys::time::monotonic_nanos();
-    if let Err(error) = frame.close(&mut executor) {
-        frame.missed(executor.base().missing);
-        return Err(BlockError { transaction_index: total, error });
-    }
-    let (output, db) = executor.finish();
-    frame.missed(db.missing);
-    db.publish();
-    report.phase_nanos = [
-        prepared.saturating_sub(began),
-        speculated.saturating_sub(prepared),
-        committed.saturating_sub(speculated),
-        sys::time::monotonic_nanos().saturating_sub(committed),
-    ];
-    Ok((output, report))
+) -> (Vec<Option<Speculation>>, Report) {
+    let round = Round::single(Leg { context, natives }, beneath, transactions, senders);
+    let hands = workers.clamp(1, transactions.len().max(1));
+    scoped(&round, base, hands);
+    (round.harvest(), round.report(hands))
 }

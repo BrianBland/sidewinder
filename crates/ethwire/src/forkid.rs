@@ -64,15 +64,6 @@ pub enum Reject {
     LocalIncompatibleOrStale,
 }
 
-pub fn base_mainnet() -> Schedule<'static> {
-    Schedule {
-        genesis_hash: BASE_MAINNET_GENESIS_HASH,
-        genesis_timestamp: BASE_MAINNET_GENESIS_TIMESTAMP,
-        block_forks: &[],
-        time_forks: &BASE_MAINNET_TIME_FORKS,
-    }
-}
-
 struct Walk<'a> {
     schedule: Schedule<'a>,
     in_time: bool,
@@ -172,10 +163,7 @@ pub fn validate<'a>(schedule: &Schedule<'a>, head_number: u64, head_timestamp: u
             }
             return Ok(());
         }
-        let step = match step {
-            Some(step) => step,
-            None => return Err(Reject::LocalIncompatibleOrStale),
-        };
+        let step = step.ok_or(Reject::LocalIncompatibleOrStale)?;
         if !passed {
             behind_us = false;
         }

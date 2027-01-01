@@ -1,13 +1,24 @@
-use coil::view::Miss;
-use coil::Store;
+use coil::view::{Cursor, Miss};
+use coil::{Leaves, Store};
+use executor::Speculation;
 use keyed::HashSet;
 use rootd::subtrie::prefix_end;
 use rootd::subtrie::prefix_of;
 use rootd::subtrie::prefix_start;
 use rootd::RootState;
-use sched::Touch;
 
 const RANGE_PAGES: u64 = 64;
+
+pub type Touch = ([u8; 32], Option<[u8; 32]>);
+
+pub fn root_touches(speculation: &Speculation, touches: &mut Vec<Touch>) {
+    for write in speculation.writes.iter() {
+        let key = keccak::keccak256(&write.address);
+        touches.push((key, None));
+        touches.extend(write.storage.iter().map(|slot| (key, Some(keccak::keccak256(&slot.key.to_be_bytes())))));
+    }
+    touches.extend(speculation.credits.iter().map(|(address, _)| (keccak::keccak256(address), None)));
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Range {
@@ -36,8 +47,8 @@ impl Range {
         let end = prefix_end(self.prefix, self.depth);
         let reader = store.reader();
         let scanned = match &self.account {
-            Some(account_key) => reader.scan_storage(account_key, &start, end.as_ref(), |_, _| true),
-            None => reader.scan_accounts(&start, end.as_ref(), |_, _| true),
+            Some(account_key) => reader.scan_storage(account_key, &mut Cursor::new(&start), end.as_ref(), |_, _| true),
+            None => reader.scan_accounts(&mut Cursor::new(&start), end.as_ref(), |_, _| true),
         };
         match scanned {
             Err(Miss::Need(page)) => Some(page),
@@ -46,15 +57,8 @@ impl Range {
     }
 
     fn post(&self, store: &mut Store, page: u64) {
-        let _ = store.prewarm_trickle(&[page], u32::MAX);
-        let opened = match &self.account {
-            Some(account_key) => store.reader().account(account_key).is_ok(),
-            None => true,
-        };
-        if opened {
-            let end = prefix_end(self.prefix, self.depth);
-            let _ = store.prefetch_range(self.account.as_ref(), &prefix_start(self.prefix, self.depth), end.as_ref(), RANGE_PAGES);
-        }
+        let _ = store.ask(&[page]);
+        let _ = store.reach_range(self.account.as_ref(), &prefix_start(self.prefix, self.depth), prefix_end(self.prefix, self.depth).as_ref(), RANGE_PAGES);
     }
 }
 

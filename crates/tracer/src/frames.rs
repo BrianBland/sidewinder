@@ -6,6 +6,7 @@ use evm::Fault;
 use evm::FrameKind;
 use evm::Journal;
 use evm::Left;
+use gas::Meter;
 use gas::Reserve;
 use u256::U256;
 
@@ -202,31 +203,12 @@ impl Frames {
         let Some(frame) = self.all.get_mut(place) else {
             return;
         };
-        let (execution, state) = net_use(frame.gas, frame.reservoir, left.gas, &left.reserve);
+        let entered = Meter { gas: frame.gas, reserve: Reserve::of(frame.reservoir) };
+        let (execution, state) = evm::spent(&entered, &Meter { gas: left.gas, reserve: left.reserve }, 0);
         frame.used = frame.gas.saturating_sub(left.gas);
         frame.execution = execution;
         frame.state = state;
         frame.end = end;
         frame.output = output;
     }
-}
-
-fn net_use(gas: u64, reservoir: u64, gas_left: u64, reserve: &Reserve) -> (u64, i64) {
-    let state = (reservoir as i128) - (reserve.left as i128) + (reserve.spilled as i128);
-    let execution = (gas as i128) - (gas_left as i128) - (reserve.spilled as i128);
-    let state = if state < i64::MIN as i128 {
-        i64::MIN
-    } else if state > i64::MAX as i128 {
-        i64::MAX
-    } else {
-        state as i64
-    };
-    let execution = if execution <= 0 {
-        0
-    } else if execution > u64::MAX as i128 {
-        u64::MAX
-    } else {
-        execution as u64
-    };
-    (execution, state)
 }

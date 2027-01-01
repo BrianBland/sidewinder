@@ -6,7 +6,6 @@ mod nibbles;
 mod node;
 mod ordered;
 mod proof;
-mod sparse;
 mod wire;
 
 pub use hash_builder::HashBuilder;
@@ -34,7 +33,6 @@ pub use proof::verify_proof;
 pub use proof::verify_storage_proof;
 pub use proof::AccountLeaf;
 pub use proof::ProofNodes;
-pub use sparse::SparseTrie;
 
 #[cfg(test)]
 mod tests;
@@ -61,7 +59,6 @@ pub enum Error {
     KeyOrder,
     KeyPrefix,
     BranchValue,
-    Blinded,
     ProofMismatch,
     ProofIncomplete,
     ProofTrailing,

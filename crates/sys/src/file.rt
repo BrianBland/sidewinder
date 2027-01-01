@@ -111,11 +111,8 @@ pub fn fill_random(buffer: &mut [u8]) -> Result<(), Errno> {
         let len = buffer.len();
         match getrandom(&mut buffer[filled..len], 0) {
             Ok(count) => filled = filled.saturating_add(count),
-            Err(errno) => {
-                if errno.0 != EINTR {
-                    return Err(errno);
-                }
-            }
+            Err(errno) if errno.0 == EINTR => {}
+            Err(errno) => return Err(errno),
         }
     }
     Ok(())

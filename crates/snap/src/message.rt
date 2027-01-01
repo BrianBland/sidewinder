@@ -10,7 +10,6 @@ use rlp::Rlp;
 
 use crate::fields::fields_of;
 use crate::fields::finished;
-use crate::fields::flag;
 use crate::fields::hash;
 use crate::fields::hash_or;
 use crate::fields::list;
@@ -31,10 +30,8 @@ pub const TRIE_NODES: u64 = 0x07;
 pub const GET_BLOCK_ACCESS_LISTS: u64 = 0x08;
 pub const BLOCK_ACCESS_LISTS: u64 = 0x09;
 
-pub const SNAP1: u64 = 1;
-pub const SNAP2: u64 = 2;
-pub const SNAP1_MESSAGE_COUNT: u64 = 8;
-pub const SNAP2_MESSAGE_COUNT: u64 = 10;
+pub const VERSION: u64 = 2;
+pub const MESSAGE_COUNT: u64 = 10;
 pub const CAPABILITY_NAME: &[u8] = b"snap";
 
 pub const SOFT_RESPONSE_LIMIT_BYTES: u64 = 2 * 1024 * 1024;
@@ -43,16 +40,7 @@ pub const MAX_LISTS_PER_REQUEST: usize = 64;
 
 pub const ETH_GET_BLOCK_HEADERS: u64 = 0x03;
 pub const ETH_BLOCK_HEADERS: u64 = 0x04;
-pub const ETH_GET_BLOCK_ACCESS_LISTS: u64 = 0x12;
-pub const ETH_BLOCK_ACCESS_LISTS: u64 = 0x13;
 pub const MAX_HEADERS_PER_REQUEST: u64 = 1024;
-
-#[total]
-pub fn message_count(version: u64) -> u64
-    ensures { (version ≡ 1) ⊎ (version ≡ 2) → result ≡ specs.last_message version + 1 }
-{
-    if version >= SNAP2 { SNAP2_MESSAGE_COUNT } else { SNAP1_MESSAGE_COUNT }
-}
 
 #[total]
 fn held<'a>(item: &Rlp<'a>) -> &'a [u8]
@@ -361,20 +349,6 @@ pub fn decode_headers<'a>(input: &'a [u8]) -> Result<Headers<'a>, Error>
     Ok(Headers { request_id, headers: Lists { cursor } })
 }
 
-pub struct ListRequest<'a> {
-    pub request_id: u64,
-    pub hashes: Hashes<'a>,
-}
-
-#[total]
-pub fn decode_get_lists<'a>(input: &'a [u8]) -> Result<ListRequest<'a>, Error>
-    ensures reads { (it : types.message-ListRequest Reading) → result ≡ Ok it → specs.One input.now it.request_id it.hashes }
-    ensures complete { (it : types.message-ListRequest Reading) → specs.One input.now it.request_id it.hashes → result ≡ Ok it }
-{
-    let (request_id, cursor) = one(input)?;
-    Ok(ListRequest { request_id, hashes: Hashes { cursor } })
-}
-
 #[total]
 pub fn request_id_of(input: &[u8]) -> Result<u64, Error>
     ensures reads { (id : ℕ) → result ≡ Ok id → (id < 2 ^ 64) × (more : specs.Bytes) × (input.now ≡ specs.numbered id more) }
@@ -529,19 +503,9 @@ pub fn decode_hash_request<'a>(input: &'a [u8]) -> Result<HashRequest<'a>, Error
 }
 
 #[total]
-pub fn encode_get_lists(request_id: u64, hashes: &[[u8; 32]], out: &mut Vec<u8>)
-    ensures { out.new ≡ out.old ++ specs.numbered request_id (sequence (specs.texts hashes.now)) }
-{
-    let marker = rlp::begin_list(out);
-    rlp::encode_u64(out, request_id);
-    put_hashes(out, hashes);
-    rlp::end_list(out, marker);
-}
-
-#[total]
-pub fn encode_get_headers(request_id: u64, start: &[u8; 32], count: u64, reverse: bool, out: &mut Vec<u8>)
+pub fn encode_get_headers(request_id: u64, start: &[u8; 32], count: u64, out: &mut Vec<u8>)
     ensures {
-        out.new ≡ out.old ++ specs.headers_asked (record { request_id = request_id; start = start.now; count = count; skip = 0; reverse = reverse })
+        out.new ≡ out.old ++ specs.headers_asked request_id start.now count
     }
 {
     let marker = rlp::begin_list(out);
@@ -550,38 +514,9 @@ pub fn encode_get_headers(request_id: u64, start: &[u8; 32], count: u64, reverse
     rlp::encode_bytes(out, start);
     rlp::encode_u64(out, count);
     rlp::encode_u64(out, 0);
-    rlp::encode_bool(out, reverse);
+    rlp::encode_bool(out, true);
     rlp::end_list(out, inner);
     rlp::end_list(out, marker);
-}
-
-pub struct HeaderRequest {
-    pub request_id: u64,
-    pub start: [u8; 32],
-    pub count: u64,
-    pub skip: u64,
-    pub reverse: bool,
-}
-
-#[total]
-pub fn decode_get_headers(input: &[u8]) -> Result<HeaderRequest, Error>
-    ensures reads { (it : types.message-HeaderRequest) → result ≡ Ok it → specs.HeadersAsked input.now it }
-    ensures complete { (it : types.message-HeaderRequest) → specs.HeadersAsked input.now it → result ≡ Ok it }
-{
-    let mut fields = fields_of(input)?;
-    let request_id = number(&mut fields)?;
-    let inner = required(&mut fields)?;
-    finished(&fields)?;
-    let mut parts = match inner.items() {
-        Ok(parts) => parts,
-        Err(error) => return Err(Error::Rlp(error)),
-    };
-    let start = hash(&mut parts)?;
-    let count = number(&mut parts)?;
-    let skip = number(&mut parts)?;
-    let reverse = flag(&mut parts)?;
-    finished(&parts)?;
-    Ok(HeaderRequest { request_id, start, count, skip, reverse })
 }
 
 #[total]
@@ -656,13 +591,6 @@ pub fn encode_block_access_lists(request_id: u64, lists: &[&[u8]], out: &mut Vec
     }
     rlp::end_list(out, list);
     rlp::end_list(out, marker);
-}
-
-#[total]
-pub fn encode_headers(request_id: u64, headers: &[&[u8]], out: &mut Vec<u8>)
-    ensures { out.new ≡ out.old ++ specs.numbered request_id (sequence (specs.readies (map (λ it. it.now) headers.now))) }
-{
-    encode_block_access_lists(request_id, headers, out)
 }
 
 #[total]

@@ -7,7 +7,7 @@ use beaconstate::Forms;
 use beaconstate::place::flags;
 use beaconstate::place::numbers;
 use beaconstate::place::scalar;
-use beaconstate::preset::MINIMAL;
+use beacon::preset::MINIMAL;
 use beaconstate::validators::ACTIVATION;
 use beaconstate::validators::ELIGIBILITY;
 use beaconstate::validators::EXIT;
@@ -42,8 +42,7 @@ fn whole_list_shuffle_agrees_with_single_indices() {
             let mut list: Vec<u32> = (0..count as u32).map(|index| index * 3 + 1).collect();
             shuffle::shuffle_list(list.as_mut_slice(), &seed, rounds, threads);
             for index in 0..count {
-                let single = shuffle::shuffled_index(index as u64, count as u64, &seed, rounds).unwrap();
-                assert_eq!(shuffle::shuffled_index_with(index as u64, &held), Some(single));
+                let single = shuffle::shuffled_index_with(index as u64, &held).unwrap();
                 assert_eq!(list[index], single as u32 * 3 + 1, "count {count} index {index} threads {threads}");
             }
         }
@@ -52,15 +51,14 @@ fn whole_list_shuffle_agrees_with_single_indices() {
 
 #[test]
 fn shuffled_index_is_a_permutation() {
-    let seed = seed_of(9);
-    let count = 513u64;
-    let mut seen = vec![false; count as usize];
-    for index in 0..count {
-        let place = shuffle::shuffled_index(index, count, &seed, 90).unwrap() as usize;
+    let held = shuffle::pivots(513, &seed_of(9), 90);
+    let mut seen = vec![false; 513];
+    for index in 0..513u64 {
+        let place = shuffle::shuffled_index_with(index, &held).unwrap() as usize;
         assert!(!seen[place]);
         seen[place] = true;
     }
-    assert_eq!(shuffle::shuffled_index(count, count, &seed, 90), None);
+    assert_eq!(shuffle::shuffled_index_with(513, &held), None);
 }
 
 #[test]

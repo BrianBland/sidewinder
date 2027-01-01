@@ -3,7 +3,7 @@ use std::io::Write as _;
 use eest::{PostEntry, StateTest};
 use evm::{AccountInfo, NoNatives};
 use json::{Document, Writer};
-use tracer::{Bench, Location, Steady, Tracer, Trouble, Unit};
+use tracer::{Bench, Steady, Task, Tracer, Trouble, Unit};
 
 use crate::{World, MOST_BYTES};
 
@@ -28,10 +28,9 @@ fn answers(test: &StateTest, post: &PostEntry, tracers: &[Tracer]) -> Result<Vec
     let sender = executor::recover_sender(&tx).ok_or("no sender")?;
     let unit = Unit { tx, sender, hash: keccak::keccak256(raw) };
     let mut bench = Bench::new(&context, &NoNatives, &Steady, MOST_BYTES);
-    let nowhere = Location { block: None, transaction: None };
     let mut texts = Vec::new();
     for tracer in tracers {
-        match bench.trace(&world, &unit, tracer, 0, &nowhere) {
+        match bench.trace(&world, &Task::Unit(&unit), tracer) {
             Ok((_, text)) => texts.push(text),
             Err(Trouble::Refused(error)) => return Err(format!("refused: {error:?}")),
             Err(trouble) => return Err(format!("{trouble:?}")),

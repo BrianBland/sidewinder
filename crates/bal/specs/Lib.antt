@@ -9,7 +9,7 @@ pub from Rattle.bal.specs.Parsing use
     Codes, Gained, GainedAccount, GainedSlots, Inside, Kept, Never, Nonces, Reads, Slots, SomeReads, SomeSlots, Stands, Store, Tiles, Took, Walk,
     Words, account_indices, account_shown, behind, ceiling, code_shown, cut, floor, pair_shown, ranged, rest, shown, size, slot_indices, slot_shown,
     stored, tally, word_shown, written
-pub from Rattle.bal.specs.Settling use Hashed, Settled, Starts, bucket, kept, place, told, under
+pub from Rattle.bal.specs.Settling use Hashed, Settled, kept, place, told
 
 pub mod Answering
 pub mod Lemmas

@@ -3,11 +3,11 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.rlp.specs use encoded
 from Rattle.snap.crate.given use
-    account-trimmed-given, leaves-check_order-given, leaves-impl-Leaves-append-given, leaves-impl-Leaves-formed-given, message-encode_block_access_lists-given, message-impl-Blobs-a-collect-given,
-    message-put_blobs-given, message-put_hashes-given, range-encode_some-given, range-forks-given, range-group_end-given, range-hangs-given,
-    range-hash_leaves-given, range-impl-Verifier-assemble-given, range-impl-Verifier-build-given, range-impl-Verifier-edges-given, range-impl-Verifier-prepare-given,
-    range-impl-Verifier-range_under-given, range-impl-Verifier-resolve-given, range-impl-Verifier-verify-given, range-nibbles-given, range-order_of_path-given, range-refer-given,
-    progress-depth_for-given, progress-kept_below-given
+    account-trimmed-given, leaves-check_order-given, leaves-impl-Leaves-formed-given, message-encode_block_access_lists-given,
+    message-impl-Blobs-a-collect-given, message-put_blobs-given, message-put_hashes-given, range-encode_some-given, range-forks-given, range-group_end-given,
+    range-hangs-given, range-hash_leaves-given, range-impl-Verifier-assemble-given, range-impl-Verifier-build-given, range-impl-Verifier-edges-given,
+    range-impl-Verifier-prepare-given, range-impl-Verifier-range_under-given, range-impl-Verifier-resolve-given, range-impl-Verifier-verify-given,
+    range-nibbles-given, range-order_of_path-given, range-refer-given, progress-depth_for-given, progress-kept_below-given
 from Rattle.core.specs.Numbers.Bits use of_big_endian
 from Rattle.keccak.specs use keccak
 from Rattle.snap.specs.Reading use Bytes
@@ -65,17 +65,6 @@ abbrev pub account-trimmed {𝓁} : (g : _) → account-trimmed-given {𝓁, _} 
 account-trimmed g = record {
   loop-start = λ now. (now.start ≤ length now.args.word.now) × (trimmed (drop now.start now.args.word.now) ≡ trimmed now.args.word.now);
   loop-start-measure = λ now. g.N - now.start;
-}
-
-abbrev pub leaves-impl-Leaves-append {𝓁} : leaves-impl-Leaves-append-given {𝓁, _}
-leaves-impl-Leaves-append = record {
-  loop-index = λ now.
-    (now.index ≤ length now.args.other.now.keys)
-    × (Formed now.args.self.old → Formed now.args.other.now → length now.args.self.old.bytes + length now.args.other.now.bytes < 2 ^ 32
-      → Formed now.self.old × (now.self.old.keys ≡ now.args.self.old.keys ++ take now.index now.args.other.now.keys)
-        × (values now.self.old ≡ values now.args.self.old ++ take now.index (values now.args.other.now))
-        × (length now.self.old.bytes ≡ length now.args.self.old.bytes + last_end 0 (take now.index now.args.other.now.ends)));
-  loop-index-measure = λ now. length now.other.keys - now.index;
 }
 
 abbrev pub leaves-impl-Leaves-formed {𝓁} : leaves-impl-Leaves-formed-given {𝓁, _}

@@ -4,7 +4,7 @@ from Rattle.evm.specs use
     Account, Acts, Base, Counts, Flagged, Marked, Op, Possible, World, account_at, act, adjust, call, closed, create,
     destroy, destroys, done, emit, emptied, emptied_slot, flags, fresh_account, is_empty, is_some, leave, listed,
     load_account, load_code, load_slot, load_transient, mark_of, marks, new_world, noted, on_account, revert, rewind,
-    run, selfdestruct, set_balance, set_code, set_nonce, set_tag, settle_all, settle_one, settled, settled_if_flagged,
+    run, selfdestruct, set_balance, set_code, set_nonce, settle_all, settle_one, settled, settled_if_flagged,
     standing, step, still_marked, store, store_transient, stored, then, touch, touches, transfer, u32, undone, unless,
     unstamped, warm_account, warm_slot, warmed, with_balance, with_code, with_nonce, with_slot, zero_word
 from Rattle.evm.specs.Lemmas.Grown use at_adjust
@@ -60,7 +60,7 @@ touches_append i (SlotWarmed _ _ ∷ xs) ys = touches_append i xs ys
 touches_append i (Balance _ _ ∷ xs) ys = touches_append i xs ys
 touches_append i (Nonce _ _ ∷ xs) ys = touches_append i xs ys
 touches_append i (Code _ _ ∷ xs) ys = touches_append i xs ys
-touches_append i (Storage _ _ _ _ ∷ xs) ys = touches_append i xs ys
+touches_append i (Storage _ _ _ ∷ xs) ys = touches_append i xs ys
 touches_append i (Transient _ _ ∷ xs) ys = touches_append i xs ys
 touches_append i (Created _ _ _ _ ∷ xs) ys = touches_append i xs ys
 touches_append i (Destroyed _ ∷ xs) ys = touches_append i xs ys
@@ -73,7 +73,7 @@ destroys_append i (SlotWarmed _ _ ∷ xs) ys = destroys_append i xs ys
 destroys_append i (Balance _ _ ∷ xs) ys = destroys_append i xs ys
 destroys_append i (Nonce _ _ ∷ xs) ys = destroys_append i xs ys
 destroys_append i (Code _ _ ∷ xs) ys = destroys_append i xs ys
-destroys_append i (Storage _ _ _ _ ∷ xs) ys = destroys_append i xs ys
+destroys_append i (Storage _ _ _ ∷ xs) ys = destroys_append i xs ys
 destroys_append i (Transient _ _ ∷ xs) ys = destroys_append i xs ys
 destroys_append i (Created _ _ _ _ ∷ xs) ys = destroys_append i xs ys
 destroys_append i (Touched _ ∷ xs) ys = destroys_append i xs ys
@@ -371,8 +371,8 @@ mod _ (w : World) (small : length w.accounts ≤ 2 ^ 32) (fine : Marked w) where
   step_marked (warm_slot i j) =
       other_marked i (with_slot j (warmed (u32 w.tx))) _ w (λ _. refl) (λ _. refl)
         (λ a. quiet_noted _ (λ _. quiet_unless _ _ (λ _. (refl, refl))) (get_elem? a.slots j)) fine
-  step_marked (store i j v tag) =
-      other_marked i (with_slot j (stored v tag)) _ w (λ _. refl) (λ _. refl)
+  step_marked (store i j v) =
+      other_marked i (with_slot j (stored v)) _ w (λ _. refl) (λ _. refl)
         (λ a. quiet_noted _ (λ _. quiet_unless _ _ (λ _. (refl, refl))) (get_elem? a.slots j)) fine
   step_marked (store_transient p v) =
       flagged_quiet w.undo _ (flags w.accounts)
@@ -388,7 +388,6 @@ mod _ (w : World) (small : length w.accounts ≤ 2 ^ 32) (fine : Marked w) where
   step_marked (load_code i code) = plain_marked i _ w (λ _. refl) (λ _. refl) fine
   step_marked (load_slot i key v from_base) = plain_marked i _ w (λ _. refl) (λ _. refl) fine
   step_marked (load_transient _ _) = fine
-  step_marked (set_tag i j tag) = plain_marked i _ w (λ _. refl) (λ _. refl) fine
 
 undone_marked : (older : List Undo) (entry : Undo) (w : World)
     → Flagged (older ++ [ entry ]) (flags w.accounts)
@@ -416,8 +415,8 @@ undone_marked older (Nonce i n) w fine =
 undone_marked older (Code i before) w fine =
     flagged_same older (flags w.accounts) _ (kept_flags i (with_code before.0 before.1) w.accounts (λ _. refl) (λ _. refl))
       (dropped_quiet older _ (flags w.accounts) (λ _. (refl, refl)) fine)
-undone_marked older (Storage i j tag v) w fine =
-    flagged_same older (flags w.accounts) _ (kept_flags i (with_slot j (stored v tag)) w.accounts (λ _. refl) (λ _. refl))
+undone_marked older (Storage i j v) w fine =
+    flagged_same older (flags w.accounts) _ (kept_flags i (with_slot j (stored v)) w.accounts (λ _. refl) (λ _. refl))
       (dropped_quiet older _ (flags w.accounts) (λ _. (refl, refl)) fine)
 undone_marked older (Created i tx cleared count) w fine =
     flagged_same older (flags w.accounts) _ (kept_flags i (λ a. record a { created_tx = tx; storage_cleared = cleared; slots = cond cleared a.slots (take count a.slots) }) w.accounts (λ _. refl) (λ _. refl))
@@ -506,7 +505,7 @@ listed_counts i (SlotWarmed _ _ ∷ rest) = listed_counts i rest
 listed_counts i (Balance _ _ ∷ rest) = listed_counts i rest
 listed_counts i (Nonce _ _ ∷ rest) = listed_counts i rest
 listed_counts i (Code _ _ ∷ rest) = listed_counts i rest
-listed_counts i (Storage _ _ _ _ ∷ rest) = listed_counts i rest
+listed_counts i (Storage _ _ _ ∷ rest) = listed_counts i rest
 listed_counts i (Transient _ _ ∷ rest) = listed_counts i rest
 listed_counts i (Created _ _ _ _ ∷ rest) = listed_counts i rest
 
@@ -648,7 +647,7 @@ marks_next (SlotWarmed _ _) _ _ = refl
 marks_next (Balance _ _) _ _ = refl
 marks_next (Nonce _ _) _ _ = refl
 marks_next (Code _ _) _ _ = refl
-marks_next (Storage _ _ _ _) _ _ = refl
+marks_next (Storage _ _ _) _ _ = refl
 marks_next (Transient _ _) _ _ = refl
 marks_next (Touched _) _ _ = refl
 marks_next (Created _ _ _ _) _ _ = refl

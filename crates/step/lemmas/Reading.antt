@@ -5,8 +5,8 @@ from RattleGenerated.Prelude use
     List, Some, [], drop, inl, inr, length, refl, take, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌%◌
 from native.Bits use two-pow-pos
 from native.List use
-    drop-append, drop-drop, drop-take, drop_left, drop_of_length-le, get_elem?, get_or, length-append, length-drop, length-replicate, length-take,
-    lengths, replicate, set, take-append, take-append-drop, take-take, take_left, take_of_length-le
+    drop-drop, drop-take, drop_left, drop_of_length-le, get_elem?, length-append, length-drop, length-replicate, length-take, replicate,
+    take-append-drop, take-take, take_left, take_of_length-le
 from native.Nat use add-mul-div_right, div-eq_of_lt, mul-le-mul_right, pow-add
 from std.List use append-nil, append_assoc
 from std.Path use ap, sym, ◌∙◌
@@ -171,15 +171,6 @@ first-bytes at k n m less each =
       ∙ ap (λ j. j / 2 ^ (8 * (n - k))) (big-append (read at k m) (read (at + k) (n - k) m)
           ∙ ap (λ j. of_big_endian (read at k m) * j + of_big_endian (read (at + k) (n - k) m)) (ap (λ j. 256 ^ j) long ∙ wide_is (n - k)))
       ∙ cut-low (of_big_endian (read at k m)) (of_big_endian (read (at + k) (n - k) m)) (2 ^ (8 * (n - k))) small
-
-pub number-set : (limbs : List ℕ) (i v : ℕ) → i < length limbs → get_or limbs i 0 ≡ 0
-    → number (set limbs i v) ≡ v * 2 ^ (64 * i) + number limbs
-number-set [] i v inside _ = absurd omega
-number-set (x ∷ limbs) zero v _ none = omega none
-number-set (x ∷ limbs) (suc i) v inside none =
-    let next = number-set limbs i v (omega inside) none in
-    let power : 2 ^ (64 * suc i) ≡ 2 ^ 64 * 2 ^ (64 * i) = ap (λ n. 2 ^ n) {x = 64 * suc i} {y = 64 + 64 * i} omega ∙ pow-add 2 64 (64 * i) in
-    grind only (next, power)
 
 pub length-write : (at : ℕ) (piece bytes : List ℕ) → at + length piece ≤ length bytes → length (write at piece bytes) ≡ length bytes
 length-write at piece bytes fits =

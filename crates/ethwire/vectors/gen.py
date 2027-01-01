@@ -216,22 +216,16 @@ def receipt_parts(receipt):
         if receipt.get("depositReceiptVersion") is not None:
             extra.append(n(receipt["depositReceiptVersion"]))
     status = b"\x01" if n(receipt["status"]) == 1 else b""
-    return n(receipt["type"]), status, n(receipt["cumulativeGasUsed"]), h(receipt["logsBloom"]), logs, extra
-
-
-def receipt68(receipt):
-    kind, status, gas, bloom, logs, extra = receipt_parts(receipt)
-    body = oracle.rlp([status, gas, bloom, logs] + extra)
-    return oracle.Raw(body) if kind == 0 else bytes([kind]) + body
+    return n(receipt["type"]), status, n(receipt["cumulativeGasUsed"]), logs, extra
 
 
 def receipt69(receipt):
-    kind, status, gas, bloom, logs, extra = receipt_parts(receipt)
+    kind, status, gas, logs, extra = receipt_parts(receipt)
     return [kind, status, gas, logs] + extra
 
 
 def receipt_row(receipt):
-    kind, status, gas, bloom, logs, extra = receipt_parts(receipt)
+    kind, status, gas, logs, extra = receipt_parts(receipt)
     return '(%d, %s, %d, "%s", %d, %d, %d), ' % (
         kind,
         "true" if status else "false",
@@ -336,17 +330,6 @@ def main():
     numbers = [0, 1, 127, 128, 255, 256, 8453, 2**32, 2**64 - 1]
     rows = []
     for case in range(8):
-        version, network = rng.choice([66, 67, 68]), rng.choice(numbers)
-        difficulty = rng.choice([0, 1, 0x80, 2**64, 2**255, 2**256 - 1, 17179869184])
-        head, genesis, fork_hash, upcoming = rng.randbytes(32), rng.randbytes(32), rng.randbytes(4), rng.choice(numbers)
-        encoded = oracle.rlp([version, network, difficulty, head, genesis, [fork_hash, upcoming]])
-        rows.append(
-            '    (%d, %d, "%064x", "%s", "%s", "%s", %d, "%s"),\n'
-            % (version, network, difficulty, head.hex(), genesis.hex(), fork_hash.hex(), upcoming, encoded.hex())
-        )
-    out.append("pub const STATUS68: &[(u64, u64, &str, &str, &str, &str, u64, &str)] = &[\n%s];\n" % "".join(rows))
-    rows = []
-    for case in range(8):
         version, network = rng.choice([69, 70, 71]), rng.choice(numbers)
         genesis, fork_hash, upcoming = rng.randbytes(32), rng.randbytes(4), rng.choice(numbers)
         earliest, latest, latest_hash = rng.choice(numbers), rng.choice(numbers), rng.randbytes(32)
@@ -375,15 +358,6 @@ def main():
         hashes = [rng.randbytes(32) for _ in range(count)]
         rows.append('    (%d, &[%s], "%s"),\n' % (request_id, hexes(hashes), oracle.rlp([request_id, hashes]).hex()))
     out.append("pub const HASH_REQUESTS: &[(u64, &[&str], &str)] = &[\n%s];\n" % "".join(rows))
-
-    rows = []
-    for count in [0, 1, 3]:
-        blocks = [(rng.randbytes(32), rng.choice(numbers)) for _ in range(count)]
-        encoded = oracle.rlp([[block_hash, number] for block_hash, number in blocks])
-        rows.append(
-            '    (&[%s], "%s"),\n' % ("".join('("%s", %d), ' % (b.hex(), number) for b, number in blocks), encoded.hex())
-        )
-    out.append("pub const NEW_BLOCK_HASHES: &[(&[(&str, u64)], &str)] = &[\n%s];\n" % "".join(rows))
 
     rows = []
     for count in [0, 1, 2, 60]:
@@ -442,31 +416,26 @@ def main():
         "type": "0x0",
         "status": "0x0",
         "cumulativeGasUsed": "0x5208",
-        "logsBloom": "0x" + "00" * 256,
         "logs": [],
     }
     receipt_blocks = [fixture[2]["receipts"], [legacy_receipt] + fixture[1]["receipts"][:3], []]
     kinds = set(n(receipt["type"]) for block in receipt_blocks for receipt in block)
     assert 0x7E in kinds and 0 in kinds and 2 in kinds
-    out.append(oracle.rust_hex("REAL_RECEIPTS68_MESSAGE", oracle.rlp([5, [[receipt68(r) for r in block] for block in receipt_blocks]])))
     out.append(oracle.rust_hex("REAL_RECEIPTS69_MESSAGE", oracle.rlp([5, [[receipt69(r) for r in block] for block in receipt_blocks]])))
     rows = "".join("    &[%s],\n" % "".join(receipt_row(r) for r in block) for block in receipt_blocks)
     out.append("pub const REAL_RECEIPTS: &[&[(u8, bool, u64, &str, usize, i64, i64)]] = &[\n%s];\n" % rows)
 
     hash32 = bytes(32)
     status69 = [69, 8453, hash32, [bytes(4), 0], 0, 1, hash32]
-    bloom = bytes(256)
     rejected = [
-        ("status", "UnsupportedVersion", oracle.rlp([63, 1, 1, hash32, hash32, [bytes(4), 0]])),
+        ("status", "UnsupportedVersion", oracle.rlp([68, 1, 1, hash32, hash32, [bytes(4), 0]])),
         ("status", "MissingField", oracle.rlp(status69[:6])),
-        ("status", "MissingField", oracle.rlp([68, 1, 1, hash32, hash32])),
         ("status", "MissingField", oracle.rlp([69, 1, hash32, [bytes(4)], 0, 1, hash32])),
         ("status", "Rlp", oracle.rlp(status69[:2] + [hash32[:31]] + status69[3:])),
         ("status", "Rlp", oracle.rlp(status69[:3] + [[bytes(5), 0]] + status69[4:])),
         ("status", "Rlp", oracle.rlp(status69[:4] + [b"\x00\x01"] + status69[5:])),
         ("status", "Rlp", oracle.rlp(status69) + b"\x00"),
         ("status", "Rlp", oracle.rlp(status69)[:-1]),
-        ("status", "Rlp", oracle.rlp([68, 1, bytes(33), hash32, hash32, [bytes(4), 0]])),
         ("status", "Rlp", oracle.rlp(b"status")),
         ("get_headers", "MissingField", oracle.rlp([1, [5, 1, 0]])),
         ("get_headers", "MissingField", oracle.rlp([1])),
@@ -477,8 +446,6 @@ def main():
         ("hash_request", "MissingField", oracle.rlp([1])),
         ("response", "Rlp", oracle.rlp([1, [hash32]])[:-1]),
         ("response", "Rlp", bytes.fromhex("c401c28100")),
-        ("block_hashes", "MissingField", oracle.rlp([[hash32]])),
-        ("block_hashes", "Rlp", oracle.rlp([hash32])),
         ("pooled_hashes", "LengthMismatch", oracle.rlp([b"\x02", [1], []])),
         ("pooled_hashes", "LengthMismatch", oracle.rlp([b"\x02\x02", [1], [hash32]])),
         ("pooled_hashes", "LengthMismatch", oracle.rlp([b"", [1], []])),
@@ -495,12 +462,6 @@ def main():
         ("bodies", "Rlp", oracle.rlp([1, [[[], [], b"x"]]])),
         ("bodies", "Rlp", oracle.rlp([1, [b"body"]])),
         ("bodies", "EmptyTypedEnvelope", oracle.rlp([1, [[[b""], []]]])),
-        ("receipts68", "BloomLength", oracle.rlp([1, [[[b"\x01", 5, bloom[:255], []]]]])),
-        ("receipts68", "EmptyTypedEnvelope", oracle.rlp([1, [[b""]]])),
-        ("receipts68", "Rlp", oracle.rlp([1, [[b"\x02" + oracle.rlp([b"\x01", 5, bloom, []]) + b"\x00"]]])),
-        ("receipts68", "Rlp", oracle.rlp([1, [[b"\x02"]]])),
-        ("receipts68", "MissingField", oracle.rlp([1, [[[b"\x01", 5, bloom]]]])),
-        ("receipts68", "Rlp", oracle.rlp([1, [[[b"\x01", 5, bloom, b"logs"]]]])),
         ("receipts69", "MissingField", oracle.rlp([1, [[[2, b"\x01", 5]]]])),
         ("receipts69", "Rlp", oracle.rlp([1, [[[256, b"\x01", 5, []]]]])),
         ("receipts69", "Rlp", oracle.rlp([1, [[[2, b"\x01", b"\x00\x05", []]]]])),

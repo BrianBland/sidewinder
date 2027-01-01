@@ -53,13 +53,6 @@ pub fn fastlz_size(raw_tx: &[u8]) -> u32
 }
 
 #[total]
-pub fn tx_estimated_size_fjord(raw_tx: &[u8]) -> u64
-    ensures { result ≡ specs.fjord_estimated_size_spec (specs.flz_u32_spec raw_tx.now) }
-{
-    tx_estimated_size_fjord_from_fastlz_size(fastlz_size(raw_tx))
-}
-
-#[total]
 fn calldata_tokens(raw_tx: &[u8], fork: Fork) -> u64
     ensures { result ≡ specs.sat64 (specs.rollup_data_gas_spec raw_tx.now fork) }
 {
@@ -114,7 +107,7 @@ fn base_fee_scalar(info: &L1BlockInfo) -> Wide
 }
 
 #[total]
-fn fee_scaled(info: &L1BlockInfo) -> Wide
+pub(crate) fn fee_scaled(info: &L1BlockInfo) -> Wide
     ensures { specs.wide_val result ≡ specs.fee_scaled_spec info.now }
 {
     let calldata_cost_per_byte = Wide::from_be_bytes(&info.base_fee)
@@ -123,13 +116,6 @@ fn fee_scaled(info: &L1BlockInfo) -> Wide
     let blob_cost_per_byte =
         Wide::from_be_bytes(&info.blob_base_fee).saturating_mul(Wide::from_u64(info.blob_base_fee_scalar as u64));
     calldata_cost_per_byte.saturating_add(blob_cost_per_byte)
-}
-
-#[total]
-pub fn l1_fee_scaled(info: &L1BlockInfo) -> [u8; 32]
-    ensures { result ≡ specs.be_bytes_n 32 (specs.fee_scaled_spec info.now) }
-{
-    fee_scaled(info).to_be_bytes()
 }
 
 #[total]
@@ -189,13 +175,6 @@ pub fn l1_data_fee(info: &L1BlockInfo, raw_tx: &[u8], fork: Fork) -> [u8; 32]
     ensures { result ≡ specs.be_bytes_n 32 (specs.data_fee_spec info.now raw_tx.now fork) }
 {
     data_fee(info, raw_tx, fork).to_be_bytes()
-}
-
-#[total]
-pub fn l1_data_fee_u128(info: &L1BlockInfo, raw_tx: &[u8], fork: Fork) -> u128
-    ensures { result ≡ specs.sat128 (specs.data_fee_spec info.now raw_tx.now fork) }
-{
-    data_fee(info, raw_tx, fork).to_u128_saturating()
 }
 
 #[total]

@@ -5,7 +5,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.normpath(os.path.join(HERE, "..", "..", ".."))
 CAPTURE = os.path.join(REPO, "fixtures", "large", "execution-apis", "eth_getProof")
-OUTPUT = os.path.join(HERE, "..", "src", "proof_vectors.rs")
+OUTPUT = os.path.join(HERE, "..", "src", "tests", "proof_vectors.rs")
 SOURCE = "ethereum/execution-apis tests/eth_getProof/*.io, answers recorded there from Geth"
 
 

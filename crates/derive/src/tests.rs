@@ -1,34 +1,30 @@
 use chainspec::ChainConfig;
-use chainspec::Fork;
 use chainspec::BASE_MAINNET;
 
 use crate::attributes::prepare_payload_attributes;
 use crate::attributes::L1Epoch;
 use crate::attributes::PayloadAttributes;
 use crate::batch::decode_batch;
-use crate::batch::Batch;
+use crate::batch::BatchError;
 use crate::batch::SingleBatch;
 use crate::blob::decode_blob;
 use crate::blob::BYTES_PER_BLOB;
+use crate::config::l2_block_timestamp;
 use crate::deposits::derive_deposits;
 use crate::frame::parse_frames;
 use crate::frame::Frame;
 use crate::l1info::L1Header;
-use crate::l1info::ETHEREUM_MAINNET_BLOB_SCHEDULE;
+use crate::observed::Observed;
 use crate::pipeline::CriticalReason;
 use crate::pipeline::DerivedAttributes;
 use crate::pipeline::L1BlockInput;
 use crate::pipeline::Pipeline;
-use crate::pipeline::ResetReason;
 use crate::pipeline::StepError;
-use crate::reader::decompress_channel;
 use crate::source::collect_inbox_data;
 use crate::source::BlobSidecar;
 use crate::source::InboxData;
-use crate::source::InboxKind;
-use crate::span::decode_span_batch;
-use crate::span::SpanBatch;
 use crate::sysconfig::config_update_topic;
+use crate::sysconfig::da_footprint;
 use crate::sysconfig::SystemConfig;
 use crate::validity::check_single_batch;
 use crate::validity::l2_block_ref_from_l1_info;
@@ -88,10 +84,6 @@ fn base85_value(character: u8) -> u32 {
     panic!("base85 digit");
 }
 
-fn unbase85(text: &str) -> Vec<u8> {
-    unbase85_ascii(text.as_bytes())
-}
-
 fn unbase85_parts(parts: &[&[u8]]) -> Vec<u8> {
     let mut joined: Vec<u8> = Vec::new();
     for part in parts {
@@ -147,9 +139,9 @@ fn l1_header(vector: &L1BlockVector) -> L1Header {
         parent_hash: h32(vector.parent_hash),
         timestamp: vector.timestamp,
         base_fee: vector.base_fee,
-        excess_blob_gas: if vector.excess_blob_gas == vectors::NO_EXCESS { None } else { Some(vector.excess_blob_gas) },
+        excess_blob_gas: vector.excess_blob_gas,
         mix_hash: h32(vector.mix_hash),
-        parent_beacon_block_root: if vector.parent_beacon_block_root.is_empty() { None } else { Some(h32(vector.parent_beacon_block_root)) },
+        parent_beacon_block_root: h32(vector.parent_beacon_block_root),
     }
 }
 
@@ -220,61 +212,51 @@ fn parent_ref(vector: &L2ParentVector) -> L2BlockRef {
     l2_block_ref_from_l1_info(vector.number, &h32(vector.hash), &h32(vector.parent_hash), vector.timestamp, unhex(vector.l1_info).as_slice()).unwrap()
 }
 
-fn parent_system_config(cfg: &ChainConfig, vector: &L2ParentVector) -> SystemConfig {
-    SystemConfig::from_l2_block(cfg, unhex(vector.l1_info).as_slice(), vector.timestamp, vector.gas_limit, unhex(vector.extra_data).as_slice()).unwrap()
+fn parent_system_config(vector: &L2ParentVector) -> SystemConfig {
+    SystemConfig::from_l2_block(unhex(vector.l1_info).as_slice(), vector.gas_limit, unhex(vector.extra_data).as_slice()).unwrap()
 }
 
 fn check_header_fields(cfg: &ChainConfig, label: &str, attributes: &PayloadAttributes, expect: &L2ExpectVector) {
+    let config = &attributes.system_config;
     assert_eq!(attributes.timestamp, expect.timestamp, "{} timestamp", label);
-    assert_eq!(attributes.gas_limit, expect.gas_limit, "{} gas limit", label);
+    assert_eq!(config.gas_limit, expect.gas_limit, "{} gas limit", label);
     assert_eq!(attributes.prev_randao, h32(expect.mix_hash), "{} prev randao", label);
-    let root = if expect.parent_beacon_block_root.is_empty() { None } else { Some(h32(expect.parent_beacon_block_root)) };
-    assert_eq!(attributes.parent_beacon_block_root, root, "{} beacon root", label);
-    let extra = unhex(expect.extra_data);
-    if cfg.is_active(Fork::Holocene, expect.timestamp) {
-        let params = attributes.eip1559_params.unwrap();
-        if params == [0u8; 8] {
-            let defaults = cfg.base_fee_params(expect.timestamp);
-            assert_eq!(&extra[1..5], (defaults.max_change_denominator as u32).to_be_bytes().as_slice(), "{} default denominator", label);
-            assert_eq!(&extra[5..9], (defaults.elasticity_multiplier as u32).to_be_bytes().as_slice(), "{} default elasticity", label);
-        } else {
-            assert_eq!(&extra[1..9], params.as_slice(), "{} eip1559 params", label);
-        }
-    } else {
-        assert_eq!(attributes.eip1559_params, None, "{} eip1559 params", label);
-    }
-    if cfg.is_active(Fork::Jovian, expect.timestamp) {
-        assert_eq!(attributes.min_base_fee.unwrap().to_be_bytes().as_slice(), &extra[9..17], "{} min base fee", label);
-    } else {
-        assert_eq!(attributes.min_base_fee, None, "{} min base fee", label);
+    assert_eq!(attributes.parent_beacon_block_root, h32(expect.parent_beacon_block_root), "{} beacon root", label);
+    let extra = chainspec::encode_jovian_extra_data(config.eip1559_denominator, config.eip1559_elasticity, cfg.base_fee_params(expect.timestamp), config.min_base_fee);
+    assert_eq!(extra.unwrap().as_slice(), unhex(expect.extra_data), "{} extra data", label);
+}
+
+fn held(block: L2BlockRef, config: SystemConfig) -> Observed {
+    Observed {
+        block: block,
+        config: config,
+        prev_randao: [0; 32],
+        fee_recipient: [0; 20],
+        parent_beacon_block_root: [0; 32],
+        transactions_root: [0; 32],
+        extra_data: Vec::new(),
     }
 }
 
-struct Start {
-    parent: L2BlockRef,
-    system_config: SystemConfig,
-    chain: Vec<L2BlockRef>,
+fn channel_start() -> Vec<Observed> {
+    vec![held(parent_ref(&vectors::CHANNEL_SAFE_HEAD), parent_system_config(&vectors::CHANNEL_SAFE_HEAD))]
 }
 
-fn start_at(cfg: &ChainConfig, vector: &L2ParentVector) -> Start {
-    let parent = parent_ref(vector);
-    Start { parent: parent, system_config: parent_system_config(cfg, vector), chain: vec![parent] }
+fn l1_input(cfg: &ChainConfig, vector: &L1BlockVector, inbox: &[InboxData]) -> L1BlockInput {
+    L1BlockInput { epoch: l1_epoch(cfg, vector), inbox: inbox.to_vec() }
 }
 
-fn drive(cfg: &ChainConfig, start: Start, l1_blocks: &[L1BlockVector], inbox: &[Vec<InboxData>], hashes: &[[u8; 32]]) -> Vec<(L2BlockRef, DerivedAttributes)> {
-    let mut parent = start.parent;
-    let mut system_config = start.system_config;
-    let mut chain = start.chain;
-    let mut pipeline = Pipeline::new(cfg, ETHEREUM_MAINNET_BLOB_SCHEDULE);
-    assert_eq!(parent.l1_origin_hash, h32(l1_blocks[0].hash));
-    pipeline.reset(L1BlockInput { epoch: l1_epoch(cfg, &l1_blocks[0]), inbox: inbox[0].clone() }, system_config);
+fn drive(cfg: &ChainConfig, mut chain: Vec<Observed>, l1_blocks: &[L1BlockVector], last_inbox: &[InboxData], hashes: &[[u8; 32]]) -> Vec<(L2BlockRef, DerivedAttributes)> {
+    assert_eq!(chain[chain.len() - 1].block.l1_origin_hash, h32(l1_blocks[0].hash));
+    let mut pipeline = Pipeline::new(cfg, l1_input(cfg, &l1_blocks[0], &[]), chain[chain.len() - 1].config);
     let mut next_l1 = 1;
     let mut derived: Vec<(L2BlockRef, DerivedAttributes)> = Vec::new();
     let mut steps = 0;
     loop {
         steps += 1;
         assert!(steps < 100_000);
-        match pipeline.next_attributes(&parent, &system_config, chain.as_slice()) {
+        let parent = chain[chain.len() - 1].block;
+        match pipeline.next_attributes(&parent, &chain[chain.len() - 1].config, chain.as_slice()) {
             Ok(step) => {
                 let hash = if derived.len() < hashes.len() { hashes[derived.len()] } else { [derived.len() as u8 + 1; 32] };
                 let block = L2BlockRef {
@@ -286,17 +268,16 @@ fn drive(cfg: &ChainConfig, start: Start, l1_blocks: &[L1BlockVector], inbox: &[
                     l1_origin_hash: step.attributes.l1_origin_hash,
                     sequence_number: step.attributes.sequence_number,
                 };
-                system_config = step.attributes.system_config;
+                chain.push(held(block, step.attributes.system_config));
                 derived.push((parent, step));
-                parent = block;
-                chain.push(block);
             }
             Err(StepError::NotEnoughData) => {}
             Err(StepError::Eof) => {
                 if next_l1 == l1_blocks.len() {
                     break;
                 }
-                pipeline.advance_origin(L1BlockInput { epoch: l1_epoch(cfg, &l1_blocks[next_l1]), inbox: inbox[next_l1].clone() }).unwrap();
+                let inbox = if next_l1 + 1 == l1_blocks.len() { last_inbox } else { &[] };
+                assert!(pipeline.advance_origin(l1_input(cfg, &l1_blocks[next_l1], inbox)));
                 next_l1 += 1;
             }
             Err(error) => panic!("pipeline error {:?} after {} blocks", error, derived.len()),
@@ -305,30 +286,19 @@ fn drive(cfg: &ChainConfig, start: Start, l1_blocks: &[L1BlockVector], inbox: &[
     derived
 }
 
-fn inbox_at_last(count: usize, items: &[InboxData]) -> Vec<Vec<InboxData>> {
-    let mut out: Vec<Vec<InboxData>> = Vec::new();
-    let mut index = 0;
-    while index < count {
-        out.push(Vec::new());
-        index += 1;
-    }
-    for item in items {
-        out[count - 1].push(item.clone());
-    }
-    out
-}
-
-fn derive_channel(cfg: &ChainConfig) -> Vec<(L2BlockRef, DerivedAttributes)> {
+fn whole_inbox(cfg: &ChainConfig) -> Vec<InboxData> {
     let blobs = channel_blobs();
-    let inbox_items = channel_inbox(cfg, blobs.as_slice());
-    assert_eq!(inbox_items.len(), blobs.len());
-    for item in &inbox_items {
-        assert_eq!(item.kind, InboxKind::Blob);
+    let items = channel_inbox(cfg, blobs.as_slice()).unwrap();
+    assert_eq!(items.len(), blobs.len());
+    for item in &items {
         assert_eq!(item.sender, cfg.genesis_batcher_address);
     }
+    items
+}
+
+fn derive_channel(cfg: &ChainConfig, inbox: &[InboxData]) -> Vec<(L2BlockRef, DerivedAttributes)> {
     let hashes = expected_hashes(vectors::CHANNEL_L2_BLOCKS);
-    let inbox = inbox_at_last(vectors::CHANNEL_L1_BLOCKS.len(), inbox_items.as_slice());
-    drive(cfg, start_at(cfg, &vectors::CHANNEL_SAFE_HEAD), vectors::CHANNEL_L1_BLOCKS, inbox.as_slice(), hashes.as_slice())
+    drive(cfg, channel_start(), vectors::CHANNEL_L1_BLOCKS, inbox, hashes.as_slice())
 }
 
 fn expected_hashes(expects: &[L2ExpectVector]) -> Vec<[u8; 32]> {
@@ -351,7 +321,7 @@ fn channel_blobs() -> Vec<([u8; 48], Vec<u8>)> {
     out
 }
 
-fn channel_inbox(cfg: &ChainConfig, blobs: &[([u8; 48], Vec<u8>)]) -> Vec<InboxData> {
+fn channel_inbox(cfg: &ChainConfig, blobs: &[([u8; 48], Vec<u8>)]) -> Option<Vec<InboxData>> {
     let mut sidecars = Vec::new();
     for (commitment, blob) in blobs {
         sidecars.push(BlobSidecar { commitment: commitment, blob: blob.as_slice() });
@@ -361,13 +331,13 @@ fn channel_inbox(cfg: &ChainConfig, blobs: &[([u8; 48], Vec<u8>)]) -> Vec<InboxD
     for tx in &raw {
         slices.push(tx.as_slice());
     }
-    collect_inbox_data(slices.as_slice(), &cfg.batch_inbox_address, true, sidecars.as_slice())
+    collect_inbox_data(slices.as_slice(), &cfg.batch_inbox_address, sidecars.as_slice())
 }
 
 #[test]
 fn mainnet_channel_derives_the_blocks_the_base_node_holds() {
     let cfg = &BASE_MAINNET;
-    let derived = derive_channel(cfg);
+    let derived = derive_channel(cfg, whole_inbox(cfg).as_slice());
     assert_eq!(derived.len(), vectors::CHANNEL_L2_BLOCKS.len());
     let mut index = 0;
     while index < derived.len() {
@@ -389,31 +359,22 @@ fn mainnet_channel_derives_the_blocks_the_base_node_holds() {
 #[test]
 fn restarting_inside_the_mainnet_channel_skips_the_blocks_already_derived() {
     let cfg = &BASE_MAINNET;
-    let full = derive_channel(cfg);
-    let blobs = channel_blobs();
-    let inbox_items = channel_inbox(cfg, blobs.as_slice());
+    let inbox = whole_inbox(cfg);
+    let full = derive_channel(cfg, inbox.as_slice());
     let hashes = expected_hashes(vectors::CHANNEL_L2_BLOCKS);
     let first_l1 = vectors::CHANNEL_L1_BLOCKS[0].number;
     for skip in [1usize, 2, 3, 4, 5, 6, 37, 169] {
-        let mut chain = vec![full[0].0];
+        let mut chain = channel_start();
         let mut index = 1;
         while index <= skip {
-            chain.push(full[index].0);
+            chain.push(held(full[index].0, full[index - 1].1.attributes.system_config));
             index += 1;
         }
         let parent = full[skip].0;
         assert_eq!(parent.hash, hashes[skip - 1]);
-        let start = Start { parent: parent, system_config: full[skip - 1].1.attributes.system_config, chain: chain };
         let l1_blocks = &vectors::CHANNEL_L1_BLOCKS[(parent.l1_origin_number - first_l1) as usize..];
-        let inbox = inbox_at_last(l1_blocks.len(), inbox_items.as_slice());
-        let derived = drive(cfg, start, l1_blocks, inbox.as_slice(), &hashes[skip..]);
-        assert_eq!(derived.len(), full.len() - skip, "skip {}", skip);
-        let mut position = 0;
-        while position < derived.len() {
-            assert_eq!(derived[position].0, full[skip + position].0, "skip {} parent {}", skip, position);
-            assert_eq!(derived[position].1, full[skip + position].1, "skip {} block {}", skip, position);
-            position += 1;
-        }
+        let derived = drive(cfg, chain, l1_blocks, inbox.as_slice(), &hashes[skip..]);
+        assert_eq!(derived.as_slice(), &full[skip..], "skip {}", skip);
     }
 }
 
@@ -448,41 +409,9 @@ fn mainnet_blob_data_is_whole_frames_that_reencode_to_the_same_bytes() {
 
 #[test]
 fn mainnet_blob_with_a_wrong_commitment_is_reported_missing() {
-    let cfg = &BASE_MAINNET;
     let mut blobs = channel_blobs();
     blobs[0].0[5] ^= 1;
-    let items = channel_inbox(cfg, blobs.as_slice());
-    assert_eq!(items.len(), blobs.len());
-    let mut missing = 0;
-    for item in &items {
-        if item.kind == InboxKind::MissingBlob {
-            missing += 1;
-        }
-    }
-    assert_eq!(missing, 1);
-    let mut pipeline = Pipeline::new(cfg, ETHEREUM_MAINNET_BLOB_SCHEDULE);
-    let parent = parent_ref(&vectors::CHANNEL_SAFE_HEAD);
-    let system_config = parent_system_config(cfg, &vectors::CHANNEL_SAFE_HEAD);
-    let blocks = vectors::CHANNEL_L1_BLOCKS;
-    pipeline.reset(L1BlockInput { epoch: l1_epoch(cfg, &blocks[0]), inbox: Vec::new() }, system_config);
-    let mut index = 1;
-    let mut outcome = StepError::Eof;
-    while index < blocks.len() {
-        let inbox = if index == blocks.len() - 1 { items.clone() } else { Vec::new() };
-        pipeline.advance_origin(L1BlockInput { epoch: l1_epoch(cfg, &blocks[index]), inbox: inbox }).unwrap();
-        loop {
-            match pipeline.next_attributes(&parent, &system_config, &[parent]) {
-                Err(StepError::NotEnoughData) => {}
-                Err(error) => {
-                    outcome = error;
-                    break;
-                }
-                Ok(_) => panic!("derived from a missing blob"),
-            }
-        }
-        index += 1;
-    }
-    assert_eq!(outcome, StepError::Reset(crate::pipeline::ResetReason::BlobNotFound));
+    assert!(channel_inbox(&BASE_MAINNET, blobs.as_slice()).is_none());
 }
 
 #[test]
@@ -505,217 +434,58 @@ fn user_deposits_match_the_deposit_transactions_on_base() {
 }
 
 #[test]
-fn attributes_match_base_blocks_of_every_era() {
+fn attributes_match_base_blocks() {
     let cfg = &BASE_MAINNET;
-    let mut real = 0;
-    for case in vectors::ERA_CASES {
+    for case in vectors::ATTRIBUTES_CASES {
         let parent = parent_ref(&case.parent);
-        let system_config = parent_system_config(cfg, &case.parent);
+        let system_config = parent_system_config(&case.parent);
         let epoch = L1Epoch { header: l1_header(&case.l1), deposits: Ok(unhex_list_ascii(&case.deposit_txs[case.deposits.0..case.deposits.1])), config_logs: Vec::new() };
-        let attributes = prepare_payload_attributes(cfg, &ETHEREUM_MAINNET_BLOB_SCHEDULE, &parent, &system_config, &epoch).unwrap();
+        let attributes = prepare_payload_attributes(cfg, &parent, &system_config, &epoch).unwrap();
         check_header_fields(cfg, case.label, &attributes, &case.expect);
-        let expected = unhex_list_ascii(case.deposit_txs);
-        assert_eq!(attributes.transactions.len(), expected.len(), "{} deposit count", case.label);
-        let mut index = 0;
-        while index < expected.len() {
-            assert_eq!(attributes.transactions[index], expected[index], "{} deposit {}", case.label, index);
-            index += 1;
-        }
-        let item = rlp::decode_exact(&expected[0][1..]).unwrap();
-        let mut fields = item.items().unwrap();
-        let mut calldata: &[u8] = &[];
-        let mut field = 0;
-        while field < 8 {
-            calldata = fields.next().unwrap().unwrap().as_bytes().unwrap();
-            field += 1;
-        }
-        let block = l2_block_ref_from_l1_info(case.expect.number, &h32(case.expect.hash), &parent.hash, case.expect.timestamp, calldata).unwrap();
+        assert_eq!(attributes.transactions, unhex_list_ascii(case.deposit_txs), "{} deposits", case.label);
+        let first = types::decode(attributes.transactions[0].as_slice()).unwrap();
+        let block = l2_block_ref_from_l1_info(case.expect.number, &h32(case.expect.hash), &parent.hash, case.expect.timestamp, first.input()).unwrap();
         assert_eq!(block.l1_origin_number, attributes.l1_origin_number, "{} origin number", case.label);
         assert_eq!(block.l1_origin_hash, attributes.l1_origin_hash, "{} origin hash", case.label);
         assert_eq!(block.sequence_number, attributes.sequence_number, "{} sequence number", case.label);
         assert_eq!(block.number, parent.number + 1, "{} number", case.label);
-        if case.real_header {
-            real += 1;
-        }
     }
-    assert!(real >= 20);
-}
-
-fn drive_span(cfg: &ChainConfig, sender: [u8; 20], order: &[usize]) -> Vec<(L2BlockRef, DerivedAttributes)> {
-    let hashes = expected_hashes(vectors::SPAN_L2_BLOCKS);
-    let count = vectors::SPAN_L1_BLOCKS.len();
-    let mut inbox = inbox_at_last(count, &[]);
-    if order.len() == 2 {
-        inbox[count - 2].push(InboxData { sender: sender, kind: InboxKind::Calldata, data: unbase85(vectors::SPAN_INBOX[order[0]]) });
-        inbox[count - 1].push(InboxData { sender: sender, kind: InboxKind::Calldata, data: unbase85(vectors::SPAN_INBOX[order[1]]) });
-    }
-    drive(cfg, start_at(cfg, &vectors::SPAN_PARENT), vectors::SPAN_L1_BLOCKS, inbox.as_slice(), hashes.as_slice())
 }
 
 #[test]
-fn span_batch_of_real_base_blocks_derives_their_transactions() {
+fn frames_that_arrive_out_of_order_are_dropped() {
     let cfg = &BASE_MAINNET;
-    let derived = drive_span(cfg, cfg.genesis_batcher_address, &[0, 1]);
-    assert_eq!(derived.len(), vectors::SPAN_L2_BLOCKS.len());
-    let mut kinds: Vec<u8> = Vec::new();
-    let mut epochs = 0;
-    let mut index = 0;
-    while index < derived.len() {
-        let expect = &vectors::SPAN_L2_BLOCKS[index];
-        let (_, step) = &derived[index];
-        let label = format!("block {}", expect.number);
-        check_header_fields(cfg, label.as_str(), &step.attributes, expect);
-        let hashes = vectors::SPAN_TX_HASHES[index];
-        assert_eq!(step.attributes.transactions.len(), hashes.len(), "{} tx count", label);
-        let mut position = 0;
-        while position < hashes.len() {
-            let raw = &step.attributes.transactions[position];
-            assert_eq!(types::tx_hash(raw.as_slice()), h32(hashes[position]), "{} tx {}", label, position);
-            let kind = if raw[0] >= 0xc0 { 255 } else { raw[0] };
-            if kind != 0x7e && !kinds.contains(&kind) {
-                kinds.push(kind);
-            }
-            position += 1;
-        }
-        if step.attributes.sequence_number == 0 {
-            epochs += 1;
-        }
-        assert_eq!(step.is_last_in_span, index + 1 == derived.len());
-        index += 1;
-    }
-    kinds.sort();
-    assert_eq!(kinds.as_slice(), vectors::SPAN_TX_KINDS);
-    assert!(epochs >= 1);
-}
-
-#[test]
-fn holocene_drops_frames_that_arrive_out_of_order() {
-    let cfg = &BASE_MAINNET;
-    assert_eq!(drive_span(cfg, cfg.genesis_batcher_address, &[1, 0]).len(), 0);
+    let mut inbox = whole_inbox(cfg);
+    assert!(inbox.len() > 1);
+    inbox.reverse();
+    assert_eq!(derive_channel(cfg, inbox.as_slice()).len(), 0);
 }
 
 #[test]
 fn data_from_another_sender_is_ignored() {
     let cfg = &BASE_MAINNET;
-    let mut sender = cfg.genesis_batcher_address;
-    sender[19] ^= 1;
-    assert_eq!(drive_span(cfg, sender, &[0, 1]).len(), 0);
-}
-
-#[test]
-fn span_batches_are_dropped_once_denim_is_active() {
-    let cfg = ChainConfig { denim_timestamp: Some(vectors::SPAN_PARENT.timestamp - 1_000_000), ..BASE_MAINNET };
-    let data = span_channel();
-    let (raw, _) = decompress_channel(data.as_slice(), 100_000_000, true).unwrap();
-    let item = rlp::decode_exact(raw.as_slice()).unwrap();
-    let mainnet = decode_batch(item.as_bytes().unwrap(), &BASE_MAINNET).unwrap();
-    let span = match mainnet {
-        Batch::Span(span) => span,
-        Batch::Single(_) => panic!("single batch"),
-    };
-    assert_eq!(span.batches.len(), vectors::SPAN_L2_BLOCKS.len());
-    let parent = parent_ref(&vectors::SPAN_PARENT);
-    let mut origins = Vec::new();
-    for block in vectors::SPAN_L1_BLOCKS {
-        origins.push(l1_epoch(&cfg, block).block_ref());
+    let mut inbox = whole_inbox(cfg);
+    for item in &mut inbox {
+        item.sender[19] ^= 1;
     }
-    let inclusion = origins[origins.len() - 1];
-    let (before, _) = crate::validity::check_span_batch_prefix(&BASE_MAINNET, &span, origins.as_slice(), &parent, &inclusion, &[parent]);
-    assert_eq!(before, crate::validity::BatchValidity::Accept);
-    let mut shifted = parent;
-    shifted.timestamp = span.batches[0].timestamp - 1;
-    let (after, _) = crate::validity::check_span_batch_prefix(&cfg, &span, origins.as_slice(), &shifted, &inclusion, &[shifted]);
-    assert_eq!(after, crate::validity::BatchValidity::Drop(crate::validity::BatchDropReason::SpanBatchPostDenim));
-}
-
-fn span_channel() -> Vec<u8> {
-    let mut frames: Vec<Frame> = Vec::new();
-    for item in vectors::SPAN_INBOX {
-        let data = unbase85(item);
-        for frame in parse_frames(data.as_slice()).unwrap() {
-            frames.push(frame);
-        }
-    }
-    let mut out = Vec::new();
-    let mut index = 0;
-    while index < frames.len() {
-        assert_eq!(frames[index].number as usize, index);
-        assert_eq!(frames[index].is_last, index + 1 == frames.len());
-        out.extend_from_slice(frames[index].data.as_slice());
-        index += 1;
-    }
-    out
+    assert_eq!(derive_channel(cfg, inbox.as_slice()).len(), 0);
 }
 
 #[test]
 fn sequencing_window_expiry_generates_empty_batches() {
     let cfg = ChainConfig { seq_window_size: 2, ..BASE_MAINNET };
-    let derived = drive_span(&cfg, cfg.genesis_batcher_address, &[]);
-    assert!(derived.len() >= 1);
-    let first_epoch = vectors::SPAN_L1_BLOCKS[0].number;
+    let derived = derive_channel(&cfg, &[]);
+    let first_epoch = vectors::CHANNEL_L1_BLOCKS[0].number;
     for (parent, step) in &derived {
+        let attributes = &step.attributes;
         assert_eq!(step.batch_transaction_count, 0);
-        assert_eq!(step.attributes.transactions.len(), 1);
-        assert_eq!(step.attributes.timestamp, parent.timestamp + cfg.block_time);
-        let origin = &vectors::SPAN_L1_BLOCKS[(step.attributes.l1_origin_number - first_epoch) as usize];
-        assert!(origin.timestamp <= step.attributes.timestamp);
-        assert!(step.attributes.l1_origin_number == parent.l1_origin_number || step.attributes.l1_origin_number == parent.l1_origin_number + 1);
+        assert_eq!(attributes.timestamp, l2_block_timestamp(&cfg, parent.number + 1));
+        let origin = &vectors::CHANNEL_L1_BLOCKS[(attributes.l1_origin_number - first_epoch) as usize];
+        assert!(origin.timestamp <= attributes.timestamp);
+        assert!(attributes.l1_origin_number == parent.l1_origin_number || attributes.l1_origin_number == parent.l1_origin_number + 1);
     }
     let (_, last) = &derived[derived.len() - 1];
     assert!(last.attributes.l1_origin_number > first_epoch);
-}
-
-#[test]
-fn reference_span_batch_fixture_decodes_to_the_model_transactions() {
-    let raw = unbase85(vectors::SPAN_FIXTURE_RAW);
-    let batch = decode_span_batch(raw.as_slice(), 2, 0, vectors::SPAN_FIXTURE_CHAIN_ID).unwrap();
-    assert_eq!(batch.parent_check, h20(vectors::SPAN_FIXTURE_PARENT_CHECK));
-    assert_eq!(batch.l1_origin_check, h20(vectors::SPAN_FIXTURE_L1_ORIGIN_CHECK));
-    assert_eq!(batch.batches.len(), vectors::SPAN_FIXTURE_TX_COUNTS.len());
-    let count = batch.batches.len();
-    let mut epoch = vectors::SPAN_FIXTURE_L1_ORIGIN_NUM;
-    let mut total = 0;
-    let mut index = count;
-    while index > 0 {
-        index -= 1;
-        let element = &batch.batches[index];
-        assert_eq!(element.epoch_num, epoch);
-        assert_eq!(element.timestamp, vectors::SPAN_FIXTURE_REL_TIMESTAMP + 2 * index as u64);
-        assert_eq!(element.transactions.len(), vectors::SPAN_FIXTURE_TX_COUNTS[index] as usize);
-        for tx in &element.transactions {
-            total += tx.len();
-            assert!(types::decode(tx.as_slice()).is_ok());
-        }
-        if vectors::SPAN_FIXTURE_ORIGIN_BITS[index] {
-            epoch -= 1;
-        }
-    }
-    assert_eq!(total, vectors::SPAN_FIXTURE_TOTAL_TX_BYTES);
-    let mut first: Option<&Vec<u8>> = None;
-    let mut last: Option<&Vec<u8>> = None;
-    for element in &batch.batches {
-        for tx in &element.transactions {
-            if first.is_none() {
-                first = Some(tx);
-            }
-            last = Some(tx);
-        }
-    }
-    assert_eq!(first.unwrap().as_slice(), unhex(vectors::SPAN_FIXTURE_FIRST_TX).as_slice());
-    assert_eq!(last.unwrap().as_slice(), unhex(vectors::SPAN_FIXTURE_LAST_TX).as_slice());
-    let mut cut = 0;
-    while cut < raw.len() {
-        assert!(decode_span_batch(&raw[..cut], 2, 0, vectors::SPAN_FIXTURE_CHAIN_ID).is_err(), "prefix {}", cut);
-        cut += 97;
-    }
-}
-
-fn optional_u32(value: u64) -> Option<u32> {
-    if value == vectors::NONE { None } else { Some(value as u32) }
-}
-
-fn optional_u64(value: u64) -> Option<u64> {
-    if value == vectors::NONE { None } else { Some(value) }
 }
 
 #[test]
@@ -723,19 +493,19 @@ fn config_update_logs_get_the_verdict_of_the_reference() {
     assert_eq!(config_update_topic(), h32(vectors::CONFIG_UPDATE_TOPIC));
     let before = SystemConfig {
         batcher_address: [0u8; 20],
-        overhead: [0u8; 32],
         scalar: [0u8; 32],
         gas_limit: 0,
-        eip1559_denominator: None,
-        eip1559_elasticity: None,
-        operator_fee_scalar: None,
-        operator_fee_constant: None,
-        min_base_fee: None,
-        da_footprint_gas_scalar: None,
+        eip1559_denominator: 0,
+        eip1559_elasticity: 0,
+        operator_fee_scalar: 0,
+        operator_fee_constant: 0,
+        min_base_fee: 0,
+        da_footprint_gas_scalar: 0,
     };
+    let known = |value: u64| if value == vectors::NONE { 0 } else { value };
     let mut accepted = 0;
     let mut index = 0;
-    for (ecotone, topic_count, version, kind, kind_high, data, ok, batcher, overhead, scalar, numbers) in vectors::CONFIG_LOG_CASES {
+    for (topic_count, version, kind, kind_high, data, ok, batcher, scalar, numbers) in vectors::CONFIG_LOG_CASES {
         let mut topics = vec![config_update_topic()];
         if *topic_count >= 2 {
             topics.push(numbered_hash(*version));
@@ -750,31 +520,25 @@ fn config_update_logs_get_the_verdict_of_the_reference() {
         if *topic_count >= 4 {
             topics.push(numbered_hash(9));
         }
-        let data = unhex(data);
         let mut after = before;
-        let result = after.apply_update_log(topics.as_slice(), data.as_slice(), *ecotone);
+        let result = after.apply_update_log(topics.as_slice(), unhex(data).as_slice());
         assert_eq!(result.is_ok(), *ok, "case {}", index);
+        let mut expected = before;
         if *ok {
-            let expected = SystemConfig {
+            expected = SystemConfig {
                 batcher_address: h20(batcher),
-                overhead: h32(overhead),
                 scalar: h32(scalar),
                 gas_limit: numbers[0],
-                eip1559_denominator: optional_u32(numbers[1]),
-                eip1559_elasticity: optional_u32(numbers[2]),
-                operator_fee_scalar: optional_u32(numbers[3]),
-                operator_fee_constant: optional_u64(numbers[4]),
-                min_base_fee: optional_u64(numbers[5]),
-                da_footprint_gas_scalar: match optional_u64(numbers[6]) {
-                    Some(value) => Some(value as u16),
-                    None => None,
-                },
+                eip1559_denominator: known(numbers[1]) as u32,
+                eip1559_elasticity: known(numbers[2]) as u32,
+                operator_fee_scalar: known(numbers[3]) as u32,
+                operator_fee_constant: known(numbers[4]),
+                min_base_fee: known(numbers[5]),
+                da_footprint_gas_scalar: if numbers[6] == vectors::NONE { 0 } else { da_footprint(numbers[6] as u16) },
             };
-            assert_eq!(after, expected, "case {}", index);
             accepted += 1;
-        } else {
-            assert_eq!(after, before, "case {}", index);
         }
+        assert_eq!(after, expected, "case {}", index);
         index += 1;
     }
     assert!(accepted >= 20 && accepted < index);
@@ -814,7 +578,7 @@ fn single_batches_get_the_verdict_of_the_reference() {
             l1_origin_hash: numbered_hash(numbers[23]),
             sequence_number: numbers[24],
         };
-        let inclusion = numbered_l1(numbers.as_slice(), 25);
+        let inclusion = numbers[25];
         let batch = SingleBatch {
             parent_hash: numbered_hash(numbers[29]),
             epoch_num: numbers[30],
@@ -822,7 +586,7 @@ fn single_batches_get_the_verdict_of_the_reference() {
             timestamp: numbers[32],
             transactions: unhex_list(txs),
         };
-        let validity = check_single_batch(&cfg, &batch, l1_blocks.as_slice(), &safe_head, &inclusion);
+        let validity = check_single_batch(&cfg, &batch, l1_blocks.as_slice(), &safe_head, inclusion);
         assert_eq!(format!("{:?}", validity), *verdict, "case {}", index);
         index += 1;
     }
@@ -839,10 +603,23 @@ fn apply_edits(base: &[u8], edits: &[(u32, u8)], length: u32) -> Vec<u8> {
     data
 }
 
+fn frame_base() -> Vec<u8> {
+    let mut id = [0u8; 16];
+    let mut index = 0;
+    while index < 16 {
+        id[index] = index as u8;
+        index += 1;
+    }
+    let data: Vec<u8> = (0..8279u32).map(|at| (at * 31 % 251) as u8).collect();
+    let mut base = vec![0u8];
+    Frame { id: id, number: 0, data: data[..6000].to_vec(), is_last: false }.encode_into(&mut base);
+    Frame { id: id, number: 1, data: data[6000..].to_vec(), is_last: true }.encode_into(&mut base);
+    base
+}
+
 #[test]
 fn mutated_frames_parse_like_the_reference() {
-    let mut base = unbase85(vectors::SPAN_INBOX[0]);
-    base.extend_from_slice(&unbase85(vectors::SPAN_INBOX[1])[1..]);
+    let base = frame_base();
     let mut accepted = 0;
     let mut index = 0;
     for (edits, length, zeros, tail, ok, count, total) in vectors::FRAME_CASES {
@@ -866,48 +643,14 @@ fn mutated_frames_parse_like_the_reference() {
     assert!(accepted >= 20 && accepted < index);
 }
 
-fn batch_summary(decoded: &Result<Batch, crate::batch::BatchError>) -> (u8, [u64; 4]) {
+fn batch_summary(decoded: &Result<SingleBatch, BatchError>) -> (u8, [u64; 4]) {
     match decoded {
         Err(_) => (0, [0, 0, 0, 0]),
-        Ok(Batch::Single(batch)) => {
-            let mut bytes = 0u64;
-            for tx in &batch.transactions {
-                bytes += tx.len() as u64;
-            }
-            (1, [batch.epoch_num, batch.timestamp, batch.transactions.len() as u64, bytes])
-        }
-        Ok(Batch::Span(batch)) => {
-            let mut txs = 0u64;
-            let mut bytes = 0u64;
-            let mut sum = 0u64;
-            for element in &batch.batches {
-                txs += element.transactions.len() as u64;
-                for tx in &element.transactions {
-                    bytes += tx.len() as u64;
-                }
-                sum = sum.wrapping_add(element.epoch_num).wrapping_add(element.timestamp);
-            }
-            (2, [batch.batches.len() as u64, txs, bytes, sum])
+        Ok(batch) => {
+            let bytes: usize = batch.transactions.iter().map(|tx| tx.len()).sum();
+            (1, [batch.epoch_num, batch.timestamp, batch.transactions.len() as u64, bytes as u64])
         }
     }
-}
-
-#[test]
-fn mutated_span_batches_decode_like_the_reference() {
-    let mut base = vec![crate::batch::SPAN_BATCH_TYPE];
-    base.extend_from_slice(unbase85(vectors::SPAN_FIXTURE_RAW).as_slice());
-    let mut accepted = 0;
-    let mut index = 0;
-    for (edits, length, kind, numbers) in vectors::SPAN_MUTATION_CASES {
-        let data = apply_edits(base.as_slice(), edits, *length);
-        let summary = batch_summary(&decode_batch(data.as_slice(), &BASE_MAINNET));
-        assert_eq!(summary, (*kind, *numbers), "case {}", index);
-        if *kind != 0 {
-            accepted += 1;
-        }
-        index += 1;
-    }
-    assert!(accepted >= 20 && accepted < index);
 }
 
 #[test]
@@ -916,12 +659,12 @@ fn single_batch_encodings_decode_like_the_reference() {
     let mut index = 0;
     for (data, kind, numbers) in vectors::BATCH_DECODE_CASES {
         let data = unhex(data);
-        let decoded = decode_batch(data.as_slice(), &BASE_MAINNET);
+        let decoded = decode_batch(data.as_slice());
         assert_eq!(batch_summary(&decoded), (*kind, *numbers), "case {}", index);
-        if let Ok(Batch::Single(batch)) = &decoded {
+        if let Ok(batch) = &decoded {
             let mut encoded = Vec::new();
             crate::batch::encode_single_batch(batch, &mut encoded);
-            assert_eq!(batch_summary(&decode_batch(encoded.as_slice(), &BASE_MAINNET)), (*kind, *numbers), "case {}", index);
+            assert_eq!(batch_summary(&decode_batch(encoded.as_slice())), (*kind, *numbers), "case {}", index);
             accepted += 1;
         }
         index += 1;
@@ -966,29 +709,11 @@ fn a_block_after_denim_says_its_milliseconds_in_its_second_transaction() {
     let mut late = time.clone();
     *late.last_mut().unwrap() ^= 0x20;
     assert!(!crate::base_time_holds(chain, number, &[first, &late]));
-    let start = chain.denim_schedule().unwrap().activation_block_number();
+    let schedule = chain.denim_schedule().unwrap();
+    let start = schedule.genesis_block_number + schedule.activation_block_offset();
     assert!(!crate::base_time_holds(chain, start, &[first]));
     assert!(crate::base_time_holds(chain, start - 1, &[first]));
     assert!(crate::base_time_holds(chain, chain.genesis_l2_number, &[]));
-}
-
-#[test]
-fn uvarint_tenth_byte_wraps_mod_u64_and_refuses_eleventh() {
-    let tenth_7f = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x7f];
-    assert_eq!(crate::varint::read_uvarint(&tenth_7f, 0), Some((1u64 << 63, 10)));
-    let tenth_02 = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
-    assert_eq!(crate::varint::read_uvarint(&tenth_02, 0), Some((0, 10)));
-    let tenth_ff_7f = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f];
-    assert_eq!(crate::varint::read_uvarint(&tenth_ff_7f, 0), Some((u64::MAX, 10)));
-    let eleventh = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01];
-    assert_eq!(crate::varint::read_uvarint(&eleventh, 0), None);
-    assert_eq!(crate::varint::read_uvarint(&[0x80, 0x80], 0), None);
-    assert_eq!(crate::varint::read_uvarint(&[0x80, 0x00], 0), None);
-    for value in [0u64, 1, 127, 128, 16383, 16384, u32::MAX as u64, u64::MAX] {
-        let mut encoded = Vec::new();
-        crate::varint::write_uvarint(&mut encoded, value);
-        assert_eq!(crate::varint::read_uvarint(encoded.as_slice(), 0), Some((value, encoded.len())));
-    }
 }
 
 #[test]
@@ -1016,28 +741,21 @@ fn fake_exponential_handles_large_denominator_without_panicking() {
 #[test]
 fn numbers_at_the_end_of_their_range_are_refused_and_never_summed() {
     let cfg = &BASE_MAINNET;
-    let start = start_at(cfg, &vectors::SPAN_PARENT);
-    let mut last = l1_epoch(cfg, &vectors::SPAN_L1_BLOCKS[0]);
-    last.header.number = u64::MAX;
-    let mut after = l1_epoch(cfg, &vectors::SPAN_L1_BLOCKS[1]);
-    after.header.parent_hash = last.header.hash;
-    after.header.number = 0;
-    let mut pipeline = Pipeline::new(cfg, ETHEREUM_MAINNET_BLOB_SCHEDULE);
-    pipeline.reset(L1BlockInput { epoch: last, inbox: Vec::new() }, start.system_config);
-    assert_eq!(pipeline.advance_origin(L1BlockInput { epoch: after, inbox: Vec::new() }), Err(StepError::Reset(ResetReason::ReorgDetected)));
-    let mut field = 0;
-    while field < 4 {
-        let mut parent = start.parent;
-        match field {
-            0 => parent.number = u64::MAX,
-            1 => parent.timestamp = u64::MAX,
-            2 => parent.l1_origin_number = u64::MAX,
-            _ => parent.sequence_number = u64::MAX,
-        }
-        assert_eq!(pipeline.next_attributes(&parent, &start.system_config, &[parent]), Err(StepError::Critical(CriticalReason::OutOfRange)));
-        assert_eq!(pipeline.next_batch(&parent, &[parent]), Err(StepError::Critical(CriticalReason::OutOfRange)));
-        field += 1;
+    let start = &channel_start()[0];
+    let mut last = l1_input(cfg, &vectors::CHANNEL_L1_BLOCKS[0], &[]);
+    last.epoch.header.number = u64::MAX;
+    let mut after = l1_input(cfg, &vectors::CHANNEL_L1_BLOCKS[1], &[]);
+    after.epoch.header.parent_hash = last.epoch.header.hash;
+    after.epoch.header.number = 0;
+    let mut pipeline = Pipeline::new(cfg, last, start.config);
+    assert!(!pipeline.advance_origin(after));
+    let end = u64::MAX;
+    for parent in [
+        L2BlockRef { number: end, ..start.block },
+        L2BlockRef { timestamp: end, ..start.block },
+        L2BlockRef { l1_origin_number: end, ..start.block },
+        L2BlockRef { sequence_number: end, ..start.block },
+    ] {
+        assert_eq!(pipeline.next_attributes(&parent, &start.config, &[held(parent, start.config)]), Err(StepError::Critical(CriticalReason::OutOfRange)));
     }
-    let empty = Batch::Span(SpanBatch { parent_check: [0; 20], l1_origin_check: [0; 20], batches: Vec::new() });
-    assert_eq!(empty.timestamp(), 0);
 }

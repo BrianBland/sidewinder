@@ -3,7 +3,6 @@ use crate::numbers::*;
 use crate::raw;
 
 pub const SIGINT: u32 = 2;
-pub const SIGUSR1: u32 = 10;
 pub const SIGTERM: u32 = 15;
 
 fn set_of(signals: &[u32]) -> Result<[u64; 1], Errno> {
@@ -17,28 +16,24 @@ fn set_of(signals: &[u32]) -> Result<[u64; 1], Errno> {
     Ok([set])
 }
 
-pub fn block(signals: &[u32]) -> Result<(), Errno> {
+fn mask(how: i64, signals: &[u32]) -> Result<(), Errno> {
     let set = set_of(signals)?;
-    check_unit(unsafe { raw::syscall4(SYS_RT_SIGPROCMASK, SIG_BLOCK, set.as_ptr() as usize as i64, 0, 8) })
+    check_unit(unsafe { raw::syscall4(SYS_RT_SIGPROCMASK, how, set.as_ptr() as usize as i64, 0, 8) })
+}
+
+pub fn block(signals: &[u32]) -> Result<(), Errno> {
+    mask(SIG_BLOCK, signals)
+}
+
+pub fn unblock(signals: &[u32]) -> Result<(), Errno> {
+    mask(SIG_UNBLOCK, signals)
 }
 
 pub fn take(signals: &[u32]) -> Result<Option<u32>, Errno> {
     let set = set_of(signals)?;
     let wait = [0i64; 2];
-    let result = unsafe { raw::syscall4(SYS_RT_SIGTIMEDWAIT, set.as_ptr() as usize as i64, 0, wait.as_ptr() as usize as i64, 8) };
-    match check(result) {
-        Ok(signal) => Ok(Some(signal as u32)),
-        Err(errno) => {
-            if errno.0 == EAGAIN {
-                Ok(None)
-            } else {
-                Err(errno)
-            }
-        }
+    match check(unsafe { raw::syscall4(SYS_RT_SIGTIMEDWAIT, set.as_ptr() as usize as i64, 0, wait.as_ptr() as usize as i64, 8) }) {
+        Err(Errno(EAGAIN)) => Ok(None),
+        taken => taken.map(|signal| Some(signal as u32)),
     }
-}
-
-pub fn send_to_thread(tid: i32, signal: u32) -> Result<(), Errno> {
-    let pid = unsafe { raw::syscall0(SYS_GETPID) };
-    check_unit(unsafe { raw::syscall3(SYS_TGKILL, pid, tid as i64, signal as i64) })
 }

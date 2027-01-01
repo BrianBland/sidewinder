@@ -1,6 +1,6 @@
 # The consensus client inside the L1 node
 
-Machine-oriented. `--consensus full` turns the Ethereum node into both halves of a node: it keeps the beacon state, imports every beacon block by the full rules, chooses the head itself and tells its own execution layer, all in one process. `--consensus light` (the default) follows a sync committee instead ([BEACON.md](BEACON.md)). The state and its transition: [CONSENSUS.md](CONSENSUS.md).
+Machine-oriented. With `--checkpoint ROOT` the Ethereum node is both halves of a node: it keeps the beacon state, imports every beacon block by the full rules, chooses the head itself and tells its own execution layer, all in one process. The state and its transition: [CONSENSUS.md](CONSENSUS.md).
 
 It does not propose blocks and does not attest: there are no validator duties and no keys.
 
@@ -19,7 +19,7 @@ Threads talk through queues. Nothing but `beacon-chain` changes the chain, so th
 
 ## Start
 
-- `--checkpoint ROOT`, a finalized beacon block, is all that has to be trusted. The light client starts from it and vouches for a newer final block; the state of that block (`--checkpoint-state URL`, otherwise public checkpoint servers) is taken from whoever has it, and must hash to the root in the block.
+- `--checkpoint ROOT`, a finalized beacon block, is all that has to be trusted. The light client starts from it and vouches for a newer final block; the state of that block (`--checkpoint-state FILE`; `./sidewinder state NETWORK FILE` fetches one with `curl` from public checkpoint servers) may come from anyone, and must hash to the root in the block.
 - The state is kept as `state-SLOT.state` in `<datadir>/beacon`. One is written at the first slot of every sixteenth epoch. After a restart the newest one that is final is the anchor, the blocks after it come from the own store, and the network supplies the rest.
 - An anchor is the last block at or before the first slot of an epoch, as the fork choice asks for.
 - Until the head is near, blocks come in ranges from several peers at once with their columns and envelopes; gossip other than blocks, columns and payloads is ignored so long.
@@ -28,13 +28,13 @@ Threads talk through queues. Nothing but `beacon-chain` changes the chain, so th
 
 1. Gossip rules (`crates/gossiprules`): cheap ones on the chain thread, signatures on the workers. A good one is forwarded and handed on at once, and its payload goes to the execution layer in parallel.
 2. The state transition, with every signature of the block in one batch.
-3. Data: the node keeps the block back until every column that it samples is there and its cells hold (`Gathering`). Missing ones are asked for by root.
+3. Data: the node keeps the block back until every column that it samples is there and its cells hold (`Gathering`). Missing ones are asked for by root. From Gloas on the block goes ahead and its payload waits for the columns instead.
 4. Fork choice (`crates/forkchoice`): the block's own votes, votes from gossip, proposer boost, and from Gloas on the payload's status and the votes about it.
-5. The new head, the safe block (fast confirmation) and the finalized one go to the execution layer. A payload it finds invalid takes the block and its descendants out of the tree.
+5. The new head, the justified block as the safe one, and the finalized one go to the execution layer. A payload it finds invalid takes the block and its descendants out of the tree.
 
-The gossip rules take three steps. A look reads the bytes and answers at once where it can; refusals that need no signature come first. A claim names the signatures and cells still to be checked, and those of many messages are checked in one batch with random weights. A settle records what was accepted. All networking cases of the specification's tests pass for Fulu and Gloas, in both presets.
+The gossip rules take three steps. A look reads the bytes and answers at once where it can; refusals that need no signature come first. A claim names the signatures and cells still to be checked, and those of many messages are checked in one batch with random weights. A settle records what was accepted. The node carries the topics that a node without validators needs: blocks, aggregated attestations, data columns, and from Gloas on execution payloads and votes about them. All networking cases of the specification's tests for these topics pass for Fulu and Gloas, in both presets.
 
-A block of another branch makes the walker (`crates/beaconchain/src/walker.rs`) undo blocks up to the common ancestor and apply the others. There is one state in memory.
+A block of another branch makes the walker (`crates/beaconchain/src/walker.rt`) undo blocks up to the common ancestor and apply the others. There is one state in memory.
 
 ## Kept on disk
 
@@ -42,7 +42,7 @@ A block of another branch makes the walker (`crates/beaconchain/src/walker.rs`) 
 
 ## Alone
 
-`./driver consensus --network mainnet|sepolia|hoodi --datadir DIR --checkpoint ROOT` runs the client without an execution layer (payloads count as not yet checked). `--compare-with URL` compares head, justified and finalized with another node at every slot (`V` lines).
+`./sidewinder consensus --network ethereum|sepolia|hoodi --datadir DIR --checkpoint ROOT` runs the client without an execution layer (payloads count as not yet checked).
 
 ## When something is wrong
 

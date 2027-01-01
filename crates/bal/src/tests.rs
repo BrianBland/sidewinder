@@ -207,10 +207,7 @@ fn a_view_sees_the_writes_of_smaller_indices_only() {
                 }
             }
             for write in writes_at(&list, index).iter() {
-                let mut info = running.accounts.get(&write.address).copied().unwrap_or(AccountInfo::EMPTY);
-                info.balance = write.balance.unwrap_or(info.balance);
-                info.nonce = write.nonce.unwrap_or(info.nonce);
-                info.code_hash = write.code.unwrap_or(info.code_hash);
+                let info = write.over(running.accounts.get(&write.address).copied().unwrap_or(AccountInfo::EMPTY));
                 if info == AccountInfo::EMPTY {
                     running.accounts.remove(&write.address);
                 } else {

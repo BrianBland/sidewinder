@@ -170,10 +170,10 @@ pub load_wrote : (base : Base) (w : World) (self key : List ℕ) (i j : ℕ) →
 load_wrote base w self key i j at place = cell_turned base w self key i j (warmed (u32 w.tx)) _ heated at place (warm_name (u32 w.tx)) (λ s _. heats (u32 w.tx) s)
 
 -- SSTORE: the slot is used, the account touched if the word is a new one, and the word laid down.
-pub store_wrote : (base : Base) (w : World) (self key : List ℕ) (i j tag : ℕ) (word : U256) (idle : Bool)
+pub store_wrote : (base : Base) (w : World) (self key : List ℕ) (i j : ℕ) (word : U256) (idle : Bool)
     → account_place self w ≡ Some i → slot_place i key w ≡ Some j
-    → Wrote base self key (written word) (not idle) w (run (sstore i j word tag idle) w)
-store_wrote base w self key i j tag word idle at place = go idle
+    → Wrote base self key (written word) (not idle) w (run (sstore i j word idle) w)
+store_wrote base w self key i j word idle at place = go idle
   where
     now : ℕ
     now = u32 w.tx
@@ -192,13 +192,13 @@ store_wrote base w self key i j tag word idle at place = go idle
     is_hot = ap (λ c. c.warm) (first.cells self key ∙ ap (λ b. cond b (heated (cell base w self key)) (cell base w self key)) hits)
     made : U256 → U256 → Bool → Cell
     made present original warm = record { present = present; original = original; warm = warm }
-    lays : (n : ℕ) (s : Slot) → (cell_of n s).warm ≡ true → cell_of n (stored word tag s) ≡ written word (cell_of n s)
+    lays : (n : ℕ) (s : Slot) → (cell_of n s).warm ≡ true → cell_of n (stored word s) ≡ written word (cell_of n s)
     lays n s e = ap (λ b. made word (cond b s.original word) b) e ∙ sym (ap (λ b. made word (cond b s.original s.present) true) e)
     laid : (v : World) → account_place self v ≡ Some i → slot_place i key v ≡ Some j → (cell base v self key).warm ≡ true
-        → Wrote base self key (written word) false v (step (store i j word tag) v)
-    laid v at_ place_ warm_ = cell_turned base v self key i j (stored word tag) _ (written word) at_ place_ (λ _. refl)
+        → Wrote base self key (written word) false v (step (store i j word) v)
+    laid v at_ place_ warm_ = cell_turned base v self key i j (stored word) _ (written word) at_ place_ (λ _. refl)
           (λ s shown. lays (u32 v.tx) s (sym (ap (λ c. c.warm) shown) ∙ warm_))
-    go : (b : Bool) → Wrote base self key (written word) (not b) w (run (sstore i j word tag b) w)
+    go : (b : Bool) → Wrote base self key (written word) (not b) w (run (sstore i j word b) w)
     go true = wrote_then base self key heated (written word) false false w hot _ first (laid hot hot_at hot_place is_hot)
     go false =
         let second = touch_wrote base hot self key i hot_at in
@@ -295,30 +295,30 @@ load_poor base self key i j w u v r at gas extra pc sp cost h g cold word reason
     price = load_costs base self key.field-0 i j w u cost cold word p seen_ costs
 
 -- SSTORE. `extra` is zero here, since it ends the block.
-store_facts : (base : Base) (self key : List ℕ) (i j : ℕ) (w u v : World) (tag : ℕ) (word present original : U256) (cold : Bool)
-    → (p : Placed base self key i j w u) → v ≡ run (sstore i j word tag (unchanged i j word u)) u
+store_facts : (base : Base) (self key : List ℕ) (i j : ℕ) (w u v : World) (word present original : U256) (cold : Bool)
+    → (p : Placed base self key i j w u) → v ≡ run (sstore i j word (unchanged i j word u)) u
     → present ≡ p.slot.present → cold ≡ not (eqb p.slot.accessed_tx (u32 u.tx)) → original ≡ cond (eqb p.slot.accessed_tx (u32 u.tx)) p.slot.original p.slot.present
     → Wrote base self key (written word) (not (same (cell base w self key).present.field-0 word.field-0)) w v
       × (present ≡ (cell base w self key).present) × (cold ≡ not (cell base w self key).warm) × (original ≡ (cell base w self key).original)
-store_facts base self key i j w u v tag word present original cold p is one two three =
+store_facts base self key i j w u v word present original cold p is one two three =
     let idle : unchanged i j word u ≡ same (cell base w self key).present.field-0 word.field-0 =
           ap (holds word) p.there ∙ ap (λ c. same c.present.field-0 word.field-0) (sym p.shows) in
     (subst (λ b. Wrote base self key (written word) (not b) w v) idle
        (subst (Wrote base self key (written word) (not (unchanged i j word u)) w) (sym is)
-         (same_wrote base self key (written word) (not (unchanged i j word u)) w u _ p.same_ (store_wrote base u self key i j tag word (unchanged i j word u) p.at p.place))),
+         (same_wrote base self key (written word) (not (unchanged i j word u)) w u _ p.same_ (store_wrote base u self key i j word (unchanged i j word u) p.at p.place))),
      one ∙ ap (λ c. c.present) (sym p.shows), two ∙ ap (λ c. not c.warm) (sym p.shows), three ∙ ap (λ c. c.original) (sym p.shows))
 
-pub store_goes : (base : Base) (self : List ℕ) (static : Bool) (key word present original : U256) (i j tag : ℕ) (w u v : World) (r r' : ℤ) (at gas extra pc sp cost h : ℕ) (cold : Bool)
+pub store_goes : (base : Base) (self : List ℕ) (static : Bool) (key word present original : U256) (i j : ℕ) (w u v : World) (r r' : ℤ) (at gas extra pc sp cost h : ℕ) (cold : Bool)
     (bytes : List ℕ) (slots : List U256)
-    → (p : Placed base self key.field-0 i j w u) → v ≡ run (sstore i j word tag (unchanged i j word u)) u → Proper key → Proper word
+    → (p : Placed base self key.field-0 i j w u) → v ≡ run (sstore i j word (unchanged i j word u)) u → Proper key → Proper word
     → value key ≡ top 0 (items slots sp) → value word ≡ top 1 (items slots sp)
     → present ≡ p.slot.present → cold ≡ not (eqb p.slot.accessed_tx (u32 u.tx)) → original ≡ cond (eqb p.slot.accessed_tx (u32 u.tx)) p.slot.original p.slot.present
     → cost ≡ charge original.field-0 present.field-0 word.field-0 cold → r' ≡ r +ℤ refund original.field-0 present.field-0 word.field-0
     → static ≡ false → 2300 < gas → cost ≤ gas → h ≡ sp - 2
     → Stores base self static 0x55 (machine at bytes slots sp (pc - 1) (gas + extra)) (w, r) (goes (machine at bytes slots h (pc - 1 + 1) (gas - cost + extra)) (v, r'))
-store_goes base self static key word present original i j tag w u v r r' at gas extra pc sp cost h cold bytes slots p is proper proper' top_ next_ one two three costs back free sentry enough down =
+store_goes base self static key word present original i j w u v r r' at gas extra pc sp cost h cold bytes slots p is proper proper' top_ next_ one two three costs back free sentry enough down =
     let c = cell base w self key.field-0 in
-    let (wrote, a, b, d) = store_facts base self key.field-0 i j w u v tag word present original cold p is one two three in
+    let (wrote, a, b, d) = store_facts base self key.field-0 i j w u v word present original cold p is one two three in
     let price : cost ≡ store_price c word = costs ∙ ap (λ (x : U256). charge x.field-0 present.field-0 word.field-0 cold) d
           ∙ ap (λ (x : U256). charge c.original.field-0 x.field-0 word.field-0 cold) a ∙ ap (charge c.original.field-0 c.present.field-0 word.field-0) b in
     (key, word, proper, proper', top_, next_, (free, omega sentry, omega (price, enough),
@@ -327,16 +327,16 @@ store_goes base self static key word present original i j tag w u v r r' at gas 
      ap (λ (g : ℕ). machine at bytes slots h (pc - 1 + 1) g) {x = gas - cost + extra} {y = gas + extra - store_price c word} (omega (price, enough))
        ∙ ap (λ (l : List ℕ). record (machine at bytes slots sp (pc - 1) (gas + extra - store_price c word)) { pc = pc - 1 + 1; stack = l }) (sym (without slots 2 sp h down))))
 
-pub store_poor : (base : Base) (self : List ℕ) (static : Bool) (key word present original : U256) (i j tag : ℕ) (w u v : World) (r : ℤ) (at gas extra pc sp cost : ℕ) (cold : Bool)
+pub store_poor : (base : Base) (self : List ℕ) (static : Bool) (key word present original : U256) (i j : ℕ) (w u v : World) (r : ℤ) (at gas extra pc sp cost : ℕ) (cold : Bool)
     (bytes : List ℕ) (slots : List U256)
-    → (p : Placed base self key.field-0 i j w u) → v ≡ run (sstore i j word tag (unchanged i j word u)) u → Proper key → Proper word
+    → (p : Placed base self key.field-0 i j w u) → v ≡ run (sstore i j word (unchanged i j word u)) u → Proper key → Proper word
     → value key ≡ top 0 (items slots sp) → value word ≡ top 1 (items slots sp)
     → present ≡ p.slot.present → cold ≡ not (eqb p.slot.accessed_tx (u32 u.tx)) → original ≡ cond (eqb p.slot.accessed_tx (u32 u.tx)) p.slot.original p.slot.present
     → cost ≡ charge original.field-0 present.field-0 word.field-0 cold → gas < cost → extra ≡ 0
     → Stores base self static 0x55 (machine at bytes slots sp (pc - 1) (gas + extra)) (w, r) halts
-store_poor base self static key word present original i j tag w u v r at gas extra pc sp cost cold bytes slots p is proper proper' top_ next_ one two three costs less last =
+store_poor base self static key word present original i j w u v r at gas extra pc sp cost cold bytes slots p is proper proper' top_ next_ one two three costs less last =
     let c = cell base w self key.field-0 in
-    let (_, a, b, d) = store_facts base self key.field-0 i j w u v tag word present original cold p is one two three in
+    let (_, a, b, d) = store_facts base self key.field-0 i j w u v word present original cold p is one two three in
     let price : cost ≡ store_price c word = costs ∙ ap (λ (x : U256). charge x.field-0 present.field-0 word.field-0 cold) d
           ∙ ap (λ (x : U256). charge c.original.field-0 x.field-0 word.field-0 cold) a ∙ ap (charge c.original.field-0 c.present.field-0 word.field-0) b in
     (key, word, proper, proper', top_, next_, inr (inr (omega (price, less, last))))
@@ -414,12 +414,3 @@ pub word_at : (slots : List U256) (d sp : ℕ) → ((i : ℕ) (word : U256) → 
 word_at slots d sp four small some deep low long =
     let (word, there) = item_at slots (sp - d) (omega (some, deep, low, long)) in
     (word, record { four = four (sp - d) word there; small = small (sp - d) word there }, seen slots d sp word some deep low long there)
-
--- Whether the loop goes on or stops there for the rest of the node, the paper's machine has done the same.
-pub on_or_pause : {S : Type 0} (does : Does S) (way : S → Step) (op base extra : ℕ) (mu : Machine) (s t : S) (memory : List ℕ) (slots : List U256) (reached : Reached) (sp gas : ℕ)
-    → (reached ≡ Reached.Pause) ⊎ (reached ≡ Reached.On) → (ends op ≡ true → op ≡ 0x55)
-    → does op mu s (goes (machine base memory slots sp (mu.pc + 1) (gas + extra)) t) → Told does way op base extra mu s t memory slots (reached, sp, gas)
-on_or_pause does way op base extra mu s t memory slots reached sp gas (inl is) last done =
-    subst (λ (r : Reached). Told does way op base extra mu s t memory slots (r, sp, gas)) (sym is) done
-on_or_pause does way op base extra mu s t memory slots reached sp gas (inr is) last done =
-    subst (λ (r : Reached). Told does way op base extra mu s t memory slots (r, sp, gas)) (sym is) (done, last)

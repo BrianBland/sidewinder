@@ -7,7 +7,7 @@ use executor::BlockContext;
 use json::{Document, Kind, Value};
 use keyed::HashMap;
 use sched::StateReader;
-use tracer::{Bench, Location, Steady, Tracer, Trouble, Unit};
+use tracer::{Bench, Steady, Task, Tracer, Trouble, Unit};
 use u256::U256;
 
 const MOST_BYTES: usize = 256 << 20;
@@ -171,8 +171,7 @@ fn run(case: Value, name: &[u8]) -> (bool, Result<Vec<u8>, String>) {
         Err(text) => return (exact, Err(String::from_utf8_lossy(&text).to_string())),
     };
     let mut bench = Bench::new(&context, &NoNatives, &Steady, MOST_BYTES);
-    let nowhere = Location { block: None, transaction: None };
-    match bench.trace(&world, &unit, &tracer, 0, &nowhere) {
+    match bench.trace(&world, &Task::Unit(&unit), &tracer) {
         Ok((_, text)) => (exact, Ok(text)),
         Err(Trouble::Refused(error)) => (exact, Err(format!("refused: {error:?}"))),
         Err(trouble) => (exact, Err(format!("{trouble:?}"))),

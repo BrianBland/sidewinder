@@ -1,0 +1,253 @@
+use ethwire::forkid;
+use ethwire::message;
+use ethwire::message::Status;
+use ethwire::ForkId;
+use keyops::KeyOps;
+use rlpx::p2p;
+
+use crate::config::Chain;
+use crate::config::Snap;
+use crate::conn::ConnEvent;
+use crate::conn::ConnFault;
+use crate::dials::Reach;
+use crate::node::DropReason;
+use crate::node::Event;
+use crate::node::NodeOf;
+use crate::node::Reply;
+use crate::node::Standing;
+use crate::node::Work;
+use crate::node::FIRST_RELAYED_ID;
+use crate::serve;
+use crate::serve::Ask;
+use crate::serve::Backlog;
+use crate::serve::Cost;
+use crate::serve::Kind;
+use crate::serve::Verdict;
+
+const MOST_HEARD: usize = 4096;
+
+fn request_id_of(data: &[u8]) -> Option<u64> {
+    rlp::decode_exact(data).ok()?.items().ok()?.next()?.ok()?.as_u64().ok()
+}
+
+fn is_answer(code: u64) -> bool {
+    code == message::BLOCK_HEADERS || code == message::BLOCK_BODIES || code == message::RECEIPTS || code == message::BLOCK_ACCESS_LISTS || code == message::POOLED_TRANSACTIONS
+}
+
+impl<K: KeyOps> NodeOf<K> {
+    pub(crate) fn on_event(&mut self, index: usize, event: ConnEvent, now: u64) {
+        let Some(peer) = self.peers.get_mut(index) else { return self.lose() };
+        if peer.dead.is_some() {
+            return;
+        }
+        match event {
+            ConnEvent::Hello { version } => {
+                peer.standing = Standing::Greeted { at: now };
+                let client_id = core::mem::replace(&mut peer.conn.client_id, Vec::new());
+                self.events.push(Event::Hello { peer: peer.conn.id, ip: peer.conn.ip, port: peer.conn.port, client_id: client_id, version: version });
+                if self.dials.is_banned(&peer.conn.remote_key, peer.conn.ip, now) {
+                    peer.part(p2p::DISCONNECT_USELESS_PEER, DropReason::Banned);
+                } else if self.config.snap == Snap::Required && peer.conn.snap_version() == 0 {
+                    peer.part(p2p::DISCONNECT_USELESS_PEER, DropReason::Useless);
+                } else if !peer.conn.outbound || self.config.chain != Chain::Base {
+                    let ours = self.config.fork_id();
+                    self.send_status(index, ours);
+                }
+            }
+            ConnEvent::Eth { code, data } => self.on_message(index, false, code, data, now),
+            ConnEvent::Snap { code, data } => self.on_message(index, true, code, data, now),
+            ConnEvent::Disconnected { reason } => peer.kill(DropReason::Remote(reason)),
+            ConnEvent::Failed { fault } => {
+                peer.kill(DropReason::Conn(fault));
+                match (fault, peer.standing) {
+                    (ConnFault::Frame(_), Standing::Greeted { .. }) | (ConnFault::Frame(_), Standing::Told) | (ConnFault::Frame(_), Standing::Ready(_)) => {
+                        self.dials.ban(&peer.conn.remote_key, peer.conn.ip, Reach::Key, now);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    pub(crate) fn send_status(&mut self, index: usize, fork_id: ForkId) {
+        let Some(peer) = self.peers.get_mut(index) else { return self.lose() };
+        let status = Status {
+            version: peer.conn.eth_version(),
+            network_id: self.config.network_id,
+            genesis_hash: self.config.genesis_hash,
+            fork_id: fork_id,
+            earliest_block: if self.config.serve.is_some() { self.config.earliest } else { self.config.head_number },
+            latest_block: self.config.head_number,
+            latest_hash: self.config.head_hash,
+        };
+        let mut payload: Vec<u8> = Vec::new();
+        message::encode_status(&status, &mut payload);
+        peer.conn.send_to(false, message::STATUS, payload.as_slice());
+        peer.standing = Standing::Told;
+        peer.range_sent = (self.config.earliest, self.config.head_number);
+    }
+
+    fn on_status(&mut self, index: usize, status: Status) {
+        let (number, timestamp) = self.config.fork_head();
+        let verdict = forkid::validate(&self.config.schedule(), number, timestamp, &status.fork_id);
+        let Some(peer) = self.peers.get_mut(index) else { return self.lose() };
+        let id = peer.conn.id;
+        if status.network_id != self.config.network_id {
+            return peer.kill(DropReason::WrongNetwork);
+        }
+        if status.genesis_hash != self.config.genesis_hash {
+            return peer.kill(DropReason::WrongGenesis);
+        }
+        self.events.push(Event::Status { peer: id, status: status, verdict: verdict });
+        if verdict.is_err() && self.config.chain != Chain::Base {
+            return peer.part(p2p::DISCONNECT_SUBPROTOCOL, DropReason::BadStatus);
+        }
+        if let Standing::Greeted { .. } = peer.standing {
+            self.send_status(index, status.fork_id);
+        }
+        let Some(peer) = self.peers.get_mut(index) else { return self.lose() };
+        peer.standing = Standing::Ready(status);
+        self.dials.meet(peer.candidate, id, peer.place());
+        if let Work::Fetch(fetch) = &mut self.work {
+            fetch.add_peer(id, peer.conn.eth_version(), status.earliest_block, status.latest_block);
+        }
+        self.stats.handshakes = self.stats.handshakes.saturating_add(1);
+        self.events.push(Event::Ready { peer: id });
+    }
+
+    fn on_message(&mut self, index: usize, snap: bool, code: u64, data: Vec<u8>, now: u64) {
+        let Some(peer) = self.peers.get_mut(index) else { return self.lose() };
+        let id = peer.conn.id;
+        let Standing::Ready(status) = &mut peer.standing else {
+            match message::decode_status(data.as_slice()) {
+                Ok(status) if !snap && code == message::STATUS => self.on_status(index, status),
+                Ok(_) | Err(_) => peer.kill(DropReason::BadStatus),
+            }
+            return;
+        };
+        match Kind::of(snap, code) {
+            Some(kind @ (Kind::Announcement | Kind::Broadcast)) => return self.on_gossip(index, kind, data, now),
+            Some(kind) => return self.on_ask(index, kind, data, now),
+            None => {}
+        }
+        if !snap && code == message::BLOCK_RANGE_UPDATE {
+            if let Ok(update) = message::decode_block_range_update(data.as_slice()) {
+                status.earliest_block = update.earliest_block;
+                status.latest_block = update.latest_block;
+                status.latest_hash = update.latest_hash;
+                if let Work::Fetch(fetch) = &mut self.work {
+                    fetch.update_range(id, update.earliest_block, update.latest_block);
+                }
+            }
+            return;
+        }
+        if !snap && !is_answer(code) {
+            return;
+        }
+        match request_id_of(data.as_slice()) {
+            Some(asked) if asked >= FIRST_RELAYED_ID => {
+                if self.config.relay {
+                    self.replies.push(Reply { peer: id, snap: snap, code: code, data: data });
+                }
+            }
+            Some(_) | None if snap => {}
+            Some(_) | None => self.hear_answer(id, code, data.as_slice(), now),
+        }
+    }
+
+    fn send_nothing(&mut self, index: usize, kind: Kind, version: u64, id: u64) {
+        let mut reply: Vec<u8> = Vec::new();
+        serve::empty_reply(kind, version, id, &mut reply);
+        if let Some(peer) = self.peers.get_mut(index) {
+            peer.conn.send_to(kind.is_snap(), kind.answer_code(), reply.as_slice());
+        }
+    }
+
+    fn on_ask(&mut self, index: usize, kind: Kind, data: Vec<u8>, now: u64) {
+        let backlog = self.backlog(index);
+        let alone = self.desk.served.held == 0;
+        let served = kind != Kind::TrieNodes && (self.config.serve.is_some() || (self.config.pool && kind == Kind::Pooled));
+        let Some(peer) = self.peers.get_mut(index) else { return self.lose() };
+        let version = if kind.is_snap() { peer.conn.snap_version() } else { peer.conn.eth_version() };
+        let Some(id) = serve::request_id(kind, version, data.as_slice()) else {
+            self.desk.note_asked(kind);
+            peer.part(p2p::DISCONNECT_PROTOCOL_BREACH, DropReason::Flood);
+            self.dials.ban(&peer.conn.remote_key, peer.conn.ip, Reach::Key, now);
+            return;
+        };
+        if !served {
+            self.desk.note_asked(kind);
+            self.desk.note_answered(kind);
+            return self.send_nothing(index, kind, version, id);
+        }
+        let verdict = self.desk.admit(&mut peer.seat, kind, data.len(), backlog, alone, now);
+        let mut ask = Ask { peer: peer.conn.id, ticket: 0, kind: kind, version: version, data: data };
+        match verdict {
+            Verdict::Take(ticket) => {
+                ask.ticket = ticket;
+                self.asks.push(ask);
+            }
+            Verdict::Hold => self.desk.hold(&mut peer.seat, ask),
+            Verdict::Refuse => self.send_nothing(index, kind, version, id),
+            Verdict::Flood => {
+                peer.part(p2p::DISCONNECT_USELESS_PEER, DropReason::Flood);
+                self.dials.ban(&peer.conn.remote_key, peer.conn.ip, Reach::Address, now);
+            }
+        }
+    }
+
+    fn backlog(&self, index: usize) -> Backlog {
+        let mut all: usize = 0;
+        for peer in self.peers.iter() {
+            all = all.saturating_add(peer.conn.output_room());
+        }
+        let own = match self.peers.get(index) {
+            Some(peer) => peer.conn.pending_output().len(),
+            None => 0,
+        };
+        Backlog { own: own, all: all }
+    }
+
+    pub(crate) fn release(&mut self, now: u64) {
+        let count = self.peers.len();
+        for turn in 0..count {
+            if self.desk.served.held == 0 {
+                return;
+            }
+            let index = (now as usize % count.max(1)).wrapping_add(turn) % count.max(1);
+            loop {
+                let backlog = self.backlog(index);
+                let Some(peer) = self.peers.get_mut(index) else { break };
+                if peer.dead.is_some() {
+                    break;
+                }
+                let alone = self.desk.served.held == peer.seat.held.len() as u64;
+                match self.desk.release(&mut peer.seat, backlog, alone, now) {
+                    Some(ask) => self.asks.push(ask),
+                    None => break,
+                }
+            }
+        }
+    }
+
+    fn on_gossip(&mut self, index: usize, kind: Kind, data: Vec<u8>, now: u64) {
+        if !self.config.pool || self.asks.len() >= MOST_HEARD {
+            return;
+        }
+        let Some(peer) = self.peers.get_mut(index) else { return self.lose() };
+        if self.desk.hears(&mut peer.seat, kind, data.len(), now) {
+            self.asks.push(Ask { peer: peer.conn.id, ticket: 0, kind: kind, version: peer.conn.eth_version(), data: data });
+        }
+    }
+
+    pub fn answer(&mut self, peer: u64, ticket: u64, packed: &[u8], cost: Cost) -> bool {
+        for held in self.peers.iter_mut() {
+            if held.conn.id == peer {
+                let Some(kind) = self.desk.settle(&mut held.seat, ticket, packed.len(), cost) else { return false };
+                return held.dead.is_none() && held.conn.send_packed(kind.is_snap(), kind.answer_code(), packed);
+            }
+        }
+        self.desk.orphan(cost);
+        false
+    }
+}

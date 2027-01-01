@@ -21,7 +21,6 @@ pub use context::Context;
 pub use refusal::Refusal;
 pub use signatures::Signatures;
 pub use slots::Checks;
-pub use slots::block_transition;
 pub use slots::parsed_transition;
 pub use slots::process_slots;
 pub use slots::state_transition;

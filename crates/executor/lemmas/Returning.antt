@@ -431,7 +431,7 @@ mod _ (seen : Account → Bool) (aside : Bool) (key : List ℕ) where
       go false = refl
 
   mod _ (accounts : List Account) (credits : List (List ℕ × U256)) (owed : amounts credits ≡ gather due accounts) (coinbase : List ℕ) (s : Sheet) where
-    changed_is : changed_sheet (all_left (gather out accounts) [] credits coinbase None) key s
+    changed_is : changed_sheet (all_left (gather out accounts) credits coinbase None) key s
         ≡ paid_in_all (false || named_among (gather due accounts) key) (0 + sum_among (gather due accounts) key) (write_sheets (gather out accounts) key s)
     changed_is =
         ap (λ b. paid_in_all b (credited credits key) (write_sheets (gather out accounts) key s)) (named_is credits key ∙ ap (λ l. named_among l key) owed)
@@ -442,7 +442,7 @@ mod _ (seen : Account → Bool) (aside : Bool) (key : List ℕ) where
         plain _ = omega
 
     pub changed_none : ((i : ℕ) → get_elem? (map (λ a. a.address) accounts) i ≡ Some key → ⊥)
-        → changed_sheet (all_left (gather out accounts) [] credits coinbase None) key s ≡ s
+        → changed_sheet (all_left (gather out accounts) credits coinbase None) key s ≡ s
     changed_none none =
         changed_is
           ∙ ap (λ b. paid_in_all b (0 + sum_among (gather due accounts) key) (write_sheets (gather out accounts) key s))
@@ -450,7 +450,7 @@ mod _ (seen : Account → Bool) (aside : Bool) (key : List ℕ) where
           ∙ none_acts out (λ a. a.address) key (λ l s. write_sheets l key s) (λ _. refl) (sheets_join key) other_out accounts s none
 
     pub changed_one : (i : ℕ) (a : Account) → get_elem? accounts i ≡ Some a → a.address ≡ key → Apart (map (λ a. a.address) accounts)
-        → changed_sheet (all_left (gather out accounts) [] credits coinbase None) key s ≡ own aside (seen a) a s
+        → changed_sheet (all_left (gather out accounts) credits coinbase None) key s ≡ own aside (seen a) a s
     changed_one i a found named apart =
         changed_is
           ∙ ap (λ b. paid_in_all b (0 + sum_among (gather due accounts) key) (write_sheets (gather out accounts) key s))
@@ -522,7 +522,7 @@ mod _ (base : Base) (v : World) (over : Over base v) where
       (small : (i : ℕ) (a : Account) → get_elem? v.accounts i ≡ Some a → (value (then_of a).balance < 2 ^ 256) × (value (now_of a).balance < 2 ^ 256))
       (words : (i : ℕ) (a : Account) → get_elem? v.accounts i ≡ Some a → Apart (map slot_name a.slots)) where
     abbrev left : Left
-    left = all_left (gather (λ a. written_out aside (seen a) a) v.accounts) [] credits coinbase None
+    left = all_left (gather (λ a. written_out aside (seen a) a) v.accounts) credits coinbase None
 
     abbrev Same_at : List ℕ → Type 0
     Same_at key = ((leave left below).sheet key ≡ (books base v).sheet key) × ((slot : List ℕ) → (leave left below).word key slot ≡ (books base v).word key slot)
@@ -679,11 +679,11 @@ mod _ (base : Base) (v : World) (over : Over base v) where
 pub capture_then_commit : (base : Base) (v : World) → Over base v
     → (aside : Bool) (reads : ReadSet) (codes codes_then : List (List ℕ × List ℕ)) (credits : List (List ℕ × U256)) (writes : List AccountWrite) (coinbase : List ℕ)
     → Captured aside reads v.accounts codes codes_then [] credits writes
-    → (leave (all_left writes [] credits coinbase None) (books base new_world) ≡ books base v) × (changed_by base v.accounts ≡ books base v)
+    → (leave (all_left writes credits coinbase None) (books base new_world) ≡ books base v) × (changed_by base v.accounts ≡ books base v)
 capture_then_commit base v over aside reads codes codes_then credits writes coinbase it =
     let each = all_same base v over aside (balance_seen reads) credits coinbase it.credits_are it.small it.words in
     let told = all_told base v over it.words in
-    (ap (λ l. leave (all_left l [] credits coinbase None) (books base new_world)) it.writes_are
+    (ap (λ l. leave (all_left l credits coinbase None) (books base new_world)) it.writes_are
         ∙ (λ i. record {
             sheet = λ a. (each a).0 i;
             word = λ a key. (each a).1 key i

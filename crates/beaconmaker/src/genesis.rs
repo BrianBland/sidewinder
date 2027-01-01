@@ -2,15 +2,17 @@ use std::sync::Arc;
 
 use beacon::Network;
 use beacon::config::BlobLimit;
-use beacon::config::MAINNET_PRESET;
-use beacon::config::MINIMAL_PRESET;
+use beacon::preset::MAINNET;
+use beacon::config::Forks;
 use beacon::config::Scheduled;
+use beacon::preset::MINIMAL;
+use beacon::schema::Schema;
+use beacon::schema::TypeId;
 use beaconstate::BeaconState;
 use beaconstate::Config;
 use beaconstate::Fork;
 use beaconstate::Forms;
 use beaconstate::Place;
-use beaconstate::blank::container;
 use beaconstate::blank::zero;
 use beaconstate::place::blob;
 use beaconstate::place::numbers;
@@ -67,32 +69,25 @@ impl Setup {
 }
 
 pub fn network(setup: &Setup, genesis_validators_root: [u8; 32]) -> Network {
-    let order = [
-        beacon::Fork::Phase0,
-        beacon::Fork::Altair,
-        beacon::Fork::Bellatrix,
-        beacon::Fork::Capella,
-        beacon::Fork::Deneb,
-        beacon::Fork::Electra,
-        beacon::Fork::Fulu,
-        beacon::Fork::Gloas,
-    ];
-    let mut forks: Vec<Scheduled> = Vec::with_capacity(order.len());
-    let mut rank: usize = 0;
-    while rank < order.len() {
-        let epoch = if rank == 7 { setup.gloas_epoch } else { 0 };
-        forks.push(Scheduled { fork: order[rank], epoch: epoch, version: [rank as u8, 0, 0x5d, 0x17] });
-        rank += 1;
-    }
     Network {
-        preset: if setup.minimal { MINIMAL_PRESET } else { MAINNET_PRESET },
+        preset: if setup.minimal { MINIMAL } else { MAINNET },
         genesis_time: setup.genesis_time,
         slot_ms: setup.slot_ms,
         genesis_validators_root: genesis_validators_root,
-        forks: forks,
+        forks: Forks {
+            genesis: [0, 0, 0x5d, 0x17],
+            capella: [3, 0, 0x5d, 0x17],
+            fulu: Scheduled { epoch: 0, version: [6, 0, 0x5d, 0x17] },
+            gloas: Scheduled { epoch: setup.gloas_epoch, version: [7, 0, 0x5d, 0x17] },
+        },
         blob_schedule: vec![BlobLimit { epoch: 0, blobs: 6 }],
         attester_slashings_disabled_epoch: NEVER,
     }
+}
+
+pub fn container(schema: &Schema, id: TypeId, parts: &[Vec<u8>]) -> Option<Vec<u8>> {
+    let parts: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+    beaconstate::blank::container(schema, id, &parts)
 }
 
 pub fn credentials_of(index: usize) -> [u8; 32] {
@@ -110,13 +105,13 @@ pub fn old_credentials_of(key: &[u8; 48]) -> [u8; 32] {
 }
 
 fn first_execution(forms: &Forms, setup: &Setup) -> Result<Vec<u8>, Refusal> {
-    let schema = &forms.schema;
-    let form = match forms.payload_header {
+    let schema = &forms.types.schema;
+    let form = match forms.types.execution_header {
         Some(form) => form,
         None => return Err(Refusal { reason: "no payload header in this fork" }),
     };
-    let no_transactions = schema.root(forms.transactions, &[]).ok_or(Refusal { reason: "no root of no transactions" })?;
-    let no_withdrawals = schema.root(forms.withdrawals, &[]).ok_or(Refusal { reason: "no root of no withdrawals" })?;
+    let no_transactions = schema.root(forms.types.transactions, &[]).ok_or(Refusal { reason: "no root of no transactions" })?;
+    let no_withdrawals = schema.root(forms.types.withdrawals, &[]).ok_or(Refusal { reason: "no root of no withdrawals" })?;
     let mut fee = vec![0u8; 32];
     fee[..8].copy_from_slice(&BASE_FEE.to_le_bytes());
     let parts: Vec<Vec<u8>> = vec![
@@ -144,13 +139,13 @@ fn first_execution(forms: &Forms, setup: &Setup) -> Result<Vec<u8>, Refusal> {
 pub fn genesis(setup: &Setup, config: &Config, keys: &Keys) -> Result<BeaconState, Refusal> {
     let preset = config.preset;
     let forms = Arc::new(Forms::new(&preset, Fork::Fulu));
-    let schema = &forms.schema;
+    let schema = &forms.types.schema;
     let mut state = beaconstate::blank(&forms, 1).ok_or(Refusal { reason: "no blank state" })?;
     let mut ctx = Context::new(config);
     state.set_scalar(scalar::GENESIS_TIME, setup.genesis_time);
     let mut fork = [0u8; 16];
-    fork[..4].copy_from_slice(&config.electra_fork_version);
-    fork[4..8].copy_from_slice(&config.fulu_fork_version);
+    fork[..4].copy_from_slice(&config.forks.fulu.version);
+    fork[4..8].copy_from_slice(&config.forks.fulu.version);
     state.set_blob(blob::FORK, &fork);
     let mut at: usize = 0;
     while at < preset.epochs_per_historical_vector as usize {
@@ -174,7 +169,7 @@ pub fn genesis(setup: &Setup, config: &Config, keys: &Keys) -> Result<BeaconStat
     let first_exit = registry::activation_exit_epoch(&ctx, 0)?;
     state.set_scalar(scalar::EARLIEST_EXIT_EPOCH, first_exit);
     state.set_scalar(scalar::EARLIEST_CONSOLIDATION_EPOCH, first_exit);
-    let body_root = schema.root(forms.body, zero(schema, forms.body).as_slice()).ok_or(Refusal { reason: "no root of an empty body" })?;
+    let body_root = schema.root(forms.types.blocks.body, zero(schema, forms.types.blocks.body).as_slice()).ok_or(Refusal { reason: "no root of an empty body" })?;
     let mut header = vec![0u8; 112];
     header[80..].copy_from_slice(&body_root);
     state.set_blob(blob::LATEST_BLOCK_HEADER, header.as_slice());

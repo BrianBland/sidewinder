@@ -43,7 +43,7 @@ fn walk(seed: u64) {
     };
     let mut turn = 1;
     let mut range = begin(turn);
-    let mut known: Vec<(u64, Status)> = Vec::new();
+    let mut known: Vec<(u64, Option<Status>, u128)> = Vec::new();
     for peer in 0..5 {
         let end = if peer == 0 { 0 } else if peer == 2 { 64 } else { head };
         w.stores[peer] = chain.iter().filter(|b| b.slot <= end).map(|b| (b.slot, b.block.clone())).collect();
@@ -116,14 +116,10 @@ fn walk(seed: u64) {
         let now = w.now;
         for out in std::mem::take(&mut w.outs[0]) {
             match out {
-                Out::Status { conn, status } => {
-                    known.retain(|(peer, _)| *peer != conn);
-                    known.push((conn, status));
-                    range.set_peer(conn, status, now.mono_ms);
-                }
-                Out::Custody { conn, columns, .. } => range.set_columns(conn, columns),
+                Out::Status { conn, status } => learn(&mut known, &mut range, conn, Some(status), None, now.mono_ms),
+                Out::Custody { conn, columns, .. } => learn(&mut known, &mut range, conn, None, Some(columns), now.mono_ms),
                 Out::Gone { conn } => {
-                    known.retain(|(peer, _)| *peer != conn);
+                    known.retain(|(peer, ..)| *peer != conn);
                     range.drop_peer(conn);
                 }
                 Out::Answered { id, chunks, outcome, .. } => range.answered(id, chunks, outcome, now.mono_ms),
@@ -159,8 +155,10 @@ fn walk(seed: u64) {
             turn += 1;
             assert!(turn < 20, "seed {seed} step {step} is stuck again and again");
             (range, accepted) = (begin(turn), 0);
-            for (conn, status) in &known {
-                range.set_peer(*conn, *status, now.mono_ms);
+            for (conn, status, columns) in &known {
+                if let Some(status) = status {
+                    range.set_peer(*conn, *status, *columns, now.mono_ms);
+                }
             }
             continue;
         }
@@ -170,6 +168,16 @@ fn walk(seed: u64) {
         }
     }
     panic!("seed {seed} returned {returned} flooded {flooded} {:?}", range.progress());
+}
+
+fn learn(known: &mut Vec<(u64, Option<Status>, u128)>, range: &mut RangeSync, conn: u64, status: Option<Status>, columns: Option<u128>, now_ms: u64) {
+    let place = known.iter().position(|peer| peer.0 == conn);
+    let (_, before, held) = place.map_or((conn, None, 0), |place| known.swap_remove(place));
+    let (status, columns) = (status.or(before), columns.unwrap_or(held));
+    known.push((conn, status, columns));
+    if let Some(status) = status {
+        range.set_peer(conn, status, columns, now_ms);
+    }
 }
 
 #[test]

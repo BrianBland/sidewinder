@@ -2,7 +2,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "beaconnet",
-    unproved_tests = ["sync_tests", "tests", "vectors", "walk"],
+    unproved_tests = ["sync_tests", "tests", "walk"],
     const_eval = True,
     deps = [
         "@rattle//library/std",
@@ -13,7 +13,6 @@ rattle_library(
         "//crates/gossipsub",
         "//crates/keyed",
         "//crates/keyops",
-        "//crates/multiaddr",
         "//crates/snappy",
     ],
 )

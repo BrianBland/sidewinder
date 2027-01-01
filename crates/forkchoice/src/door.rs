@@ -95,8 +95,6 @@ pub enum Refusal {
     TooManyBlocks,
     NotInCommittee,
     NotCurrentSlot,
-    BoostNotWornOff,
-    PendingNode,
     NoBalances,
     NoCommittee,
     Poisoned,
@@ -124,6 +122,5 @@ impl Refusal {
 
 pub trait Chain {
     fn balances(&mut self, checkpoint: &Checkpoint) -> Option<crate::stakes::Balances>;
-    fn committees(&mut self, state: &Root, slot: u64, members: &mut Vec<u32>) -> bool;
-    fn slashed_since_epoch_start(&mut self, state: &Root, slashed: &mut Vec<u32>) -> bool;
+    fn committee(&mut self, state: &Root, slot: u64) -> Option<Vec<u32>>;
 }

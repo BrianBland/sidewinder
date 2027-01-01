@@ -7,6 +7,7 @@ use keyed::HashMap;
 
 use crate::beacon_chain::Word;
 use crate::beacon_net::Bell;
+use crate::worker::spawn;
 
 const PIECE_BYTES: usize = 1 << 20;
 
@@ -65,6 +66,6 @@ fn work(errands: &Receiver<Errand>, readers: &mut (Reader, Reader), words: &Send
 pub fn start(mut readers: (Reader, Reader), words: Sender<Word>, bell: Bell) -> Result<Sender<Errand>, String> {
     let (errands, orders) = channel();
     let work = move || work(&orders, &mut readers, &words, &bell);
-    std::thread::Builder::new().name(String::from("beacon-serve")).spawn(work).map_err(|error| error.to_string())?;
+    let _ = spawn("beacon-serve", work)?;
     Ok(errands)
 }

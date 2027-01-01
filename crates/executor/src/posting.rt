@@ -21,7 +21,6 @@ use crate::ending::close_commit;
 use crate::fees::FeeCredits;
 use crate::paying::credit_commit;
 use crate::speculative::AccountWrite;
-use crate::speculative::SlotDelta;
 use crate::speculative::SlotWrite;
 
 ghost { from native.List use get_elem? };
@@ -30,7 +29,6 @@ ghost { from Rattle.evm.specs.Lemmas.Finishing use Underway };
 #[derive(Clone, Copy)]
 pub(crate) struct Left<'a> {
     pub writes: &'a [AccountWrite],
-    pub deltas: &'a [SlotDelta],
     pub credits: &'a [(Address, U256)],
     pub fees: Option<&'a FeeCredits>,
 }
@@ -138,49 +136,6 @@ pub(crate) fn apply_writes_commit<D: Database>(
     true
 }
 
-pub(crate) fn apply_deltas_commit<D: Database>(journal: &mut Journal<D>, deltas: &[SlotDelta]) -> bool
-    ensures empty { journal.new.empty_code ≡ journal.old.empty_code }
-    ensures kept { Underway journal.old.commit_touched journal.old.world → Underway journal.new.commit_touched journal.new.world }
-    ensures posted {
-        result ≡ true → (it : specs.Behind) (store : _) → D-Database.state journal.old.db ≡ Some it
-          → specs.Posted it.now store (λ _ s. s) (specs.add_deltas deltas.now) journal.old.world journal.new.world
-            × (D-Database.state journal.new.db ≡ Some it)
-    }
-{
-    let mut cached: Option<(Address, usize)> = None;
-    let mut index = 0usize;
-    while index < deltas.len() {
-        let delta = &deltas[index];
-        let held = match cached {
-            Some((address, found)) => {
-                if address[19] == delta.address[19] && same_bytes(&address, &delta.address) {
-                    Some(found)
-                } else {
-                    None
-                }
-            }
-            None => None,
-        };
-        let account = match held {
-            Some(found) => found,
-            None => {
-                if journal.account_count() >= u32::MAX as usize {
-                    return false;
-                }
-                let found = journal.load_account_commit(&delta.address, None);
-                cached = Some((delta.address, found));
-                found
-            }
-        };
-        if account >= journal.account_count() || journal.slot_count(account) >= u32::MAX as usize {
-            return false;
-        }
-        journal.commit_delta(account, delta.key, delta.delta);
-        index += 1;
-    }
-    true
-}
-
 pub(crate) fn apply_credits_commit<D: Database>(
     journal: &mut Journal<D>,
     credits: &[(Address, U256)],
@@ -228,7 +183,7 @@ pub(crate) fn commit_run<D: Database>(
           → specs.Settled it.now store journal.old.empty_code journal.old.world
           → specs.Fitting it store same_base reads.now codes.now left.writes.now journal.old.world
           → (specs.books it.now journal.new.world
-              ≡ specs.leave (specs.all_left left.writes.now left.deltas.now left.credits.now coinbase.now (specs.given_fees left.fees))
+              ≡ specs.leave (specs.all_left left.writes.now left.credits.now coinbase.now (specs.given_fees left.fees))
                   (specs.books it.now journal.old.world))
             × specs.Settled it.now store journal.new.empty_code journal.new.world
             × Underway journal.new.commit_touched journal.new.world
@@ -236,9 +191,6 @@ pub(crate) fn commit_run<D: Database>(
     }
 {
     if !apply_writes_commit(journal, left.writes, reads, codes, same_base) {
-        return false;
-    }
-    if !apply_deltas_commit(journal, left.deltas) {
         return false;
     }
     if !apply_credits_commit(journal, left.credits, reads, same_base) {

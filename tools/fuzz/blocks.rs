@@ -19,21 +19,20 @@ fn token(tag: u8) -> Address {
 
 fn l1_deposit() -> Vec<u8> {
     let config = &chainspec::BASE_MAINNET;
-    let l1 = derive::L1Header { number: 9, hash: [1; 32], parent_hash: [2; 32], timestamp: LATEST - 20, base_fee: 1_000_000_000, excess_blob_gas: Some(0), mix_hash: [3; 32], parent_beacon_block_root: Some([4; 32]) };
+    let l1 = derive::L1Header { number: 9, hash: [1; 32], parent_hash: [2; 32], timestamp: LATEST - 20, base_fee: 1_000_000_000, excess_blob_gas: 0, mix_hash: [3; 32], parent_beacon_block_root: [4; 32] };
     let system = derive::SystemConfig {
         batcher_address: [5; 20],
-        overhead: [0; 32],
         scalar: [0; 32],
         gas_limit: 400_000_000,
-        eip1559_denominator: Some(125),
-        eip1559_elasticity: Some(6),
-        operator_fee_scalar: Some(0),
-        operator_fee_constant: Some(0),
-        min_base_fee: Some(0),
-        da_footprint_gas_scalar: Some(100),
+        eip1559_denominator: 125,
+        eip1559_elasticity: 6,
+        operator_fee_scalar: 0,
+        operator_fee_constant: 0,
+        min_base_fee: 0,
+        da_footprint_gas_scalar: 100,
     };
-    let calldata = derive::encode_l1_info_calldata(config, &derive::ETHEREUM_MAINNET_BLOB_SCHEDULE, &system, 0, &l1, LATEST - 1, LATEST);
-    derive::l1_info_deposit_tx(config, &calldata, &l1.hash, 0, LATEST)
+    let calldata = derive::encode_l1_info_calldata(&system, 0, &l1);
+    derive::l1_info_deposit_tx(config, &calldata, &l1.hash, 0)
 }
 
 pub struct Call {
@@ -107,12 +106,9 @@ impl Scene {
     fn parallel(&self, workers: usize, salt: u8) -> Result<BlockOutput, executor::BlockError> {
         let transactions: Vec<&[u8]> = self.raws.iter().map(|raw| raw.as_slice()).collect();
         let natives = native::BaseNatives::for_chain(&chainspec::BASE_MAINNET, LATEST);
-        let lanes = sched::SharedNatives { natives: &natives };
-        let parked = sched::Parked::new();
-        parked.set_ahead(salt & 1 != 0);
-        parked.set_scouts(salt & 2 != 0);
+        let crew = sched::Crew::new(std::sync::Arc::new(sched::Parked::new()));
         let source = RefCell::new(Delayed::new(&self.state, salt));
-        sched::execute_block_served(&chainspec::BASE_MAINNET, &parked, &source, &natives, &lanes, &self.input(&transactions), workers, 0).map(|(output, _)| output)
+        sched::execute_block_crewed(&chainspec::BASE_MAINNET, &crew, &source, &natives, &self.input(&transactions), workers).map(|(output, _)| output)
     }
 }
 
@@ -203,12 +199,11 @@ fn check_stride(scene: &Scene, workers: usize, salt: u8) {
     blocks[1].parent_hash = keccak::keccak256(&blocks[0].number.to_be_bytes());
     let natives = blocks.each_ref().map(|block| native::BaseNatives::for_chain(config, block.timestamp));
     let parked = std::sync::Arc::new(sched::Parked::new());
-    parked.set_ahead(salt & 1 != 0);
     let crew = sched::Crew::new(parked);
     let source = RefCell::new(Delayed::new(&scene.state, salt));
     let below = node::Overlay::new(follow::Beneath(crew.base().settled(&source)));
     let mut done = Vec::new();
-    let stride = sched::Plan::new(config, &blocks, &natives).and_then(|plan| {
+    let stride = sched::plan_stride(config, &blocks, &natives).and_then(|plan| {
         sched::execute_stride(config, &crew, &source, &blocks, &natives, plan, workers, below, |overlay, index, diff, pending| {
             overlay.apply(&diff);
             overlay.set_block_hash(blocks[index].number, &blocks[1].parent_hash);

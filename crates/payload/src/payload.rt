@@ -5,8 +5,6 @@ use crate::error::Error;
 use types::Header;
 use types::U256;
 
-pub const WITHDRAWAL_BYTES: usize = 44;
-
 pub const EMPTY_OMMERS_HASH: [u8; 32] = [
     0x1d, 0xcc, 0x4d, 0xe8, 0xde, 0xc7, 0x5d, 0x7a, 0xab, 0x85, 0xb5, 0x67, 0xb6, 0xcc, 0xd4, 0x1a,
     0xd3, 0x12, 0x45, 0x1b, 0x94, 0x8a, 0x74, 0x13, 0xf0, 0xa1, 0x42, 0xfd, 0x40, 0xd4, 0x93, 0x47,
@@ -104,10 +102,7 @@ impl Version {
     pub fn has_requests_hash(self) -> bool
         ensures { result ≡ specs.has_withdrawals_root self }
     {
-        match self {
-            Version::V4 => true,
-            _ => false,
-        }
+        self.has_withdrawals_root()
     }
 
     #[total]
@@ -137,18 +132,8 @@ impl Version {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Limits {
-    pub max_extra_data_bytes: usize,
-    pub max_transactions: usize,
-    pub max_withdrawals: usize,
-}
-
-pub const BASE_LIMITS: Limits = Limits {
-    max_extra_data_bytes: 32,
-    max_transactions: 1_048_576,
-    max_withdrawals: 0,
-};
+const MAX_EXTRA_DATA_BYTES: usize = 32;
+const MAX_TRANSACTIONS: usize = 1_048_576;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Withdrawal {
@@ -164,7 +149,6 @@ pub struct Payload<'a> {
     raw: &'a [u8],
     extra_data: &'a [u8],
     transactions: ssz::VariableList<'a>,
-    withdrawals: &'a [u8],
     ghost room: { specs.fixed_len version ≤ length raw.now },
 }
 
@@ -222,15 +206,8 @@ fn u64_of_word(word: U256) -> Option<u64>
 
 impl<'a> Payload<'a> {
     pub fn decode(version: Version, raw: &'a [u8]) -> Result<Payload<'a>, Error>
-        ensures sound { (it : _) → result ≡ Ok it → specs.Laid version raw.now specs.BASE it }
-        ensures complete { (many few : ℕ) (e : _) → specs.Shaped version raw.now specs.BASE many few → result ≢ Err e }
-    {
-        Payload::decode_with_limits(version, raw, &BASE_LIMITS)
-    }
-
-    pub fn decode_with_limits(version: Version, raw: &'a [u8], limits: &Limits) -> Result<Payload<'a>, Error>
-        ensures sound { (it : _) → result ≡ Ok it → specs.Laid version raw.now limits.now it }
-        ensures complete { (many few : ℕ) (e : _) → specs.Shaped version raw.now limits.now many few → result ≢ Err e }
+        ensures sound { (it : _) → result ≡ Ok it → specs.Laid version raw.now it }
+        ensures complete { (many : ℕ) (e : _) → specs.Shaped version raw.now many → result ≢ Err e }
     {
         let fixed_len = version.fixed_len();
         if raw.len() < fixed_len {
@@ -240,35 +217,26 @@ impl<'a> Payload<'a> {
         let transactions_at = ssz_error(ssz::offset(raw, TRANSACTIONS_OFFSET_AT))?;
         let extra_data_span: ssz::Span;
         let transactions_span: ssz::Span;
-        let withdrawals_span: ssz::Span;
         if version.has_withdrawals() {
             let withdrawals_at = ssz_error(ssz::offset(raw, WITHDRAWALS_OFFSET_AT))?;
             let offsets = [extra_data_at, transactions_at, withdrawals_at];
             let parts = ssz_error(ssz::variable_parts(raw.len(), fixed_len, &offsets))?;
+            if parts[2].len != 0 {
+                return Err(Error::Ssz(ssz::Error::TooManyItems));
+            }
             extra_data_span = parts[0];
             transactions_span = parts[1];
-            withdrawals_span = parts[2];
         } else {
             let offsets = [extra_data_at, transactions_at];
             let parts = ssz_error(ssz::variable_parts(raw.len(), fixed_len, &offsets))?;
             extra_data_span = parts[0];
             transactions_span = parts[1];
-            withdrawals_span = ssz::Span { offset: raw.len(), len: 0 };
         }
-        if extra_data_span.len > limits.max_extra_data_bytes {
+        if extra_data_span.len > MAX_EXTRA_DATA_BYTES {
             return Err(Error::ExtraDataTooLong);
         }
-        let transactions =
-            ssz_error(ssz::VariableList::decode(transactions_span.of(raw), limits.max_transactions))?;
-        let withdrawals = withdrawals_span.of(raw);
-        ssz_error(ssz::fixed_item_count(withdrawals.len(), WITHDRAWAL_BYTES, limits.max_withdrawals))?;
-        Ok(Payload {
-            version,
-            raw,
-            extra_data: extra_data_span.of(raw),
-            transactions,
-            withdrawals,
-        })
+        let transactions = ssz_error(ssz::VariableList::decode(transactions_span.of(raw), MAX_TRANSACTIONS))?;
+        Ok(Payload { version, raw, extra_data: extra_data_span.of(raw), transactions })
     }
 
     #[total]
@@ -416,43 +384,6 @@ impl<'a> Payload<'a> {
     }
 
     #[total]
-    pub fn has_withdrawals(&self) -> bool
-        ensures { result ≡ specs.has_withdrawals self.now.version }
-    {
-        self.version.has_withdrawals()
-    }
-
-    pub fn withdrawal_bytes(&self) -> &'a [u8] {
-        self.withdrawals
-    }
-
-    #[total]
-    pub fn withdrawal_count(&self) -> usize
-        ensures { result ≡ length self.now.withdrawals.now / 44 }
-    {
-        self.withdrawals.len() / WITHDRAWAL_BYTES
-    }
-
-    pub fn withdrawal(&self, index: usize) -> Option<Withdrawal> {
-        if index >= self.withdrawal_count() {
-            return None;
-        }
-        let at = index * WITHDRAWAL_BYTES;
-        let mut address = [0u8; 20];
-        let mut byte: usize = 0;
-        while byte < 20 {
-            address[byte] = self.withdrawals[at + 16 + byte];
-            byte += 1;
-        }
-        Some(Withdrawal {
-            index: u64_at(self.withdrawals, at),
-            validator_index: u64_at(self.withdrawals, at + 8),
-            address,
-            amount: u64_at(self.withdrawals, at + 36),
-        })
-    }
-
-    #[total]
     pub fn blob_gas_used(&self) -> Option<u64>
         ensures { result ≡ specs.given (specs.has_blob_gas self.now.version) (specs.uint self.now.raw.now 512 8) }
     {
@@ -494,51 +425,14 @@ impl<'a> Payload<'a> {
         types::ordered_trie_root_over(items.as_slice(), leaves)
     }
 
-    pub fn withdrawals_trie_root(&self) -> Option<[u8; 32]>
-        ensures { self.now.withdrawals.now ≡ [] → result ≡ specs.given (specs.has_withdrawals self.now.version) specs.NO_WITHDRAWALS }
+    #[total]
+    pub fn header_withdrawals_root(&self) -> Option<[u8; 32]>
+        ensures { result ≡ cond (specs.has_withdrawals_root self.now.version) (Some (specs.field self.now.raw.now 528 32)) (specs.given (specs.has_withdrawals self.now.version) specs.NO_WITHDRAWALS) }
     {
-        if !self.version.has_withdrawals() {
-            return None;
-        }
-        let count = self.withdrawal_count();
-        if count == 0 {
+        if self.version.has_withdrawals() && !self.version.has_withdrawals_root() {
             return Some(EMPTY_TRIE_ROOT);
         }
-        let mut encoded: Vec<Vec<u8>> = Vec::with_capacity(count);
-        let mut index: usize = 0;
-        while index < count {
-            match self.withdrawal(index) {
-                None => {}
-                Some(withdrawal) => {
-                    let mut body: Vec<u8> = Vec::with_capacity(48);
-                    rlp::encode_u64(&mut body, withdrawal.index);
-                    rlp::encode_u64(&mut body, withdrawal.validator_index);
-                    rlp::encode_bytes(&mut body, withdrawal.address.as_slice());
-                    rlp::encode_u64(&mut body, withdrawal.amount);
-                    let mut item: Vec<u8> = Vec::with_capacity(body.len() + 3);
-                    rlp::encode_list_header(&mut item, body.len());
-                    item.extend_from_slice(body.as_slice());
-                    encoded.push(item);
-                }
-            }
-            index += 1;
-        }
-        let mut items: Vec<&[u8]> = Vec::with_capacity(count);
-        index = 0;
-        while index < encoded.len() {
-            items.push(encoded[index].as_slice());
-            index += 1;
-        }
-        Some(types::ordered_trie_root(items.as_slice()))
-    }
-
-    pub fn header_withdrawals_root(&self) -> Option<[u8; 32]>
-        ensures { self.now.withdrawals.now ≡ [] → result ≡ cond (specs.has_withdrawals_root self.now.version) (Some (specs.field self.now.raw.now 528 32)) (specs.given (specs.has_withdrawals self.now.version) specs.NO_WITHDRAWALS) }
-    {
-        match self.withdrawals_root() {
-            Some(root) => Some(root),
-            None => self.withdrawals_trie_root(),
-        }
+        self.withdrawals_root()
     }
 
     pub fn to_header(&self, parent_beacon_block_root: Option<[u8; 32]>) -> Result<Header<'a>, Error> {
@@ -564,7 +458,7 @@ impl<'a> Payload<'a> {
         } else if parent_beacon_block_root.is_some() {
             return Err(Error::UnexpectedParentBeaconBlockRoot);
         }
-        if self.extra_data.len() > BASE_LIMITS.max_extra_data_bytes {
+        if self.extra_data.len() > MAX_EXTRA_DATA_BYTES {
             return Err(Error::ExtraDataTooLong);
         }
         let base_fee = self.base_fee_per_gas();
@@ -619,13 +513,10 @@ impl<'a> Payload<'a> {
     pub fn has_blob_transaction(&self) -> bool {
         let mut index: usize = 0;
         while index < self.transactions.len() {
-            match self.transactions.get(index) {
-                Some(transaction) => {
-                    if !transaction.is_empty() && transaction[0] == 0x03 {
-                        return true;
-                    }
+            if let Some(transaction) = self.transactions.get(index) {
+                if transaction.first() == Some(&0x03) {
+                    return true;
                 }
-                None => {}
             }
             index += 1;
         }
@@ -756,7 +647,7 @@ pub fn encode_written_payload<E: From<Error>>(
         Some(base_fee) => base_fee,
         None => return Err(Error::MissingBaseFee.into()),
     };
-    if header.extra_data.len() > BASE_LIMITS.max_extra_data_bytes {
+    if header.extra_data.len() > MAX_EXTRA_DATA_BYTES {
         return Err(Error::ExtraDataTooLong.into());
     }
     if header.withdrawals_root.is_some() != version.has_withdrawals()

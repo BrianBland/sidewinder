@@ -175,8 +175,8 @@ with_filed s a = record a { slots = added (place_by (is_slot (slot_name s)) a.sl
 abbrev pub warmed : ℕ → Slot → Slot
 warmed tx s = cond (eqb s.accessed_tx tx) s (record s { accessed_tx = tx; original = s.present })
 
-abbrev pub stored : U256 → ℕ → Slot → Slot
-stored v tag s = record s { present = v; tag = tag }
+abbrev pub stored : U256 → Slot → Slot
+stored v s = record s { present = v }
 
 abbrev pub account_at : ℕ → (Account → Account) → World → World
 account_at i change w = record w { accounts = adjust i change w.accounts }
@@ -226,7 +226,7 @@ fresh_account address loaded read = record {
 abbrev pub fresh_slot : U256 → U256 → Bool → Slot
 fresh_slot key v from_base =
     record {
-      accessed_tx = 0; tag = 0; key = key; present = v; original = v; db_value = v; from_base = from_base
+      accessed_tx = 0; key = key; present = v; original = v; db_value = v; from_base = from_base
     }
 
 abbrev pub fresh_transient : List ℕ → List ℕ → Fleeting
@@ -239,7 +239,7 @@ pub data Op : Type 0 where
   set_code : ℕ → List ℕ → Bytecode → Op
   warm_account : ℕ → Op
   warm_slot : ℕ → ℕ → Op
-  store : ℕ → ℕ → U256 → ℕ → Op
+  store : ℕ → ℕ → U256 → Op
   store_transient : ℕ → U256 → Op
   create : ℕ → Op
   destroy : ℕ → Op
@@ -248,7 +248,6 @@ pub data Op : Type 0 where
   load_code : ℕ → Bytecode → Op
   load_slot : ℕ → U256 → U256 → Bool → Op
   load_transient : List ℕ → List ℕ → Op
-  set_tag : ℕ → ℕ → ℕ → Op
 
 abbrev pub step : Op → World → World
 step (touch i) w = on_account i (λ a. record a { touched = true }) (λ a. unless a.touched (Touched (u32 i))) w
@@ -261,9 +260,9 @@ step (warm_account i) w =
     on_account i (λ a. record a { warm_tx = w.tx }) (λ a. unless (eqb a.warm_tx w.tx) (AccountWarmed (u32 i))) w
 step (warm_slot i j) w =
     on_slot i j (warmed (u32 w.tx)) (λ s. unless (eqb s.accessed_tx (u32 w.tx)) (SlotWarmed (u32 i) (u32 j))) w
-step (store i j v tag) w =
-    on_slot i j (stored v tag)
-      (λ s. unless (same s.present.field-0 v.field-0 && eqb s.tag tag) (Storage (u32 i) (u32 j) s.tag s.present)) w
+step (store i j v) w =
+    on_slot i j (stored v)
+      (λ s. unless (same s.present.field-0 v.field-0) (Storage (u32 i) (u32 j) s.present)) w
 step (store_transient p v) w =
     on_transient p (λ s. record s { present = v })
       (λ s. unless (same s.present.field-0 v.field-0) (Transient (u32 p) s.present)) w
@@ -277,7 +276,6 @@ step (load_code i code) w = account_at i (λ a. record a { code = Some code }) w
 step (load_slot i key v from_base) w =
     account_at i (λ a. record a { slots = a.slots ++ [ fresh_slot key v from_base ] }) w
 step (load_transient address key) w = record w { fleeting = w.fleeting ++ [ fresh_transient address key ] }
-step (set_tag i j tag) w = slot_at i j (λ s. record s { tag = tag }) w
 
 abbrev pub undone : Undo → World → World
 undone (AccountWarmed i) w = account_at i (λ a. record a { warm_tx = 0 }) w
@@ -285,7 +283,7 @@ undone (SlotWarmed i j) w = slot_at i j (λ s. record s { accessed_tx = 0 }) w
 undone (Balance i v) w = account_at i (with_balance v) w
 undone (Nonce i n) w = account_at i (with_nonce n) w
 undone (Code i before) w = account_at i (with_code before.0 before.1) w
-undone (Storage i j tag v) w = slot_at i j (stored v tag) w
+undone (Storage i j v) w = slot_at i j (stored v) w
 undone (Transient p v) w = transient_at p (λ s. record s { present = v }) w
 undone (Touched i) w = account_at i (λ a. record a { touched = false }) w
 undone (Created i tx cleared count) w =
@@ -455,7 +453,7 @@ Within (SlotWarmed i j) sizes _ = CountedSlot i j sizes
 Within (Balance i _) sizes _ = Counted i sizes
 Within (Nonce i _) sizes _ = Counted i sizes
 Within (Code i _) sizes _ = Counted i sizes
-Within (Storage i j _ _) sizes _ = CountedSlot i j sizes
+Within (Storage i j _) sizes _ = CountedSlot i j sizes
 Within (Transient p _) _ fleeting = p < fleeting
 Within (Touched i) sizes _ = Counted i sizes
 Within (Created i _ _ _) sizes _ = Counted i sizes
@@ -523,7 +521,7 @@ Reaches (SlotWarmed i j) w = HasSlot i j w
 Reaches (Balance i _) w = HasAccount i w
 Reaches (Nonce i _) w = HasAccount i w
 Reaches (Code i _) w = HasAccount i w
-Reaches (Storage i j _ _) w = HasSlot i j w
+Reaches (Storage i j _) w = HasSlot i j w
 Reaches (Transient p _) w = p < length w.fleeting
 Reaches (Touched i) w = HasAccount i w
 Reaches (Created i _ _ count) w =
@@ -580,7 +578,7 @@ Allowed _ (set_nonce i _) w = HasAccount i w
 Allowed _ (set_code i _ _) w = HasAccount i w
 Allowed _ (warm_account i) w = HasAccount i w
 Allowed _ (warm_slot i j) w = HasSlot i j w
-Allowed _ (store i j _ _) w = HasSlot i j w
+Allowed _ (store i j _) w = HasSlot i j w
 Allowed _ (store_transient p _) w = p < length w.fleeting
 Allowed _ (create i) w = HasAccount i w
 Allowed _ (destroy i) w = HasAccount i w
@@ -591,7 +589,6 @@ Allowed base (load_code i code) w =
 Allowed base (load_slot i key v _) w =
     (a : Account) × (get_elem? w.accounts i ≡ Some a) × (v ≡ held_word base a key.field-0) × (length a.slots < 2 ^ 32)
 Allowed _ (load_transient _ _) w = length w.fleeting < 2 ^ 32
-Allowed _ (set_tag i j _) w = HasSlot i j w
 
 pub data Acts : Type 0 where
   done : Acts
@@ -618,9 +615,9 @@ holds v (Some s) = same s.present.field-0 v.field-0
 abbrev pub unchanged : ℕ → ℕ → U256 → World → Bool
 unchanged i j v w = holds v (slot_at_place i j w)
 
-abbrev pub sstore : ℕ → ℕ → U256 → ℕ → Bool → Acts
-sstore i j v tag idle =
-    act (warm_slot i j) (then (cond idle done (act (touch i) done)) (act (store i j v tag) done))
+abbrev pub sstore : ℕ → ℕ → U256 → Bool → Acts
+sstore i j v idle =
+    act (warm_slot i j) (then (cond idle done (act (touch i) done)) (act (store i j v) done))
 
 abbrev pub open_contract : ℕ → Acts
 open_contract i = act (touch i) (act (create i) (act (set_nonce i 1) done))
@@ -934,11 +931,6 @@ put_at _ i _ v (Some j) w = cond (unchanged i j v w) w (written i j v (marking i
 
 abbrev pub put : Base → ℕ → U256 → U256 → World → World
 put base i key v w = put_at base i key v (slot_place i key.field-0 w) w
-
-pub record Added (base : Base) (i : ℕ) (key delta : U256) (w v : World) : Type 0 where
-  pub sum : U256
-  pub right : value sum ≡ plus (value (seen_slot base i key.field-0 w).present) (value delta)
-  pub step : v ≡ put base i key sum w
 
 abbrev pub with_mark : ℕ → Op → Acts
 with_mark i op = act (touch i) (act op done)

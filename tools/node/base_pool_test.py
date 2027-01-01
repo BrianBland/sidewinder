@@ -9,11 +9,10 @@ import time
 import unittest
 
 here = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, here)
+sys.path[:0] = [here, os.path.dirname(here)]
+from ethereum import Key, keccak
 from engine_test import INFO_SENDER, INFO_TARGET, SECRET, ZERO, Node, deposit, l1_info, write_genesis
-from ethereum_test import keccak
-from l1_follow_test import Key
-from ws_test import node_binary, rlp_bytes, rlp_list, rlp_uint
+from ws_test import node_binary
 
 CHAIN = 13371337
 GWEI = 10**9
@@ -26,8 +25,7 @@ CODED = Key(0x3000)
 
 
 def transfer(key, nonce, tip=GWEI, fee=2 * GWEI, gas=21_000, value=1, chain=CHAIN, data=b""):
-    fields = [rlp_uint(item) for item in (chain, nonce, tip, fee, gas)] + [rlp_bytes(TARGET), rlp_uint(value), rlp_bytes(data), rlp_list([])]
-    return "0x" + (b"\x02" + rlp_list(fields + key.sign(keccak(b"\x02" + rlp_list(fields))))).hex()
+    return "0x" + key.transfer(chain, nonce, tip, fee, gas, TARGET, value, data).hex()
 
 
 def charged_info(number, scalar):
@@ -303,13 +301,10 @@ class BasePool(unittest.TestCase):
         self.assertIsNone(node.call("eth_getTransactionByHash", name(bad), public=True))
 
     def test_what_cannot_run_leaves(self):
-        self.cannot_run("--engine-inclusion", "exact")
-
-    def test_what_cannot_run_leaves_when_only_covered_work_is_included(self):
-        self.cannot_run("--engine-workers", "2", "--engine-inclusion", "covered")
+        self.cannot_run("--engine-workers", "2")
 
     def test_transactions_that_arrive_while_a_payload_is_open_are_added(self):
-        node = self.node("builder", "--engine-workers", "2", "--engine-inclusion", "covered", "--engine-warm", "1")
+        node = self.node("builder", "--engine-workers", "2")
         head = node.head()
         first = transfer(KEYS[0], 0)
         node.call("eth_sendRawTransaction", first, public=True)

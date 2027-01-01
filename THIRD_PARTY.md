@@ -18,17 +18,10 @@ Our own work is under MIT or Apache-2.0 at your option (LICENSE-MIT, LICENSE-APA
 - What is here:
   - Constants read out of its source by the generators: chain configuration, activation times, fee parameters, predeploy addresses (`crates/chainspec`, `crates/l1fee`, `crates/ethwire/src/forkid.rs`).
   - Genesis files of Base mainnet and Base Sepolia (`crates/common/genesis-json/res/base.json` and `sepolia_base.json`, unchanged, compressed as `fixtures/*/genesis.json.gz`) and execution-layer bootnodes (`fixtures/*/bootnodes.txt`).
-  - Consensus-layer bootnode records (`crates/clnet/src/bootnodes.rs`, and the test vectors of `crates/enr` and `crates/discv5`).
+  - Consensus-layer bootnode records (`crates/clnet/src/bootnodes.rt`, and the test vectors of `crates/enr` and `crates/discv5`).
   - ABI signatures of Base's built-in contracts (`crates/native/src/sigs.rs`, written by `crates/native/vectors/gen_sigs.py`).
-  - Deployment bytecode of the network upgrade deposits (`crates/derive/src/upgrade_code.rs`). See also [OP Stack contracts](#op-stack-contracts).
-  - Unit-test cases transcribed into our vectors: FastLZ lengths, L1 fee and operator fee cases, BN254 pairing input limits, payload id cases, fork id cases, and one span batch fixture (`crates/fastlz`, `crates/l1fee`, `crates/bn254`, `crates/engine`, `crates/ethwire`, `crates/derive`).
+  - Unit-test cases transcribed into our vectors: FastLZ lengths, L1 fee and operator fee cases, BN254 pairing input limits, payload id cases, fork id cases, and one span batch fixture (`crates/fastlz`, `crates/l1fee`, `crates/bn254`, `crates/rpc`, `crates/ethwire`, `crates/derive`).
   - Code written to behave exactly as its code does, with that code as the reference: `crates/native`, `crates/l1fee`, `crates/fastlz`, the Denim schedule and base fee rules in `crates/chainspec`, and the batch and deposit rules in `crates/derive`. `crates/derive/vectors/refcheck/main.rs` is ours and calls base/base as a library to produce expected verdicts.
-
-### OP Stack contracts
-- Source: https://github.com/ethereum-optimism/optimism, as compiled bytecode carried in base/base `crates/consensus/upgrades/src/bytecode/` at the commit above.
-- Licence: MIT.
-- Notice: Copyright 2020-2025 Optimism.
-- What is here: the contract bytecode that the Ecotone, Fjord, Isthmus and Jovian upgrade deposits deploy (`crates/derive/src/upgrade_code.rs`). A node must produce these bytes to derive the chain. The EIP-4788 and EIP-2935 contracts in the same file come from those EIPs (CC0).
 
 ### FastLZ
 - Source: https://github.com/ariya/FastLZ. We did not read it; we followed base/base `crates/common/flz/src/flz.rs`, which descends from it.
@@ -42,17 +35,11 @@ Our own work is under MIT or Apache-2.0 at your option (LICENSE-MIT, LICENSE-APA
 - Notice: Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors.
 - What is here: the static dictionary (`crates/brotli/src/dictionary.rs`) and the transform, context and prefix-code tables (`crates/brotli/src/tables.rs`), converted to Rust arrays. The decoder itself is ours.
 
-### reth zstd dictionaries
-- Source: crate `reth-zstd-compressors` 0.8.2 (https://github.com/paradigmxyz/reth-core), files `transaction_dictionary.bin` and `receipt_dictionary.bin`.
-- Licence: MIT OR Apache-2.0. We take it under MIT.
-- Notice: Copyright (c) 2022-2026 Reth Contributors.
-- What is here: both dictionaries as Rust arrays (`crates/staticfile/src/dictionaries.rs`), needed to read reth's static files.
-
 ### reth codecs
 - Source: crates `reth-codecs` 0.8.2 and `reth-primitives-traits` 0.8.2 (https://github.com/paradigmxyz/reth-core).
 - Licence: MIT OR Apache-2.0. We take it under MIT.
 - Notice: Copyright (c) 2022-2026 Reth Contributors.
-- What is here: one backwards-compatibility header vector, read from `reth-codecs` when the generator runs (`crates/mdbx/src/vectors.rs`). The decoders in `crates/mdbx` and `crates/staticfile` were written from the format those crates define.
+- What is here: no code. The decoders in `crates/mdbx` were written from the format those crates define.
 
 ### Ethereum execution spec tests
 - Source: https://github.com/ethereum/execution-spec-tests, release v5.4.0, `fixtures_develop.tar.gz`.
@@ -87,7 +74,7 @@ Our own work is under MIT or Apache-2.0 at your option (LICENSE-MIT, LICENSE-APA
 ### alloy
 - Source: crate `alloy-rpc-types-engine` 2.5.0 (https://github.com/alloy-rs/alloy).
 - Licence: MIT OR Apache-2.0. We take it under MIT. Its MIT licence file carries no copyright line; the authors are the alloy contributors.
-- What is here: execution payload JSON from its tests (`ALLOY_V3_PAYLOADS` in `crates/engine/src/vectors.rs`). `alloy-eips` 2.5.0 and 2.8.0 and `alloy-hardforks` 0.4.11 were read for base fee and blob fee constants.
+- What is here: execution payload JSON from its tests (`ALLOY_V3_PAYLOADS` in `crates/rpc/src/tests/engine_vectors.rs`). `alloy-eips` 2.5.0 and 2.8.0 and `alloy-hardforks` 0.4.11 were read for base fee and blob fee constants.
 
 ### sigp/discv5
 - Source: https://github.com/sigp/discv5, commit `7663c00ee0837ea98547caaedede95d9d6736f4d`.
@@ -172,7 +159,7 @@ These need no notice. They are listed so that the origin of every expected value
 | Linux system call numbers | Facts about an interface | `crates/sys`, `crates/sysraw` |
 | The devnet genesis file that base/base-bench writes | Tool output: chain parameters and the EIP system contracts | One case of the `crates/genesis` vectors |
 
-Expected values are also produced by running other programs as oracles when a generator runs: OpenSSL, Foundry's `cast` and `anvil`, the `zstd` command, libmdbx (driven by our `crates/mdbx/vectors/mkdb.c` to write a small test database), base-reth-node (genesis hashes and captured RPC answers) and Python's standard library. Their output is in the vectors; none of their code is.
+Expected values are also produced by running other programs as oracles when a generator runs: OpenSSL, Foundry's `cast` and `anvil`, libmdbx (driven by our `crates/mdbx/vectors/mkdb.c` to write a small test database), base-reth-node (genesis hashes and captured RPC answers) and Python's standard library. Their output is in the vectors; none of their code is.
 
 ## go-ethereum
 

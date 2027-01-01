@@ -1,6 +1,5 @@
 #![dialect(Rust)]
 use discv5::Enr;
-use keyops::KeyOps;
 use keyops::Native;
 
 pub const BASE_MAINNET: [&[u8]; 5] = [
@@ -19,18 +18,10 @@ pub const BASE_SEPOLIA: [&[u8]; 2] = [
 pub fn parse(texts: &[&[u8]]) -> Vec<Enr>
 panics_only_if { specs.Unmarked }
 {
-    parse_by::<Native>(texts)
-}
-
-pub fn parse_by<K: KeyOps>(texts: &[&[u8]]) -> Vec<Enr> {
-    let mut records: Vec<Enr> = Vec::new();
-    let mut index: usize = 0;
-    while index < texts.len() {
-        match Enr::from_text_by::<K>(texts[index]) {
-            Ok(record) => records.push(record),
-            Err(_) => {}
-        }
-        index += 1;
+    let mut records = Vec::new();
+    for text in texts {
+        records.extend(Enr::from_text_by::<Native>(text).ok());
     }
     records
 }
+

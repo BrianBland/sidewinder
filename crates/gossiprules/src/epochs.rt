@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use beaconstate::BeaconState;
 use beaconstate::Preset;
-use beaconstate::place::blob;
 use beaconstate::place::numbers;
 use beaconstate::place::records;
 use bls12_381::fp::Fp;
@@ -20,13 +19,14 @@ use statetransition::Refusal;
 use statetransition::access;
 use statetransition::context::Shuffling;
 
-use crate::roots::domain_of;
-use crate::roots::fork_data_root;
+use beacon::signing::domain_of;
+use beacon::signing::fork_data_root;
+use crate::bits::flag;
+use crate::bits::raise;
 use crate::wire::Bits;
 use crate::wire::MAX_BIT_WORDS;
 
 pub const KEY_CHUNK: usize = 4096;
-pub const NO_VALIDATOR: u32 = u32::MAX;
 
 #[derive(Clone)]
 pub struct KeyTable {
@@ -48,13 +48,7 @@ fn raised(limbs: &[u64; 12]) -> Option<G1Affine> {
     let mut y = [0u64; 6];
     x.copy_from_slice(&limbs[0..6]);
     y.copy_from_slice(&limbs[6..12]);
-    let mut any: u64 = 0;
-    let mut at: usize = 0;
-    while at < 12 {
-        any |= limbs[at];
-        at += 1;
-    }
-    if any == 0 { None } else { Some(G1Affine { x: Fp { limbs: x }, y: Fp { limbs: y }, infinity: false }) }
+    if *limbs == [0u64; 12] { None } else { Some(G1Affine { x: Fp { limbs: x }, y: Fp { limbs: y }, infinity: false }) }
 }
 
 impl KeyTable {
@@ -77,49 +71,13 @@ impl KeyTable {
     pub fn grown(&self, added: &[(u32, G1Affine)], count: usize) -> KeyTable {
         let wanted = if count > self.count { count } else { self.count };
         let chunks = wanted.div_ceil(KEY_CHUNK);
-        let mut fresh: Vec<Option<Vec<[u64; 12]>>> = Vec::with_capacity(chunks);
-        let mut at: usize = 0;
-        while at < chunks {
-            fresh.push(None);
-            at += 1;
-        }
-        at = self.chunks.len();
-        while at < fresh.len() {
-            fresh[at] = Some(vec![[0u64; 12]; KEY_CHUNK]);
-            at += 1;
-        }
-        at = 0;
-        while at < added.len() {
-            let index = added[at].0 as usize;
-            if index < wanted {
-                let chunk = index / KEY_CHUNK;
-                if let Some(place) = fresh.get_mut(chunk) {
-                    if place.is_none() {
-                        let mut copy: Vec<[u64; 12]> = Vec::with_capacity(KEY_CHUNK);
-                        if let Some(old) = self.chunks.get(chunk) {
-                            copy.extend_from_slice(old.as_slice());
-                        }
-                        copy.resize(KEY_CHUNK, [0u64; 12]);
-                        *place = Some(copy);
-                    }
-                    if let Some(held) = place.as_mut() {
-                        if let Some(limbs) = held.get_mut(index % KEY_CHUNK) {
-                            *limbs = flat(&added[at].1);
-                        }
-                    }
-                }
+        let mut out = self.chunks.clone();
+        out.resize_with(chunks, || Arc::new(vec![[0u64; 12]; KEY_CHUNK]));
+        for (index, point) in added.iter().filter(|(index, _)| (*index as usize) < wanted) {
+            let index = *index as usize;
+            if let Some(limbs) = out.get_mut(index / KEY_CHUNK).and_then(|chunk| Arc::make_mut(chunk).get_mut(index % KEY_CHUNK)) {
+                *limbs = flat(point);
             }
-            at += 1;
-        }
-        let mut out: Vec<Arc<Vec<[u64; 12]>>> = Vec::with_capacity(chunks);
-        at = 0;
-        while at < fresh.len() {
-            match (fresh[at].take(), self.chunks.get(at)) {
-                (Some(made), _) => out.push(Arc::new(made)),
-                (None, Some(old)) => out.push(old.clone()),
-                (None, None) => out.push(Arc::new(vec![[0u64; 12]; KEY_CHUNK])),
-            }
-            at += 1;
         }
         KeyTable { chunks: out, count: wanted }
     }
@@ -133,6 +91,10 @@ pub struct Committees {
 }
 
 impl Committees {
+    pub fn is_of(&self, epoch: u64, decision: &[u8; 32]) -> bool {
+        self.epoch == epoch && self.decision == *decision
+    }
+
     pub fn per_slot(&self) -> u64 {
         self.shuffling.committees_per_slot
     }
@@ -193,61 +155,28 @@ impl Committees {
     }
 }
 
-pub struct SyncMembers {
-    pub members: Vec<u32>,
-}
-
-impl SyncMembers {
-    pub fn holds(&self, validator: u64, start: usize, end: usize) -> bool {
-        let mut at = start;
-        while at < end && at < self.members.len() {
-            if self.members[at] != NO_VALIDATOR && self.members[at] as u64 == validator {
-                return true;
-            }
-            at += 1;
-        }
-        false
-    }
-}
-
 #[derive(Clone)]
 pub struct Epochs {
     pub epoch: u64,
     pub validator_count: u64,
     pub keys: KeyTable,
-    pub genesis_validators_root: [u8; 32],
-    pub fork_previous: [u8; 4],
-    pub fork_current: [u8; 4],
-    pub fork_epoch: u64,
+    pub gloas_epoch: u64,
     pub fork_roots: [[u8; 32]; 2],
     pub committees: Vec<Arc<Committees>>,
     pub proposers_epoch: u64,
     pub proposers: Vec<u64>,
     pub proposer_decisions: [[u8; 32]; 2],
-    pub sync_current: Arc<SyncMembers>,
-    pub sync_next: Arc<SyncMembers>,
     pub ptc_size: usize,
     pub ptc: Arc<Vec<u64>>,
 }
 
 impl Epochs {
     pub fn domain(&self, kind: &[u8; 4], epoch: u64) -> [u8; 32] {
-        domain_of(kind, &self.fork_roots[if epoch < self.fork_epoch { 0 } else { 1 }])
-    }
-
-    pub fn domain_with(&self, kind: &[u8; 4], version: &[u8; 4]) -> [u8; 32] {
-        domain_of(kind, &fork_data_root(version, &self.genesis_validators_root))
+        domain_of(kind, &self.fork_roots[if epoch < self.gloas_epoch { 0 } else { 1 }])
     }
 
     pub fn committees_of(&self, epoch: u64, decision: &[u8; 32]) -> Option<&Committees> {
-        let mut at: usize = 0;
-        while at < self.committees.len() {
-            if self.committees[at].epoch == epoch && self.committees[at].decision == *decision {
-                return Some(&self.committees[at]);
-            }
-            at += 1;
-        }
-        None
+        self.committees.iter().find(|held| held.is_of(epoch, decision)).map(|held| held.as_ref())
     }
 
     pub fn proposer(&self, slots_per_epoch: u64, slot: u64, decision: &[u8; 32]) -> Option<u64> {
@@ -281,14 +210,6 @@ impl Epochs {
             return None;
         }
         Some(&self.ptc[start..end])
-    }
-
-    pub fn sync_for(&self, sync_period_epochs: u64, epoch_after: u64) -> &SyncMembers {
-        if sync_period_epochs != 0 && self.epoch / sync_period_epochs == epoch_after / sync_period_epochs {
-            &self.sync_current
-        } else {
-            &self.sync_next
-        }
     }
 
     pub fn key_sum(&self, members: &[u32], bits: &Bits, whole: Option<G1Affine>) -> Option<G1Projective>
@@ -343,106 +264,56 @@ impl Known {
         Known { head: head, others: Vec::new() }
     }
 
+    fn all(&self) -> impl Iterator<Item = &Arc<Epochs>> {
+        core::iter::once(&self.head).chain(self.others.iter())
+    }
+
     pub fn committees(&self, epoch: u64, decision: &[u8; 32]) -> Option<(&Epochs, &Committees)> {
-        if let Some(found) = self.head.committees_of(epoch, decision) {
-            return Some((&self.head, found));
-        }
-        let mut at: usize = 0;
-        while at < self.others.len() {
-            if let Some(found) = self.others[at].committees_of(epoch, decision) {
-                return Some((&self.others[at], found));
+        for epochs in self.all() {
+            if let Some(found) = epochs.committees_of(epoch, decision) {
+                return Some((epochs, found));
             }
-            at += 1;
         }
         None
     }
 
     pub fn only(&self, epoch: u64) -> Option<(&Epochs, &Committees)> {
         let mut found: Option<(&Epochs, &Committees)> = None;
-        let mut which: usize = 0;
-        while which <= self.others.len() {
-            let epochs: &Epochs = if which == 0 { &self.head } else { &self.others[which - 1] };
-            let mut at: usize = 0;
-            while at < epochs.committees.len() {
-                let held: &Committees = &epochs.committees[at];
-                if held.epoch == epoch {
-                    match found {
-                        Some((_, first)) => {
-                            if first.decision != held.decision {
-                                return None;
-                            }
-                        }
-                        None => found = Some((epochs, held)),
-                    }
+        for epochs in self.all() {
+            for held in epochs.committees.iter().filter(|held| held.epoch == epoch) {
+                match found {
+                    Some((_, first)) if first.decision != held.decision => return None,
+                    Some(_) => {}
+                    None => found = Some((epochs, held)),
                 }
-                at += 1;
             }
-            which += 1;
         }
         found
     }
 
     pub fn proposer(&self, slots_per_epoch: u64, slot: u64, decision: &[u8; 32]) -> Option<u64> {
-        if let Some(found) = self.head.proposer(slots_per_epoch, slot, decision) {
-            return Some(found);
-        }
-        let mut at: usize = 0;
-        while at < self.others.len() {
-            if let Some(found) = self.others[at].proposer(slots_per_epoch, slot, decision) {
+        for epochs in self.all() {
+            if let Some(found) = epochs.proposer(slots_per_epoch, slot, decision) {
                 return Some(found);
             }
-            at += 1;
         }
         None
     }
 }
 
-pub fn sync_members(state: &mut BeaconState, id: usize) -> SyncMembers {
-    let mut keys: Vec<[u8; 48]> = Vec::new();
-    {
-        let bytes = state.blob(id);
-        let count = bytes.len() / 48;
-        let mut at: usize = 0;
-        while at < count.saturating_sub(1) {
-            let mut key = [0u8; 48];
-            key.copy_from_slice(&bytes[48 * at..48 * at + 48]);
-            keys.push(key);
-            at += 1;
-        }
-    }
-    let mut members: Vec<u32> = Vec::with_capacity(keys.len());
-    let mut at: usize = 0;
-    while at < keys.len() {
-        members.push(match state.find_validator(&keys[at]) {
-            Some(index) => index as u32,
-            None => NO_VALIDATOR,
-        });
-        at += 1;
-    }
-    SyncMembers { members: members }
-}
-
 pub fn committees_of_state(ctx: &mut Context, state: &BeaconState, epoch: u64, decision: &[u8; 32], earlier: Option<&Epochs>) -> Result<Arc<Committees>, Refusal> {
     let shuffling = ctx.shuffling(state, epoch)?;
     if let Some(held) = earlier {
-        let mut at: usize = 0;
-        while at < held.committees.len() {
-            let other = &held.committees[at];
+        for other in held.committees.iter() {
             if other.epoch == epoch && other.decision == *decision && other.shuffling.seed == shuffling.seed && other.shuffling.list.len() == shuffling.list.len() {
                 return Ok(other.clone());
             }
-            at += 1;
         }
     }
     Ok(Arc::new(Committees { epoch: epoch, decision: *decision, shuffling: shuffling, sums: Vec::new() }))
 }
 
-pub struct Wanted {
-    pub all_keys: bool,
-    pub sums: bool,
-}
-
-pub fn of_state(ctx: &mut Context, state: &mut BeaconState, decisions: &[[u8; 32]; 3], earlier: Option<&Epochs>, wanted: &Wanted) -> Result<Epochs, Refusal>
+pub fn of_state(ctx: &mut Context, state: &mut BeaconState, decisions: &[[u8; 32]; 3], earlier: Option<&Epochs>) -> Result<Epochs, Refusal>
     panics_only_if { specs.Unmarked }
 {
     let preset: Preset = ctx.config.preset;
@@ -456,77 +327,34 @@ pub fn of_state(ctx: &mut Context, state: &mut BeaconState, decisions: &[[u8; 32
     if epoch < u64::MAX {
         committees.push(committees_of_state(ctx, state, epoch + 1, &decisions[2], earlier)?);
     }
-    let sync_current = Arc::new(sync_members(state, blob::CURRENT_SYNC_COMMITTEE));
-    let sync_next = Arc::new(sync_members(state, blob::NEXT_SYNC_COMMITTEE));
     let held = match earlier {
         Some(other) => other.keys.clone(),
         None => KeyTable::new(),
     };
     let mut missing: Vec<u32> = Vec::new();
-    if wanted.all_keys {
-        let mut index: usize = 0;
-        while index < count {
-            if !held.has(index as u64) {
-                missing.push(index as u32);
-            }
-            index += 1;
-        }
-    } else {
-        let mut marked: Vec<u64> = vec![0u64; count / 64 + 1];
-        let mut which: usize = 0;
-        while which < committees.len() + 2 {
-            let list: &[u32] = if which < committees.len() {
-                committees[which].shuffling.list.as_slice()
-            } else if which == committees.len() {
-                sync_current.members.as_slice()
-            } else {
-                sync_next.members.as_slice()
-            };
-            let mut at: usize = 0;
-            while at < list.len() {
-                let index = list[at] as usize;
-                if let (true, Some(word)) = (index < count, marked.get_mut(index / 64)) {
-                    if (*word >> (index % 64)) & 1 == 0 {
-                        *word |= 1u64 << (index % 64);
-                        if !held.has(index as u64) {
-                            missing.push(index as u32);
-                        }
-                    }
+    let mut marked: Vec<u64> = Vec::new();
+    for held_by in committees.iter() {
+        for index in held_by.shuffling.list.iter() {
+            if (*index as usize) < count && !flag(&marked, *index as u64) {
+                raise(&mut marked, *index as u64);
+                if !held.has(*index as u64) {
+                    missing.push(*index);
                 }
-                at += 1;
             }
-            which += 1;
         }
     }
     state.warm_points(missing.as_slice());
     let mut added: Vec<(u32, G1Affine)> = Vec::with_capacity(missing.len());
-    let mut at: usize = 0;
-    while at < missing.len() {
-        if let Some(point) = state.point(missing[at] as usize) {
-            added.push((missing[at], point));
+    for index in missing {
+        if let Some(point) = state.point(index as usize) {
+            added.push((index, point));
         }
-        at += 1;
     }
     let keys = held.grown(added.as_slice(), count);
-    if wanted.sums {
-        at = 0;
-        while at < committees.len() {
-            if committees[at].sums.is_empty() {
-                let mut made = Committees { epoch: committees[at].epoch, decision: committees[at].decision, shuffling: committees[at].shuffling.clone(), sums: Vec::new() };
-                made.add_sums(&keys, preset.slots_per_epoch);
-                committees[at] = Arc::new(made);
-            }
-            at += 1;
-        }
-    }
-    let fork = state.blob(blob::FORK);
-    let fork_previous = crate::wire::taken::<4>(fork, 0);
-    let fork_current = crate::wire::taken::<4>(fork, 4);
-    let fork_epoch = crate::wire::number(fork, 8);
+    let forks = ctx.config.forks;
     let genesis_validators_root = access::genesis_validators_root(state);
     let lookahead = state.numbers(numbers::PROPOSER_LOOKAHEAD);
-    let mut proposers: Vec<u64> = Vec::with_capacity(lookahead.len());
-    proposers.extend_from_slice(lookahead);
+    let proposers = lookahead.to_vec();
     let mut ptc: Vec<u64> = Vec::new();
     let mut ptc_size: usize = 0;
     if state.fork().is_gloas() {
@@ -543,17 +371,12 @@ pub fn of_state(ctx: &mut Context, state: &mut BeaconState, decisions: &[[u8; 32
         epoch: epoch,
         validator_count: count as u64,
         keys: keys,
-        genesis_validators_root: genesis_validators_root,
-        fork_previous: fork_previous,
-        fork_current: fork_current,
-        fork_epoch: fork_epoch,
-        fork_roots: [fork_data_root(&fork_previous, &genesis_validators_root), fork_data_root(&fork_current, &genesis_validators_root)],
+        gloas_epoch: forks.gloas.epoch,
+        fork_roots: [fork_data_root(&forks.fulu.version, &genesis_validators_root), fork_data_root(&forks.gloas.version, &genesis_validators_root)],
         committees: committees,
         proposers_epoch: epoch,
         proposers: proposers,
         proposer_decisions: [decisions[1], decisions[2]],
-        sync_current: sync_current,
-        sync_next: sync_next,
         ptc_size: ptc_size,
         ptc: Arc::new(ptc),
     })

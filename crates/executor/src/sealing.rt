@@ -37,11 +37,24 @@ impl Used {
     }
 }
 
+const LOG_BYTES: usize = 192;
+
 pub(crate) struct Unsealed {
     pub type_byte: u8,
     pub outcome: TxOutcome,
     pub bloom: Option<Box<[u8; 256]>>,
     pub encoded_logs: Vec<u8>,
+}
+
+impl Unsealed {
+    #[never_panics]
+    pub(crate) fn bytes(&self) -> usize {
+        let mut bytes = self.outcome.output.len().saturating_add(self.encoded_logs.len());
+        for log in self.outcome.logs.iter() {
+            bytes = bytes.saturating_add(LOG_BYTES).saturating_add(log.data.len());
+        }
+        bytes
+    }
 }
 
 pub(crate) fn seal(

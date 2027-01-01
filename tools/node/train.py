@@ -10,17 +10,17 @@ import sys
 here = os.path.dirname(os.path.abspath(__file__))
 sys.dont_write_bytecode = True
 sys.path.insert(0, here)
-import run
+import build
+import workspace
 
 USAGE = """Builds the node with counters, runs it, and writes the profile that later builds use to lay out the code.
-Each --with is one run of tools/node/run.py with those flags, each --drive one of the node itself, each --command
-one of anything else, with {driver} in it replaced by the path of the node, for instance:
-  --with "--genesis fixtures/base-sepolia/genesis.json.gz --datadir NEW --duration 120"
-  --drive "--replay-chain BLOCKS --datadir NEW --parallel 4 --jit 16"
+Each --drive is one run of the node with those flags, each --command one of anything else, with {driver} in it
+replaced by the path of the node, for instance:
+  --drive "run --replay-chain BLOCKS --datadir NEW --jobs 4"
   --command "BENCHMARK --node-binary {driver}"
 Code that no run reaches is taken for cold and built small, so cover what has to be fast: sync, replay and building.
 Needs llvm-profdata of the same LLVM version as rustc: rustup component add llvm-tools.
-The profile fits one release of rustc only and is named after it; run.py ignores it with any other."""
+The profile fits one release of rustc only and is named after it; the build ignores it with any other."""
 
 
 def merger(env):
@@ -32,24 +32,20 @@ def merger(env):
 def main(argv):
     parser = argparse.ArgumentParser(prog="tools/node/train.py", description=USAGE, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
     parser.add_argument("--work", required=True, help="build directory and place for the raw counts")
-    parser.add_argument("--with", dest="runs", action="append", default=[], metavar="FLAGS")
     parser.add_argument("--drive", action="append", default=[], metavar="FLAGS")
     parser.add_argument("--command", dest="commands", action="append", default=[], metavar="COMMAND")
     parser.add_argument("--build-only", action="store_true")
     parser.add_argument("--out", default="")
     args = parser.parse_args(argv)
-    env = run.toolchain()
-    release, merge = run.release_of(env), merger(env)
+    release, merge = build.said("rustc", "--version").split()[1], merger(workspace.toolchain())
     raw = os.path.join(os.path.abspath(args.work), "raw")
-    driver = run.build(args.work, ["-Cprofile-generate=" + raw])
+    driver = build.build(args.work, ["--cfg", "engine_fixtures", "-Cprofile-generate=" + raw])
     if args.build_only:
         print(driver)
         return 0
     shutil.rmtree(raw, ignore_errors=True)
-    launcher = [sys.executable, "-I", os.path.join(here, "run.py"), "--driver", driver]
     log = os.path.join(args.work, "train.log")
-    runs = [[driver] + shlex.split(flags) for flags in args.drive] + [launcher + shlex.split(flags) for flags in args.runs]
-    runs += [[word.replace("{driver}", driver) for word in shlex.split(line)] for line in args.commands]
+    runs = [[driver] + shlex.split(flags) for flags in args.drive] + [[word.replace("{driver}", driver) for word in shlex.split(line)] for line in args.commands]
     for command in runs:
         with open(log, "ab") as said:
             done = subprocess.run(command, stdout=said, stderr=subprocess.STDOUT)

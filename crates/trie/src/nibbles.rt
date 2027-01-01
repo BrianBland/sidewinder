@@ -110,38 +110,6 @@ impl Nibbles {
         self.len += 1;
         true
     }
-
-    #[total]
-    pub fn extend(&mut self, path: &[u8]) -> bool
-        ensures { result ≡ leb (length self.old + length path.now) 64 }
-        ensures state { self.new ≡ cond result (self.old ++ specs.low path.now) self.old }
-    {
-        let len = self.len as usize;
-        if path.len() > MAX_NIBBLES - len {
-            return false;
-        }
-        let mut i: usize = 0;
-        while i < path.len() {
-            self.nibbles[len + i] = path[i] & 15;
-            i += 1;
-        }
-        self.len = (len + path.len()) as u8;
-        true
-    }
-}
-
-#[total]
-pub fn joined(head: &[u8], tail: &[u8]) -> Nibbles
-    ensures fits { length head.now + length tail.now ≤ 64 → result ≡ specs.low head.now ++ specs.low tail.now }
-    ensures otherwise {
-        64 < length head.now + length tail.now
-        → result ≡ cond (leb (length head.now) 64) (specs.low head.now) (cond (leb (length tail.now) 64) (specs.low tail.now) [])
-    }
-{
-    let mut out = Nibbles::new();
-    out.extend(head);
-    out.extend(tail);
-    out
 }
 
 #[total]

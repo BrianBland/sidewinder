@@ -5,7 +5,6 @@ use statetransition::Checks;
 use statetransition::Context;
 use statetransition::Refusal;
 use statetransition::access;
-use statetransition::block_transition;
 use statetransition::parsed_transition;
 use statetransition::process_slots;
 use statetransition::slots::slot_of;
@@ -50,10 +49,7 @@ impl Walker {
     }
 
     pub fn root(&self) -> Root {
-        match self.steps.last() {
-            Some(step) => step.root,
-            None => self.anchor,
-        }
+        self.steps.last().map_or(self.anchor, |step| step.root)
     }
 
     pub fn anchor(&self) -> Root {
@@ -162,44 +158,37 @@ impl Walker {
         }
     }
 
-    pub fn apply(&mut self, root: &Root, signed: &[u8], checks: &Checks) -> Result<(), Refusal>
-        panics_only_if { specs.Unmarked }
-    {
-        let slot = slot_of(&self.state, signed);
-        if self.ahead.is_some() && slot < Some(self.slot()) {
+    fn before(&mut self, slot: u64) -> usize {
+        if slot < self.slot() {
             self.come_back();
         }
-        let before = match self.ahead {
+        match self.ahead {
             Some(mark) => mark,
             None => self.state.mark(),
-        };
-        if self.ahead.is_some() && slot == Some(self.slot()) {
-            block_transition(&mut self.context, &mut self.state, signed, checks)?;
-        } else {
-            state_transition(&mut self.context, &mut self.state, signed, checks)?;
         }
-        self.ahead = None;
-        self.steps.push(Step { root: *root, before: before });
-        Ok(())
     }
 
-    pub fn collect_votes(&mut self) {
-        self.context.collect_votes(true);
+    fn step_on(&mut self, root: &Root, before: usize) {
+        self.ahead = None;
+        self.steps.push(Step { root: *root, before: before });
+    }
+
+    fn apply(&mut self, root: &Root, signed: &[u8], checks: &Checks) -> Result<(), Refusal>
+        panics_only_if { specs.Unmarked }
+    {
+        let slot = slot_of(&self.state, signed).ok_or(Refusal { reason: "the signed block is not well formed" })?;
+        let before = self.before(slot);
+        state_transition(&mut self.context, &mut self.state, signed, checks)?;
+        self.step_on(root, before);
+        Ok(())
     }
 
     pub fn apply_parsed(&mut self, root: &Root, block: &Block, signature: &[u8; 96], checks: &Checks) -> Result<(), Refusal>
         panics_only_if { specs.Unmarked }
     {
-        if self.ahead.is_some() && block.slot < self.slot() {
-            self.come_back();
-        }
-        let before = match self.ahead {
-            Some(mark) => mark,
-            None => self.state.mark(),
-        };
+        let before = self.before(block.slot);
         parsed_transition(&mut self.context, &mut self.state, block, signature, checks)?;
-        self.ahead = None;
-        self.steps.push(Step { root: *root, before: before });
+        self.step_on(root, before);
         Ok(())
     }
 
@@ -213,29 +202,20 @@ impl Walker {
                 Some(height) => break height,
                 None => {
                     missing.push(root);
-                    root = match route.parent(&root) {
-                        Some(parent) => parent,
-                        None => return Err(Halt::Unknown(root)),
-                    };
+                    root = route.parent(&root).ok_or(Halt::Unknown(root))?;
                 }
             }
         };
         let mut bodies: Vec<(Root, Vec<u8>)> = Vec::with_capacity(missing.len());
         while let Some(next) = missing.pop() {
-            match route.body(&next) {
-                Some(body) => bodies.push((next, body)),
-                None => return Err(Halt::NoBody(next)),
-            }
+            bodies.push((next, route.body(&next).ok_or(Halt::NoBody(next))?));
         }
         self.step_down_to(height);
-        let mut done: usize = 0;
-        while done < bodies.len() {
-            let next = bodies[done].0;
-            if let Err(refusal) = self.apply(&next, bodies[done].1.as_slice(), &AGAIN) {
-                return Err(Halt::Refused(next, refusal));
+        for (next, body) in bodies.iter() {
+            if let Err(refusal) = self.apply(next, body.as_slice(), &AGAIN) {
+                return Err(Halt::Refused(*next, refusal));
             }
-            done += 1;
         }
-        Ok(done)
+        Ok(bodies.len())
     }
 }

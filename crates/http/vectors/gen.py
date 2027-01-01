@@ -5,7 +5,7 @@ import io
 import os
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OUTPUT = os.path.join(HERE, "..", "src", "vectors.rs")
+OUTPUT = os.path.join(HERE, "..", "src", "tests", "vectors.rs")
 HOST = "node.example:8551"
 JSON_TYPE = "application/json"
 EXACT_STATUSES = [200, 400, 401, 403, 404, 405, 415, 431, 500, 501, 503, 505]

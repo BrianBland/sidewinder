@@ -1,295 +1,123 @@
 #![dialect(Rust)]
-use crate::util::array16;
-use crate::util::array32;
-use crate::util::copy_into;
+use crate::entropy::Entropy;
 use aes::Aes128Ctr;
 use aesgcm::Aes128Gcm;
 
 pub const MIN_PACKET_BYTES: usize = 63;
 pub const MAX_PACKET_BYTES: usize = 1280;
-pub const IV_BYTES: usize = 16;
-pub const STATIC_HEADER_BYTES: usize = 23;
-pub const NONCE_BYTES: usize = 12;
-pub const ID_NONCE_BYTES: usize = 16;
-pub const MESSAGE_AUTHDATA_BYTES: usize = 32;
-pub const WHOAREYOU_AUTHDATA_BYTES: usize = 24;
-pub const HANDSHAKE_AUTHDATA_HEAD_BYTES: usize = 34;
-pub const ID_SIGNATURE_BYTES: usize = 64;
-pub const EPHEMERAL_KEY_BYTES: usize = 33;
-pub const FLAG_MESSAGE: u8 = 0;
-pub const FLAG_WHOAREYOU: u8 = 1;
-pub const FLAG_HANDSHAKE: u8 = 2;
+const IV_BYTES: usize = 16;
+const STATIC_HEADER_BYTES: usize = 23;
+const FLAG_MESSAGE: u8 = 0;
+const FLAG_WHOAREYOU: u8 = 1;
+const FLAG_HANDSHAKE: u8 = 2;
+const HANDSHAKE_SIZES: [u8; 2] = [64, 33];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct ProtocolIdentity {
-    pub protocol_id: [u8; 6],
-    pub version: [u8; 2],
-}
+pub struct ProtocolIdentity(pub [u8; 8]);
 
-pub const DISCV5: ProtocolIdentity = ProtocolIdentity { protocol_id: *b"discv5", version: [0, 1] };
-pub const BASE_V0: ProtocolIdentity = ProtocolIdentity { protocol_id: *b"basev0", version: [0, 1] };
+pub const DISCV5: ProtocolIdentity = ProtocolIdentity(*b"discv5\x00\x01");
+pub const BASE_V0: ProtocolIdentity = ProtocolIdentity(*b"basev0\x00\x01");
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum PacketError {
-    TooShort,
-    TooLong,
-    Protocol,
-    Version,
-    Flag,
-    AuthDataSize,
-    Truncated,
-    HandshakeSizes,
-    UnexpectedMessage,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq, Debug)]
 pub enum PacketKind {
     Message { src_id: [u8; 32] },
     WhoAreYou { id_nonce: [u8; 16], enr_seq: u64 },
-    Handshake { src_id: [u8; 32], signature: [u8; 64], ephemeral_pubkey: [u8; 33] },
+    Handshake { src_id: [u8; 32], signature: [u8; 64], ephemeral_pubkey: [u8; 33], record: Vec<u8> },
 }
 
 pub struct Packet {
     pub nonce: [u8; 12],
     pub kind: PacketKind,
-    authenticated: Vec<u8>,
-    record_start: usize,
-    message: Vec<u8>,
+    pub authenticated: Vec<u8>,
+    pub message: Vec<u8>,
 }
 
-impl Packet {
-    pub fn iv(&self) -> [u8; 16] {
-        array16(self.authenticated.as_slice())
-    }
-
-    pub fn authenticated(&self) -> &[u8] {
-        self.authenticated.as_slice()
-    }
-
-    pub fn record(&self) -> &[u8] {
-        let whole = self.authenticated.as_slice();
-        let start = if self.record_start > whole.len() { whole.len() } else { self.record_start };
-        &whole[start..]
-    }
-
-    pub fn message(&self) -> &[u8] {
-        self.message.as_slice()
-    }
+pub struct Way {
+    pub identity: ProtocolIdentity,
+    pub dest_id: [u8; 32],
+    pub iv: [u8; 16],
+    pub nonce: [u8; 12],
 }
 
-fn masking_key(dest_id: &[u8; 32]) -> [u8; 16] {
-    array16(&dest_id.as_slice()[0..16])
+fn masking(dest_id: &[u8; 32], iv: &[u8; 16]) -> Aes128Ctr {
+    let mut key = [0u8; 16];
+    key.copy_from_slice(&dest_id[..16]);
+    Aes128Ctr::new(&key, iv)
 }
 
-pub fn decode(local_id: &[u8; 32], identity: &ProtocolIdentity, datagram: &[u8]) -> Result<Packet, PacketError> {
-    let total = datagram.len();
-    if total < MIN_PACKET_BYTES {
-        return Err(PacketError::TooShort);
-    }
-    if total > MAX_PACKET_BYTES {
-        return Err(PacketError::TooLong);
-    }
-    let iv = array16(&datagram[0..IV_BYTES]);
-    let mut stream = Aes128Ctr::new(&masking_key(local_id), &iv);
-    let mut fixed = [0u8; STATIC_HEADER_BYTES];
-    copy_into(fixed.as_mut_slice(), &datagram[IV_BYTES..IV_BYTES + STATIC_HEADER_BYTES]);
-    stream.apply_keystream(fixed.as_mut_slice());
-    let mut index: usize = 0;
-    while index < 6 {
-        if fixed[index] != identity.protocol_id[index] {
-            return Err(PacketError::Protocol);
+fn kind_of(flag: u8, authdata: &[u8]) -> Option<PacketKind> {
+    match flag {
+        FLAG_MESSAGE => {
+            let (src_id, rest) = authdata.split_first_chunk::<32>()?;
+            if rest.is_empty() { Some(PacketKind::Message { src_id: *src_id }) } else { None }
         }
-        index += 1;
-    }
-    if fixed[6] != identity.version[0] || fixed[7] != identity.version[1] {
-        return Err(PacketError::Version);
-    }
-    let flag = fixed[8];
-    let mut nonce = [0u8; 12];
-    copy_into(nonce.as_mut_slice(), &fixed.as_slice()[9..21]);
-    let authdata_size = ((fixed[21] as usize) << 8) | (fixed[22] as usize);
-    let authdata_start = IV_BYTES + STATIC_HEADER_BYTES;
-    if authdata_size > total - authdata_start {
-        return Err(PacketError::Truncated);
-    }
-    let message_start = authdata_start + authdata_size;
-    let mut authenticated: Vec<u8> = Vec::with_capacity(message_start);
-    authenticated.extend_from_slice(iv.as_slice());
-    authenticated.extend_from_slice(fixed.as_slice());
-    authenticated.extend_from_slice(&datagram[authdata_start..message_start]);
-    stream.apply_keystream(&mut authenticated.as_mut_slice()[authdata_start..message_start]);
-    let mut record_start = message_start;
-    let kind = {
-        let authdata = &authenticated.as_slice()[authdata_start..message_start];
-        if flag == FLAG_MESSAGE {
-            if authdata_size != MESSAGE_AUTHDATA_BYTES {
-                return Err(PacketError::AuthDataSize);
-            }
-            PacketKind::Message { src_id: array32(authdata) }
-        } else if flag == FLAG_WHOAREYOU {
-            if authdata_size != WHOAREYOU_AUTHDATA_BYTES {
-                return Err(PacketError::AuthDataSize);
-            }
-            if message_start != total {
-                return Err(PacketError::UnexpectedMessage);
-            }
-            let mut seq_bytes = [0u8; 8];
-            copy_into(seq_bytes.as_mut_slice(), &authdata[ID_NONCE_BYTES..WHOAREYOU_AUTHDATA_BYTES]);
-            PacketKind::WhoAreYou {
-                id_nonce: array16(&authdata[0..ID_NONCE_BYTES]),
-                enr_seq: u64::from_be_bytes(seq_bytes),
-            }
-        } else if flag == FLAG_HANDSHAKE {
-            let fixed_size = HANDSHAKE_AUTHDATA_HEAD_BYTES + ID_SIGNATURE_BYTES + EPHEMERAL_KEY_BYTES;
-            if authdata_size < HANDSHAKE_AUTHDATA_HEAD_BYTES {
-                return Err(PacketError::AuthDataSize);
-            }
-            if authdata[32] as usize != ID_SIGNATURE_BYTES || authdata[33] as usize != EPHEMERAL_KEY_BYTES {
-                return Err(PacketError::HandshakeSizes);
-            }
-            if authdata_size < fixed_size {
-                return Err(PacketError::AuthDataSize);
-            }
-            let mut signature = [0u8; 64];
-            copy_into(
-                signature.as_mut_slice(),
-                &authdata[HANDSHAKE_AUTHDATA_HEAD_BYTES..HANDSHAKE_AUTHDATA_HEAD_BYTES + ID_SIGNATURE_BYTES],
-            );
-            let mut ephemeral_pubkey = [0u8; 33];
-            copy_into(
-                ephemeral_pubkey.as_mut_slice(),
-                &authdata[HANDSHAKE_AUTHDATA_HEAD_BYTES + ID_SIGNATURE_BYTES..fixed_size],
-            );
-            record_start = authdata_start + fixed_size;
-            PacketKind::Handshake {
-                src_id: array32(&authdata[0..32]),
-                signature: signature,
-                ephemeral_pubkey: ephemeral_pubkey,
-            }
-        } else {
-            return Err(PacketError::Flag);
+        FLAG_WHOAREYOU => {
+            let (id_nonce, rest) = authdata.split_first_chunk::<16>()?;
+            let (enr_seq, rest) = rest.split_first_chunk::<8>()?;
+            if rest.is_empty() { Some(PacketKind::WhoAreYou { id_nonce: *id_nonce, enr_seq: u64::from_be_bytes(*enr_seq) }) } else { None }
         }
-    };
-    let mut message: Vec<u8> = Vec::with_capacity(total - message_start);
-    message.extend_from_slice(&datagram[message_start..total]);
-    Ok(Packet {
-        nonce: nonce,
-        kind: kind,
-        authenticated: authenticated,
-        record_start: record_start,
-        message: message,
-    })
+        FLAG_HANDSHAKE => {
+            let (src_id, rest) = authdata.split_first_chunk::<32>()?;
+            let (signature, rest) = rest.strip_prefix(HANDSHAKE_SIZES.as_slice())?.split_first_chunk::<64>()?;
+            let (ephemeral_pubkey, record) = rest.split_first_chunk::<33>()?;
+            Some(PacketKind::Handshake { src_id: *src_id, signature: *signature, ephemeral_pubkey: *ephemeral_pubkey, record: record.to_vec() })
+        }
+        _ => None,
+    }
 }
 
-fn begin(identity: &ProtocolIdentity, iv: &[u8; 16], flag: u8, nonce: &[u8; 12], authdata_size: usize) -> Vec<u8>
-ensures { length result ≡ 39 }
-{
-    let mut out: Vec<u8> = Vec::with_capacity(authdata_size.saturating_add(IV_BYTES + STATIC_HEADER_BYTES + 64));
-    out.extend_from_slice(iv.as_slice());
-    out.extend_from_slice(identity.protocol_id.as_slice());
-    out.extend_from_slice(identity.version.as_slice());
-    out.push(flag);
-    out.extend_from_slice(nonce.as_slice());
-    out.push((authdata_size >> 8) as u8);
-    out.push(authdata_size as u8);
-    out
-}
-
-fn mask(dest_id: &[u8; 32], iv: &[u8; 16], packet: &mut Vec<u8>, header_end: usize)
-requires { (16 ≤ header_end) × (header_end ≤ length packet.old) }
-ensures { length packet.new ≡ length packet.old }
-{
-    let mut stream = Aes128Ctr::new(&masking_key(dest_id), iv);
-    stream.apply_keystream(&mut packet.as_mut_slice()[IV_BYTES..header_end]);
-}
-
-fn seal_and_mask(
-    dest_id: &[u8; 32],
-    iv: &[u8; 16],
-    nonce: &[u8; 12],
-    cipher: &Aes128Gcm,
-    plaintext: &[u8],
-    mut packet: Vec<u8>,
-) -> Option<Vec<u8>>
-requires { 16 ≤ length packet }
-{
-    let header_end = packet.len();
-    let mut sealed: Vec<u8> = Vec::with_capacity(plaintext.len().saturating_add(16));
-    if !cipher.seal(nonce, packet.as_slice(), plaintext, &mut sealed) {
+pub fn decode(local_id: &[u8; 32], identity: &ProtocolIdentity, datagram: &[u8]) -> Option<Packet> {
+    if datagram.len() < MIN_PACKET_BYTES || datagram.len() > MAX_PACKET_BYTES {
         return None;
     }
-    mask(dest_id, iv, &mut packet, header_end);
-    packet.extend_from_slice(sealed.as_slice());
-    Some(packet)
+    let (iv, rest) = datagram.split_first_chunk::<IV_BYTES>()?;
+    let (sealed, rest) = rest.split_first_chunk::<STATIC_HEADER_BYTES>()?;
+    let mut fixed = *sealed;
+    let mut stream = masking(local_id, iv);
+    stream.apply_keystream(fixed.as_mut_slice());
+    let authdata = fixed.strip_prefix(identity.0.as_slice())?;
+    let (flag, authdata) = authdata.split_first()?;
+    let (nonce, size) = authdata.split_first_chunk::<12>()?;
+    let (authdata, message) = rest.split_at_checked(u16::from_be_bytes(*size.first_chunk::<2>()?) as usize)?;
+    let mut authdata = authdata.to_vec();
+    stream.apply_keystream(authdata.as_mut_slice());
+    let kind = kind_of(*flag, authdata.as_slice())?;
+    if *flag == FLAG_WHOAREYOU && !message.is_empty() {
+        return None;
+    }
+    let authenticated = [iv.as_slice(), fixed.as_slice(), authdata.as_slice()].concat();
+    Some(Packet { nonce: *nonce, kind, authenticated, message: message.to_vec() })
 }
 
-pub fn encode_message(
-    identity: &ProtocolIdentity,
-    src_id: &[u8; 32],
-    dest_id: &[u8; 32],
-    iv: &[u8; 16],
-    nonce: &[u8; 12],
-    cipher: &Aes128Gcm,
-    plaintext: &[u8],
-) -> Option<Vec<u8>> {
-    let mut packet = begin(identity, iv, FLAG_MESSAGE, nonce, MESSAGE_AUTHDATA_BYTES);
-    packet.extend_from_slice(src_id.as_slice());
-    seal_and_mask(dest_id, iv, nonce, cipher, plaintext, packet)
-}
+impl Way {
+    pub fn new(identity: ProtocolIdentity, dest_id: &[u8; 32], nonce: [u8; 12], entropy: &mut Entropy) -> Way {
+        Way { identity, dest_id: *dest_id, iv: entropy.bytes(), nonce }
+    }
 
-pub fn encode_unauthenticated(
-    identity: &ProtocolIdentity,
-    src_id: &[u8; 32],
-    dest_id: &[u8; 32],
-    iv: &[u8; 16],
-    nonce: &[u8; 12],
-    filler: &[u8],
-) -> Vec<u8> {
-    let mut packet = begin(identity, iv, FLAG_MESSAGE, nonce, MESSAGE_AUTHDATA_BYTES);
-    packet.extend_from_slice(src_id.as_slice());
-    let header_end = packet.len();
-    mask(dest_id, iv, &mut packet, header_end);
-    packet.extend_from_slice(filler);
-    packet
-}
+    pub fn header(&self, kind: &PacketKind) -> Vec<u8> {
+        let (flag, authdata) = match kind {
+            PacketKind::Message { src_id } => (FLAG_MESSAGE, src_id.to_vec()),
+            PacketKind::WhoAreYou { id_nonce, enr_seq } => (FLAG_WHOAREYOU, [id_nonce.as_slice(), enr_seq.to_be_bytes().as_slice()].concat()),
+            PacketKind::Handshake { src_id, signature, ephemeral_pubkey, record } => {
+                (FLAG_HANDSHAKE, [src_id.as_slice(), HANDSHAKE_SIZES.as_slice(), signature.as_slice(), ephemeral_pubkey.as_slice(), record.as_slice()].concat())
+            }
+        };
+        let size = (authdata.len() as u16).to_be_bytes();
+        [self.iv.as_slice(), self.identity.0.as_slice(), &[flag], self.nonce.as_slice(), size.as_slice(), authdata.as_slice()].concat()
+    }
 
-pub fn encode_whoareyou(
-    identity: &ProtocolIdentity,
-    dest_id: &[u8; 32],
-    iv: &[u8; 16],
-    request_nonce: &[u8; 12],
-    id_nonce: &[u8; 16],
-    enr_seq: u64,
-) -> (Vec<u8>, Vec<u8>) {
-    let mut packet = begin(identity, iv, FLAG_WHOAREYOU, request_nonce, WHOAREYOU_AUTHDATA_BYTES);
-    packet.extend_from_slice(id_nonce.as_slice());
-    packet.extend_from_slice(enr_seq.to_be_bytes().as_slice());
-    let mut challenge_data: Vec<u8> = Vec::with_capacity(packet.len());
-    challenge_data.extend_from_slice(packet.as_slice());
-    let header_end = packet.len();
-    mask(dest_id, iv, &mut packet, header_end);
-    (packet, challenge_data)
-}
+    pub fn masked(&self, header: &[u8], rest: &[u8]) -> Vec<u8> {
+        let mut packet = header.to_vec();
+        if let Some((_, clear)) = packet.split_first_chunk_mut::<IV_BYTES>() {
+            masking(&self.dest_id, &self.iv).apply_keystream(clear);
+        }
+        packet.extend_from_slice(rest);
+        packet
+    }
 
-pub fn encode_handshake(
-    identity: &ProtocolIdentity,
-    src_id: &[u8; 32],
-    dest_id: &[u8; 32],
-    iv: &[u8; 16],
-    nonce: &[u8; 12],
-    signature: &[u8; 64],
-    ephemeral_pubkey: &[u8; 33],
-    record: &[u8],
-    cipher: &Aes128Gcm,
-    plaintext: &[u8],
-) -> Option<Vec<u8>> {
-    let authdata_size = HANDSHAKE_AUTHDATA_HEAD_BYTES + ID_SIGNATURE_BYTES + EPHEMERAL_KEY_BYTES + record.len();
-    let mut packet = begin(identity, iv, FLAG_HANDSHAKE, nonce, authdata_size);
-    packet.extend_from_slice(src_id.as_slice());
-    packet.push(ID_SIGNATURE_BYTES as u8);
-    packet.push(EPHEMERAL_KEY_BYTES as u8);
-    packet.extend_from_slice(signature.as_slice());
-    packet.extend_from_slice(ephemeral_pubkey.as_slice());
-    packet.extend_from_slice(record);
-    seal_and_mask(dest_id, iv, nonce, cipher, plaintext, packet)
+    pub fn sealed(&self, kind: &PacketKind, cipher: &Aes128Gcm, plaintext: &[u8]) -> Option<Vec<u8>> {
+        let header = self.header(kind);
+        let mut sealed: Vec<u8> = Vec::new();
+        if cipher.seal(&self.nonce, header.as_slice(), plaintext, &mut sealed) { Some(self.masked(header.as_slice(), sealed.as_slice())) } else { None }
+    }
 }

@@ -4,17 +4,23 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
-use engine::EnvelopeVersion;
 use executor::Roll;
 use keyed::lawful::HashMap;
-use payload::Version;
+use rpc::engine::EnvelopeVersion;
+use rpc::engine::Version;
+use rpc::Answer;
 use rpc::Call;
-use rpc::Chunk;
-use rpc::Desk;
-use rpc::Reply;
+use http::Chunk;
+use http::Desk;
+use rpc::Refusal;
 use rpc::Request;
-use rpc::Scope;
-use rpc::Submitted;
+use http::Scope;
+use http::Submitted;
+use http::Transport;
+use rpc::INTERNAL_ERROR;
+use rpc::MAX_BATCH_CALLS;
+use rpc::SERVER_ERROR;
+use rpc::UNSUPPORTED_FORK;
 
 use crate::link::Ends;
 use crate::link::Job;
@@ -30,7 +36,6 @@ const SLICE_TRANSACTIONS: usize = 16;
 const INLINE_TRANSACTIONS: usize = 4;
 const REMEMBERED: usize = 1 << 16;
 const FIRST_SEAL_LIMIT_NANOS: u64 = 4_000_000_000;
-const SERVER_ERROR: i32 = -32000;
 
 struct Exchange {
     batch: bool,
@@ -38,22 +43,31 @@ struct Exchange {
     missing: usize,
 }
 
-#[derive(Clone)]
 struct Address {
     client: u64,
     part: usize,
-    id: Vec<u8>,
-    silent: bool,
+    id: Option<Vec<u8>>,
+}
+
+impl Address {
+    #[never_panics]
+    fn answer(&self, answer: Answer) -> Vec<Chunk> {
+        rpc::answer(self.id.as_deref(), answer)
+    }
+
+    #[never_panics]
+    fn refuse(&self, message: &str) -> Vec<Chunk> {
+        self.answer(Answer::Refused(Refusal::new(SERVER_ERROR, message)))
+    }
 }
 
 enum Step {
     Slice { slice: Arc<Slice>, owners: Vec<Address>, helped: bool },
-    Call { to: Address, request: Request<'static>, roll: Option<Arc<Roll>> },
+    Call { to: Address, request: Request, roll: Option<Arc<Roll>> },
 }
 
 struct Waiter {
     to: Address,
-    payload: [u8; 8],
     version: EnvelopeVersion,
     track: Arc<Track>,
     arrived: u64,
@@ -88,7 +102,7 @@ pub struct Front<I> {
     helpers: Helpers,
     tracks: HashMap<[u8; 8], Arc<Track>>,
     exchanges: HashMap<u64, Exchange>,
-    asked: HashMap<(u64, usize), Address>,
+    asked: HashMap<(u64, usize), Option<Vec<u8>>>,
     line: VecDeque<Step>,
     waiters: Vec<Waiter>,
     finished: VecDeque<(u64, Vec<Chunk>)>,
@@ -106,48 +120,6 @@ impl<I> Drop for Front<I> {
     fn drop(&mut self)
         panics_only_if { bounds-panic ⊎ specs.Unmarked }
     {}
-}
-
-#[never_panics]
-fn whole(bytes: Vec<u8>) -> Vec<Chunk> {
-    let mut chunks: Vec<Chunk> = Vec::with_capacity(1);
-    chunks.push(Chunk::Owned(bytes));
-    chunks
-}
-
-#[never_panics]
-fn flattened(chunks: Vec<Chunk>) -> Vec<u8> {
-    let mut length: usize = 0;
-    for chunk in chunks.iter() {
-        length = length.saturating_add(chunk.bytes().len());
-    }
-    let mut bytes: Vec<u8> = Vec::with_capacity(length);
-    for chunk in chunks.iter() {
-        bytes.extend_from_slice(chunk.bytes());
-    }
-    bytes
-}
-
-fn refusal(to: &Address, code: i32, message: &[u8]) -> Vec<Chunk> {
-    whole(rpc::render_reply(to.id.as_slice(), to.silent, &Reply::Error { code, message }))
-}
-
-#[never_panics]
-fn envelope(to: &Address, body: Vec<Chunk>) -> Vec<Chunk> {
-    if to.silent {
-        return Vec::new();
-    }
-    let mut writer = json::Writer::new();
-    jsonrpc::begin_result(&mut writer, to.id.as_slice());
-    let mut chunks: Vec<Chunk> = Vec::with_capacity(body.len() + 2);
-    chunks.push(Chunk::Owned(writer.into_bytes()));
-    for chunk in body {
-        chunks.push(chunk);
-    }
-    let mut writer = json::Writer::new();
-    jsonrpc::end_result(&mut writer);
-    chunks.push(Chunk::Owned(writer.into_bytes()));
-    chunks
 }
 
 impl<I: Intake> Front<I> {
@@ -207,41 +179,31 @@ impl<I: Intake> Front<I> {
             Some(exchange) => exchange,
             None => return,
         };
-        if !exchange.batch {
-            let mut body: Vec<Chunk> = Vec::new();
-            for part in exchange.parts {
-                body = part.unwrap_or_default();
-            }
-            self.finished.push_back((client, body));
-            return;
-        }
-        let replies: Vec<Vec<u8>> = exchange.parts.into_iter().map(|part| flattened(part.unwrap_or_default())).collect();
-        let mut out: Vec<u8> = Vec::new();
-        rpc::join_replies(true, replies.as_slice(), &mut out);
-        self.finished.push_back((client, whole(out)));
+        let parts: Vec<Vec<Chunk>> = exchange.parts.into_iter().map(|part| part.unwrap_or_default()).collect();
+        self.finished.push_back((client, rpc::join(parts, exchange.batch)));
     }
 
-    fn serve(&mut self, to: &Address, payload: [u8; 8], version: EnvelopeVersion, track: &Arc<Track>, arrived: u64) -> Option<Vec<Chunk>>
+    fn serve(&mut self, to: &Address, version: EnvelopeVersion, track: &Arc<Track>, arrived: u64) -> Option<Vec<Chunk>>
         panics_only_if { bounds-panic ⊎ specs.Unmarked }
     {
         if version.payload_version() != Version::V4 {
-            return Some(refusal(to, engine::UNSUPPORTED_FORK, engine::message_for(engine::UNSUPPORTED_FORK)));
+            return Some(to.answer(Answer::Refused(Refusal::of(UNSUPPORTED_FORK))));
         }
         match track.claim() {
             Claim::Waiting => None,
-            Claim::Failed => Some(refusal(to, SERVER_ERROR, b"payload build failed")),
+            Claim::Failed => Some(to.refuse("payload build failed")),
             Claim::Served { seals, count } => {
                 let claimed = sys::time::monotonic_nanos();
-                let transactions = match seals.last().and_then(|node| node.value()) {
-                    Some(seal) => seal.transactions,
-                    None => 0,
+                let (transactions, hash) = match seals.last().and_then(|node| node.value()) {
+                    Some(seal) => (seal.transactions, seal.hash),
+                    None => (0, [0u8; 32]),
                 };
-                let body = match render(version, seals.as_slice()) {
-                    Some(body) => envelope(to, body),
-                    None => refusal(to, jsonrpc::INTERNAL_ERROR, jsonrpc::message_for(jsonrpc::INTERNAL_ERROR)),
-                };
+                let body = to.answer(match render(version, seals.as_slice()) {
+                    Some(chunks) => Answer::Parts(chunks),
+                    None => Answer::Refused(Refusal::of(INTERNAL_ERROR)),
+                });
                 let rendered = sys::time::monotonic_nanos();
-                self.ends.jobs.push(Job::Served { id: payload, track: track.clone(), count, transactions, arrived, claimed, rendered });
+                self.ends.jobs.push(Job::Served { track: track.clone(), count, transactions, hash, arrived, claimed, rendered });
                 self.ends.engine_bell.ring();
                 Some(body)
             }
@@ -282,16 +244,16 @@ impl<I: Intake> Front<I> {
         Some(roll)
     }
 
-    fn forward(&mut self, to: Address, request: Request<'static>, roll: Option<Arc<Roll>>)
+    fn forward(&mut self, to: Address, request: Request, roll: Option<Arc<Roll>>)
         panics_only_if { bounds-panic ⊎ specs.Unmarked }
     {
         if self.halted {
-            let body = refusal(&to, SERVER_ERROR, b"engine stopped");
+            let body = to.refuse("engine stopped");
             self.complete(to.client, to.part, body);
             return;
         }
-        self.asked.insert((to.client, to.part), to.clone());
-        self.ends.call(Job::Call { client: to.client, part: to.part, id: to.id, silent: to.silent, request, roll });
+        self.ends.call(Job::Call { client: to.client, part: to.part, request, roll });
+        self.asked.insert((to.client, to.part), to.id);
     }
 
     fn hand_over(&mut self, slice: &Slice, owners: Vec<Address>)
@@ -303,15 +265,15 @@ impl<I: Intake> Front<I> {
         };
         for (index, to) in owners.into_iter().enumerate() {
             let body = match (admitted.get(index), slice.hashes.get(index)) {
-                (Some(Ok(_)), _) if self.halted => refusal(&to, SERVER_ERROR, b"engine stopped"),
+                (Some(Ok(_)), _) if self.halted => to.refuse("engine stopped"),
                 (Some(Ok(admitted)), Some(hash)) => {
                     self.known.remember(*hash, admitted.tx.sender);
                     self.ends.jobs.push(Job::Transaction { admitted: admitted.clone(), client: to.client, part: to.part });
-                    self.asked.insert((to.client, to.part), to);
+                    self.asked.insert((to.client, to.part), to.id);
                     continue;
                 }
-                (Some(Err(message)), _) => refusal(&to, SERVER_ERROR, message.as_bytes()),
-                _ => refusal(&to, SERVER_ERROR, b"transaction was not checked"),
+                (Some(Err(message)), _) => to.refuse(message),
+                _ => to.refuse("transaction was not checked"),
             };
             self.complete(to.client, to.part, body);
         }
@@ -353,17 +315,9 @@ impl<I: Intake> Front<I> {
                     self.tracks.insert(*id, track.clone());
                 }
                 Some(Note::Cleared) => self.tracks.clear(),
-                Some(Note::Answer { client, part, body }) => {
-                    self.asked.remove(&(*client, *part));
-                    self.complete(*client, *part, vec![Chunk::Shared(body.clone())]);
-                }
-                Some(Note::Verdict { client, part, hash, refusal: refused }) => {
-                    if let Some(to) = self.asked.remove(&(*client, *part)) {
-                        let body = match refused {
-                            Some(text) => refusal(&to, SERVER_ERROR, text.as_bytes()),
-                            None => whole(rpc::render_reply(to.id.as_slice(), to.silent, &Reply::TransactionHash(*hash))),
-                        };
-                        self.complete(*client, *part, body);
+                Some(Note::Answer { client, part, answer }) => {
+                    if let Some(id) = self.asked.remove(&(*client, *part)) {
+                        self.complete(*client, *part, rpc::answer(id.as_deref(), answer.clone()));
                     }
                 }
                 None => {}
@@ -379,10 +333,10 @@ impl<I: Intake> Front<I> {
         }
         let now = sys::time::monotonic_nanos();
         for waiter in std::mem::take(&mut self.waiters) {
-            match self.serve(&waiter.to, waiter.payload, waiter.version, &waiter.track, waiter.arrived) {
+            match self.serve(&waiter.to, waiter.version, &waiter.track, waiter.arrived) {
                 Some(body) => self.complete(waiter.to.client, waiter.to.part, body),
                 None if now.saturating_sub(waiter.arrived) > FIRST_SEAL_LIMIT_NANOS && waiter.track.withdraw() => {
-                    let body = refusal(&waiter.to, SERVER_ERROR, b"payload is not built yet");
+                    let body = waiter.to.refuse("payload is not built yet");
                     self.complete(waiter.to.client, waiter.to.part, body);
                 }
                 None => self.waiters.push(waiter),
@@ -398,20 +352,20 @@ impl<I: Intake> Front<I> {
         }
         self.take_notes();
         self.halted = true;
-        for (_, to) in std::mem::take(&mut self.asked) {
-            let body = refusal(&to, SERVER_ERROR, b"engine stopped");
-            self.complete(to.client, to.part, body);
+        for ((client, part), id) in std::mem::take(&mut self.asked) {
+            let to = Address { client, part, id };
+            self.complete(client, part, to.refuse("engine stopped"));
         }
     }
 }
 
 impl<I: Intake> Desk for Front<I> {
-    fn submit(&mut self, client: u64, scope: Scope, body: &[u8]) -> Submitted
+    fn submit(&mut self, client: u64, scope: Scope, _transport: Transport, body: &[u8]) -> Submitted
         panics_only_if { bounds-panic ⊎ specs.Unmarked }
     {
         let arrived = sys::time::monotonic_nanos();
         self.take_notes();
-        let decoded = rpc::decode_body(scope, body);
+        let decoded = rpc::decode_body(scope, body, MAX_BATCH_CALLS);
         let count = decoded.calls.len();
         let mut parts: Vec<Option<Vec<Chunk>>> = Vec::with_capacity(count);
         while parts.len() < count {
@@ -422,9 +376,9 @@ impl<I: Intake> Desk for Front<I> {
         let mut owners: Vec<Address> = Vec::new();
         for (part, call) in decoded.calls.into_iter().enumerate() {
             match call {
-                Call::Settled(reply) => self.complete(client, part, whole(reply)),
-                Call::Open { id, silent, request } => {
-                    let to = Address { client, part, id, silent };
+                Call::Settled(reply) => self.complete(client, part, reply),
+                Call::Open { id, request } => {
+                    let to = Address { client, part, id };
                     match request {
                         Request::SendRawTransaction(raw) => {
                             raws.push(raw);
@@ -432,13 +386,13 @@ impl<I: Intake> Desk for Front<I> {
                         }
                         request => {
                             let track = match &request {
-                                Request::GetPayload { version, id } => self.tracks.get(id).cloned().map(|track| (*version, *id, track)),
+                                Request::GetPayload { version, id } => self.tracks.get(id).cloned().map(|track| (*version, track)),
                                 _ => None,
                             };
                             match track {
-                                Some((version, payload, track)) => match self.serve(&to, payload, version, &track, arrived) {
+                                Some((version, track)) => match self.serve(&to, version, &track, arrived) {
                                     Some(body) => self.complete(client, part, body),
-                                    None => self.waiters.push(Waiter { to, payload, version, track, arrived }),
+                                    None => self.waiters.push(Waiter { to, version, track, arrived }),
                                 },
                                 None => {
                                     if !raws.is_empty() {

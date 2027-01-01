@@ -1,9 +1,12 @@
+mod model;
+mod signatures;
+
 use std::sync::Arc;
 
 use beaconstate::Config;
 use beaconstate::Fork;
 use beaconstate::Forms;
-use beaconstate::preset::MINIMAL;
+use beacon::preset::MINIMAL;
 use kzg::Cells;
 use kzg::Committer;
 
@@ -14,8 +17,6 @@ use crate::bits::covers;
 use crate::claim::CellClaim;
 use crate::claim::Span;
 use crate::clock::Clock;
-use crate::clock::subnet_of_committee;
-use crate::roots;
 use crate::rules::Rules;
 use crate::wire::CELL_BYTES;
 
@@ -24,7 +25,7 @@ const SLOT: u64 = 9;
 fn rules(gloas: bool) -> Rules {
     let mut config = Config::minimal();
     if gloas {
-        config.gloas_fork_epoch = 0;
+        config.forks.gloas.epoch = 0;
     }
     let forms = Arc::new(Forms::new(&MINIMAL, if gloas { Fork::Gloas } else { Fork::Fulu }));
     Rules::new(&config, &forms, 1_000)
@@ -74,7 +75,7 @@ fn filled(len: usize, with: u8) -> Vec<u8> {
 fn an_asked_fulu_column_must_fit_the_block_in_every_part() {
     let rules = rules(false);
     let signed = header(SLOT, 1);
-    let root = roots::header_root(&rules.zeros, &signed[0..112]);
+    let root = rules.header_root(&signed[0..112]).unwrap();
     let cells = filled(2 * CELL_BYTES, 3);
     let commitments = filled(96, 4);
     let proofs = filled(96, 5);
@@ -200,9 +201,6 @@ fn one_bad_column_among_eight_is_found_and_the_others_hold() {
     let mut columns = eight_columns(&kernel);
     let claims = claims_of(&rules, &columns);
     assert_eq!(judged(&claims, &columns.messages, &kernel), vec![true; 8]);
-    for claim in claims.iter().zip(columns.messages.iter()) {
-        assert!(claim.0.holds(claim.1, &kernel));
-    }
     assert_eq!(judged(&claims[0..1], &columns.messages[0..1], &kernel), vec![true]);
     assert_eq!(judged(&[], &[], &kernel), Vec::<bool>::new());
 
@@ -213,7 +211,7 @@ fn one_bad_column_among_eight_is_found_and_the_others_hold() {
         let mut expected = vec![true; 8];
         expected[bad] = false;
         assert_eq!(judged(&claims, &columns.messages, &kernel), expected);
-        assert!(!claims[bad].holds(&columns.messages[bad], &kernel));
+        assert_eq!(judged(&claims[bad..bad + 1], &columns.messages[bad..bad + 1], &kernel), vec![false]);
         columns.messages[bad] = kept;
     }
 
@@ -286,60 +284,11 @@ fn what_is_shorter_than_asked_reads_as_nothing_and_stops_nothing() {
     bits.len = u32::MAX;
     let mut lists = Lists::new();
     lists.add(&bits);
-    assert!(!bits.get(1 << 20) && !lists.covered(&bits) && lists.count() == 0);
-    let zeros = roots::Zeros::new();
-    let one_byte = roots::pair(&zeros.tree(&[roots::chunk_at(&[0xff], 0)], 3), &roots::chunk_of(800));
-    assert!(zeros.bitlist(&[0xff], 800, 3) == one_byte && zeros.tree(&[], 99) == [0; 32]);
+    assert!(!bits.get(1 << 20) && !lists.covered(&bits) && lists.words.is_empty());
     let chain = PlainChain::new();
     assert!(chain.status(&[1; 32]) == Status::Unknown && chain.commitments(&[1; 32]).is_none());
-    let mut batch = batch::prepare(&[], &mut Factors::new([7; 32]));
-    assert!(!batch.one_holds(0) && !batch.holds(&[3, 4]) && batch.holds(&[]));
-}
-
-fn partial(bitmap: &[u8], cells: usize, proofs: usize) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
-    for offset in [12, 12 + bitmap.len(), 12 + bitmap.len() + cells * CELL_BYTES] {
-        out.extend_from_slice(&(offset as u32).to_le_bytes());
-    }
-    out.extend_from_slice(bitmap);
-    out.extend_from_slice(&filled(cells * CELL_BYTES, 7));
-    out.extend_from_slice(&filled(proofs * 48, 9));
-    out
-}
-
-#[test]
-fn a_partial_column_is_read_by_its_bitmap_and_its_header_is_kept_once() {
-    use crate::claim::{again, Mark};
-    use crate::seen::{Seen, MOST_PARTIAL_HEADERS};
-    use crate::wire;
-    let bytes = partial(&[0b0010_1101], 3, 3);
-    let read = wire::partial_sidecar(&bytes, false, 4, 4096).unwrap();
-    assert!(read.bit_count == 5 && read.present == 3 && read.cells.len() == 3 * CELL_BYTES && read.proofs.len() == 144 && read.header.is_none());
-    assert!(wire::bit_at(read.bitmap, 0) && !wire::bit_at(read.bitmap, 1) && wire::bit_at(read.bitmap, 3) && !wire::bit_at(read.bitmap, 99));
-    assert!(wire::partial_sidecar(&bytes[..bytes.len() - 1], false, 4, 4096).is_none());
-    assert!(wire::partial_sidecar(&bytes, true, 4, 4096).is_none() && wire::partial_sidecar(&bytes, false, 4, 4).is_none());
-    assert!(wire::partial_sidecar(&partial(&[0], 0, 0), false, 4, 4096).is_none());
-    let mut swapped = bytes.clone();
-    swapped[4..8].copy_from_slice(&(bytes.len() as u32 + 1).to_le_bytes());
-    assert!(wire::partial_sidecar(&swapped, false, 4, 4096).is_none());
-    assert!(crate::partial::group(&[1; 32]).unwrap().slot.is_none() && crate::partial::group(&[1; 40]).unwrap().slot == Some(0x0101_0101_0101_0101));
-    assert!(crate::partial::group(&[1; 33]).is_none());
-    let mut seen = Seen::new();
-    for round in 0..MOST_PARTIAL_HEADERS as u8 + 3 {
-        seen.mark_partial_header(&[round; 32], 10 + round as u64, &[round; 32], &[round; 48]);
-        seen.mark_partial_header(&[round; 32], 99, &[0xee; 32], &[]);
-    }
-    assert!(seen.partial_headers.len() == MOST_PARTIAL_HEADERS && seen.partial_header(&[2; 32]).is_none());
-    let held = seen.partial_header(&[9; 32]).unwrap();
-    assert!(held.slot == 19 && held.digest == [9; 32] && held.commitments == [9; 48]);
-    let other = Mark::PartialHeader { root: [9; 32], slot: 19, digest: [8; 32], commitments: Vec::new() };
-    let same = Mark::PartialHeader { root: [9; 32], slot: 19, digest: [9; 32], commitments: Vec::new() };
-    assert!(again(&seen, &other) == crate::verdict::Verdict::Reject(crate::partial::OTHER_HEADER) && again(&seen, &same).is_accept());
-    let clock = Clock { genesis_ms: 0, slot_ms: 1_000, disparity_ms: 0, slots_per_epoch: 8 };
-    seen.advance(&clock, 0, 40);
-    assert!(seen.partial_header(&[30; 32]).is_none() && seen.partial_header(&[31; 32]).is_some());
-    seen.mark_partial_header(&[1; 32], 40, &[1; 32], &[]);
-    assert!(seen.partial_header(&[1; 32]).is_none());
+    let empty = batch::prepare(&[], &mut Factors::new([7; 32]));
+    assert!(!empty.one_holds(0) && !empty.holds(&[3, 4]) && empty.holds(&[]));
 }
 
 #[test]
@@ -372,19 +321,12 @@ fn the_clock_turns_at_the_borders_the_spec_names() {
     assert!(!clock.is_current_or_previous_epoch(2, 1_095_499));
     assert!(clock.is_current_or_previous_epoch(2, 1_192_500));
     assert!(!clock.is_current_or_previous_epoch(2, 1_192_501));
-    assert!(clock.is_current_or_next_slot(11, 1_059_500));
-    assert!(!clock.is_current_or_next_slot(12, 1_059_500));
     assert_eq!(clock.epoch_of(23), 2);
     assert_eq!(clock.first_slot(3), 24);
     assert_eq!(clock.decision_slot(0), 0);
     assert_eq!(clock.decision_slot(1), 0);
     assert_eq!(clock.decision_slot(2), 7);
     assert_eq!(clock.decision_slot(3), 15);
-    assert_eq!(subnet_of_committee(4, 5, 3, 64), Some(23));
-    assert_eq!(subnet_of_committee(64, 31, 63, 64), Some(63));
-    assert_eq!(subnet_of_committee(3, 7, 2, 64), Some(23));
-    assert_eq!(subnet_of_committee(1, 0, 0, 0), None);
-    assert_eq!(subnet_of_committee(u64::MAX, u64::MAX, u64::MAX, 64), Some(0));
 }
 
 #[test]

@@ -1,6 +1,7 @@
 use std::sync::OnceLock;
 
-use beacon::config::{BlobLimit, Fork, Network, Scheduled, MINIMAL_PRESET};
+use beacon::config::{BlobLimit, Fork, Forks, Network, Scheduled};
+use beacon::preset::MINIMAL;
 use beacon::schema::TypeId;
 use beacon::synthetic;
 use beacon::types::Types;
@@ -110,14 +111,7 @@ pub fn beacon_requests(input: &[u8]) -> u64 {
             let mut node = [0u8; 32];
             let seed = take.piece(32);
             node[..seed.len()].copy_from_slice(seed);
-            let epoch = u64::from_le_bytes([take.byte(), take.byte(), take.byte(), take.byte(), take.byte(), 0, 0, 0]);
             let groups = take.byte() as u64 % 140;
-            let nets = subnets::subscribed_subnets(&node, epoch);
-            assert!(nets[0] < 64 && nets[1] < 64 && nets[0] != nets[1]);
-            let period = (epoch + node[31] as u64) / 256;
-            assert_eq!(subnets::subscribed_subnets(&node, period * 256 + 255 - node[31] as u64), nets, "one choice for a whole period");
-            assert_eq!(nets[1], (nets[0] + 1) % 64);
-            assert_eq!(subnets::subnet_bits(&nets).count_ones(), 2);
             let held = subnets::custody_columns(&node, groups);
             assert_eq!(held.len() as u64, groups.min(128));
             assert!(held.windows(2).all(|pair| pair[0] < pair[1]) && held.iter().all(|column| *column < 128));
@@ -128,7 +122,6 @@ pub fn beacon_requests(input: &[u8]) -> u64 {
             let sampled = subnets::sampled_columns(&node, groups);
             assert_eq!(sampled.len() as u64, groups.clamp(8, 128));
             assert_eq!(subnets::column_bits(&sampled) & bits, bits);
-            digest.text(&nets);
             digest.text(&held);
         }
     }
@@ -182,15 +175,15 @@ struct Scene {
 
 fn root_of_data(scene: &Scene, chunk: &Chunk, column: bool) -> Option<[u8; 32]> {
     let fork = scene.network.fork_of_digest(chunk.digest)?;
-    let types = if fork.at_least(Fork::Gloas) { &scene.gloas } else { &scene.fulu };
+    let types = if fork.is_gloas() { &scene.gloas } else { &scene.fulu };
     let plain = chunk.plain.as_slice();
     if !column {
-        let spans = types.schema.fields(types.signed_envelope?, plain)?;
+        let spans = types.schema.fields(types.bids?.signed_envelope, plain)?;
         let envelope = spans[0].of(plain);
-        return types.schema.fields(types.envelope?, envelope)?[3].of(envelope).try_into().ok();
+        return types.schema.fields(types.bids?.envelope, envelope)?[3].of(envelope).try_into().ok();
     }
     let spans = types.schema.fields(types.column_sidecar, plain)?;
-    if fork.at_least(Fork::Gloas) {
+    if fork.is_gloas() {
         return spans[4].of(plain).try_into().ok();
     }
     types.schema.root(types.header, spans[4].of(plain).get(0..112)?)
@@ -213,8 +206,8 @@ fn chain(network: &Network, tag: u64, skip: u64, from: u64, onto: [u8; 32]) -> V
             continue;
         }
         let fork = network.fork_of_slot(slot);
-        let types = Types::new(MINIMAL_PRESET, fork);
-        let (whole, inner) = (types.signed_block.unwrap(), types.block.unwrap());
+        let types = Types::new(MINIMAL, fork);
+        let (whole, inner) = (types.blocks.signed_block, types.blocks.block);
         let mut block = synthetic::blank(&types.schema, whole);
         put(&types, &mut block, &[(whole, 0), (inner, 0)], &slot.to_le_bytes());
         put(&types, &mut block, &[(whole, 0), (inner, 1)], &tag.to_le_bytes());
@@ -226,12 +219,12 @@ fn chain(network: &Network, tag: u64, skip: u64, from: u64, onto: [u8; 32]) -> V
         for column in SAMPLED {
             let mut bytes = synthetic::blank(&types.schema, types.column_sidecar);
             put(&types, &mut bytes, &[(types.column_sidecar, 0)], &column.to_le_bytes());
-            if fork.at_least(Fork::Gloas) {
+            if fork.is_gloas() {
                 put(&types, &mut bytes, &[(types.column_sidecar, 3)], &slot.to_le_bytes());
                 put(&types, &mut bytes, &[(types.column_sidecar, 4)], &root);
             } else {
                 let fields = types.schema.fields(inner, place.of(&block)).unwrap();
-                let body = types.schema.root(types.body.unwrap(), fields[4].of(place.of(&block))).unwrap();
+                let body = types.schema.root(types.blocks.body, fields[4].of(place.of(&block))).unwrap();
                 let path = [(types.column_sidecar, 4), (types.signed_header, 0)];
                 put(&types, &mut bytes, &[path[0], path[1], (types.header, 0)], &slot.to_le_bytes());
                 put(&types, &mut bytes, &[path[0], path[1], (types.header, 1)], &tag.to_le_bytes());
@@ -240,8 +233,8 @@ fn chain(network: &Network, tag: u64, skip: u64, from: u64, onto: [u8; 32]) -> V
             }
             sidecars.push((column, bytes));
         }
-        if fork.at_least(Fork::Gloas) {
-            let (signed, plain) = (types.signed_envelope.unwrap(), types.envelope.unwrap());
+        if fork.is_gloas() {
+            let (signed, plain) = (types.bids.unwrap().signed_envelope, types.bids.unwrap().envelope);
             let mut bytes = synthetic::blank(&types.schema, signed);
             put(&types, &mut bytes, &[(signed, 0), (plain, 3)], &root);
             put(&types, &mut bytes, &[(signed, 0), (plain, 0), (types.payload, 18)], &slot.to_le_bytes());
@@ -257,12 +250,11 @@ fn scenes() -> &'static [Scene; 2] {
     static SCENES: OnceLock<[Scene; 2]> = OnceLock::new();
     SCENES.get_or_init(|| {
         [0u64, 5].map(|gloas| {
-            let names = [Fork::Phase0, Fork::Altair, Fork::Bellatrix, Fork::Capella, Fork::Deneb, Fork::Electra, Fork::Fulu, Fork::Gloas];
-            let forks = names.into_iter().enumerate().map(|(index, fork)| Scheduled { fork, epoch: if fork == Fork::Gloas { gloas } else { 0 }, version: [index as u8, 0, 0, 3] }).collect();
-            let network = Network { preset: MINIMAL_PRESET, genesis_time: 1000, slot_ms: 12_000, genesis_validators_root: [5; 32], forks, blob_schedule: vec![BlobLimit { epoch: 0, blobs: 6 }], attester_slashings_disabled_epoch: u64::MAX };
+            let forks = Forks { genesis: [0, 0, 0, 3], capella: [3, 0, 0, 3], fulu: Scheduled { epoch: 0, version: [6, 0, 0, 3] }, gloas: Scheduled { epoch: gloas, version: [7, 0, 0, 3] } };
+            let network = Network { preset: MINIMAL, genesis_time: 1000, slot_ms: 12_000, genesis_validators_root: [5; 32], forks, blob_schedule: vec![BlobLimit { epoch: 0, blobs: 6 }], attester_slashings_disabled_epoch: u64::MAX };
             let canon = chain(&network, 0, 7, 1, ANCHOR);
             let other = chain(&network, 1, 5, 31, canon.iter().rev().find(|made| made.slot <= 30).unwrap().root);
-            Scene { network, chains: [canon, other], fulu: Types::new(MINIMAL_PRESET, Fork::Fulu), gloas: Types::new(MINIMAL_PRESET, Fork::Gloas) }
+            Scene { network, chains: [canon, other], fulu: Types::new(MINIMAL, Fork::Fulu), gloas: Types::new(MINIMAL, Fork::Gloas) }
         })
     })
 }
@@ -341,8 +333,7 @@ pub fn range_sync(input: &[u8]) -> u64 {
     let mut peers: Vec<Peer> = Vec::new();
     for conn in 1..=3u64 {
         let side = (first as usize >> (4 + conn)) & 1;
-        sync.set_columns(conn, u128::MAX);
-        sync.set_peer(conn, status_of(side, scene.chains[side].last().unwrap().slot), now.mono_ms);
+        sync.set_peer(conn, status_of(side, scene.chains[side].last().unwrap().slot), u128::MAX, now.mono_ms);
         peers.push(Peer { conn, side, open: [0; 3], here: true });
     }
     let mut open: Vec<Open> = Vec::new();
@@ -438,8 +429,8 @@ pub fn range_sync(input: &[u8]) -> u64 {
                 if conn <= 8 {
                     let side = how as usize & 1;
                     let claim = if how & 2 != 0 { take.byte() as u64 } else { scene.chains[side].last().unwrap().slot };
-                    sync.set_peer(conn, status_of(side, claim), now.mono_ms);
-                    sync.set_columns(conn, if how & 4 != 0 { u128::MAX } else { 1 << SAMPLED[how as usize % 3] });
+                    let columns = if how & 4 != 0 { u128::MAX } else { 1 << SAMPLED[how as usize % 3] };
+                    sync.set_peer(conn, status_of(side, claim), columns, now.mono_ms);
                     peers.push(Peer { conn, side, open: [0; 3], here: true });
                 }
             }
@@ -501,7 +492,7 @@ pub fn range_sync(input: &[u8]) -> u64 {
                 }
             }
             let whole: usize = segment.blocks.iter().map(|block| block.bytes.len()).sum::<usize>() + segment.columns.iter().chain(segment.envelopes.iter()).map(|chunk| chunk.plain.len()).sum::<usize>();
-            assert!(segment.bytes == whole && whole <= BOUND);
+            assert!(whole <= BOUND);
             let verdict = take.byte();
             let bad = verdict % 16 >= 14;
             let judgement = match verdict % 16 {

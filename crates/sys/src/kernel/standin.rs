@@ -129,10 +129,6 @@ pub fn gettid() -> isize {
     answer(unsafe { syscall(186) })
 }
 
-pub fn setpriority(which: u32, who: u32, priority: u32) -> isize {
-    answer(unsafe { syscall(141, int(which), int(who), int(priority)) })
-}
-
 pub fn clock_gettime(clock: u32, timespec: &mut [u8]) -> isize {
     let mut time = [0i64; 2];
     let result = unsafe { mapped_clock(clock as c_int, &mut time) };
@@ -170,19 +166,7 @@ pub fn setsockopt_reuseaddr(fd: u32, level: u32, name: u32, value: Option<&[u8]>
     setsockopt(fd, level, name, value, len)
 }
 
-pub fn setsockopt_reuseport(fd: u32, level: u32, name: u32, value: Option<&[u8]>, len: u32) -> isize {
-    setsockopt(fd, level, name, value, len)
-}
-
-pub fn setsockopt_keepalive(fd: u32, level: u32, name: u32, value: Option<&[u8]>, len: u32) -> isize {
-    setsockopt(fd, level, name, value, len)
-}
-
 pub fn setsockopt_rcvbuf(fd: u32, level: u32, name: u32, value: Option<&[u8]>, len: u32) -> isize {
-    setsockopt(fd, level, name, value, len)
-}
-
-pub fn setsockopt_sndbuf(fd: u32, level: u32, name: u32, value: Option<&[u8]>, len: u32) -> isize {
     setsockopt(fd, level, name, value, len)
 }
 
@@ -190,30 +174,6 @@ pub fn setsockopt_nodelay(fd: u32, level: u32, name: u32, value: Option<&[u8]>, 
     setsockopt(fd, level, name, value, len)
 }
 
-pub fn setsockopt_quickack(fd: u32, level: u32, name: u32, value: Option<&[u8]>, len: u32) -> isize {
-    setsockopt(fd, level, name, value, len)
-}
-
-pub fn setsockopt_ipv6_v6only(fd: u32, level: u32, name: u32, value: Option<&[u8]>, len: u32) -> isize {
-    setsockopt(fd, level, name, value, len)
-}
-
 pub fn getsockopt_error(fd: u32, level: u32, name: u32, value: &mut [u8], room: &mut [u8]) -> isize {
-    getsockopt(fd, level, name, value, room)
-}
-
-pub fn getsockopt_reuseaddr(fd: u32, level: u32, name: u32, value: &mut [u8], room: &mut [u8]) -> isize {
-    getsockopt(fd, level, name, value, room)
-}
-
-pub fn getsockopt_rcvbuf(fd: u32, level: u32, name: u32, value: &mut [u8], room: &mut [u8]) -> isize {
-    getsockopt(fd, level, name, value, room)
-}
-
-pub fn getsockopt_sndbuf(fd: u32, level: u32, name: u32, value: &mut [u8], room: &mut [u8]) -> isize {
-    getsockopt(fd, level, name, value, room)
-}
-
-pub fn getsockopt_nodelay(fd: u32, level: u32, name: u32, value: &mut [u8], room: &mut [u8]) -> isize {
     getsockopt(fd, level, name, value, room)
 }

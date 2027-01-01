@@ -14,11 +14,9 @@
 #
 # reth vectors.
 #   encode_*()     Compact encoders written from the reth sources, independent of the crate:
-#                  reth-codecs 0.8.2 (src/lib.rs, src/alloy/header.rs, derive bit sizes in
+#                  reth-codecs 0.8.2 (src/lib.rs, derive bit sizes in
 #                  reth-codecs-derive/src/compact/mod.rs), reth-primitives-traits 0.8.2
 #                  (src/account.rs, src/storage.rs), reth crates/stages/types/src/checkpoints.rs.
-#   HOLESKY        the official backwards-compatibility vector, parsed at run time out of
-#                  reth-codecs src/alloy/header.rs (RETH_CODECS_SRC).
 #   CAPTURED_*     raw values read from the local Base mainnet reth datadir (mdbx txnid
 #                  79806570, 2026-12-18) with this crate, and compared at capture time with
 #                  eth_getBalance / eth_getTransactionCount / eth_getStorageAt / eth_getCode
@@ -28,7 +26,6 @@
 import hashlib
 import json
 import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -38,9 +35,6 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "..", "src", "vectors.rs")
 MDBX_SRC = os.path.expanduser(os.environ.get("MDBX_SRC") or sys.exit(
     "set MDBX_SRC to crates/storage/libmdbx-rs/mdbx-sys/libmdbx of a reth checkout"))
-RETH_CODECS_SRC = os.environ.get(
-    "RETH_CODECS_SRC",
-    os.path.expanduser("~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/reth-codecs-0.8.2"))
 RPC = os.environ.get("SW_BASE_RPC", "")
 PAGE_SIZE = 512
 DUPSORT = 0x04
@@ -202,13 +196,6 @@ def varuint(value):
     return out + bytes([value])
 
 
-def option_uint(value):
-    if value is None:
-        return b""
-    body = trimmed(value)
-    return varuint(len(body)) + body
-
-
 def encode_account(nonce, balance, code_hash, extension=b""):
     n = trimmed(nonce)
     b = trimmed(balance)
@@ -258,67 +245,6 @@ def encode_stage(block_number, unit):
     return out
 
 
-def encode_header(h):
-    extension = None
-    if h["requests_hash"] is not None or h["block_access_list_hash"] is not None or h["slot_number"] is not None:
-        extension = bits([(1, int(h["requests_hash"] is not None)), (1, int(h["block_access_list_hash"] is not None)),
-                          (1, int(h["slot_number"] is not None)), (5, 0)])
-        extension += (h["requests_hash"] or b"") + (h["block_access_list_hash"] or b"") + option_uint(h["slot_number"])
-    difficulty = trimmed(h["difficulty"])
-    number = trimmed(h["number"])
-    gas_limit = trimmed(h["gas_limit"])
-    gas_used = trimmed(h["gas_used"])
-    timestamp = trimmed(h["timestamp"])
-    nonce = trimmed(h["nonce"])
-    flags = bits([
-        (1, int(h["withdrawals_root"] is not None)), (6, len(difficulty)), (4, len(number)), (4, len(gas_limit)),
-        (4, len(gas_used)), (4, len(timestamp)), (4, len(nonce)), (1, int(h["base_fee_per_gas"] is not None)),
-        (1, int(h["blob_gas_used"] is not None)), (1, int(h["excess_blob_gas"] is not None)),
-        (1, int(h["parent_beacon_block_root"] is not None)), (1, int(extension is not None))])
-    out = flags + h["parent_hash"] + h["ommers_hash"] + h["beneficiary"] + h["state_root"]
-    out += h["transactions_root"] + h["receipts_root"] + (h["withdrawals_root"] or b"") + h["logs_bloom"]
-    out += difficulty + number + gas_limit + gas_used + timestamp + h["mix_hash"] + nonce
-    out += option_uint(h["base_fee_per_gas"]) + option_uint(h["blob_gas_used"]) + option_uint(h["excess_blob_gas"])
-    out += h["parent_beacon_block_root"] or b""
-    if extension is not None:
-        out += varuint(len(extension)) + extension
-    return out + h["extra_data"]
-
-
-EMPTY_OMMERS = bytes.fromhex("1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347")
-
-
-def holesky():
-    text = open(os.path.join(RETH_CODECS_SRC, "src", "alloy", "header.rs")).read()
-    body = text[text.index("const HOLESKY_BLOCK: Header = Header {"):]
-    body = body[:body.index("};")]
-
-    def hexfield(name):
-        found = re.search(name + r': (Some\()?\w+!\("(?:0x)?([0-9a-f]*)"\)', body)
-        return bytes.fromhex(found.group(2))
-
-    def number(name):
-        found = re.search(name + r": (Some\()?(0x[0-9a-f]+|\d+)", body)
-        return int(found.group(2), 0)
-
-    assert "ommers_hash: EMPTY_OMMER_ROOT_HASH" in body and "difficulty: U256::ZERO" in body
-    assert "extra_fields: None" in body
-    header = {
-        "parent_hash": hexfield("parent_hash"), "ommers_hash": EMPTY_OMMERS, "beneficiary": hexfield("beneficiary"),
-        "state_root": hexfield("state_root"), "transactions_root": hexfield("transactions_root"),
-        "receipts_root": hexfield("receipts_root"), "withdrawals_root": hexfield("withdrawals_root"),
-        "logs_bloom": hexfield("logs_bloom"), "difficulty": 0, "number": number("number"),
-        "gas_limit": number("gas_limit"), "gas_used": number("gas_used"), "timestamp": number("timestamp"),
-        "mix_hash": hexfield("mix_hash"), "nonce": number("nonce"), "base_fee_per_gas": number("base_fee_per_gas"),
-        "blob_gas_used": number("blob_gas_used"), "excess_blob_gas": number("excess_blob_gas"),
-        "parent_beacon_block_root": hexfield("parent_beacon_block_root"), "requests_hash": None,
-        "block_access_list_hash": None, "slot_number": None, "extra_data": hexfield("extra_data"),
-    }
-    raw = bytes.fromhex(re.search(r'holesky_header_bytes = hex!\("([0-9a-f]+)"\)', text).group(1))
-    assert encode_header(header) == raw
-    return raw, header
-
-
 CAPTURED_ACCOUNTS = [
     ("a0043aae63edd44d916d0e958a3a1f6a9f9dce633117adee5b458245835a8645a8c8726a26382a4622508b1c",
      0, 0x3aae63edd44d916d0e95, "8a3a1f6a9f9dce633117adee5b458245835a8645a8c8726a26382a4622508b1c"),
@@ -356,11 +282,6 @@ CAPTURED_STAGES = [
     ("14044a7d900c0255019e28f51b022fc7fb32", 71990672, "0255019e28f51b022fc7fb32"),
 ]
 
-CAPTURED_HEADER_NUMBERS = [
-    ("000000382bbbf3b86caa0a455096e38eeee34504e7c79a6f04229ec7ebfadf0b", "7b15830300000000", 0x383157b),
-]
-
-
 def check_captured_with_rpc():
     if not RPC:
         sys.stderr.write("warning: SW_BASE_RPC is not set, captured vectors not re-checked\n")
@@ -375,8 +296,6 @@ def check_captured_with_rpc():
     try:
         for key, _, code in CAPTURED_BYTECODES:
             assert call("web3_sha3", ["0x" + code]) == "0x" + key, key
-        for block_hash, _, number in CAPTURED_HEADER_NUMBERS:
-            assert call("eth_getBlockByNumber", [hex(number), False])["hash"] == "0x" + block_hash
     except OSError as error:
         sys.stderr.write("warning: RPC unreachable, captured vectors not re-checked: %s\n" % error)
 
@@ -387,10 +306,6 @@ def q(data):
 
 def opt_hex(value):
     return '""' if value is None else q(value)
-
-
-def opt_int(value):
-    return "None" if value is None else "Some(%d)" % value
 
 
 def word(value):
@@ -513,65 +428,10 @@ def main():
     out.append("pub const BAD_STAGES: &[&str] = &[%s];" % ", ".join(q(b) for b in bad_stages))
     out.append("")
 
-    out.append("pub const HEADER_NUMBERS: &[(&str, u64)] = &[")
-    for _, raw, number in CAPTURED_HEADER_NUMBERS:
-        assert number.to_bytes(8, "little").hex() == raw
-        out.append('    ("%s", %d),' % (raw, number))
-    out.append("];")
-    out.append("")
-
-    holesky_raw, holesky_header = holesky()
-    headers = [(holesky_raw, holesky_header)]
-    variant = dict(holesky_header)
-    variant.update({
-        "withdrawals_root": None, "difficulty": 2**256 - 1, "number": 2**64 - 1, "gas_limit": 0, "gas_used": 2**56,
-        "nonce": 0x0102030405060708, "base_fee_per_gas": None, "blob_gas_used": 2**64 - 1, "excess_blob_gas": None,
-        "parent_beacon_block_root": None, "requests_hash": rnd(b"requests", 0, 32), "slot_number": 0,
-        "extra_data": b"",
-    })
-    headers.append((encode_header(variant), variant))
-    variant = dict(holesky_header)
-    variant.update({
-        "requests_hash": rnd(b"requests", 1, 32), "block_access_list_hash": rnd(b"bal", 1, 32),
-        "slot_number": 2**40 + 5, "base_fee_per_gas": 0, "extra_data": rnd(b"extra", 0, 32),
-    })
-    headers.append((encode_header(variant), variant))
-    variant = dict(holesky_header)
-    variant.update({"block_access_list_hash": rnd(b"bal", 2, 32)})
-    headers.append((encode_header(variant), variant))
-    out.append("pub struct HeaderCase {")
-    out.append("    pub raw: &'static str,")
-    out.append("    pub words: [&'static str; 10],")
-    out.append("    pub beneficiary: &'static str,")
-    out.append("    pub logs_bloom: &'static str,")
-    out.append("    pub difficulty: &'static str,")
-    out.append("    pub numbers: [u64; 5],")
-    out.append("    pub optional_numbers: [Option<u64>; 4],")
-    out.append("    pub extra_data: &'static str,")
-    out.append("}")
-    out.append("")
-    out.append("pub const HEADERS: &[HeaderCase] = &[")
-    word_names = ["parent_hash", "ommers_hash", "state_root", "transactions_root", "receipts_root", "mix_hash",
-                  "withdrawals_root", "parent_beacon_block_root", "requests_hash", "block_access_list_hash"]
-    for raw, h in headers:
-        out.append("    HeaderCase {")
-        out.append("        raw: %s," % q(raw))
-        out.append("        words: [%s]," % ", ".join(opt_hex(h[name]) for name in word_names))
-        out.append("        beneficiary: %s," % q(h["beneficiary"]))
-        out.append("        logs_bloom: %s," % q(h["logs_bloom"]))
-        out.append("        difficulty: %s," % word(h["difficulty"]))
-        out.append("        numbers: [%d, %d, %d, %d, %d]," % (
-            h["number"], h["gas_limit"], h["gas_used"], h["timestamp"], h["nonce"]))
-        out.append("        optional_numbers: [%s, %s, %s, %s]," % (
-            opt_int(h["base_fee_per_gas"]), opt_int(h["blob_gas_used"]), opt_int(h["excess_blob_gas"]),
-            opt_int(h["slot_number"])))
-        out.append("        extra_data: %s," % q(h["extra_data"]))
-        out.append("    },")
-    out.append("];")
-    out.append("")
     with open(OUT, "w") as handle:
         handle.write("\n".join(out))
     sys.stderr.write("fixture %d bytes, txnids %s\n" % (len(database), txnids))
 
 
-main()
+if __name__ == "__main__":
+    main()

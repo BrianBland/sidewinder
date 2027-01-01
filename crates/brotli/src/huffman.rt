@@ -1,5 +1,6 @@
 #![dialect(Rust)]
-use crate::bits::BitReader;
+use lsbits::reverse;
+use lsbits::BitReader;
 use crate::Error;
 
 pub const MAX_CODE_LENGTH: usize = 15;
@@ -7,18 +8,6 @@ pub const MAX_SYMBOLS: usize = 704;
 pub const ROOT_BITS: u32 = 8;
 pub const ROOT_SIZE: usize = 256;
 const SUBTABLE_FLAG: u32 = 0x80000000;
-
-fn reverse(code: u32, length: u32) -> u32 {
-    let mut remaining = length;
-    let mut source = code;
-    let mut reversed = 0u32;
-    while remaining > 0 {
-        reversed = (reversed << 1) | (source & 1);
-        source >>= 1;
-        remaining -= 1;
-    }
-    reversed
-}
 
 pub fn build_single(pool: &mut Vec<u32>, symbol: u32) -> usize {
     let base = pool.len();

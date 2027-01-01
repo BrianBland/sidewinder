@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use evm::Address;
@@ -13,7 +14,6 @@ use keyed::lawful::HashMap;
 use txpool::door;
 use txpool::door::Answer;
 use txpool::door::Checked;
-use txpool::door::Left;
 use txpool::door::Origin;
 use txpool::Account;
 use txpool::Accounts;
@@ -23,10 +23,8 @@ use txpool::Found;
 use txpool::Inbox;
 use txpool::Law;
 use txpool::Limits;
-use txpool::Line;
 use txpool::Memory;
 use txpool::Note;
-use txpool::Packed;
 use txpool::Pool;
 use txpool::Refusal;
 use txpool::Shelf;
@@ -35,6 +33,7 @@ use txpool::Step;
 use txpool::Vetted;
 
 #[cfg(test)]
+#[path = "tests/signing.rs"]
 mod signing;
 #[cfg(test)]
 mod tests;
@@ -50,25 +49,16 @@ struct Queue {
 struct Inner {
     pool: Mutex<Pool>,
     shelf: Mutex<Shelf>,
-    law: Mutex<Law>,
-    head: Mutex<B256>,
     kzg: kzg::Cells,
     plain: Queue,
     blobs: Queue,
     memory: Mutex<Memory>,
-    ears: Mutex<Vec<Arc<Ear>>>,
-    complaints: Mutex<Vec<Arc<Complaints>>>,
-    custody: Mutex<u128>,
+    ear: OnceLock<Ear>,
+    complaints: OnceLock<Complaints>,
     started: std::time::Instant,
     epoch: AtomicU64,
     follows: AtomicBool,
     closed: AtomicBool,
-    accepted: AtomicU64,
-    refused: AtomicU64,
-    replaced: AtomicU64,
-    evicted: AtomicU64,
-    included: AtomicU64,
-    dropped: AtomicU64,
     changes: AtomicU64,
 }
 
@@ -116,25 +106,16 @@ impl Door {
             inner: Arc::new(Inner {
                 pool: Mutex::new(Pool::new(law, limits)),
                 shelf: Mutex::new(Shelf::new()),
-                law: Mutex::new(law),
-                head: Mutex::new([0; 32]),
                 kzg: kzg::Cells::new(),
                 plain: Queue::new(),
                 blobs: Queue::new(),
                 memory: Mutex::new(Memory::new()),
-                ears: Mutex::new(Vec::new()),
-                complaints: Mutex::new(Vec::new()),
-                custody: Mutex::new(0),
+                ear: OnceLock::new(),
+                complaints: OnceLock::new(),
                 started: std::time::Instant::now(),
                 epoch: AtomicU64::new(0),
                 follows: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
-                accepted: AtomicU64::new(0),
-                refused: AtomicU64::new(0),
-                replaced: AtomicU64::new(0),
-                evicted: AtomicU64::new(0),
-                included: AtomicU64::new(0),
-                dropped: AtomicU64::new(0),
                 changes: AtomicU64::new(0),
             }),
         }
@@ -148,7 +129,7 @@ impl Door {
         for arrival in arrivals {
             let hash = door::hash_of(arrival.raw.as_slice());
             if let Some(hash) = hash {
-                if self.wanted(&[hash]).first() != Some(&true) || !held(&self.inner.memory).expect(hash) {
+                if self.wants(&[hash]).first() != Some(&true) || !held(&self.inner.memory).expect(hash) {
                     taken = taken.wrapping_add(1);
                     continue;
                 }
@@ -163,7 +144,7 @@ impl Door {
         taken
     }
 
-    fn wanted(&self, hashes: &[B256]) -> Vec<bool> {
+    pub fn wants(&self, hashes: &[B256]) -> Vec<bool> {
         let mut out: Vec<bool> = {
             let memory = held(&self.inner.memory);
             hashes.iter().map(|hash| !memory.knows(hash)).collect()
@@ -175,20 +156,12 @@ impl Door {
         out
     }
 
-    pub fn wants(&self, hashes: &[B256]) -> Vec<bool> {
-        self.wanted(hashes)
-    }
-
-    pub fn raw(&self, hash: &B256) -> Option<Packed> {
-        self.get(hash).map(Packed::new)
+    pub fn write(&self, hash: &B256, out: &mut Vec<u8>) -> bool {
+        self.get(hash).map(|tx| txpool::write_pooled(&tx, out)).is_some()
     }
 
     pub fn get(&self, hash: &B256) -> Option<Arc<Vetted>> {
         held(&self.inner.pool).get(hash).map(|seen| seen.tx)
-    }
-
-    pub fn cells(&self, hash: &B256, mask: u128) -> Option<(u128, Vec<u8>)> {
-        door::cells_of(&*self.get(hash)?, mask)
     }
 
     pub fn blobs(&self, hashes: &[B256]) -> Vec<Option<Found>> {
@@ -202,19 +175,11 @@ impl Door {
     }
 
     pub fn listen(&self, ear: Ear) {
-        held(&self.inner.ears).push(Arc::new(ear));
+        self.inner.ear.get_or_init(|| ear);
     }
 
     pub fn complain(&self, ear: Complaints) {
-        held(&self.inner.complaints).push(Arc::new(ear));
-    }
-
-    pub fn custody(&self) -> u128 {
-        *held(&self.inner.custody)
-    }
-
-    pub fn set_custody(&self, columns: u128) {
-        *held(&self.inner.custody) = columns;
+        self.inner.complaints.get_or_init(|| ear);
     }
 
     pub fn follows(&self) -> bool {
@@ -240,17 +205,11 @@ impl Door {
     }
 
     pub fn law(&self) -> Law {
-        *held(&self.inner.law)
+        *held(&self.inner.pool).law()
     }
 
     pub fn next_nonce(&self, sender: &Address) -> Option<u64> {
         held(&self.inner.pool).next_nonce(sender)
-    }
-
-    pub fn lines(&self, most_gas: u64, kept: &[(Address, usize)]) -> (u64, B256, Vec<Line>) {
-        let changes = self.changes();
-        let mut pool = held(&self.inner.pool);
-        (changes, *held(&self.inner.head), pool.lines(most_gas, kept))
     }
 
     pub fn of(&self, sender: &Address) -> Vec<(Arc<Vetted>, bool)> {
@@ -269,22 +228,11 @@ impl Door {
 
     pub fn status(&self) -> Status {
         let waiting = self.inner.plain.len().wrapping_add(self.inner.blobs.len());
-        let mut status = door::status(&held(&self.inner.pool), waiting);
-        let (blobs, resting) = held(&self.inner.shelf).sizes();
-        (status.blobs, status.resting) = (blobs as u64, resting as u64);
-        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
-        status.accepted = load(&self.inner.accepted);
-        status.refused = load(&self.inner.refused);
-        status.replaced = load(&self.inner.replaced);
-        status.evicted = load(&self.inner.evicted);
-        status.included = load(&self.inner.included);
-        status.dropped = load(&self.inner.dropped);
-        status.changes = self.changes();
-        status
+        door::status(&held(&self.inner.pool), &held(&self.inner.shelf), &held(&self.inner.memory), waiting, self.changes())
     }
 
     pub fn submit(&self, accounts: &mut dyn Accounts, raw: Vec<u8>) -> Result<B256, Refusal> {
-        let mut results = self.admit(accounts, vec![(Arrival { peer: 0, raw, cells: None }, None)], true);
+        let mut results = self.admit(accounts, vec![(Arrival { peer: 0, raw }, None)], true);
         results.pop().unwrap_or(Err(Refusal::Malformed))
     }
 
@@ -321,49 +269,30 @@ impl Door {
             self.settle(&mut pool, vetted.iter().flatten());
             break results;
         };
-        let (accepted, refused) = held(&self.inner.memory).remember(origins.as_slice(), vetted.as_slice(), results.as_slice());
-        if accepted != 0 {
-            self.inner.accepted.fetch_add(accepted, Ordering::Relaxed);
-        }
-        if refused != 0 {
-            self.inner.refused.fetch_add(refused, Ordering::Relaxed);
-        }
+        held(&self.inner.memory).remember(origins.as_slice(), vetted.as_slice(), results.as_slice());
         self.tell(origins.as_slice(), vetted.as_slice(), results.as_slice(), local);
         results
     }
 
     fn settle<'a>(&self, pool: &mut Pool, added: impl Iterator<Item = &'a Arc<Vetted>>) {
-        let mut shelf = held(&self.inner.shelf);
-        let left: Left = door::settle(pool, &mut shelf, added);
-        if left.included != 0 {
-            self.inner.included.fetch_add(left.included, Ordering::Relaxed);
-        }
-        if left.replaced != 0 {
-            self.inner.replaced.fetch_add(left.replaced, Ordering::Relaxed);
-        }
-        if left.evicted != 0 {
-            self.inner.evicted.fetch_add(left.evicted, Ordering::Relaxed);
-        }
-        if left.dropped != 0 {
-            self.inner.dropped.fetch_add(left.dropped, Ordering::Relaxed);
-        }
+        door::settle(pool, &mut held(&self.inner.shelf), added);
         self.inner.changes.fetch_add(1, Ordering::AcqRel);
     }
 
     fn tell(&self, origins: &[Origin], vetted: &[Checked], results: &[Answer], local: bool) {
-        let complaints: Vec<Arc<Complaints>> = held(&self.inner.complaints).clone();
-        let ears: Vec<Arc<Ear>> = held(&self.inner.ears).clone();
-        let notes = door::tell(origins, vetted, results, local, !ears.is_empty(), |peer, fault| {
-            complaints.iter().for_each(|complaint| complaint(peer, fault));
+        let ear = self.inner.ear.get();
+        let notes = door::tell(origins, vetted, results, local, ear.is_some(), |peer, fault| {
+            if let Some(complaint) = self.inner.complaints.get() {
+                complaint(peer, fault);
+            }
         });
-        if !notes.is_empty() {
-            ears.iter().for_each(|ear| ear(notes.as_slice()));
+        if let Some(ear) = ear.filter(|_| !notes.is_empty()) {
+            ear(notes.as_slice());
         }
     }
 
     pub fn follow(&self, accounts: &mut dyn Accounts, step: Step) {
         self.inner.epoch.fetch_add(1, Ordering::SeqCst);
-        *held(&self.inner.law) = step.law;
         let back: Vec<Arc<Vetted>> = if step.returned.is_empty() {
             Vec::new()
         } else {
@@ -378,7 +307,6 @@ impl Door {
         {
             let mut pool = held(&self.inner.pool);
             has_other_rules = door::advance(&mut pool, &step, self.inner.started.elapsed().as_secs(), touched.as_slice(), returned);
-            *held(&self.inner.head) = step.head;
             self.settle(&mut pool, back.iter());
         }
         held(&self.inner.shelf).finalize(step.height, step.finalized);

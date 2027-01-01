@@ -12,6 +12,16 @@ pub struct DbAccount {
     pub storage: HashMap<[u64; 4], U256>,
 }
 
+impl DbAccount {
+    fn put(&mut self, slot: U256, value: U256) {
+        if value.is_zero() {
+            self.storage.remove(&slot.0);
+        } else {
+            self.storage.insert(slot.0, value);
+        }
+    }
+}
+
 pub struct InMemoryDb {
     pub accounts: HashMap<Address, DbAccount>,
     pub codes: HashMap<B256, Rc<Bytecode>>,
@@ -20,7 +30,6 @@ pub struct InMemoryDb {
 }
 
 impl InMemoryDb {
-    #[never_panics]
     pub fn new() -> InMemoryDb {
         InMemoryDb {
             accounts: HashMap::default(),
@@ -30,147 +39,99 @@ impl InMemoryDb {
         }
     }
 
-    fn ensure_account(&mut self, address: &Address) {
+    fn seat(&mut self, address: &Address) -> Option<&mut DbAccount> {
         if !self.accounts.contains_key(address) {
             self.accounts.insert(*address, DbAccount { info: AccountInfo::empty(), storage: HashMap::default() });
         }
+        self.accounts.get_mut(address)
     }
 
     pub fn set_account(&mut self, address: &Address, balance: U256, nonce: u64) {
-        self.ensure_account(address);
-        match self.accounts.get_mut(address) {
-            Some(account) => {
-                account.info.balance = balance;
-                account.info.nonce = nonce;
-            }
-            None => {}
+        if let Some(account) = self.seat(address) {
+            account.info.balance = balance;
+            account.info.nonce = nonce;
         }
     }
 
     pub fn set_code(&mut self, address: &Address, code: &[u8]) -> B256 {
-        self.ensure_account(address);
-        let code_hash = if code.len() == 0 { KECCAK_EMPTY } else { keccak::keccak256(code) };
-        if code.len() != 0 {
+        let code_hash = keccak::keccak256(code);
+        if code_hash != KECCAK_EMPTY {
             self.codes.insert(code_hash, Rc::new(Bytecode::new(code)));
         }
-        match self.accounts.get_mut(address) {
-            Some(account) => {
-                account.info.code_hash = code_hash;
-            }
-            None => {}
+        if let Some(account) = self.seat(address) {
+            account.info.code_hash = code_hash;
         }
         code_hash
     }
 
     pub fn set_storage(&mut self, address: &Address, slot: U256, value: U256) {
-        self.ensure_account(address);
-        match self.accounts.get_mut(address) {
-            Some(account) => {
-                if value.is_zero() {
-                    account.storage.remove(&slot.0);
-                } else {
-                    account.storage.insert(slot.0, value);
-                }
-            }
-            None => {}
+        if let Some(account) = self.seat(address) {
+            account.put(slot, value);
         }
     }
 
-    #[never_panics]
     pub fn set_block_hash(&mut self, number: u64, hash: B256) {
         self.block_hashes.insert(number, hash);
     }
 
-    #[never_panics]
     pub fn account_info(&self, address: &Address) -> Option<AccountInfo> {
-        match self.accounts.get(address) {
-            Some(account) => Some(account.info),
-            None => None,
-        }
+        Some(self.accounts.get(address)?.info)
     }
 
-    #[never_panics]
     pub fn storage_value(&self, address: &Address, slot: U256) -> U256 {
-        match self.accounts.get(address) {
-            Some(account) => match account.storage.get(&slot.0) {
-                Some(value) => *value,
-                None => U256::ZERO,
-            },
+        match self.accounts.get(address).and_then(|account| account.storage.get(&slot.0)) {
+            Some(value) => *value,
             None => U256::ZERO,
         }
     }
 
-    #[never_panics]
-    pub fn code(&self, address: &Address) -> Rc<Bytecode> {
-        match self.accounts.get(address) {
-            Some(account) => match self.codes.get(&account.info.code_hash) {
-                Some(code) => Rc::clone(code),
-                None => Rc::clone(&self.empty_code),
-            },
-            None => Rc::clone(&self.empty_code),
-        }
-    }
-
-    pub fn apply(&mut self, diff: &StateDiff) {
-        let mut index: usize = 0;
-        while index < diff.destroyed.len() {
-            self.accounts.remove(&diff.destroyed[index]);
-            index += 1;
-        }
-        index = 0;
-        while index < diff.code.len() {
-            self.codes.insert(diff.code[index].0, Rc::clone(&diff.code[index].1));
-            index += 1;
-        }
-        index = 0;
-        while index < diff.accounts.len() {
-            let change = &diff.accounts[index];
-            self.ensure_account(&change.address);
-            match self.accounts.get_mut(&change.address) {
-                Some(account) => {
-                    account.info = change.info;
-                    if change.storage_wiped {
-                        account.storage.clear();
-                    }
-                    let mut at: usize = 0;
-                    while at < change.storage.len() {
-                        let slot = change.storage[at].0;
-                        let value = change.storage[at].1;
-                        if value.is_zero() {
-                            account.storage.remove(&slot.0);
-                        } else {
-                            account.storage.insert(slot.0, value);
-                        }
-                        at += 1;
-                    }
-                }
-                None => {}
-            }
-            index += 1;
-        }
-    }
-}
-
-impl Database for InMemoryDb {
-    #[never_panics]
-    fn basic(&mut self, address: &Address) -> Option<AccountInfo> {
-        self.account_info(address)
-    }
-
-    #[never_panics]
-    fn code_by_hash(&mut self, code_hash: &B256) -> Rc<Bytecode> {
+    fn held_code(&self, code_hash: &B256) -> Rc<Bytecode> {
         match self.codes.get(code_hash) {
             Some(code) => Rc::clone(code),
             None => Rc::clone(&self.empty_code),
         }
     }
 
-    #[never_panics]
+    pub fn code(&self, address: &Address) -> Rc<Bytecode> {
+        match self.accounts.get(address) {
+            Some(account) => self.held_code(&account.info.code_hash),
+            None => Rc::clone(&self.empty_code),
+        }
+    }
+
+    pub fn apply(&mut self, diff: &StateDiff) {
+        for address in diff.destroyed.iter() {
+            self.accounts.remove(address);
+        }
+        for (code_hash, code) in diff.code.iter() {
+            self.codes.insert(*code_hash, Rc::clone(code));
+        }
+        for change in diff.accounts.iter() {
+            let Some(account) = self.seat(&change.address) else { continue };
+            account.info = change.info;
+            if change.storage_wiped {
+                account.storage.clear();
+            }
+            for (slot, value) in change.storage.iter() {
+                account.put(*slot, *value);
+            }
+        }
+    }
+}
+
+impl Database for InMemoryDb {
+    fn basic(&mut self, address: &Address) -> Option<AccountInfo> {
+        self.account_info(address)
+    }
+
+    fn code_by_hash(&mut self, code_hash: &B256) -> Rc<Bytecode> {
+        self.held_code(code_hash)
+    }
+
     fn storage(&mut self, address: &Address, slot: &U256) -> U256 {
         self.storage_value(address, *slot)
     }
 
-    #[never_panics]
     fn block_hash(&mut self, number: u64) -> B256 {
         match self.block_hashes.get(&number) {
             Some(hash) => *hash,
@@ -178,11 +139,7 @@ impl Database for InMemoryDb {
         }
     }
 
-    #[never_panics]
     fn has_storage(&mut self, address: &Address) -> bool {
-        match self.accounts.get(address) {
-            Some(account) => account.storage.len() != 0,
-            None => false,
-        }
+        self.accounts.get(address).is_some_and(|account| account.storage.len() != 0)
     }
 }

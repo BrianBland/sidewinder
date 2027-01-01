@@ -1,26 +1,17 @@
 #![dialect(Rust)]
-use crate::enr::Enr;
-use crate::util::closer;
+use crate::util::distance;
 use crate::util::log_distance;
+use enr::Enr;
 
 pub const BUCKET_SIZE: usize = 16;
 pub const BUCKET_COUNT: usize = 256;
 pub const MAX_REPLACEMENTS: usize = 8;
 pub const MAX_FAILURES: u8 = 2;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum InsertOutcome {
-    Added,
-    Updated,
-    Queued,
-    Rejected,
-}
-
-pub struct Entry {
-    pub record: Enr,
-    pub last_seen: u64,
-    pub last_pinged: Option<u64>,
-    pub failures: u8,
+struct Entry {
+    record: Enr,
+    last_pinged: Option<u64>,
+    failures: u8,
 }
 
 struct Bucket {
@@ -31,240 +22,98 @@ struct Bucket {
 pub struct RoutingTable {
     local_id: [u8; 32],
     buckets: Vec<Bucket>,
-    count: usize,
 }
 
-fn position_of(entries: &Vec<Entry>, node_id: &[u8; 32]) -> Option<usize>
-ensures { (found : _) → result ≡ Some found → found < length entries.now }
-{
-    let mut index: usize = 0;
-    while index < entries.len() {
-        if entries[index].record.node_id() == node_id {
-            return Some(index);
-        }
-        index += 1;
+fn refreshed(held: &mut Enr, record: Enr) {
+    if record.seq() >= held.seq() {
+        *held = record;
     }
-    None
 }
 
 impl RoutingTable {
     pub fn new(local_id: &[u8; 32]) -> RoutingTable {
-        let mut buckets: Vec<Bucket> = Vec::with_capacity(BUCKET_COUNT);
-        let mut index: usize = 0;
-        while index < BUCKET_COUNT {
-            buckets.push(Bucket { entries: Vec::new(), replacements: Vec::new() });
-            index += 1;
-        }
-        RoutingTable { local_id: *local_id, buckets: buckets, count: 0 }
+        let buckets = (0..BUCKET_COUNT).map(|_| Bucket { entries: Vec::new(), replacements: Vec::new() }).collect();
+        RoutingTable { local_id: *local_id, buckets }
     }
 
     pub fn len(&self) -> usize {
-        self.count
+        self.buckets.iter().fold(0, |total: usize, bucket| total.saturating_add(bucket.entries.len()))
     }
 
-    pub fn local_id(&self) -> &[u8; 32] {
-        &self.local_id
+    fn place(&self, node_id: &[u8; 32]) -> Option<usize> {
+        (log_distance(&self.local_id, node_id) as usize).checked_sub(1)
     }
 
-    fn bucket_of(&self, node_id: &[u8; 32]) -> Option<usize>
-    ensures { (found : _) → result ≡ Some found → found < length self.now.buckets }
-    {
-        let distance = log_distance(&self.local_id, node_id) as usize;
-        if distance == 0 || distance > self.buckets.len() {
-            None
+    pub fn insert(&mut self, record: Enr) {
+        let Some(bucket) = self.place(record.node_id()).and_then(|at| self.buckets.get_mut(at)) else { return };
+        if let Some(entry) = bucket.entries.iter_mut().find(|entry| entry.record.node_id() == record.node_id()) {
+            refreshed(&mut entry.record, record);
+        } else if bucket.entries.len() < BUCKET_SIZE {
+            bucket.entries.push(Entry { record, last_pinged: None, failures: 0 });
+        } else if let Some(held) = bucket.replacements.iter_mut().find(|held| held.node_id() == record.node_id()) {
+            refreshed(held, record);
         } else {
-            Some(distance - 1)
+            if bucket.replacements.len() >= MAX_REPLACEMENTS {
+                bucket.replacements.remove(0);
+            }
+            bucket.replacements.push(record);
         }
     }
 
-    pub fn insert(&mut self, record: Enr, now: u64, live: bool) -> InsertOutcome {
-        let home = match self.bucket_of(record.node_id()) {
-            Some(found) => found,
-            None => return InsertOutcome::Rejected,
-        };
-        let bucket = &mut self.buckets[home];
-        match position_of(&bucket.entries, record.node_id()) {
-            Some(index) => {
-                let mut entry = bucket.entries.remove(index);
-                if record.seq() >= entry.record.seq() {
-                    entry.record = record;
-                }
-                if live {
-                    entry.last_seen = now;
-                    entry.failures = 0;
-                }
-                bucket.entries.push(entry);
-                return InsertOutcome::Updated;
-            }
-            None => {}
-        }
-        if bucket.entries.len() < BUCKET_SIZE {
-            let last_pinged = if live { Some(now) } else { None };
-            bucket.entries.push(Entry { record: record, last_seen: now, last_pinged: last_pinged, failures: 0 });
-            self.count = self.count.saturating_add(1);
-            return InsertOutcome::Added;
-        }
-        let mut index: usize = 0;
-        while index < bucket.replacements.len() {
-            if bucket.replacements[index].node_id() == record.node_id() {
-                if record.seq() >= bucket.replacements[index].seq() {
-                    bucket.replacements[index] = record;
-                }
-                return InsertOutcome::Queued;
-            }
-            index += 1;
-        }
-        if bucket.replacements.len() >= MAX_REPLACEMENTS {
-            bucket.replacements.remove(0);
-        }
-        bucket.replacements.push(record);
-        InsertOutcome::Queued
-    }
-
-    pub fn mark_seen(&mut self, node_id: &[u8; 32], now: u64) -> bool {
-        let home = match self.bucket_of(node_id) {
-            Some(found) => found,
-            None => return false,
-        };
-        let bucket = &mut self.buckets[home];
-        match position_of(&bucket.entries, node_id) {
-            Some(index) => {
-                let mut entry = bucket.entries.remove(index);
-                entry.last_seen = now;
-                entry.failures = 0;
-                bucket.entries.push(entry);
-                true
-            }
-            None => false,
+    pub fn mark_seen(&mut self, node_id: &[u8; 32], now: u64) {
+        let Some(bucket) = self.place(node_id).and_then(|at| self.buckets.get_mut(at)) else { return };
+        if let Some(at) = bucket.entries.iter().position(|entry| entry.record.node_id() == node_id) {
+            let entry = bucket.entries.remove(at);
+            bucket.entries.push(Entry { record: entry.record, last_pinged: Some(now), failures: 0 });
         }
     }
 
-    pub fn mark_failed(&mut self, node_id: &[u8; 32], now: u64) -> bool {
-        let home = match self.bucket_of(node_id) {
-            Some(found) => found,
-            None => return false,
-        };
-        let bucket = &mut self.buckets[home];
-        let index = match position_of(&bucket.entries, node_id) {
-            Some(found) => found,
-            None => return false,
-        };
-        let failures = bucket.entries[index].failures.saturating_add(1);
-        bucket.entries[index].failures = failures;
-        if failures < MAX_FAILURES {
-            bucket.entries[index].last_pinged = None;
-            return false;
+    pub fn mark_failed(&mut self, node_id: &[u8; 32]) {
+        let Some(bucket) = self.place(node_id).and_then(|at| self.buckets.get_mut(at)) else { return };
+        let Some(at) = bucket.entries.iter().position(|entry| entry.record.node_id() == node_id) else { return };
+        let mut entry = bucket.entries.remove(at);
+        entry.failures = entry.failures.saturating_add(1);
+        entry.last_pinged = None;
+        if entry.failures < MAX_FAILURES {
+            bucket.entries.insert(at, entry);
+        } else if let Some(record) = bucket.replacements.pop() {
+            bucket.entries.push(Entry { record, last_pinged: None, failures: 0 });
         }
-        bucket.entries.remove(index);
-        match bucket.replacements.pop() {
-            Some(record) => {
-                bucket.entries.push(Entry { record: record, last_seen: now, last_pinged: None, failures: 0 });
-            }
-            None => {
-                self.count = self.count.saturating_sub(1);
-            }
-        }
-        true
     }
 
     pub fn get(&self, node_id: &[u8; 32]) -> Option<&Enr> {
-        let home = match self.bucket_of(node_id) {
-            Some(found) => found,
-            None => return None,
-        };
-        let bucket = &self.buckets[home];
-        match position_of(&bucket.entries, node_id) {
-            Some(index) => Some(&bucket.entries[index].record),
-            None => None,
-        }
+        let bucket = self.buckets.get(self.place(node_id)?)?;
+        Some(&bucket.entries.iter().find(|entry| entry.record.node_id() == node_id)?.record)
     }
 
     pub fn at_distance(&self, distance: u16, limit: usize, out: &mut Vec<Enr>) {
-        if distance == 0 || distance as usize > self.buckets.len() {
-            return;
-        }
-        let bucket = &self.buckets[distance as usize - 1];
-        let mut index: usize = 0;
-        while index < bucket.entries.len() && out.len() < limit {
-            out.push(bucket.entries[index].record.clone());
-            index += 1;
+        let Some(bucket) = (distance as usize).checked_sub(1).and_then(|at| self.buckets.get(at)) else { return };
+        for entry in bucket.entries.iter().take(limit.saturating_sub(out.len())) {
+            out.push(entry.record.clone());
         }
     }
 
     pub fn closest(&self, target: &[u8; 32], limit: usize) -> Vec<Enr> {
-        let mut best: Vec<&Enr> = Vec::with_capacity(limit.saturating_add(1));
-        let mut bucket_index: usize = 0;
-        while bucket_index < self.buckets.len() {
-            let entries = &self.buckets[bucket_index].entries;
-            let mut entry_index: usize = 0;
-            while entry_index < entries.len() {
-                let candidate = entries[entry_index].record.node_id();
-                let mut slot = best.len();
-                while slot > 0 {
-                    let incumbent = best[slot - 1].node_id();
-                    if !closer(target, candidate, incumbent) {
-                        break;
-                    }
-                    slot -= 1;
-                }
-                if slot < limit {
-                    best.insert(slot, &entries[entry_index].record);
-                    if best.len() > limit {
-                        best.truncate(limit);
-                    }
-                }
-                entry_index += 1;
-            }
-            bucket_index += 1;
+        let mut all: Vec<&Enr> = Vec::new();
+        for bucket in self.buckets.iter() {
+            all.extend(bucket.entries.iter().map(|entry| &entry.record));
         }
-        let mut out: Vec<Enr> = Vec::with_capacity(best.len());
-        let mut index: usize = 0;
-        while index < best.len() {
-            out.push(best[index].clone());
-            index += 1;
-        }
-        out
+        all.sort_by_key(|record| distance(target, record.node_id()));
+        all.into_iter().take(limit).cloned().collect()
     }
 
     pub fn next_ping(&mut self, now: u64, interval: u64) -> Option<Enr> {
-        let mut chosen: Option<(usize, usize, Option<u64>)> = None;
-        let mut bucket_index: usize = 0;
-        while bucket_index < self.buckets.len() {
-            let entries = &self.buckets[bucket_index].entries;
-            let mut entry_index: usize = 0;
-            while entry_index < entries.len() {
-                let last = entries[entry_index].last_pinged;
-                let due = match last {
-                    Some(at) => now.saturating_sub(at) >= interval,
-                    None => true,
-                };
-                if due {
-                    let better = match chosen {
-                        Some((_, _, Some(best))) => match last {
-                            Some(at) => at < best,
-                            None => true,
-                        },
-                        Some((_, _, None)) => false,
-                        None => true,
-                    };
-                    if better {
-                        chosen = Some((bucket_index, entry_index, last));
-                    }
+        let mut oldest: Option<&mut Entry> = None;
+        for bucket in self.buckets.iter_mut() {
+            for entry in bucket.entries.iter_mut() {
+                let due = entry.last_pinged.is_none_or(|at| now.saturating_sub(at) >= interval);
+                if due && oldest.as_ref().is_none_or(|held| entry.last_pinged < held.last_pinged) {
+                    oldest = Some(entry);
                 }
-                entry_index += 1;
             }
-            bucket_index += 1;
         }
-        match chosen {
-            Some((bucket, entry, _)) => {
-                if bucket >= self.buckets.len() || entry >= self.buckets[bucket].entries.len() {
-                    return None;
-                }
-                let due = &mut self.buckets[bucket].entries[entry];
-                due.last_pinged = Some(now);
-                Some(due.record.clone())
-            }
-            None => None,
-        }
+        let entry = oldest?;
+        entry.last_pinged = Some(now);
+        Some(entry.record.clone())
     }
 }

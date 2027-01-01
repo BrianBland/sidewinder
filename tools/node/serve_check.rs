@@ -3,23 +3,18 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chainspec::EthereumConfig;
-use elnet::Ask;
+use elnet::{Ask, Kind};
 use ethwire::message;
 use evm::B256;
-use genesis::{Account, EthereumGenesis};
-use u256::U256;
 
-use crate::block_speed::{build, header_after, kind_of, name_of, transactions, world, FIRST_TIME};
 use crate::chain::{Chain, Choice, Payload, Verdict};
-use crate::ethereum::{self as node_of, Options};
 use crate::halt;
-use crate::rpc_service::Serving;
+use crate::made_chain::{self, name_of};
+use crate::rpc_service::Shared;
 use crate::run::*;
 use crate::serve::{Sizes, Worker};
 
 const FILLERS: usize = 30_000;
-const SLOTS: usize = 64;
 const HUGE: u64 = 150_000;
 const TXS: usize = 400;
 const ZERO: B256 = [0u8; 32];
@@ -77,12 +72,12 @@ fn copy(payload: &Payload) -> Payload {
     Payload { header: payload.header.clone(), body: payload.body.clone(), list: payload.list.clone(), ..*payload }
 }
 
-fn ask(snap: bool, code: u64, version: u64, data: Vec<u8>) -> Ask {
-    Ask { peer: 1, ticket: 1, snap, code, version, data }
+fn ask(kind: Kind, version: u64, data: Vec<u8>) -> Ask {
+    Ask { peer: 1, ticket: 1, kind, version, data }
 }
 
 impl Check {
-    fn new(serving: Serving, sizes: Sizes, dump: Option<std::fs::File>, sample: u64) -> Check {
+    fn new(serving: Arc<Shared>, sizes: Sizes, dump: Option<std::fs::File>, sample: u64) -> Check {
         Check { worker: Worker::new(serving, sizes), verifier: snap::range::Verifier::new(), tally: Tally::default(), dump, sample, seen: [0; 6], kept: [0; 6] }
     }
 
@@ -105,7 +100,7 @@ impl Check {
     fn account_range(&mut self, root: &B256, origin: &B256, limit: &B256, bytes: u64) -> Result<Option<(Vec<(B256, snap::account::Account)>, bool)>, String> {
         let mut data = Vec::new();
         snap::message::encode_get_account_range(&snap::message::GetAccountRange { request_id: 5, root: *root, origin: *origin, limit: *limit, bytes }, &mut data);
-        let answer = self.worker.answer(&ask(true, snap::message::GET_ACCOUNT_RANGE, 2, data));
+        let answer = self.worker.answer(&ask(Kind::AccountRange, 2, data));
         self.tally.asked += 1;
         let range = snap::message::decode_account_range(&answer).map_err(|error| format!("an account range that cannot be read: {:?}", error))?;
         let mut proof = Vec::new();
@@ -154,7 +149,7 @@ impl Check {
         }
         let mut data = Vec::new();
         snap::message::encode_get_storage_ranges(&snap::message::GetStorageRanges { request_id: 6, root: *root, accounts, origin: Some(*origin), limit: Some(*limit), bytes }, &mut data);
-        let answer = self.worker.answer(&ask(true, snap::message::GET_STORAGE_RANGES, 2, data));
+        let answer = self.worker.answer(&ask(Kind::StorageRanges, 2, data));
         self.tally.asked += 1;
         let ranges = snap::message::decode_storage_ranges(&answer).map_err(|error| format!("storage ranges that cannot be read: {:?}", error))?;
         let mut proof = Vec::new();
@@ -244,9 +239,9 @@ fn next_key(key: &B256) -> Option<B256> {
     None
 }
 
-fn wait_for(serving: &Serving, hash: &B256) {
+fn wait_for(serving: &Arc<Shared>, hash: &B256) {
     let began = Instant::now();
-    while serving.sight().hash != *hash {
+    while serving.published().hash != *hash {
         if began.elapsed() > Duration::from_secs(60) {
             halt::stop("the block was never shown");
         }
@@ -319,7 +314,7 @@ fn blocks_check(check: &mut Check, made: &[Payload], first: &[u8]) {
         let id = if by_hash { message::BlockId::Hash(keccak::keccak256(header_of(start))) } else { message::BlockId::Number(start) };
         let mut data = Vec::new();
         message::encode_get_block_headers(&message::GetBlockHeaders { request_id: 9, start: id, limit, skip, reverse }, &mut data);
-        let answer = check.worker.answer(&ask(false, message::GET_BLOCK_HEADERS, 71, data));
+        let answer = check.worker.answer(&ask(Kind::Headers, 71, data));
         let mut items = message::decode_response(&answer).unwrap_or_else(|error| stop("headers", format!("{:?}", error))).items;
         let (mut expected, mut number) = (Vec::new(), Some(start));
         while let Some(at) = number.filter(|at| *at <= head && (expected.len() as u64) < limit) {
@@ -345,7 +340,7 @@ fn blocks_check(check: &mut Check, made: &[Payload], first: &[u8]) {
         let known: Vec<&Payload> = picks.iter().filter(|pick| **pick <= head).map(|pick| &made[*pick as usize - 1]).collect();
         let mut data = Vec::new();
         message::encode_hash_request(11, &hashes, &mut data);
-        let answer = check.worker.answer(&ask(false, message::GET_BLOCK_BODIES, 71, data.clone()));
+        let answer = check.worker.answer(&ask(Kind::Bodies, 71, data.clone()));
         let mut items = message::decode_response(&answer).unwrap_or_else(|error| stop("bodies", format!("{:?}", error))).items;
         for payload in known.iter() {
             match items.next() {
@@ -358,7 +353,7 @@ fn blocks_check(check: &mut Check, made: &[Payload], first: &[u8]) {
         }
         let headers: Vec<String> = known.iter().map(|payload| hex(&payload.header)).collect();
         check.note(3, round < 6, || format!("B\t{}\t{}", headers.join(","), hex(&answer)));
-        let answer = check.worker.answer(&ask(false, message::GET_BLOCK_ACCESS_LISTS, 71, data.clone()));
+        let answer = check.worker.answer(&ask(Kind::AccessLists, 71, data.clone()));
         let mut items = message::decode_response(&answer).unwrap_or_else(|error| stop("access lists", format!("{:?}", error))).items;
         for pick in picks.iter() {
             let want: &[u8] = if *pick <= head { made[*pick as usize - 1].list.as_deref().unwrap_or(&[0x80]) } else { &[0x80] };
@@ -369,7 +364,7 @@ fn blocks_check(check: &mut Check, made: &[Payload], first: &[u8]) {
         }
         let mut snap_data = Vec::new();
         snap::message::encode_hash_request(11, &hashes, 1 << 20, &mut snap_data);
-        let again = check.worker.answer(&ask(true, snap::message::GET_BLOCK_ACCESS_LISTS, 2, snap_data));
+        let again = check.worker.answer(&ask(Kind::SnapAccessLists, 2, snap_data));
         if again != answer || snap::message::request_id_of(&again) != Ok(11) {
             stop("access lists", String::from("snap/2 gives other lists than eth/71"));
         }
@@ -382,11 +377,11 @@ fn blocks_check(check: &mut Check, made: &[Payload], first: &[u8]) {
             } else {
                 message::encode_hash_request(13, &hashes, &mut data);
             }
-            let answer = check.worker.answer(&ask(false, message::GET_RECEIPTS, version, data));
+            let answer = check.worker.answer(&ask(Kind::Receipts, version, data));
             let receipts = message::decode_receipts(&answer, version).unwrap_or_else(|error| stop("receipts", format!("{:?}", error)));
             let (mut blocks, mut seen) = (receipts.blocks, 0);
             while let Some(Ok(block)) = blocks.next() {
-                let mut cursor = message::ReceiptCursor::over(&block, version).unwrap_or_else(|error| stop("receipts", format!("{:?}", error)));
+                let mut cursor = message::ReceiptCursor::of(&block).unwrap_or_else(|error| stop("receipts", format!("{:?}", error)));
                 let (mut count, mut gas) = (0u64, 0u64);
                 while let Some(receipt) = cursor.next() {
                     let receipt = receipt.unwrap_or_else(|error| stop("receipts", format!("{:?}", error)));
@@ -413,22 +408,22 @@ fn blocks_check(check: &mut Check, made: &[Payload], first: &[u8]) {
     }
 }
 
-fn partial_receipts(serving: &Serving, made: &[Payload]) -> u64 {
-    let mut worker = Worker::new(serving.clone(), Sizes { soft: 500, hard: 1_500, check: false });
+fn partial_receipts(serving: &Arc<Shared>, made: &[Payload]) -> u64 {
+    let mut worker = Worker::new(serving.clone(), Sizes { soft: 500, hard: 1_500 });
     let hashes: Vec<B256> = made.iter().rev().take(3).map(|payload| payload.hash).collect();
     let (mut got, mut gas) = (vec![0u64; hashes.len()], vec![0u64; hashes.len()]);
     let (mut at, mut parts) = (0usize, 0u64);
     while at < hashes.len() {
         let mut data = Vec::new();
         message::encode_get_receipts70(21, got[at], &hashes[at..], &mut data);
-        let answer = worker.answer(&ask(false, message::GET_RECEIPTS, 70, data));
+        let answer = worker.answer(&ask(Kind::Receipts, 70, data));
         if answer.len() > 1_800 {
             stop("partial receipts", format!("{} bytes for a limit of 1500", answer.len()));
         }
         let receipts = message::decode_receipts(&answer, 70).unwrap_or_else(|error| stop("partial receipts", format!("{:?}", error)));
         let (mut blocks, mut lists, mut news) = (receipts.blocks, 0usize, 0u64);
         while let Some(Ok(block)) = blocks.next() {
-            let mut cursor = message::ReceiptCursor::over(&block, 70).unwrap_or_else(|error| stop("partial receipts", format!("{:?}", error)));
+            let mut cursor = message::ReceiptCursor::of(&block).unwrap_or_else(|error| stop("partial receipts", format!("{:?}", error)));
             let here = at + lists;
             if here >= hashes.len() {
                 stop("partial receipts", String::from("more lists than blocks"));
@@ -457,148 +452,41 @@ fn partial_receipts(serving: &Serving, made: &[Payload]) -> u64 {
     parts
 }
 
-fn speed(serving: &Serving, root: &B256) {
-    for checked in [false, true] {
-        let mut worker = Worker::new(serving.clone(), Sizes { check: checked, ..Sizes::usual() });
-        let (mut origin, mut bytes, mut packed, mut squeezed, mut pack_nanos, mut squeeze_nanos) = (ZERO, 0usize, 0usize, 0usize, 0u64, 0u64);
-        let began = Instant::now();
-        let mut answers = Vec::new();
-        for _ in 0..64 {
-            let mut data = Vec::new();
-            snap::message::encode_get_account_range(&snap::message::GetAccountRange { request_id: 5, root: *root, origin, limit: LAST, bytes: 2 << 20 }, &mut data);
-            let answer = worker.answer(&ask(true, snap::message::GET_ACCOUNT_RANGE, 2, data));
-            bytes += answer.len();
-            origin[0] = origin[0].wrapping_add(4);
-            answers.push(answer);
-        }
-        let spent = began.elapsed().as_nanos() as u64;
-        for answer in answers.iter() {
-            let (mut literal, mut tight) = (Vec::new(), Vec::new());
-            let began = Instant::now();
-            elnet::serve::pack_literal(answer, &mut literal);
-            pack_nanos += began.elapsed().as_nanos() as u64;
-            let began = Instant::now();
-            let _ = snappy::compress(answer, &mut tight);
-            squeeze_nanos += began.elapsed().as_nanos() as u64;
-            packed += literal.len();
-            squeezed += tight.len();
-        }
-        let rate = |nanos: u64| bytes as f64 / 1e6 / (nanos.max(1) as f64 / 1e9);
-        println!("SPEED\taccount_range\tchecked={}\tanswers=64\tbytes={}\tbuild_mb_s={:.0}\tliteral_mb_s={:.0}\tliteral_bytes={}\tcompress_mb_s={:.0}\tcompressed_bytes={}", checked, bytes, rate(spent), rate(pack_nanos), packed, rate(squeeze_nanos), squeezed);
-    }
-}
-
-fn body_speed(serving: &Serving, made: &[Payload]) {
-    let mut worker = Worker::new(serving.clone(), Sizes::usual());
-    let hashes: Vec<B256> = made.iter().map(|payload| payload.hash).collect();
-    let (mut bytes, mut squeezed, mut squeeze_nanos, mut pack_nanos) = (0usize, 0usize, 0u64, 0u64);
-    let began = Instant::now();
-    let mut answers = Vec::new();
-    for _ in 0..20 {
-        for some in hashes.chunks(16) {
-            let mut data = Vec::new();
-            message::encode_hash_request(11, some, &mut data);
-            let answer = worker.answer(&ask(false, message::GET_BLOCK_BODIES, 71, data));
-            bytes += answer.len();
-            answers.push(answer);
-        }
-    }
-    let spent = began.elapsed().as_nanos() as u64;
-    for answer in answers.iter() {
-        let (mut literal, mut tight) = (Vec::new(), Vec::new());
-        let began = Instant::now();
-        elnet::serve::pack_literal(answer, &mut literal);
-        pack_nanos += began.elapsed().as_nanos() as u64;
-        let began = Instant::now();
-        let _ = snappy::compress(answer, &mut tight);
-        squeeze_nanos += began.elapsed().as_nanos() as u64;
-        squeezed += tight.len();
-    }
-    let rate = |nanos: u64| bytes as f64 / 1e6 / (nanos.max(1) as f64 / 1e9);
-    println!("SPEED\tbodies\tbytes={}\tbuild_mb_s={:.0}\tliteral_mb_s={:.0}\tcompress_mb_s={:.0}\tcompressed_bytes={}", bytes, rate(spent), rate(pack_nanos), rate(squeeze_nanos), squeezed);
-}
-
 pub fn main(args: Vec<String>) {
     let [datadir, blocks, rounds, dump] = args.as_slice() else { halt::stop("serve_check DATADIR BLOCKS ROUNDS DUMP") };
     let number = |text: &String| text.parse::<u64>().unwrap_or_else(|_| halt::stop(&format!("{} is not a number", text)));
     let (blocks, rounds) = (number(blocks).max(12) as usize, number(rounds));
-    let options = Options {
-        datadir: datadir.clone(),
-        pool_mb: 1024,
-        arena_mb: 1024,
-        value_mb: 64,
-        memo_mb: 64,
-        root_lanes: 4,
-        workers: 4,
-        undo_blocks: 256,
-        persist_every: 1 << 40,
-        rpc_listen: String::from("127.0.0.1:0"),
-        rpc_history_gb: 1,
-        state_history_gb: 1,
-        proof_history_gb: 1,
-        ..Options::default()
-    };
-    let mut config = EthereumConfig::mainnet();
-    let params = config.blobs_at(FIRST_TIME).expect("blob parameters");
-    (config.shanghai, config.cancun, config.prague, config.osaka, config.amsterdam) = (Some(0), Some(0), Some(0), Some(0), Some(0));
-    config.blobs = vec![(0, params)];
-    let mut accounts = world("rewrites", FILLERS, SLOTS);
-    let huge_name = name_of(3, 0);
-    let word = |value: u64| U256::from_u64(value).to_be_bytes();
-    accounts.push(Account { address: huge_name, nonce: 1, balance: U256::ZERO, code: vec![0x00], storage: (0..HUGE).map(|slot| (word(slot), word(slot + 1))).collect() });
-    let people = accounts.len() as u64;
-    let mut parent = header_after(0, [0; 32]);
-    parent.state_root = genesis::state_root(&accounts);
-    let mut first = Vec::new();
-    parent.encode(&mut first);
-    let first_root = parent.state_root;
-    drop(node_of::from_genesis(datadir, EthereumGenesis { config: config.clone(), accounts, header: first.clone() }, ""));
-    let mut start = node_of::from_genesis(datadir, EthereumGenesis { config: config.clone(), accounts: Vec::new(), header: first.clone() }, "");
-    let mut run = node_of::open(&options, &start);
-    let rpc = node_of::serve(&mut run, &mut start, node_of::rpc_config(&options));
-    run.proof_files = rpc.proof_files();
-    run.roots.keep_olds();
-    let serving = rpc.serving();
-    let mut chain = Chain::new(run, start.config, start.header.clone(), options.workers);
-    chain.serve(rpc);
-    let mut kind = kind_of("rewrites");
-    kind.count = TXS;
+    let made_chain::Opened { mut chain, serving, first, .. } = made_chain::open(datadir, FILLERS, HUGE, 1 << 40);
+    let first_root = types::decode_header(&first).expect("a header").state_root;
     let mut made: Vec<Payload> = Vec::new();
     let mut roots: Vec<B256> = Vec::new();
-    let mut extend = |chain: &mut Chain, made: &mut Vec<Payload>, roots: &mut Vec<B256>, most: usize| -> Payload {
-        let before = made.last().map(|payload| payload.header.clone()).unwrap_or(first.clone());
-        let parent = types::decode_header(&before).expect("a header");
-        let all = transactions("rewrites", &kind, FILLERS, SLOTS, made.len());
-        let side = build(chain, &parent, &all[..most]).unwrap_or_else(|_| halt::stop("the side block does not fit"));
-        let payload = build(chain, &parent, &all).unwrap_or_else(|_| halt::stop("the block does not fit"));
-        if chain.take(copy(&payload)) != Ok(Verdict::Valid) || chain.choose(&payload.hash, &[0; 32], &[0; 32]) != Ok(Choice::Valid) {
-            halt::stop("the block was refused");
-        }
+    let extend = |chain: &mut Chain, made: &mut Vec<Payload>, roots: &mut Vec<B256>| -> Payload {
+        let before = made.last().map_or(first.as_slice(), |payload| payload.header.as_slice());
+        let parent = types::decode_header(before).expect("a header");
+        let all = made_chain::transactions(TXS, made.len());
+        let side = made_chain::build(chain, &parent, &all[..TXS / 2]);
+        let payload = made_chain::build(chain, &parent, &all);
+        made_chain::extend(chain, copy(&payload));
         roots.push(types::decode_header(&payload.header).expect("a header").state_root);
-        made.push(copy(&payload));
+        made.push(payload);
         side
     };
     for _ in 0..blocks {
-        extend(&mut chain, &mut made, &mut roots, TXS / 2);
+        extend(&mut chain, &mut made, &mut roots);
     }
     wait_for(&serving, &made[made.len() - 1].hash);
-    if rounds == 0 {
-        for _ in 0..6 {
-            speed(&serving, &roots[roots.len() - 1]);
-        }
-        return;
-    }
     let file = std::fs::File::create(dump).unwrap_or_else(|error| halt::stop(&format!("{}: {}", dump, error)));
     let mut check = Check::new(serving.clone(), Sizes::usual(), Some(file), 600);
     let contracts: Vec<B256> = (0..400).map(|at| keccak::keccak256_20(&name_of(2, at))).collect();
-    let huge = keccak::keccak256_20(&huge_name);
+    let huge = keccak::keccak256_20(&name_of(3, 0));
     let head_root = roots[roots.len() - 1];
     let held: Vec<B256> = roots.iter().rev().take(10).copied().collect();
 
+    let people = FILLERS + made_chain::OTHERS;
     let whole = check.all_accounts(&head_root, 2 << 20).unwrap_or_else(|error| stop("walk", error)).unwrap_or_else(|| stop("walk", String::from("the head state is not served")));
     let again = check.all_accounts(&head_root, 3_000).unwrap_or_else(|error| stop("walk", error)).map_or(0, |all| all.len());
     let older = check.all_accounts(&held[7], 50_000).unwrap_or_else(|error| stop("walk", error)).map_or(0, |all| all.len());
-    if whole.len() as u64 != people + 1 || again != whole.len() || older != whole.len() {
+    if whole.len() != people + 1 || again != whole.len() || older != whole.len() {
         stop("walk", format!("{} accounts at the head, {} in small steps, {} seven blocks back, {} in the first block and the fee taker", whole.len(), again, older, people));
     }
     let slots_now = check.all_slots(&head_root, &huge, 2 << 20).unwrap_or_else(|error| stop("huge storage", error));
@@ -619,7 +507,8 @@ pub fn main(args: Vec<String>) {
     if changed == 0 {
         stop("older account", String::from("no contract changed its storage in nine blocks, so older states were not tested"));
     }
-    println!("CHECK\twalks\taccounts={}\thuge_slots={}\tcontracts_changed={}\tasked={}\tproved={}", whole.len(), HUGE, changed, check.tally.asked, check.tally.proved);
+    let window_bytes = serving.published().references.as_ref().map_or(0, |window| window.bytes());
+    println!("CHECK\twalks\taccounts={}\thuge_slots={}\tcontracts_changed={}\twindow_bytes={}\tasked={}\tproved={}", whole.len(), HUGE, changed, window_bytes, check.tally.asked, check.tally.proved);
 
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
     random_ranges(&mut check, &mut rng, &held, &contracts, &huge, rounds);
@@ -628,7 +517,7 @@ pub fn main(args: Vec<String>) {
         if served && unknown != first_root {
             stop("unknown root", String::from("an answer for a root we do not hold"));
         }
-        let slots = check.worker.answer(&ask(true, snap::message::GET_STORAGE_RANGES, 2, {
+        let slots = check.worker.answer(&ask(Kind::StorageRanges, 2, {
             let mut data = Vec::new();
             snap::message::encode_get_storage_ranges(&snap::message::GetStorageRanges { request_id: 6, root: unknown, accounts: &[huge], origin: None, limit: None, bytes: 1000 }, &mut data);
             data
@@ -643,7 +532,7 @@ pub fn main(args: Vec<String>) {
     let codes: Vec<B256> = codes[..2].iter().copied().chain([snap::account::EMPTY_CODE_HASH]).chain(codes[2..].iter().copied()).collect();
     let mut data = Vec::new();
     snap::message::encode_hash_request(7, &codes, 1 << 20, &mut data);
-    let answer = check.worker.answer(&ask(true, snap::message::GET_BYTE_CODES, 2, data));
+    let answer = check.worker.answer(&ask(Kind::ByteCodes, 2, data));
     let mut found = snap::message::decode_byte_codes(&answer).unwrap_or_else(|error| stop("codes", format!("{:?}", error))).codes;
     let mut seen = 0;
     while let Some(Ok(code)) = found.next() {
@@ -664,14 +553,11 @@ pub fn main(args: Vec<String>) {
     if parts < 6 {
         stop("partial receipts", format!("{} answers for three blocks under a small limit", parts));
     }
-    speed(&serving, &head_root);
-    body_speed(&serving, &made);
 
     let (stopping, asked, proved, refused) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
-    let why: Arc<[AtomicU64; 5]> = Arc::new([AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]);
     let mut readers = Vec::new();
     for seed in 0..2u64 {
-        let (serving, stopping, asked, proved, refused, why) = (serving.clone(), Arc::clone(&stopping), Arc::clone(&asked), Arc::clone(&proved), Arc::clone(&refused), Arc::clone(&why));
+        let (serving, stopping, asked, proved, refused) = (serving.clone(), Arc::clone(&stopping), Arc::clone(&asked), Arc::clone(&proved), Arc::clone(&refused));
         let (contracts, known) = (contracts.clone(), Arc::new(std::sync::Mutex::new(held.clone())));
         let shared = Arc::clone(&known);
         readers.push((
@@ -698,15 +584,12 @@ pub fn main(args: Vec<String>) {
                         Err(error) => stop("while blocks are committed", error),
                     };
                 }
-                for (at, count) in check.worker.nothing.iter().enumerate() {
-                    why[at].fetch_add(*count, Ordering::AcqRel);
-                }
             }),
         ));
     }
     let mut side = None;
     for _ in 0..24 {
-        side = Some(extend(&mut chain, &mut made, &mut roots, TXS / 2));
+        side = Some(extend(&mut chain, &mut made, &mut roots));
         for (known, _) in readers.iter() {
             known.lock().expect("roots").push(roots[roots.len() - 1]);
         }
@@ -743,17 +626,12 @@ pub fn main(args: Vec<String>) {
     if !on_main || on_side || !below || deep != whole.len() {
         stop("after the reorg", format!("head served {} abandoned block served {} parent served {} accounts twenty back {}", on_main, on_side, below, deep));
     }
-    let mut reasons = Vec::new();
-    for (at, name) in crate::serve::WHY_NOTHING.iter().enumerate() {
-        reasons.push(format!("{}={}", name, why[at].load(Ordering::Acquire)));
-    }
     println!(
-        "CHECK\treorg\tflips={}\tasked_meanwhile={}\tproved={}\tempty={}\t{}\thead_served={}\tabandoned_served={}",
+        "CHECK\treorg\tflips={}\tasked_meanwhile={}\tproved={}\tempty={}\thead_served={}\tabandoned_served={}",
         flips,
         asked.load(Ordering::Acquire),
         proved.load(Ordering::Acquire),
         refused.load(Ordering::Acquire),
-        reasons.join("\t"),
         on_main,
         on_side
     );

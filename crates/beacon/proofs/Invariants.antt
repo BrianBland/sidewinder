@@ -1,78 +1,13 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.beacon.crate.given use
-    rules-signers_in-given, hash-hash_pairs-given, hash-hash_refs-given, schema-pack-given, schema-impl-Schema-fields-given, schema-impl-Schema-items_of-given,
-    schema-impl-Schema-climb-given, schema-impl-Schema-subtree_roots-given, schema-impl-Schema-fold_subtrees-given,
-    schema-impl-Schema-push_field_siblings-given, schema-impl-Schema-new-given, schema-depth_for-given
+from Rattle.beacon.crate.given use rules-signers_in-given
 from Rattle.beacon.specs use signers_in
-from RattleGenerated.Prelude use length, take, ℕ, ⊤, ◌*◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use length, take, ◌*◌, ◌-◌, ◌≡◌, ◌≤◌
 
 abbrev pub rules-signers_in {𝓁} : rules-signers_in-given {𝓁, _}
 rules-signers_in = record {
   loop-index = λ now.
     (now.index ≤ length now.bits.now) × (now.count ≡ signers_in (take now.index now.bits.now)) × (now.count ≤ 8 * now.index);
   loop-index-measure = λ now. length now.bits - now.index;
-}
-
-abbrev pub hash-hash_pairs {𝓁} : hash-hash_pairs-given {𝓁, _}
-hash-hash_pairs = record {
-  loop-blocks = λ now. now.at ≤ length now.blocks.now;
-  loop-lane = λ now. ⊤;
-  loop-at = λ now. ⊤;
-}
-
-abbrev pub hash-hash_refs {𝓁} : hash-hash_refs-given {𝓁, _}
-hash-hash_refs = record {
-  loop-blocks = λ now. now.at ≤ length now.blocks.now;
-  loop-lane = λ now. ⊤;
-  loop-at = λ now. ⊤;
-}
-
-abbrev pub schema-pack {𝓁} : schema-pack-given {𝓁, _}
-schema-pack = record {
-  loop-at = λ now. now.at ≤ length now.bytes.now;
-}
-
-abbrev pub schema-impl-Schema-fields {𝓁} : schema-impl-Schema-fields-given {𝓁, _}
-schema-impl-Schema-fields = record {
-  loop-index = λ now. now.at ≤ length now.bytes.now;
-}
-
-abbrev pub schema-impl-Schema-items_of {𝓁} : schema-impl-Schema-items_of-given {𝓁, _}
-schema-impl-Schema-items_of = record {
-  loop-bytes = λ now. now.at ≤ length now.bytes.now;
-  loop-index = λ now. ⊤;
-}
-
-abbrev pub schema-impl-Schema-climb {𝓁} : schema-impl-Schema-climb-given {𝓁, _}
-schema-impl-Schema-climb = record {
-  loop-level = λ now. now.width ≤ length now.layer;
-  loop-pair = λ now. now.width ≤ length now.layer;
-}
-
-abbrev pub schema-impl-Schema-subtree_roots {𝓁} : schema-impl-Schema-subtree_roots-given {𝓁, _}
-schema-impl-Schema-subtree_roots = record {
-  loop-at = λ now. now.at ≤ length now.chunks.now;
-}
-
-abbrev pub schema-impl-Schema-fold_subtrees {𝓁} : schema-impl-Schema-fold_subtrees-given {𝓁, _}
-schema-impl-Schema-fold_subtrees = record {
-  loop-index = λ now. now.index ≤ length now.roots.now;
-}
-
-abbrev pub schema-impl-Schema-push_field_siblings {𝓁} : schema-impl-Schema-push_field_siblings-given {𝓁, _}
-schema-impl-Schema-push_field_siblings = record {
-  loop-field = λ now. (now.start ≤ now.field) × (now.field < length now.roots.now);
-  loop-subtree = λ now. ⊤;
-}
-
-abbrev pub schema-impl-Schema-new {𝓁} : schema-impl-Schema-new-given {𝓁, _}
-schema-impl-Schema-new = record {
-  loop-level = λ now. (length now.zeros ≡ now.level) × (now.level ≤ 65);
-}
-
-abbrev pub schema-depth_for {𝓁} : schema-depth_for-given {𝓁, _}
-schema-depth_for = record {
-  loop-depth = λ now. now.depth ≤ 64;
 }

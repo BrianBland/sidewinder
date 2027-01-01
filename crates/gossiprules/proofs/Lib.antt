@@ -1,48 +1,6 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements
 from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
 from Rattle.gossiprules.crate.needs use bits-covers-returns-then-len-len-goal
@@ -51,114 +9,63 @@ from RattleGenerated.Prelude use List, [], false, length, refl, ℕ, ◌∷◌, 
 from native.List use elements, lengths
 from std.Path use sym
 
-
-
-
-
-
-
-
 from Rattle.gossiprules.crate.needs use
-    attestation-aggregate_before_its_block-aggregator_sets-allowed-goal,
-    attestation-aggregate_before_its_block-timely-timing-allowed-goal,
-    attestation-look_aggregate-after-after_signatures-allowed-goal,
-    attestation-look_aggregate-aggregator_sets-allowed-goal,
+    attestation-look_aggregate-after-after-allowed-goal,
+    attestation-look_aggregate-aggregator_sets-sets-allowed-goal,
     attestation-look_aggregate-committees-allowed-goal,
-    attestation-look_aggregate-index_fault-allowed-goal,
+    attestation-look_aggregate-index_allowed-allowed-goal,
+    attestation-look_aggregate-is_some_and-2-allowed-goal,
+    attestation-look_aggregate-is_some_and-allowed-goal,
     attestation-look_aggregate-known_block-block-allowed-goal,
-    attestation-look_aggregate-timely-timing-allowed-goal,
-    attestation-look_aggregate-without_shuffling-allowed-goal,
-    attestation-look_attestation-after-allowed-goal,
-    attestation-look_attestation-committees-allowed-goal,
-    attestation-look_attestation-index_fault-allowed-goal,
-    attestation-look_attestation-known_block-block-allowed-goal,
-    attestation-look_attestation-without_shuffling-allowed-goal,
-    attestation-vote_before_its_block-timely-timing-allowed-goal,
-    batch-grid-grid_holds-allowed-goal,
-    batch-impl-Batch-holds-g1_add-sum-allowed-goal,
-    batch-impl-Batch-holds-g1_affine_neg-allowed-goal,
+    attestation-look_aggregate-selected-allowed-goal,
+    attestation-look_aggregate-timely-2-allowed-goal,
+    attestation-look_aggregate-timely-allowed-goal,
+    batch-impl-Batch-holds-g1_add-allowed-goal,
     batch-impl-Batch-holds-g1_is_infinity-allowed-goal,
     batch-impl-Batch-holds-g1_to_affine-allowed-goal,
-    batch-impl-Batch-holds-g2_is_infinity-plain-allowed-goal,
+    batch-impl-Batch-holds-g2_is_infinity-degenerate-allowed-goal,
     batch-impl-Batch-holds-g2_to_affine-allowed-goal,
-    batch-impl-Batch-holds-pairing_product_is_one-allowed-goal,
-    batch-impl-Batch-one_holds-g1_affine_neg-allowed-goal,
-    batch-impl-Batch-one_holds-g1_to_affine-allowed-goal,
-    batch-impl-Batch-one_holds-pairing_product_is_one-allowed-goal,
+    batch-impl-Batch-one_holds-vec!g1_to_affine-allowed-goal,
+    batch-impl-Grid-a-holds-grid_holds-allowed-goal,
+    batch-prepare-g1_is_infinity-allowed-goal,
+    batch-prepare-g1_mul_u64-allowed-goal,
+    batch-product_is_one-g1_affine_neg-allowed-goal,
+    batch-product_is_one-pairing_product_is_one-allowed-goal,
     batch-signature_point-g2_affine_from_compressed-point-allowed-goal,
     batch-signature_point-g2_affine_in_subgroup-allowed-goal,
     batch-weighed-g2_add-total-allowed-goal,
     batch-weighed-g2_from_affine-allowed-goal,
     batch-weighed-g2_msm-allowed-goal,
     batch-weighed-g2_mul_u64-allowed-goal,
-    batch-weighted-g1_is_infinity-allowed-goal,
-    batch-weighted-g1_mul_u64-allowed-goal,
-    bid-look_bid-after-allowed-goal,
-    bid-look_bid-builder-allowed-goal,
-    bid-look_bid-builder_exits-allowed-goal,
-    bid-look_bid-builder_pending-pending-allowed-goal,
-    bid-look_bid-decision-dependent-allowed-goal,
-    bid-look_bid-finalized_epoch-allowed-goal,
-    bid-look_bid-fits_head-allowed-goal,
-    bid-look_bid-g1_from_affine-key-allowed-goal,
-    bid-look_bid-slot-allowed-goal,
-    bid-look_bid-status-status-allowed-goal,
     block-look_block-after_block-after-allowed-goal,
     block-look_block-after_fulu-after-allowed-goal,
     block-look_block-finalized_slot-allowed-goal,
+    block-look_block-known_block-allowed-goal,
+    block-look_block-map_err-block-allowed-goal,
     block-look_block-payload-allowed-goal,
     block-look_block-payload-then-not-gloas-allowed-goal,
     block-look_block-status-allowed-goal,
-    claim-impl-CellClaim-holds-column_holds-allowed-goal,
-    column-look_column-expected_proposer-allowed-goal,
+    column-look_column-after-allowed-goal,
     column-look_column-finalized_slot-allowed-goal,
-    column-look_column-lineage-after_signatures-allowed-goal,
+    column-look_column-known_block-allowed-goal,
     column-look_column-look_column-allowed-goal,
-    column-look_column-status-allowed-goal,
     envelope-chain_checks-after-allowed-goal,
+    envelope-chain_checks-any-2-allowed-goal,
+    envelope-chain_checks-any-allowed-goal,
     envelope-chain_checks-bid-allowed-goal,
     envelope-chain_checks-parent-allowed-goal,
     envelope-chain_checks-payload_gas_limit_before-allowed-goal,
     envelope-chain_checks-slot-allowed-goal,
     envelope-look_envelope-finalized_slot-allowed-goal,
-    envelope-look_envelope-status-allowed-goal,
-    envelope-signer-builder-builder-allowed-goal,
+    envelope-look_envelope-known_block-allowed-goal,
     envelope-signer-g1_from_affine-allowed-goal,
     epochs-impl-Committees-add_sums-g1_add_affine-total-allowed-goal,
     epochs-impl-Committees-add_sums-g1_to_affine-allowed-goal,
     epochs-impl-Epochs-key_sum-g1_add_affine-allowed-goal,
     epochs-impl-Epochs-key_sum-g1_add_affine-total-allowed-goal,
     epochs-impl-Epochs-key_sum-g1_neg-allowed-goal,
-    operations-indexed_set-g1_add_affine-total-allowed-goal,
-    operations-indexed_set-validator-allowed-goal,
-    operations-look_attester_slashing-epoch-epoch-allowed-goal,
-    operations-look_attester_slashing-in_range-2-allowed-goal,
-    operations-look_attester_slashing-in_range-allowed-goal,
-    operations-look_attester_slashing-validator-allowed-goal,
-    operations-look_bls_change-g1_from_affine-key-allowed-goal,
-    operations-look_bls_change-validator-allowed-goal,
-    operations-look_exit-epoch-epoch-allowed-goal,
-    operations-look_exit-pending_balance_to_withdraw-allowed-goal,
-    operations-look_exit-validator-allowed-goal,
-    operations-look_proposer_slashing-epoch-allowed-goal,
-    operations-look_proposer_slashing-validator-allowed-goal,
-    operations-point_of-g1_from_affine-allowed-goal,
-    operations-point_of-g1_from_affine-in-Some-allowed-goal,
-    partial-header_checks-expected_proposer-after-allowed-goal,
-    partial-header_checks-finalized_slot-allowed-goal,
-    partial-header_checks-lineage-after-allowed-goal,
-    partial-header_checks-status-allowed-goal,
-    partial-look_partial_column-finalized_slot-allowed-goal,
-    partial-look_partial_column-of_block-allowed-goal,
-    preferences-look_preferences-child_after-allowed-goal,
-    preferences-look_preferences-head-allowed-goal,
-    preferences-look_preferences-slot-allowed-goal,
-    preferences-look_preferences-status-allowed-goal,
+    ptc-look_payload_attestation-attests-allowed-goal,
     ptc-look_payload_attestation-known_block-block-allowed-goal,
-    ptc-look_payload_attestation-signed-2-allowed-goal,
-    ptc-look_payload_attestation-signed-allowed-goal,
-    ptc-look_payload_attestation-slot-allowed-goal,
-    sync-look_contribution-g1_add_affine-total-allowed-goal,
     view-key_of-g1_from_affine-allowed-goal
 from Rattle.gossiprules.specs use unmarked
 from Rattle.std.contracts use collections-hash_map-map-HashMap-read-Hidden
@@ -181,59 +88,38 @@ bits-covers-returns-then-len-len known =
 
 -- Calls into crates that carry no mark yet. Each one is let through by name, so every other goal of these functions stays a goal.
 
-pub attestation-aggregate_before_its_block-aggregator_sets-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → attestation-aggregate_before_its_block-aggregator_sets-allowed-goal {𝓁}
-attestation-aggregate_before_its_block-aggregator_sets-allowed known = λ _ _. unmarked
+pub attestation-look_aggregate-after-after-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → attestation-look_aggregate-after-after-allowed-goal {𝓁}
+attestation-look_aggregate-after-after-allowed known = λ _ _. unmarked
 
-pub attestation-aggregate_before_its_block-timely-timing-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → attestation-aggregate_before_its_block-timely-timing-allowed-goal {𝓁}
-attestation-aggregate_before_its_block-timely-timing-allowed known = λ _ _. unmarked
-
-pub attestation-look_aggregate-after-after_signatures-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → attestation-look_aggregate-after-after_signatures-allowed-goal {𝓁}
-attestation-look_aggregate-after-after_signatures-allowed known = λ _ _. unmarked
-
-pub attestation-look_aggregate-aggregator_sets-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → attestation-look_aggregate-aggregator_sets-allowed-goal {𝓁}
-attestation-look_aggregate-aggregator_sets-allowed known = λ _ _. unmarked
+pub attestation-look_aggregate-aggregator_sets-sets-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → attestation-look_aggregate-aggregator_sets-sets-allowed-goal {𝓁}
+attestation-look_aggregate-aggregator_sets-sets-allowed known = λ _ _. unmarked
 
 pub attestation-look_aggregate-committees-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → attestation-look_aggregate-committees-allowed-goal {𝓁}
 attestation-look_aggregate-committees-allowed known = λ _ _. unmarked
 
-pub attestation-look_aggregate-index_fault-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → attestation-look_aggregate-index_fault-allowed-goal {𝓁}
-attestation-look_aggregate-index_fault-allowed known = λ _ _. unmarked
+pub attestation-look_aggregate-index_allowed-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → attestation-look_aggregate-index_allowed-allowed-goal {𝓁}
+attestation-look_aggregate-index_allowed-allowed known = λ _ _. unmarked
+
+pub attestation-look_aggregate-is_some_and-2-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → attestation-look_aggregate-is_some_and-2-allowed-goal {𝓁}
+attestation-look_aggregate-is_some_and-2-allowed known = λ _ _. unmarked
+
+pub attestation-look_aggregate-is_some_and-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → attestation-look_aggregate-is_some_and-allowed-goal {𝓁}
+attestation-look_aggregate-is_some_and-allowed known = λ _ _. unmarked
 
 pub attestation-look_aggregate-known_block-block-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → attestation-look_aggregate-known_block-block-allowed-goal {𝓁}
 attestation-look_aggregate-known_block-block-allowed known = λ _ _. unmarked
 
-pub attestation-look_aggregate-timely-timing-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → attestation-look_aggregate-timely-timing-allowed-goal {𝓁}
-attestation-look_aggregate-timely-timing-allowed known = λ _ _. unmarked
+pub attestation-look_aggregate-selected-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → attestation-look_aggregate-selected-allowed-goal {𝓁}
+attestation-look_aggregate-selected-allowed known = λ _ _. unmarked
 
-pub attestation-look_aggregate-without_shuffling-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → attestation-look_aggregate-without_shuffling-allowed-goal {𝓁}
-attestation-look_aggregate-without_shuffling-allowed known = λ _ _. unmarked
+pub attestation-look_aggregate-timely-2-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → attestation-look_aggregate-timely-2-allowed-goal {𝓁}
+attestation-look_aggregate-timely-2-allowed known = λ _ _. unmarked
 
-pub attestation-look_attestation-after-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → attestation-look_attestation-after-allowed-goal {𝓁}
-attestation-look_attestation-after-allowed known = λ _ _. unmarked
+pub attestation-look_aggregate-timely-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → attestation-look_aggregate-timely-allowed-goal {𝓁}
+attestation-look_aggregate-timely-allowed known = λ _ _. unmarked
 
-pub attestation-look_attestation-committees-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → attestation-look_attestation-committees-allowed-goal {𝓁}
-attestation-look_attestation-committees-allowed known = λ _ _. unmarked
-
-pub attestation-look_attestation-index_fault-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → attestation-look_attestation-index_fault-allowed-goal {𝓁}
-attestation-look_attestation-index_fault-allowed known = λ _ _. unmarked
-
-pub attestation-look_attestation-known_block-block-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → attestation-look_attestation-known_block-block-allowed-goal {𝓁}
-attestation-look_attestation-known_block-block-allowed known = λ _ _. unmarked
-
-pub attestation-look_attestation-without_shuffling-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → attestation-look_attestation-without_shuffling-allowed-goal {𝓁}
-attestation-look_attestation-without_shuffling-allowed known = λ _ _. unmarked
-
-pub attestation-vote_before_its_block-timely-timing-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → attestation-vote_before_its_block-timely-timing-allowed-goal {𝓁}
-attestation-vote_before_its_block-timely-timing-allowed known = λ _ _. unmarked
-
-pub batch-grid-grid_holds-allowed {𝓁} : batch-grid-grid_holds-allowed-goal {𝓁}
-batch-grid-grid_holds-allowed known = λ _. unmarked
-
-pub batch-impl-Batch-holds-g1_add-sum-allowed {𝓁} : batch-impl-Batch-holds-g1_add-sum-allowed-goal {𝓁}
-batch-impl-Batch-holds-g1_add-sum-allowed known = λ _. unmarked
-
-pub batch-impl-Batch-holds-g1_affine_neg-allowed {𝓁} : batch-impl-Batch-holds-g1_affine_neg-allowed-goal {𝓁}
-batch-impl-Batch-holds-g1_affine_neg-allowed known = λ _. unmarked
+pub batch-impl-Batch-holds-g1_add-allowed {𝓁} : batch-impl-Batch-holds-g1_add-allowed-goal {𝓁}
+batch-impl-Batch-holds-g1_add-allowed known = λ _. unmarked
 
 pub batch-impl-Batch-holds-g1_is_infinity-allowed {𝓁} : batch-impl-Batch-holds-g1_is_infinity-allowed-goal {𝓁}
 batch-impl-Batch-holds-g1_is_infinity-allowed known = λ _. unmarked
@@ -241,23 +127,29 @@ batch-impl-Batch-holds-g1_is_infinity-allowed known = λ _. unmarked
 pub batch-impl-Batch-holds-g1_to_affine-allowed {𝓁} : batch-impl-Batch-holds-g1_to_affine-allowed-goal {𝓁}
 batch-impl-Batch-holds-g1_to_affine-allowed known = λ _. unmarked
 
-pub batch-impl-Batch-holds-g2_is_infinity-plain-allowed {𝓁} : batch-impl-Batch-holds-g2_is_infinity-plain-allowed-goal {𝓁}
-batch-impl-Batch-holds-g2_is_infinity-plain-allowed known = λ _. unmarked
+pub batch-impl-Batch-holds-g2_is_infinity-degenerate-allowed {𝓁} : batch-impl-Batch-holds-g2_is_infinity-degenerate-allowed-goal {𝓁}
+batch-impl-Batch-holds-g2_is_infinity-degenerate-allowed known = λ _. unmarked
 
 pub batch-impl-Batch-holds-g2_to_affine-allowed {𝓁} : batch-impl-Batch-holds-g2_to_affine-allowed-goal {𝓁}
 batch-impl-Batch-holds-g2_to_affine-allowed known = λ _. unmarked
 
-pub batch-impl-Batch-holds-pairing_product_is_one-allowed {𝓁} : batch-impl-Batch-holds-pairing_product_is_one-allowed-goal {𝓁}
-batch-impl-Batch-holds-pairing_product_is_one-allowed known = λ _. unmarked
+pub batch-impl-Batch-one_holds-vec!g1_to_affine-allowed {𝓁} : batch-impl-Batch-one_holds-vec!g1_to_affine-allowed-goal {𝓁}
+batch-impl-Batch-one_holds-vec!g1_to_affine-allowed known = λ _. unmarked
 
-pub batch-impl-Batch-one_holds-g1_affine_neg-allowed {𝓁} : batch-impl-Batch-one_holds-g1_affine_neg-allowed-goal {𝓁}
-batch-impl-Batch-one_holds-g1_affine_neg-allowed known = λ _. unmarked
+pub batch-impl-Grid-a-holds-grid_holds-allowed {𝓁} : batch-impl-Grid-a-holds-grid_holds-allowed-goal {𝓁}
+batch-impl-Grid-a-holds-grid_holds-allowed known = λ _. unmarked
 
-pub batch-impl-Batch-one_holds-g1_to_affine-allowed {𝓁} : batch-impl-Batch-one_holds-g1_to_affine-allowed-goal {𝓁}
-batch-impl-Batch-one_holds-g1_to_affine-allowed known = λ _. unmarked
+pub batch-prepare-g1_is_infinity-allowed {𝓁} : batch-prepare-g1_is_infinity-allowed-goal {𝓁}
+batch-prepare-g1_is_infinity-allowed known = λ _. unmarked
 
-pub batch-impl-Batch-one_holds-pairing_product_is_one-allowed {𝓁} : batch-impl-Batch-one_holds-pairing_product_is_one-allowed-goal {𝓁}
-batch-impl-Batch-one_holds-pairing_product_is_one-allowed known = λ _. unmarked
+pub batch-prepare-g1_mul_u64-allowed {𝓁} : batch-prepare-g1_mul_u64-allowed-goal {𝓁}
+batch-prepare-g1_mul_u64-allowed known = λ _. unmarked
+
+pub batch-product_is_one-g1_affine_neg-allowed {𝓁} : batch-product_is_one-g1_affine_neg-allowed-goal {𝓁}
+batch-product_is_one-g1_affine_neg-allowed known = λ _. unmarked
+
+pub batch-product_is_one-pairing_product_is_one-allowed {𝓁} : batch-product_is_one-pairing_product_is_one-allowed-goal {𝓁}
+batch-product_is_one-pairing_product_is_one-allowed known = λ _. unmarked
 
 pub batch-signature_point-g2_affine_from_compressed-point-allowed {𝓁} : batch-signature_point-g2_affine_from_compressed-point-allowed-goal {𝓁}
 batch-signature_point-g2_affine_from_compressed-point-allowed known = λ _. unmarked
@@ -277,42 +169,6 @@ batch-weighed-g2_msm-allowed known = λ _. unmarked
 pub batch-weighed-g2_mul_u64-allowed {𝓁} : batch-weighed-g2_mul_u64-allowed-goal {𝓁}
 batch-weighed-g2_mul_u64-allowed known = λ _. unmarked
 
-pub batch-weighted-g1_is_infinity-allowed {𝓁} : batch-weighted-g1_is_infinity-allowed-goal {𝓁}
-batch-weighted-g1_is_infinity-allowed known = λ _. unmarked
-
-pub batch-weighted-g1_mul_u64-allowed {𝓁} : batch-weighted-g1_mul_u64-allowed-goal {𝓁}
-batch-weighted-g1_mul_u64-allowed known = λ _. unmarked
-
-pub bid-look_bid-after-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → bid-look_bid-after-allowed-goal {𝓁}
-bid-look_bid-after-allowed known = λ _ _. unmarked
-
-pub bid-look_bid-builder-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → bid-look_bid-builder-allowed-goal {𝓁}
-bid-look_bid-builder-allowed known = λ _ _. unmarked
-
-pub bid-look_bid-builder_exits-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → bid-look_bid-builder_exits-allowed-goal {𝓁}
-bid-look_bid-builder_exits-allowed known = λ _ _. unmarked
-
-pub bid-look_bid-builder_pending-pending-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → bid-look_bid-builder_pending-pending-allowed-goal {𝓁}
-bid-look_bid-builder_pending-pending-allowed known = λ _ _. unmarked
-
-pub bid-look_bid-decision-dependent-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → bid-look_bid-decision-dependent-allowed-goal {𝓁}
-bid-look_bid-decision-dependent-allowed known = λ _ _. unmarked
-
-pub bid-look_bid-finalized_epoch-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → bid-look_bid-finalized_epoch-allowed-goal {𝓁}
-bid-look_bid-finalized_epoch-allowed known = λ _ _. unmarked
-
-pub bid-look_bid-fits_head-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → bid-look_bid-fits_head-allowed-goal {𝓁}
-bid-look_bid-fits_head-allowed known = λ _ _. unmarked
-
-pub bid-look_bid-g1_from_affine-key-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → bid-look_bid-g1_from_affine-key-allowed-goal {𝓁}
-bid-look_bid-g1_from_affine-key-allowed known = λ _ _. unmarked
-
-pub bid-look_bid-slot-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → bid-look_bid-slot-allowed-goal {𝓁}
-bid-look_bid-slot-allowed known = λ _ _. unmarked
-
-pub bid-look_bid-status-status-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → bid-look_bid-status-status-allowed-goal {𝓁}
-bid-look_bid-status-status-allowed known = λ _ _. unmarked
-
 pub block-look_block-after_block-after-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → block-look_block-after_block-after-allowed-goal {𝓁}
 block-look_block-after_block-after-allowed known = λ _ _. unmarked
 
@@ -321,6 +177,12 @@ block-look_block-after_fulu-after-allowed known = λ _ _. unmarked
 
 pub block-look_block-finalized_slot-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → block-look_block-finalized_slot-allowed-goal {𝓁}
 block-look_block-finalized_slot-allowed known = λ _ _. unmarked
+
+pub block-look_block-known_block-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → block-look_block-known_block-allowed-goal {𝓁}
+block-look_block-known_block-allowed known = λ _ _. unmarked
+
+pub block-look_block-map_err-block-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → block-look_block-map_err-block-allowed-goal {𝓁}
+block-look_block-map_err-block-allowed known = λ _ _. unmarked
 
 pub block-look_block-payload-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → block-look_block-payload-allowed-goal {𝓁}
 block-look_block-payload-allowed known = λ _ _. unmarked
@@ -331,26 +193,26 @@ block-look_block-payload-then-not-gloas-allowed known = λ _ _. unmarked
 pub block-look_block-status-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → block-look_block-status-allowed-goal {𝓁}
 block-look_block-status-allowed known = λ _ _. unmarked
 
-pub claim-impl-CellClaim-holds-column_holds-allowed {𝓁} : claim-impl-CellClaim-holds-column_holds-allowed-goal {𝓁}
-claim-impl-CellClaim-holds-column_holds-allowed known = λ _. unmarked
-
-pub column-look_column-expected_proposer-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → column-look_column-expected_proposer-allowed-goal {𝓁}
-column-look_column-expected_proposer-allowed known = λ _ _. unmarked
+pub column-look_column-after-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → column-look_column-after-allowed-goal {𝓁}
+column-look_column-after-allowed known = λ _ _. unmarked
 
 pub column-look_column-finalized_slot-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → column-look_column-finalized_slot-allowed-goal {𝓁}
 column-look_column-finalized_slot-allowed known = λ _ _. unmarked
 
-pub column-look_column-lineage-after_signatures-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → column-look_column-lineage-after_signatures-allowed-goal {𝓁}
-column-look_column-lineage-after_signatures-allowed known = λ _ _. unmarked
+pub column-look_column-known_block-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → column-look_column-known_block-allowed-goal {𝓁}
+column-look_column-known_block-allowed known = λ _ _. unmarked
 
 pub column-look_column-look_column-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → column-look_column-look_column-allowed-goal {𝓁}
 column-look_column-look_column-allowed known = λ _ _. unmarked
 
-pub column-look_column-status-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → column-look_column-status-allowed-goal {𝓁}
-column-look_column-status-allowed known = λ _ _. unmarked
-
 pub envelope-chain_checks-after-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → envelope-chain_checks-after-allowed-goal {𝓁}
 envelope-chain_checks-after-allowed known = λ _ _. unmarked
+
+pub envelope-chain_checks-any-2-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → envelope-chain_checks-any-2-allowed-goal {𝓁}
+envelope-chain_checks-any-2-allowed known = λ _ _. unmarked
+
+pub envelope-chain_checks-any-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → envelope-chain_checks-any-allowed-goal {𝓁}
+envelope-chain_checks-any-allowed known = λ _ _. unmarked
 
 pub envelope-chain_checks-bid-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → envelope-chain_checks-bid-allowed-goal {𝓁}
 envelope-chain_checks-bid-allowed known = λ _ _. unmarked
@@ -367,11 +229,8 @@ envelope-chain_checks-slot-allowed known = λ _ _. unmarked
 pub envelope-look_envelope-finalized_slot-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → envelope-look_envelope-finalized_slot-allowed-goal {𝓁}
 envelope-look_envelope-finalized_slot-allowed known = λ _ _. unmarked
 
-pub envelope-look_envelope-status-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → envelope-look_envelope-status-allowed-goal {𝓁}
-envelope-look_envelope-status-allowed known = λ _ _. unmarked
-
-pub envelope-signer-builder-builder-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → envelope-signer-builder-builder-allowed-goal {𝓁}
-envelope-signer-builder-builder-allowed known = λ _ _. unmarked
+pub envelope-look_envelope-known_block-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → envelope-look_envelope-known_block-allowed-goal {𝓁}
+envelope-look_envelope-known_block-allowed known = λ _ _. unmarked
 
 pub envelope-signer-g1_from_affine-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → envelope-signer-g1_from_affine-allowed-goal {𝓁}
 envelope-signer-g1_from_affine-allowed known = λ _ _. unmarked
@@ -391,95 +250,11 @@ epochs-impl-Epochs-key_sum-g1_add_affine-total-allowed known = λ _. unmarked
 pub epochs-impl-Epochs-key_sum-g1_neg-allowed {𝓁} : epochs-impl-Epochs-key_sum-g1_neg-allowed-goal {𝓁}
 epochs-impl-Epochs-key_sum-g1_neg-allowed known = λ _. unmarked
 
-pub operations-indexed_set-g1_add_affine-total-allowed {𝓁} : operations-indexed_set-g1_add_affine-total-allowed-goal {𝓁}
-operations-indexed_set-g1_add_affine-total-allowed known = λ _ _. unmarked
-
-pub operations-indexed_set-validator-allowed {𝓁} : operations-indexed_set-validator-allowed-goal {𝓁}
-operations-indexed_set-validator-allowed known = λ _ _. unmarked
-
-pub operations-look_attester_slashing-epoch-epoch-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → operations-look_attester_slashing-epoch-epoch-allowed-goal {𝓁}
-operations-look_attester_slashing-epoch-epoch-allowed known = λ _ _. unmarked
-
-pub operations-look_attester_slashing-in_range-2-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → operations-look_attester_slashing-in_range-2-allowed-goal {𝓁}
-operations-look_attester_slashing-in_range-2-allowed known = λ _ _. unmarked
-
-pub operations-look_attester_slashing-in_range-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → operations-look_attester_slashing-in_range-allowed-goal {𝓁}
-operations-look_attester_slashing-in_range-allowed known = λ _ _. unmarked
-
-pub operations-look_attester_slashing-validator-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → operations-look_attester_slashing-validator-allowed-goal {𝓁}
-operations-look_attester_slashing-validator-allowed known = λ _ _. unmarked
-
-pub operations-look_bls_change-g1_from_affine-key-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → operations-look_bls_change-g1_from_affine-key-allowed-goal {𝓁}
-operations-look_bls_change-g1_from_affine-key-allowed known = λ _ _. unmarked
-
-pub operations-look_bls_change-validator-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → operations-look_bls_change-validator-allowed-goal {𝓁}
-operations-look_bls_change-validator-allowed known = λ _ _. unmarked
-
-pub operations-look_exit-epoch-epoch-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → operations-look_exit-epoch-epoch-allowed-goal {𝓁}
-operations-look_exit-epoch-epoch-allowed known = λ _ _. unmarked
-
-pub operations-look_exit-pending_balance_to_withdraw-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → operations-look_exit-pending_balance_to_withdraw-allowed-goal {𝓁}
-operations-look_exit-pending_balance_to_withdraw-allowed known = λ _ _. unmarked
-
-pub operations-look_exit-validator-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → operations-look_exit-validator-allowed-goal {𝓁}
-operations-look_exit-validator-allowed known = λ _ _. unmarked
-
-pub operations-look_proposer_slashing-epoch-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → operations-look_proposer_slashing-epoch-allowed-goal {𝓁}
-operations-look_proposer_slashing-epoch-allowed known = λ _ _. unmarked
-
-pub operations-look_proposer_slashing-validator-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → operations-look_proposer_slashing-validator-allowed-goal {𝓁}
-operations-look_proposer_slashing-validator-allowed known = λ _ _. unmarked
-
-pub operations-point_of-g1_from_affine-allowed {𝓁} : operations-point_of-g1_from_affine-allowed-goal {𝓁}
-operations-point_of-g1_from_affine-allowed known = λ _. unmarked
-
-pub operations-point_of-g1_from_affine-in-Some-allowed {𝓁} : operations-point_of-g1_from_affine-in-Some-allowed-goal {𝓁}
-operations-point_of-g1_from_affine-in-Some-allowed known = λ _. unmarked
-
-pub partial-header_checks-expected_proposer-after-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → partial-header_checks-expected_proposer-after-allowed-goal {𝓁}
-partial-header_checks-expected_proposer-after-allowed known = λ _ _. unmarked
-
-pub partial-header_checks-finalized_slot-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → partial-header_checks-finalized_slot-allowed-goal {𝓁}
-partial-header_checks-finalized_slot-allowed known = λ _ _. unmarked
-
-pub partial-header_checks-lineage-after-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → partial-header_checks-lineage-after-allowed-goal {𝓁}
-partial-header_checks-lineage-after-allowed known = λ _ _. unmarked
-
-pub partial-header_checks-status-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → partial-header_checks-status-allowed-goal {𝓁}
-partial-header_checks-status-allowed known = λ _ _. unmarked
-
-pub partial-look_partial_column-finalized_slot-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → partial-look_partial_column-finalized_slot-allowed-goal {𝓁}
-partial-look_partial_column-finalized_slot-allowed known = λ _ _. unmarked
-
-pub partial-look_partial_column-of_block-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → partial-look_partial_column-of_block-allowed-goal {𝓁}
-partial-look_partial_column-of_block-allowed known = λ _ _. unmarked
-
-pub preferences-look_preferences-child_after-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → preferences-look_preferences-child_after-allowed-goal {𝓁}
-preferences-look_preferences-child_after-allowed known = λ _ _. unmarked
-
-pub preferences-look_preferences-head-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → preferences-look_preferences-head-allowed-goal {𝓁}
-preferences-look_preferences-head-allowed known = λ _ _. unmarked
-
-pub preferences-look_preferences-slot-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → preferences-look_preferences-slot-allowed-goal {𝓁}
-preferences-look_preferences-slot-allowed known = λ _ _. unmarked
-
-pub preferences-look_preferences-status-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → preferences-look_preferences-status-allowed-goal {𝓁}
-preferences-look_preferences-status-allowed known = λ _ _. unmarked
+pub ptc-look_payload_attestation-attests-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → ptc-look_payload_attestation-attests-allowed-goal {𝓁}
+ptc-look_payload_attestation-attests-allowed known = λ _ _. unmarked
 
 pub ptc-look_payload_attestation-known_block-block-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → ptc-look_payload_attestation-known_block-block-allowed-goal {𝓁}
 ptc-look_payload_attestation-known_block-block-allowed known = λ _ _. unmarked
-
-pub ptc-look_payload_attestation-signed-2-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → ptc-look_payload_attestation-signed-2-allowed-goal {𝓁}
-ptc-look_payload_attestation-signed-2-allowed known = λ _ _. unmarked
-
-pub ptc-look_payload_attestation-signed-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → ptc-look_payload_attestation-signed-allowed-goal {𝓁}
-ptc-look_payload_attestation-signed-allowed known = λ _ _. unmarked
-
-pub ptc-look_payload_attestation-slot-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → ptc-look_payload_attestation-slot-allowed-goal {𝓁}
-ptc-look_payload_attestation-slot-allowed known = λ _ _. unmarked
-
-pub sync-look_contribution-g1_add_affine-total-allowed {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → sync-look_contribution-g1_add_affine-total-allowed-goal {𝓁}
-sync-look_contribution-g1_add_affine-total-allowed known = λ _ _. unmarked
 
 pub view-key_of-g1_from_affine-allowed {𝓁} : view-key_of-g1_from_affine-allowed-goal {𝓁}
 view-key_of-g1_from_affine-allowed known = λ _. unmarked

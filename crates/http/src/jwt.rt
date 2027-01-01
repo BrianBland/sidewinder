@@ -1,0 +1,113 @@
+#![dialect(Rust)]
+use crate::head::trim;
+use crate::ws::sextet;
+
+const SECRET_BYTES: usize = 32;
+const MAX_IAT_DRIFT_SECONDS: u64 = 60;
+const EXP_GRACE_SECONDS: u64 = 60;
+const MAX_TOKEN_BYTES: usize = 2048;
+const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error {
+    Malformed,
+    BadEncoding,
+    BadHeader,
+    UnsupportedAlgorithm,
+    BadSignature,
+    BadClaims,
+    StaleIat,
+    Expired,
+    SecretLength,
+    SecretDigit,
+}
+
+const BLANKS: &[u8] = b" \t\n\r\x0b\x0c";
+
+pub fn parse_secret(text: &[u8]) -> Result<[u8; 32], Error> {
+    let digits = hex::strip_prefix(trim(text, BLANKS));
+    if digits.len() != SECRET_BYTES * 2 {
+        return Err(Error::SecretLength);
+    }
+    let mut secret = [0u8; 32];
+    match hex::decode_to_slice(digits, &mut secret) {
+        Ok(()) => Ok(secret),
+        Err(_) => Err(Error::SecretDigit),
+    }
+}
+
+pub(crate) fn base64url_decode(input: &[u8]) -> Option<Vec<u8>> {
+    if input.len() % 4 == 1 {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut accumulator: u32 = 0;
+    let mut bits: u32 = 0;
+    for byte in input.iter() {
+        accumulator = ((accumulator << 6) | (sextet(ALPHABET, *byte)? as u32)) & 0xffff;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((accumulator >> bits) as u8);
+        }
+    }
+    let leftover = accumulator & (1u32 << bits).wrapping_sub(1);
+    if leftover == 0 { Some(out) } else { None }
+}
+
+fn constant_time_equals(left: &[u8; 32], right: &[u8; 32]) -> bool {
+    left.iter().zip(right.iter()).fold(0u8, |difference, (one, other)| difference | (one ^ other)) == 0
+}
+
+pub fn bearer_token(authorization: &[u8]) -> Option<&[u8]> {
+    match authorization.split_at_checked(7) {
+        Some((b"Bearer ", token)) => Some(trim(token, BLANKS)),
+        _ => None,
+    }
+}
+
+fn split_dot(text: &[u8]) -> Option<(&[u8], &[u8])> {
+    let at = text.iter().position(|byte| *byte == b'.')?;
+    Some((text.get(..at)?, text.get(at + 1..)?))
+}
+
+fn check_header(text: &[u8]) -> Result<(), Error> {
+    let Ok(header) = json::Document::parse_with_max_depth(text, 4) else { return Err(Error::BadHeader) };
+    match header.root().get(b"alg") {
+        Some(algorithm) if algorithm.str_equals(b"HS256") => Ok(()),
+        Some(algorithm) if algorithm.kind() == json::Kind::String => Err(Error::UnsupportedAlgorithm),
+        _ => Err(Error::BadHeader),
+    }
+}
+
+pub fn validate(secret: &[u8; 32], token: &[u8], now: u64) -> Result<(), Error> {
+    if token.len() > MAX_TOKEN_BYTES {
+        return Err(Error::Malformed);
+    }
+    let (header, rest) = split_dot(token).ok_or(Error::Malformed)?;
+    let (claims, signature) = split_dot(rest).ok_or(Error::Malformed)?;
+    if split_dot(signature).is_some() {
+        return Err(Error::Malformed);
+    }
+    check_header(base64url_decode(header).ok_or(Error::BadEncoding)?.as_slice())?;
+    let signature = base64url_decode(signature).ok_or(Error::BadEncoding)?;
+    let Some((presented, [])) = signature.split_first_chunk::<32>() else { return Err(Error::BadSignature) };
+    let signed = token.get(..header.len().saturating_add(claims.len()).saturating_add(1)).ok_or(Error::Malformed)?;
+    if !constant_time_equals(&hmac::hmac_sha256(secret.as_slice(), signed), presented) {
+        return Err(Error::BadSignature);
+    }
+    let claims = base64url_decode(claims).ok_or(Error::BadEncoding)?;
+    let Ok(document) = json::Document::parse_with_max_depth(claims.as_slice(), 8) else { return Err(Error::BadClaims) };
+    let iat = document.root().get(b"iat").and_then(|value| value.as_u64()).ok_or(Error::BadClaims)?;
+    if now.abs_diff(iat) > MAX_IAT_DRIFT_SECONDS {
+        return Err(Error::StaleIat);
+    }
+    match document.root().get(b"exp").filter(|value| !value.is_null()) {
+        None => Ok(()),
+        Some(value) => match value.as_u64() {
+            Some(exp) if exp.saturating_add(EXP_GRACE_SECONDS) >= now => Ok(()),
+            Some(_) => Err(Error::Expired),
+            None => Err(Error::BadClaims),
+        },
+    }
+}

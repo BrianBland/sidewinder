@@ -1,7 +1,6 @@
 #![dialect(Rust)]
 #![never_panics]
 
-mod bits;
 mod decode;
 mod dictionary;
 mod huffman;
@@ -26,6 +25,12 @@ pub enum Error {
     InvalidDictionaryReference,
     MetaBlockLengthExceeded,
     OutputLimit,
+}
+
+impl From<lsbits::Truncated> for Error {
+    fn from(_: lsbits::Truncated) -> Error {
+        Error::Truncated
+    }
 }
 
 pub fn decompress(input: &[u8], limit: usize, output: &mut Vec<u8>) -> Result<usize, Error> {

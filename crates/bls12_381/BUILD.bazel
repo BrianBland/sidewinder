@@ -2,7 +2,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "bls12_381",
-    deps = ["@rattle//library/std"],
+    deps = ["@rattle//library/std", "//crates/modinv"],
 )
 
 rattle_test(

@@ -3,7 +3,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 rattle_library(
     name = "brotli",
     unproved_tests = ["tests", "vectors"],
-    deps = ["@rattle//library/std"],
+    deps = ["@rattle//library/std", "//crates/lsbits"],
 )
 
 rattle_test(

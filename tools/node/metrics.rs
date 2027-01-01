@@ -1,6 +1,8 @@
 use meter::{Counter, Gauge, Histogram, Kind, Page, Service};
 use node::ExecHeader;
 
+use crate::run::place;
+
 const COMMIT: &str = match option_env!("SW_BUILD_COMMIT") {
     Some(commit) => commit,
     None => "unknown",
@@ -23,16 +25,15 @@ pub static RECEIVE_TO_COMMIT: Histogram = Histogram::new(ARRIVAL);
 static EXECUTION: Histogram = Histogram::new(WORK);
 static STATE_ROOT: Histogram = Histogram::new(WORK);
 static COMMITTING: Histogram = Histogram::new(WORK);
-pub static DIVERGENCES: Counter = Counter::new();
 pub static WRONG_BLOCKS: Counter = Counter::new();
 static ETH_PEERS: Gauge = Gauge::new();
 static GOSSIP_PEERS: Gauge = Gauge::new();
 static ETH_BLOCKS: Counter = Counter::new();
 static GOSSIP_BLOCKS: Counter = Counter::new();
 static ETH_BYTES: Counter = Counter::new();
-static PEER_REQUESTS: [Counter; elnet::serve::KINDS] = [Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new()];
-static PEER_ANSWERS: [Counter; elnet::serve::KINDS] = [Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new()];
-static PEER_EMPTY: [Counter; elnet::serve::KINDS] = [Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new()];
+static PEER_REQUESTS: [Counter; elnet::serve::KINDS] = [const { Counter::new() }; elnet::serve::KINDS];
+static PEER_ANSWERS: [Counter; elnet::serve::KINDS] = [const { Counter::new() }; elnet::serve::KINDS];
+static PEER_EMPTY: [Counter; elnet::serve::KINDS] = [const { Counter::new() }; elnet::serve::KINDS];
 static PEER_REFUSED: Counter = Counter::new();
 static PEER_FLOODS: Counter = Counter::new();
 static PEER_STALLED: Counter = Counter::new();
@@ -49,6 +50,8 @@ const LEFT: [&str; 8] = ["peer_left", "timeout", "flood", "stalled", "useless", 
 static PEER_LEFT: [Counter; 8] = [Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new()];
 static PAGE_HITS: Counter = Counter::new();
 static PAGE_MISSES: Counter = Counter::new();
+static VALUES_RESTORED: Counter = Counter::new();
+static VALUES_REFUSED: Counter = Counter::new();
 static WAL_BYTES: Counter = Counter::new();
 static CHECKPOINTS: Counter = Counter::new();
 static CHECKPOINT_NANOS: Counter = Counter::new();
@@ -57,10 +60,6 @@ static JIT_CODE_BYTES: Gauge = Gauge::new();
 static JIT_SWAPS: Counter = Counter::new();
 static POOL_TRANSACTIONS: Gauge = Gauge::new();
 pub static PAYLOADS_BUILT: Counter = Counter::new();
-static PAYLOAD_JOBS: Counter = Counter::new();
-static PAYLOADS_FETCHED: Counter = Counter::new();
-static PAYLOAD_FIRST: Gauge = Gauge::new();
-static PAYLOAD_IMPROVE: Gauge = Gauge::new();
 static POOL_QUEUED: Gauge = Gauge::new();
 static POOL_BLOBS: Gauge = Gauge::new();
 static POOL_BYTES: Gauge = Gauge::new();
@@ -79,9 +78,6 @@ pub static RPC_HISTORY_DROPPED: Counter = Counter::new();
 static STATE_HISTORY_OLDEST: Gauge = Gauge::new();
 static STATE_HISTORY_BYTES: Gauge = Gauge::new();
 pub static STATE_HISTORY_GAPS: Counter = Counter::new();
-static PROOF_HISTORY_OLDEST: Gauge = Gauge::new();
-static PROOF_HISTORY_BYTES: Gauge = Gauge::new();
-pub static PROOF_HISTORY_GAPS: Counter = Counter::new();
 
 pub fn head(number: u64, timestamp: Option<u64>) {
     HEAD_BLOCK.set(Some(number));
@@ -104,8 +100,10 @@ pub fn committed(header: &ExecHeader, phase: [u64; 3], prebuilt: bool, store: &c
     COMMITTING.observe(phase[2]);
     PAGE_HITS.set_total(store.page_hits);
     PAGE_MISSES.set_total(store.page_misses);
+    VALUES_RESTORED.set_total(store.hot_restored);
+    VALUES_REFUSED.set_total(store.hot_refused);
     WAL_BYTES.set_total(store.wal_bytes);
-    CHECKPOINTS.set_total(store.background_checkpoints);
+    CHECKPOINTS.set_total(store.checkpoints);
     CHECKPOINT_NANOS.set_total(store.background_checkpoint_nanos);
 }
 
@@ -142,17 +140,18 @@ pub fn peer_left(reason: &str) {
     }
 }
 
-pub fn nothing_held(kind: usize) {
-    if let Some(counter) = PEER_EMPTY.get(kind) {
+pub fn nothing_held(kind: elnet::Kind) {
+    if let Some(counter) = PEER_EMPTY.get(kind as usize) {
         counter.add(1);
     }
 }
 
 fn by_kind() -> impl Iterator<Item = (&'static str, u64, u64, u64)> {
     let counts = PEER_REQUESTS.iter().zip(&PEER_ANSWERS).zip(&PEER_EMPTY);
-    elnet::serve::KIND_NAMES.iter().zip(counts).map(|(name, ((asked, answered), empty))| (*name, asked.total(), answered.total(), empty.total()))
+    elnet::Kind::ALL.iter().zip(counts).map(|(kind, ((asked, answered), empty))| (kind.named().0, asked.total(), answered.total(), empty.total()))
 }
 
+#[cfg(engine_fixtures)]
 pub fn peer_line() -> String {
     let mut line = String::new();
     for (name, asked, answered, empty) in by_kind() {
@@ -214,9 +213,7 @@ pub fn rollup_pool(pool: &crate::base_pool::Rollup) {
     POOL_UNREAD_REFUSED.set_total(pool.timed_out);
 }
 
-pub fn pool(status: &txpool::Status, counts: &ethmaker::Counts) {
-    let load = |counter: &std::sync::atomic::AtomicU64| counter.load(std::sync::atomic::Ordering::Relaxed);
-    let nanos = |counter: &std::sync::atomic::AtomicU64| Some(load(counter)).filter(|nanos| *nanos > 0);
+pub fn pool(status: &txpool::Status) {
     pooled((status.pending + status.queued) as usize);
     POOL_QUEUED.set(Some(status.queued));
     POOL_BLOBS.set(Some(status.blobs));
@@ -225,11 +222,6 @@ pub fn pool(status: &txpool::Status, counts: &ethmaker::Counts) {
     POOL_REFUSED.set_total(status.refused);
     POOL_REPLACED.set_total(status.replaced);
     POOL_EVICTED.set_total(status.evicted);
-    PAYLOADS_BUILT.set_total(load(&counts.blocks));
-    PAYLOAD_JOBS.set_total(load(&counts.jobs));
-    PAYLOADS_FETCHED.set_total(load(&counts.fetched));
-    PAYLOAD_FIRST.set(nanos(&counts.full_nanos));
-    PAYLOAD_IMPROVE.set(nanos(&counts.improve_nanos));
 }
 
 pub fn rpc_ws_subscriptions(count: usize) {
@@ -248,11 +240,6 @@ pub fn rpc_history(oldest: Option<u64>, bytes: u64) {
 pub fn state_history(oldest: u64, bytes: u64) {
     STATE_HISTORY_OLDEST.set(Some(oldest));
     STATE_HISTORY_BYTES.set(Some(bytes));
-}
-
-pub fn proof_history(oldest: u64, bytes: u64) {
-    PROOF_HISTORY_OLDEST.set(Some(oldest));
-    PROOF_HISTORY_BYTES.set(Some(bytes));
 }
 
 pub fn resident_bytes() -> Option<u64> {
@@ -284,7 +271,6 @@ fn render() -> Vec<u8> {
     page.histogram(b"sidewinder_block_execution_seconds", b"Executing a block.", &EXECUTION);
     page.histogram(b"sidewinder_block_state_root_seconds", b"Computing the state root of a block.", &STATE_ROOT);
     page.histogram(b"sidewinder_block_commit_seconds", b"Writing a block to the log and the store.", &COMMITTING);
-    page.counter(b"sidewinder_parallel_divergences_total", b"Blocks whose parallel execution gave a wrong state root and which were executed again serially.", DIVERGENCES.total());
     page.counter(b"sidewinder_wrong_blocks_total", b"Blocks that could not be executed or whose results differ from their header.", WRONG_BLOCKS.total());
     let peers = [(b"eth".as_slice(), ETH_PEERS.value()), (b"gossip".as_slice(), GOSSIP_PEERS.value())];
     if peers.iter().any(|(_, count)| count.is_some()) {
@@ -339,6 +325,8 @@ fn render() -> Vec<u8> {
     }
     page.counter(b"sidewinder_store_page_hits_total", b"Page lookups the pool of the state store answered.", PAGE_HITS.total());
     page.counter(b"sidewinder_store_page_misses_total", b"Page lookups that had to read the disk.", PAGE_MISSES.total());
+    page.counter(b"sidewinder_store_values_restored_total", b"Hot values taken over from the last clean stop.", VALUES_RESTORED.total());
+    page.counter(b"sidewinder_store_values_refused_total", b"Files of hot values that were damaged or of another state.", VALUES_REFUSED.total());
     page.counter(b"sidewinder_store_wal_bytes_total", b"Bytes appended to the write-ahead log.", WAL_BYTES.total());
     page.counter(b"sidewinder_store_checkpoints_total", b"Background checkpoints finished.", CHECKPOINTS.total());
     page.family(b"sidewinder_store_checkpoint_seconds_total", Kind::Counter, b"Time spent writing background checkpoints.");
@@ -363,12 +351,6 @@ fn render() -> Vec<u8> {
         page.counter(b"sidewinder_pool_unread_refused_total", b"Transactions refused because the account of their sender could not be read in time. Base only.", POOL_UNREAD_REFUSED.total());
     }
     page.counter(b"sidewinder_payloads_built_total", b"Payloads built, in Engine API mode.", PAYLOADS_BUILT.total());
-    page.counter(b"sidewinder_payload_jobs_total", b"Times the consensus client has asked for a payload. Ethereum only.", PAYLOAD_JOBS.total());
-    page.counter(b"sidewinder_payloads_fetched_total", b"Payloads the consensus client has fetched. Ethereum only.", PAYLOADS_FETCHED.total());
-    page.family(b"sidewinder_payload_first_seconds", Kind::Gauge, b"From the last forkchoiceUpdated with attributes to the first full payload. Ethereum only.");
-    page.seconds(b"sidewinder_payload_first_seconds", &[], PAYLOAD_FIRST.value().unwrap_or(0));
-    page.family(b"sidewinder_payload_improve_seconds", Kind::Gauge, b"Time of the last build that made a payload better. Ethereum only.");
-    page.seconds(b"sidewinder_payload_improve_seconds", &[], PAYLOAD_IMPROVE.value().unwrap_or(0));
     page.gauge(b"sidewinder_rpc_ws_subscriptions", b"Active WebSocket subscriptions on the JSON-RPC server.", RPC_WS_SUBSCRIPTIONS.value());
     page.counter(b"sidewinder_rpc_ws_slow_drops_total", b"WebSocket connections closed because their outbound queue overflowed.", RPC_WS_SLOW_DROPS.total());
     page.gauge(b"sidewinder_rpc_history_oldest_block", b"Oldest block the JSON-RPC history has on disk.", RPC_HISTORY_OLDEST.value());
@@ -377,9 +359,6 @@ fn render() -> Vec<u8> {
     page.gauge(b"sidewinder_state_history_oldest_block", b"Oldest block whose state the JSON-RPC server can read.", STATE_HISTORY_OLDEST.value());
     page.gauge(b"sidewinder_state_history_disk_bytes", b"Size of the state history on disk.", STATE_HISTORY_BYTES.value());
     page.counter(b"sidewinder_state_history_gaps_total", b"Times older state was given up for another reason than the disk budget.", STATE_HISTORY_GAPS.total());
-    page.gauge(b"sidewinder_proof_history_oldest_block", b"Oldest block for which the node can answer eth_getProof, if its state is kept too.", PROOF_HISTORY_OLDEST.value());
-    page.gauge(b"sidewinder_proof_history_disk_bytes", b"Size of the proof history on disk.", PROOF_HISTORY_BYTES.value());
-    page.counter(b"sidewinder_proof_history_gaps_total", b"Times proofs at older blocks were given up for another reason than the disk budget.", PROOF_HISTORY_GAPS.total());
     crate::beacon_metrics::write(&mut page);
     page.gauge(b"sidewinder_process_resident_memory_bytes", b"Resident memory of the process.", resident_bytes());
     page.gauge(b"sidewinder_process_swapped_memory_bytes", b"Memory of the process that the system has moved to swap.", swapped_bytes());
@@ -399,23 +378,13 @@ impl meter::Source for Reader {
     }
 }
 
-fn address(spec: &str) -> Option<([u8; 4], u16)> {
-    let (host, port) = spec.rsplit_once(':').unwrap_or(("", spec));
-    let ip = match host {
-        "" | "localhost" => std::net::Ipv4Addr::LOCALHOST,
-        written => written.parse().ok()?,
-    };
-    Some((ip.octets(), port.parse().ok()?))
-}
-
-pub fn serve(spec: &str) -> Result<(), String> {
-    let (ip, port) = address(spec).ok_or_else(|| format!("--metrics-listen {}: must be [IPV4:]PORT", spec))?;
-    let mut service = Service::open(ip, port).map_err(|errno| format!("--metrics-listen {}: errno {}", spec, errno.0))?;
-    println!("I\tmetrics\tlistening\t{}:{}", std::net::Ipv4Addr::from(ip), service.port());
+pub fn serve(ip: [u8; 4], port: u16) -> Result<(), String> {
+    let mut service = Service::open(ip, port).map_err(|errno| format!("--metrics {}: {}", place(ip, port), std::io::Error::from_raw_os_error(errno.0)))?;
+    news!("I\tmetrics\tlistening\t{}", place(ip, service.port()));
     let body = move || {
         let _ = sysraw::thread::set_nice(0, SERVING_NICE);
         while service.poll(&mut Reader, POLL_MILLIS).is_ok() {}
-        eprintln!("E\tmetrics\tstopped");
+        crate::say::alarm("E\tmetrics\tstopped");
     };
-    std::thread::Builder::new().name(String::from("metrics")).spawn(body).map(|_| ()).map_err(|error| format!("metrics thread {}", error))
+    crate::worker::spawn("metrics", body).map(drop)
 }

@@ -2,7 +2,8 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "gossiprules",
-    unproved_tests = ["edges", "model", "tests"],
+    crate_features = ["rattle"],
+    unproved_tests = ["tests"],
     deps = [
         "@rattle//library/std",
         "//crates/beacon",
@@ -19,5 +20,6 @@ rattle_test(
     name = "gossiprules_test",
     size = "medium",
     crate = ":gossiprules",
+    crate_features = ["rattle"],
     proved = False,
 )

@@ -1,18 +1,16 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.std.contracts use collections-hash_set-HashSet-read-Hidden as Sets
-from Rattle.std.contracts use collections-hash_map-map-HashMap-read-Hidden as Maps
 from Rattle.evm.crate.given use
     analysis-analyze-given, analysis-ranks_of-given, analysis-scan-given, analysis-without_unknown-given,
     journal-account-impl-Account-cut-given, journal-account-impl-Account-settle-given, journal-account-seek-given,
     journal-diff-diff_of-given, journal-diff-written-given, journal-world-cool-given,
-    journal-impl-Journal-D-has_collision-given, journal-impl-Past-a-undone-given, journal-merge-dry-given, journal-merge-merge-given, journal-merge-place_of-given, journal-merge-rewrite-given,
+    journal-impl-Journal-D-has_collision-given, journal-merge-dry-given, journal-merge-merge-given, journal-merge-place_of-given, journal-merge-rewrite-given,
     journal-merge-rewrite_all-given, journal-world-impl-World-close-given, journal-world-impl-World-close_marked-given,
     journal-world-impl-World-revert-given, journal-world-seek_account-given, journal-world-seek_fleeting-given,
     journal-world-unstamp-given
 from Rattle.evm.crate.given use
-    amsterdam-rendered-given, interpreter-walk_loop-given, machine-impl-Machine-drive-given, runahead-run_ahead-given, runahead-send_scouts-given,
+    amsterdam-rendered-given, interpreter-walk_loop-given, machine-impl-Machine-drive-given,
     touches-impl-Journal-D-bury-given, traced-run_traced-given, walk-walk-given
 from Rattle.evm.contracts use journal-Journal-invariant-as-written
 from Rattle.evm.types use journal-Slot as Slot, types-HaltReason as HaltReason, walk-Ended as Ended
@@ -203,12 +201,7 @@ journal-merge-merge = record {
       × (length now.accounts.old + length now.change-iterator ≤ length now.args.accounts.old + length now.args.changes)
 }
 
-abbrev pub journal-impl-Past-a-undone {𝓁} : journal-impl-Past-a-undone-given {𝓁, _}
-journal-impl-Past-a-undone = record {
-    loop-index = λ now. now.index ≤ length now.undo.now
-}
-
-abbrev pub journal-impl-Journal-D-has_collision {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → (generics : _) → journal-impl-Journal-D-has_collision-given {𝓁, _} generics
+abbrev pub journal-impl-Journal-D-has_collision {𝓁} : (generics : _) → journal-impl-Journal-D-has_collision-given {𝓁, _} generics
 journal-impl-Journal-D-has_collision generics = record {
     loop-index = λ now.
       (now.self.old.world ≡ now.args.self.old.world)
@@ -241,7 +234,7 @@ walk-walk generics = record {
         × (now.end ≡ Ended.Halt HaltReason.OutOfGas)
 }
 
-abbrev pub interpreter-walk_loop {𝓁} : ⦃the-collections-hash_set-HashSet-read : Sets {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → (generics : _) → interpreter-walk_loop-given {𝓁, _} generics
+abbrev pub interpreter-walk_loop {𝓁} : (generics : _) → interpreter-walk_loop-given {𝓁, _} generics
 interpreter-walk_loop generics = record {
     loop-resuming = λ now.
       (now.memory_base ≤ length now.memory.old)
@@ -253,10 +246,10 @@ interpreter-walk_loop generics = record {
         × journal-Journal-invariant-as-written {𝓁} generics.D.Value now.around.journal.old
 }
 
-abbrev pub traced-run_traced {𝓁} : ⦃the-collections-hash_set-HashSet-read : Sets {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → (generics : _) → traced-run_traced-given {𝓁, _} generics
+abbrev pub traced-run_traced {𝓁} : (generics : _) → traced-run_traced-given {𝓁, _} generics
 traced-run_traced generics = record {
     loop-parent = λ _. ⊤;
-    loop-inside = λ now.
+    loop-watch = λ now.
       (now.base ≤ length now.memory.old)
         × ((length now.memory.old - now.base) % 32 ≡ 0)
         × (now.around.frame.old.memory_base ≡ now.base)
@@ -266,29 +259,12 @@ traced-run_traced generics = record {
 }
 
 -- The interpreter hands the journal on from one step to the next as it got it.
-abbrev pub machine-impl-Machine-drive {𝓁} : ⦃the-collections-hash_set-HashSet-read : Sets {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → (generics : _) → machine-impl-Machine-drive-given {𝓁, _} generics
+abbrev pub machine-impl-Machine-drive {𝓁} : (generics : _) → machine-impl-Machine-drive-given {𝓁, _} generics
 machine-impl-Machine-drive generics = record {
     loop-self = λ now. journal-Journal-invariant-as-written {𝓁} generics.D.Value now.journal.old
 }
 
-abbrev pub runahead-run_ahead {𝓁} : ⦃the-collections-hash_set-HashSet-read : Sets {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → (generics : _) → runahead-run_ahead-given {𝓁, _} generics
-runahead-run_ahead generics = record {
-    loop-regretted = λ now.
-      journal-Journal-invariant-as-written {𝓁} generics.D.Value now.journal.old
-        × (now.journal.old.world ≡ now.args.journal.old.world)
-}
-
-abbrev pub runahead-send_scouts {𝓁} : ⦃the-collections-hash_set-HashSet-read : Sets {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → (generics : _) → runahead-send_scouts-given {𝓁, _} generics
-runahead-send_scouts generics = record {
-    loop-depth = λ now.
-      journal-Journal-invariant-as-written {𝓁} generics.D.Value now.journal.old
-        × (now.journal.old.world ≡ now.args.journal.old.world);
-    loop-tries = λ now.
-      journal-Journal-invariant-as-written {𝓁} generics.D.Value now.journal.old
-        × (now.journal.old.world ≡ now.args.journal.old.world)
-}
-
-abbrev pub touches-impl-Journal-D-bury {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → (generics : _) → touches-impl-Journal-D-bury-given {𝓁, _} generics
+abbrev pub touches-impl-Journal-D-bury {𝓁} : (generics : _) → touches-impl-Journal-D-bury-given {𝓁, _} generics
 touches-impl-Journal-D-bury generics = record {
     loop-index = λ now.
       journal-Journal-invariant-as-written {𝓁} generics.D.Value now.self.old

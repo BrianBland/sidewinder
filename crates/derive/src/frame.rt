@@ -27,7 +27,7 @@ pub enum FrameError {
 #[inline(always)]
 #[total]
 pub(crate) fn same_id(a: &[u8; 16], b: &[u8; 16]) -> bool
-    ensures { result ≡ specs.nat_list_eq a.now b.now }
+    ensures { result ≡ specs.same_bytes a.now b.now }
 {
     let mut index = 0usize;
     while index < 16 {
@@ -96,7 +96,7 @@ pub fn decode_frame(encoded: &[u8], at: usize) -> Result<(Frame, usize), FrameEr
         return Err(FrameError::DataTooLarge);
     }
     let data_start = at + 22;
-    let data = crate::varint::copy_bytes(&encoded[data_start..data_start + data_len]);
+    let data = crate::bytes::copy_bytes(&encoded[data_start..data_start + data_len]);
     let is_last = match encoded[data_start + data_len] {
         0 => false,
         1 => true,
@@ -146,11 +146,11 @@ pub fn parse_frames(encoded: &[u8]) -> Result<Vec<Frame>, FrameError>
 fn find_first_id(queue: &[Frame], limit: usize, channel: &[u8; 16]) -> usize
     requires in_bounds { limit < length queue.now }
     requires exists {
-        (f : types.frame-Frame) → get_elem? queue.now limit ≡ Some f → specs.nat_list_eq f.id channel.now ≡ true
+        (f : types.frame-Frame) → get_elem? queue.now limit ≡ Some f → specs.same_bytes f.id channel.now ≡ true
     }
     ensures bound { result ≤ limit }
     ensures found {
-        (f : types.frame-Frame) → get_elem? queue.now result ≡ Some f → specs.nat_list_eq f.id channel.now ≡ true
+        (f : types.frame-Frame) → get_elem? queue.now result ≡ Some f → specs.same_bytes f.id channel.now ≡ true
     }
     ensures first { specs.NoIdBefore channel.now queue.now result }
 {

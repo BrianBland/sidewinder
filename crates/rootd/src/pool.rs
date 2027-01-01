@@ -17,7 +17,7 @@ struct Job<'a> {
     next: &'a AtomicUsize,
 }
 
-type Slot = Arc<Mutex<Result<Vec<(usize, Done)>, Error>>>;
+type Slot = Arc<Mutex<Result<Done, Error>>>;
 
 struct Shared {
     state: AtomicU64,
@@ -127,7 +127,7 @@ impl Pool {
         let mut results: Vec<Slot> = Vec::with_capacity(helpers);
         let mut index = 0usize;
         while index < helpers {
-            results.push(Arc::new(Mutex::new(Ok(Vec::new()))));
+            results.push(Arc::new(Mutex::new(Ok(Done::default()))));
             index += 1;
         }
         let shared = Arc::new(Shared {
@@ -178,7 +178,7 @@ impl Pool {
         self.notify();
     }
 
-    pub fn run(&mut self, lane: &mut Lane, reads: &StoreRead, batch: &Batch) -> Result<Vec<(usize, Done)>, Error> {
+    pub fn run(&mut self, lane: &mut Lane, reads: &StoreRead, batch: &Batch) -> Result<Done, Error> {
         if self.shared.broken.load(Ordering::Acquire) {
             return Err(Error::Poisoned);
         }
@@ -197,32 +197,22 @@ impl Pool {
         if self.shared.broken.load(Ordering::Acquire) {
             return Err(Error::Poisoned);
         }
-        let mut error = None;
-        let mut all = match main {
-            Ok(list) => list,
-            Err(err) => {
-                error = Some(err);
-                Vec::new()
-            }
-        };
+        let mut all = main;
         for slot in self.shared.results.iter() {
-            let mut guard = match slot.lock() {
-                Ok(guard) => guard,
+            let mut held = match slot.lock() {
+                Ok(held) => held,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            match std::mem::replace(&mut *guard, Ok(Vec::new())) {
-                Ok(mut part) => all.append(&mut part),
-                Err(err) => {
-                    if error.is_none() {
-                        error = Some(err);
-                    }
+            let part = std::mem::replace(&mut *held, Ok(Done::default()));
+            all = match (all, part) {
+                (Ok(mut all), Ok(part)) => {
+                    all.absorb(part);
+                    Ok(all)
                 }
-            }
+                (Err(error), _) | (Ok(_), Err(error)) => Err(error),
+            };
         }
-        if let Some(err) = error {
-            return Err(err);
-        }
-        Ok(all)
+        all
     }
 }
 

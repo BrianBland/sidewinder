@@ -97,27 +97,20 @@ pub trait Watch {
     const FRAMES: bool;
     const STEPS: bool;
 
-    #[never_panics]
     fn enter<D: Database>(&mut self, _journal: &mut Journal<D>, _entered: &Entered) {}
 
-    #[never_panics]
     fn leave<D: Database>(&mut self, _journal: &mut Journal<D>, _left: &Left) {}
 
-    #[never_panics]
     fn step<D: Database>(&mut self, _journal: &mut Journal<D>, _sight: &Sight) -> bool {
         true
     }
 
-    #[never_panics]
     fn stepped<D: Database>(&mut self, _journal: &mut Journal<D>, _stepped: &Stepped) {}
 
-    #[never_panics]
     fn unfounded(&mut self, _address: &Address) {}
 
-    #[never_panics]
     fn granted(&mut self, _refund: i64) {}
 
-    #[never_panics]
     fn settled(&mut self, _left: u64, _refund: i64) {}
 }
 

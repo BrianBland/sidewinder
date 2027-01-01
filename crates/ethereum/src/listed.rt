@@ -17,8 +17,6 @@ use executor::GasUse;
 use executor::Senders;
 use executor::Touched;
 use sched::publish_codes;
-use sched::Lane;
-use sched::Lanes;
 use sched::Parked;
 use sched::Source;
 use sched::StateReader;
@@ -107,7 +105,6 @@ struct Run<'t, 'a, S> {
     state: AtomicU64,
     fault: Lock<Option<BlockError>>,
     stopped: AtomicBool,
-    tainted: Lock<Vec<u32>>,
 }
 
 fn longest_first(raws: &[&[u8]]) -> Vec<u32> {
@@ -199,22 +196,15 @@ impl<S: StateReader> Run<'_, '_, S> {
         }
     }
 
-    fn work<L: Lanes>(&self, lanes: &L, seals: bool)
+    fn work<N: NativeSet>(&self, natives: &N, seals: bool)
         panics_only_if { bounds-panic ⊎ specs.Unmarked }
     {
         self.names.work();
-        let lane = lanes.open();
         let mut seat = Seat::new(self.task.rules);
         while !self.stopped.load(Ordering::Acquire) {
             let turn = self.next.fetch_add(1, Ordering::Relaxed);
             let Some(index) = self.order.get(turn).copied() else { break };
-            lane.begin();
-            let result = self.unit(&mut seat, self.base, &lane, index);
-            if lane.tainted() {
-                self.tainted.hold().push(index);
-            } else {
-                self.keep(index, result);
-            }
+            self.keep(index, self.unit(&mut seat, self.base, natives, index));
             if seals {
                 self.advance();
             }
@@ -222,15 +212,7 @@ impl<S: StateReader> Run<'_, '_, S> {
         publish_codes(self.base, &seat.codes.held);
     }
 
-    fn settle<B: StateReader, N: NativeSet>(self, base: &B, natives: &N) -> Result<EthOutput, BlockError>
-        panics_only_if { bounds-panic ⊎ specs.Unmarked }
-    {
-        let again = std::mem::take(&mut *self.tainted.hold());
-        let mut seat = Seat::new(self.task.rules);
-        for index in again {
-            let result = self.unit(&mut seat, base, natives, index);
-            self.keep(index, result);
-        }
+    fn settle(self) -> Result<EthOutput, BlockError> {
         self.advance();
         if let Some(error) = *self.fault.hold() {
             return Err(error);
@@ -266,15 +248,13 @@ fn plan<'t, 'a, S>(task: &'t Task<'t, 'a>, base: &'t S, list: &'t Bal<'a>, sende
         state: AtomicU64::new(0),
         fault: Lock::new(None),
         stopped: AtomicBool::new(false),
-        tainted: Lock::new(Vec::new()),
     }
 }
 
-pub(crate) fn run_listed<'a, S: StateReader + Sync, N: NativeSet, L: Lanes + Sync>(
+pub(crate) fn run_listed<'a, S: StateReader + Sync, N: NativeSet + Sync>(
     task: &Task<'_, 'a>,
     base: &S,
     natives: &N,
-    lanes: &L,
     list: &Bal<'a>,
     senders: Senders,
     workers: usize,
@@ -283,16 +263,15 @@ pub(crate) fn run_listed<'a, S: StateReader + Sync, N: NativeSet, L: Lanes + Syn
 {
     let run = plan(task, base, list, senders);
     let others: Vec<usize> = (1..workers.min(run.order.len())).collect();
-    let _ = spread::beside(others, &|_: usize| panics_only_if { specs.Unmarked } { run.work(lanes, false) }, |_: usize| panics_only_if { specs.Unmarked } { run.work(lanes, true) });
-    run.settle(base, natives)
+    let _ = spread::beside(others, &|_: usize| panics_only_if { specs.Unmarked } { run.work(natives, false) }, |_: usize| panics_only_if { specs.Unmarked } { run.work(natives, true) });
+    run.settle()
 }
 
-pub(crate) fn run_served<'a, S: Source, N: NativeSet, L: Lanes + Sync>(
+pub(crate) fn run_served<'a, S: Source, N: NativeSet + Sync>(
     task: &Task<'_, 'a>,
     parked: &Parked,
     source: &RefCell<S>,
     natives: &N,
-    lanes: &L,
     list: &Bal<'a>,
     senders: Senders,
     workers: usize,
@@ -302,9 +281,9 @@ pub(crate) fn run_served<'a, S: Source, N: NativeSet, L: Lanes + Sync>(
     let run = plan(task, parked, list, senders);
     let crew: Vec<usize> = (0..workers.max(1).min(run.order.len())).collect();
     let work = |worker: usize| panics_only_if { specs.Unmarked ⊎ specs.Relocked } {
-        run.work(lanes, worker == 0);
+        run.work(natives, worker == 0);
         parked.leave();
     };
-    let _ = spread::beside(crew, &work, |started: usize| panics_only_if { specs.Relocked } { parked.serve(source, started as u32, &mut |_| false) });
-    run.settle(&parked.settled(source), natives)
+    let _ = spread::beside(crew, &work, |started: usize| panics_only_if { specs.Relocked } { parked.serve(source, started as u32, &mut || false) });
+    run.settle()
 }

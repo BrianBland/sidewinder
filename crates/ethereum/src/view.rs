@@ -10,8 +10,7 @@ use evm::B256;
 use executor::AccountWrite;
 use keyed::lawful;
 use keyed::lawful::HashMap;
-use sched::load_code_patient;
-use sched::publish_codes;
+use sched::load_code;
 use sched::StateReader;
 use u256::U256;
 
@@ -66,7 +65,7 @@ impl<R: StateReader> Database for UnitDb<'_, R> {
 
     fn code_by_hash(&mut self, code_hash: &B256) -> Rc<Bytecode> {
         let empty = Rc::clone(&self.codes.empty);
-        let found = load_code_patient(self.reader, &mut self.codes.held, &empty, code_hash);
+        let found = load_code(self.reader, &mut self.codes.held, &empty, code_hash, &mut sched::Wait::patient());
         self.known(found, empty)
     }
 
@@ -93,51 +92,6 @@ impl<R: StateReader> Database for UnitDb<'_, R> {
     }
 }
 
-pub struct StateDb<R> {
-    pub reader: R,
-    pub missing: u32,
-    codes: Codes,
-}
-
-impl<R: StateReader> StateDb<R> {
-    pub fn new(reader: R) -> StateDb<R> {
-        StateDb { reader, missing: 0, codes: Codes::new() }
-    }
-
-    pub fn publish(&self) {
-        publish_codes(&self.reader, &self.codes.held);
-    }
-
-    fn with<T>(&mut self, read: impl FnOnce(&mut UnitDb<'_, R>) -> T) -> T {
-        let mut unit = UnitDb { reader: &self.reader, codes: &mut self.codes, missing: 0 };
-        let out = read(&mut unit);
-        self.missing = self.missing.saturating_add(unit.missing);
-        out
-    }
-}
-
-impl<R: StateReader> Database for StateDb<R> {
-    fn basic(&mut self, address: &Address) -> Option<AccountInfo> {
-        self.with(|unit| unit.basic(address))
-    }
-
-    fn code_by_hash(&mut self, code_hash: &B256) -> Rc<Bytecode> {
-        self.with(|unit| unit.code_by_hash(code_hash))
-    }
-
-    fn storage(&mut self, address: &Address, slot: &U256) -> U256 {
-        self.with(|unit| unit.storage(address, slot))
-    }
-
-    fn block_hash(&mut self, number: u64) -> B256 {
-        self.with(|unit| unit.block_hash(number))
-    }
-
-    fn has_storage(&mut self, address: &Address) -> bool {
-        self.reader.has_storage(address)
-    }
-}
-
 #[derive(Default)]
 struct Written {
     accounts: lawful::HashMap<Address, Option<AccountInfo>>,
@@ -160,12 +114,7 @@ impl<'b, S: StateReader> Overlay<'b, S> {
             let Some(before) = self.account(&write.address) else {
                 return false;
             };
-            let before = before.unwrap_or(AccountInfo::EMPTY);
-            let after = AccountInfo {
-                balance: write.balance.unwrap_or(before.balance),
-                nonce: write.nonce.unwrap_or(before.nonce),
-                code_hash: write.code.unwrap_or(before.code_hash),
-            };
+            let after = write.over(before.unwrap_or(AccountInfo::EMPTY));
             self.written.accounts.insert(write.address, if after == AccountInfo::EMPTY { None } else { Some(after) });
             let slots = self.written.slots.entry(write.address).or_default();
             for slot in write.storage.iter() {

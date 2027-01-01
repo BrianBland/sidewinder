@@ -20,7 +20,7 @@ fn calldataload_matches_plain_at_every_word_boundary() {
             code.extend_from_slice(&[0x35, 0x5f, 0x52, 0x60, 32, 0x5f, 0xf3]);
             let mut case = single(Spec::osaka(), code, 100_000);
             case.input = (1..=size as u8).collect();
-            assert_eq!(run_case(&case, Choice::Natural, 0), run_case(&case, Choice::Plain, 0), "{size} {offset:?}");
+            assert_eq!(run_case(&case, Choice::Natural), run_case(&case, Choice::Plain), "{size} {offset:?}");
         }
     }
 }
@@ -32,9 +32,9 @@ fn nested_call_address_words_match_plain() {
     parent.extend_from_slice(&[0x61, 0xff, 0xff, 0xf1, 0x50, 0x60, 96, 0x5f, 0xf3]);
     let mut case = single(Spec::osaka(), parent, 200_000);
     case.codes.push(vec![0x30, 0x5f, 0x52, 0x32, 0x60, 32, 0x52, 0x33, 0x60, 64, 0x52, 0x60, 96, 0x5f, 0xf3]);
-    let plain = run_case(&case, Choice::Plain, 0);
+    let plain = run_case(&case, Choice::Plain);
     assert_eq!(plain.output.len(), 96);
-    assert_eq!(run_case(&case, Choice::Natural, 0), plain);
+    assert_eq!(run_case(&case, Choice::Natural), plain);
 }
 
 struct Loop {
@@ -192,7 +192,7 @@ fn every_handler_hands_over_without_growing_the_stack() {
             let narrow = std::thread::Builder::new().stack_size(256 << 10);
             let run = narrow.spawn_scoped(scope, move || {
                 for (spec, code) in share {
-                    let end = run_case(&single(*spec, code.clone(), 20_000_000), Choice::Natural, 0);
+                    let end = run_case(&single(*spec, code.clone(), 20_000_000), Choice::Natural);
                     assert_eq!(end.status, format!("{:?}", ExitStatus::Halt(HaltReason::OutOfGas)), "{code:02x?}");
                 }
             });
@@ -232,7 +232,7 @@ fn a_word_added_or_taken_carries_through_every_limb() {
             case.input = value.to_be_bytes().to_vec();
             let sum = value.add(U256::from_u64(word)).to_be_bytes();
             let rest = value.sub(U256::from_u64(word)).to_be_bytes();
-            assert_eq!(run_case(&case, Choice::Natural, 0).output, [sum, rest, sum].concat(), "{limbs:x?} {word:x}");
+            assert_eq!(run_case(&case, Choice::Natural).output, [sum, rest, sum].concat(), "{limbs:x?} {word:x}");
         }
     }
 }

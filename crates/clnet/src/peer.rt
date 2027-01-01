@@ -1,0 +1,25 @@
+#![dialect(Rust)]
+
+const KEY_PREFIX: [u8; 4] = [8, 2, 18, 33];
+const MULTIHASH_BYTES: usize = 37;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerId(pub [u8; 33]);
+
+impl PeerId {
+    pub fn to_protobuf(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(MULTIHASH_BYTES);
+        out.extend_from_slice(&KEY_PREFIX);
+        out.extend_from_slice(&self.0);
+        out
+    }
+
+    pub fn from_protobuf(encoded: &[u8]) -> Option<PeerId> {
+        let (prefix, rest) = encoded.split_first_chunk::<4>()?;
+        let (key, tail) = rest.split_first_chunk::<33>()?;
+        if *prefix != KEY_PREFIX || !tail.is_empty() {
+            return None;
+        }
+        Some(PeerId(*key))
+    }
+}

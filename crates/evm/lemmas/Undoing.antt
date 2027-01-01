@@ -52,26 +52,26 @@ pub cold_again : (now : ℕ) (s : Slot) → 0 < now
     → slot_look now (record s { accessed_tx = 0 }) ≡ record (slot_look now s) { warm = false; original = s.present }
 cold_again now s positive = rw (zero_is_cold now positive) refl
 
-pub stored_look : (now tag : ℕ) (word : U256) (s : Slot)
-    → slot_look now (stored word tag s)
+pub stored_look : (now : ℕ) (word : U256) (s : Slot)
+    → slot_look now (stored word s)
       ≡ record (slot_look now s) {
           present = word;
           original = cond (slot_look now s).warm (slot_look now s).original word
         }
-stored_look now tag word s =
+stored_look now word s =
     ap (λ it. record (slot_look now s) { present = word; original = it }) (again (eqb s.accessed_tx now))
   where
     again : (warm : Bool) → cond warm s.original word ≡ cond warm (cond warm s.original s.present) word
     again true = refl
     again false = refl
 
-pub stored_alike : (now tag : ℕ) (word : U256) (s t : Slot)
+pub stored_alike : (now : ℕ) (word : U256) (s t : Slot)
     → SlotAlike now s t
-    → SlotAlike now (stored word tag s) (stored word tag t)
-stored_alike now tag word s t same =
-    stored_look now tag word t
+    → SlotAlike now (stored word s) (stored word t)
+stored_alike now word s t same =
+    stored_look now word t
       ∙ ap (λ it. record it { present = word; original = cond it.warm it.original word }) same
-      ∙ sym (stored_look now tag word s)
+      ∙ sym (stored_look now word s)
 
 pub uncreated : (base : Base) (tx : ℕ) (address : List ℕ) (was cleared : Bool) (count : ℕ) (xs ys : List Slot)
     → was ≡ true
@@ -110,10 +110,10 @@ undone_alike base (Code i before) w v _ reach p =
           }) q.look;
         slots = q.slots
       })
-undone_alike base (Storage i j tag word) w v _ (a , found , below) p =
+undone_alike base (Storage i j word) w v _ (a , found , below) p =
     accounts_change base i _ _ w v p (at_bound w.accounts i found)
       (λ b c here q. slots_change base w.tx j _ _ b c q (within j found here below) 
-        (λ s t same. stored_alike (u32 w.tx) tag word s t same))
+        (λ s t same. stored_alike (u32 w.tx) word s t same))
 undone_alike base (Transient i word) w v _ reach p = record {
     accounts = p.accounts;
     fleeting =
@@ -144,7 +144,7 @@ undone_tx (SlotWarmed _ _) _ = refl
 undone_tx (Balance _ _) _ = refl
 undone_tx (Nonce _ _) _ = refl
 undone_tx (Code _ _) _ = refl
-undone_tx (Storage _ _ _ _) _ = refl
+undone_tx (Storage _ _ _) _ = refl
 undone_tx (Transient _ _) _ = refl
 undone_tx (Touched _) _ = refl
 undone_tx (Created _ _ _ _) _ = refl
@@ -172,7 +172,7 @@ reaches_alike base (SlotWarmed i j) w v p reach = has_slot_alike base i j w v p 
 reaches_alike base (Balance i _) w v p reach = has_account_alike base i w v p reach
 reaches_alike base (Nonce i _) w v p reach = has_account_alike base i w v p reach
 reaches_alike base (Code i _) w v p reach = has_account_alike base i w v p reach
-reaches_alike base (Storage i j _ _) w v p reach = has_slot_alike base i j w v p reach
+reaches_alike base (Storage i j _) w v p reach = has_slot_alike base i j w v p reach
 reaches_alike _ (Transient _ _) w v p reach =
     omega only (grown_length _ _ w.fleeting v.fleeting p.fleeting, reach)
 reaches_alike base (Touched i) w v p reach = has_account_alike base i w v p reach

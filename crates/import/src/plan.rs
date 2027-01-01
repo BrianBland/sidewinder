@@ -1,16 +1,11 @@
 use coil::page::{KIND_ACCOUNT, KIND_SMALL};
 use coil::segment::{self, Segment};
-use coil::store::{FILL_TARGET, SMALL_FILL_TARGET, global_size, ideal_size, room_for};
+use coil::store::{FILL_TARGET, SMALL_FILL_TARGET, global_size, room_for};
 
 pub const SLOT_MEAN_BYTES: u64 = 49;
-
-pub fn extent_size(slots: u64) -> u8 {
-    ideal_size(slots * SLOT_MEAN_BYTES)
-}
-
-pub fn pages_size(bits: u8) -> u8 {
-    segment::fitting(1u64 << bits)
-}
+const ACCOUNT_MEAN_BYTES: u64 = 72;
+const SMALL_SHARE: u64 = 24;
+const SMALL_MEAN_BYTES: u64 = 320;
 
 fn least_size(shard_bits: u8) -> u8 {
     if shard_bits == 0 { 0 } else { 15 + 8 * (shard_bits - 1) }
@@ -35,6 +30,10 @@ impl Plan {
     pub fn sized(account_bytes: u64, small_bytes: u64, shard_bits: u8) -> Plan {
         let least = least_size(shard_bits);
         Plan { account_size: global_size(account_bytes, FILL_TARGET, least), small_size: global_size(small_bytes, SMALL_FILL_TARGET, least), shard_bits }
+    }
+
+    pub fn for_accounts(accounts: u64, shard_bits: u8) -> Plan {
+        Plan::sized(accounts.saturating_mul(ACCOUNT_MEAN_BYTES), accounts / SMALL_SHARE * SMALL_MEAN_BYTES, shard_bits)
     }
 
     pub fn accounts(&self) -> Segment {

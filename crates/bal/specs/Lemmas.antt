@@ -1,7 +1,6 @@
 pub mod Accounts
 pub mod Addresses
 pub mod Answers
-pub mod Bucketing
 pub mod Changing
 pub mod Closing
 pub mod Coding

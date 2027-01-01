@@ -4,13 +4,13 @@ import json
 import multiprocessing
 import os
 import re
-import sqlite3
 import subprocess
 import sys
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import clauses
+import workspace
+from ethereum import keccak
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -19,153 +19,12 @@ WORK = os.environ.get("SW_REPLAY_DIR", "/tmp/sw-replay")
 LARGE = os.path.join(ROOT, "fixtures", "large")
 PRESTATE = os.environ.get("SW_PRESTATE_DIR", os.path.join(LARGE, "prestate"))
 CODE_DIR = os.path.join(PRESTATE, "code")
-CRATES = os.path.join(ROOT, "crates")
 CHAIN_ID = 8453
 EMPTY_CODE_HASH = "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
 BATCH = 400
-OVERLAY = os.environ.get("SW_OVERLAY", os.path.join(LARGE, "overlay.sqlite"))
-SCHED_FIELDS = ("transactions", "workers", "executions", "validations", "aborts", "suspensions", "retries",
-                "tainted", "fallbacks")
-FEE_ACCOUNTS = {
-    "4200000000000000000000000000000000000011": "sequencer-fee-vault",
-    "4200000000000000000000000000000000000019": "base-fee-vault",
-    "420000000000000000000000000000000000001a": "l1-fee-vault",
-    "420000000000000000000000000000000000001b": "operator-fee-vault",
-    "4200000000000000000000000000000000000015": "l1-block",
-}
-MASK = (1 << 64) - 1
-ROUND_CONSTANTS = [
-    0x0000000000000001, 0x0000000000008082, 0x800000000000808A, 0x8000000080008000, 0x000000000000808B,
-    0x0000000080000001, 0x8000000080008081, 0x8000000000008009, 0x000000000000008A, 0x0000000000000088,
-    0x0000000080008009, 0x000000008000000A, 0x000000008000808B, 0x800000000000008B, 0x8000000000008089,
-    0x8000000000008003, 0x8000000000008002, 0x8000000000000080, 0x000000000000800A, 0x800000008000000A,
-    0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008,
-]
-ROTATIONS = [0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8, 18, 2, 61, 56, 14]
-
-
-def keccak_f(state):
-    for constant in ROUND_CONSTANTS:
-        parity = [state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20] for x in range(5)]
-        for x in range(5):
-            mixed = parity[(x + 4) % 5] ^ (((parity[(x + 1) % 5] << 1) | (parity[(x + 1) % 5] >> 63)) & MASK)
-            for y in range(0, 25, 5):
-                state[x + y] ^= mixed
-        moved = [0] * 25
-        for x in range(5):
-            for y in range(5):
-                value = state[x + 5 * y]
-                shift = ROTATIONS[x + 5 * y]
-                moved[y + 5 * ((2 * x + 3 * y) % 5)] = ((value << shift) | (value >> (64 - shift))) & MASK
-        for y in range(0, 25, 5):
-            row = moved[y:y + 5]
-            for x in range(5):
-                state[x + y] = row[x] ^ (~row[(x + 1) % 5] & MASK & row[(x + 2) % 5])
-        state[0] ^= constant
-
-
-def keccak256(data):
-    padded = bytearray(data)
-    padded.append(0x01)
-    while len(padded) % 136:
-        padded.append(0)
-    padded[-1] |= 0x80
-    state = [0] * 25
-    for start in range(0, len(padded), 136):
-        for lane in range(17):
-            state[lane] ^= int.from_bytes(padded[start + 8 * lane:start + 8 * lane + 8], "little")
-        keccak_f(state)
-    return b"".join(lane.to_bytes(8, "little") for lane in state[:4])
-
-
-class Overlay:
-    def __init__(self, path):
-        self.db = sqlite3.connect("file:%s?mode=ro" % path, uri=True)
-        meta = dict(self.db.execute("SELECT name, value FROM meta"))
-        self.first, self.window_end, self.tip = meta["first"], meta["window_end"], meta["tip"]
-
-    def account(self, address, block):
-        key = bytes.fromhex(address)
-        row = None
-        if block <= self.window_end:
-            row = self.db.execute("SELECT value FROM account_window WHERE address=? AND block>=? ORDER BY block "
-                                  "LIMIT 1", (key, block)).fetchone()
-        if row is None:
-            row = self.db.execute("SELECT value FROM account_after WHERE address=?", (key,)).fetchone()
-        if row is None:
-            return None
-        value = row[0]
-        if len(value) == 0:
-            return (0, 0, None)
-        flags = value[0] | (value[1] << 8)
-        nonce_len, balance_len, has_code = flags & 15, (flags >> 4) & 63, (flags >> 10) & 1
-        at = 2
-        nonce = int.from_bytes(value[at:at + nonce_len], "big")
-        at += nonce_len
-        balance = int.from_bytes(value[at:at + balance_len], "big")
-        at += balance_len
-        code_hash = value[at:at + 32].hex() if has_code else None
-        if code_hash == EMPTY_CODE_HASH:
-            code_hash = None
-        return (balance, nonce, code_hash)
-
-    def storage(self, address, slot, block):
-        key = (bytes.fromhex(address), bytes.fromhex(slot))
-        row = None
-        if block <= self.window_end:
-            row = self.db.execute("SELECT value FROM storage_window WHERE address=? AND slot=? AND block>=? "
-                                  "ORDER BY block LIMIT 1", key + (block,)).fetchone()
-        if row is None:
-            row = self.db.execute("SELECT value FROM storage_after WHERE address=? AND slot=?", key).fetchone()
-        if row is None:
-            return None
-        return int.from_bytes(row[0], "big")
-
-
-OVERLAY_HANDLE = [None, False]
-
-
-def overlay():
-    if not OVERLAY_HANDLE[1]:
-        return None
-    if OVERLAY_HANDLE[0] is None:
-        OVERLAY_HANDLE[0] = Overlay(OVERLAY)
-    return OVERLAY_HANDLE[0]
-
-
-def code_keccak(code_hex):
-    if code_hex == "":
-        return EMPTY_CODE_HASH
-    name = store_code(code_hex)
-    path = os.path.join(CODE_DIR, name + ".keccak")
-    if os.path.exists(path):
-        return open(path).read()
-    digest = keccak256(bytes.fromhex(code_hex)).hex()
-    temporary = "%s.%d" % (path, os.getpid())
-    open(temporary, "w").write(digest)
-    os.replace(temporary, path)
-    return digest
-
-
-def delegation_candidates():
-    path = os.path.join(PRESTATE, "delegates.json")
-    if os.path.exists(path):
-        return json.load(open(path))
-    found = set()
-    for name in block_files():
-        with open(name, "rb") as handle:
-            for line in handle:
-                for match in re.finditer(rb'"authorizationList":\[(.*?)\]', line):
-                    for address in re.finditer(rb'"address":"0x([0-9a-fA-F]{40})"', match.group(1)):
-                        found.add(address.group(1).decode().lower())
-    ordered = sorted(found)
-    os.makedirs(PRESTATE, exist_ok=True)
-    temporary = "%s.%d" % (path, os.getpid())
-    json.dump(ordered, open(temporary, "w"))
-    os.replace(temporary, path)
-    return ordered
-
-
+REPEAT = 3
+SHOWN = 12
+SCHED_FIELDS = ("transactions", "workers", "executions", "led", "refused")
 def stage_blocks():
     status = rpc_batch([("eth_syncing", [])])[0]
     if status is False:
@@ -193,60 +52,8 @@ def rpc_batch(calls):
     return results
 
 
-def deps_of(name):
-    text = open(os.path.join(CRATES, name, "BUILD.bazel")).read()
-    return sorted(set(re.findall(r'"//crates/([a-z0-9_]+)"', text)))
-
-
-def closure(names):
-    seen = []
-    queue = list(names)
-    while queue:
-        name = queue.pop()
-        if name in seen:
-            continue
-        seen.append(name)
-        queue.extend(deps_of(name))
-    return sorted(seen)
-
-
-def settle(path, text):
-    if os.path.exists(path) and open(path).read() == text:
-        return
-    temporary = "%s.%d" % (path, os.getpid())
-    with open(temporary, "w") as out:
-        out.write(text)
-    os.replace(temporary, path)
-
-
 def build_driver():
-    members = closure(["executor", "native", "sched", "forge", "json", "tracer"])
-    os.makedirs(WORK, exist_ok=True)
-    for name in members:
-        directory = os.path.join(WORK, name)
-        os.makedirs(directory, exist_ok=True)
-        lines = ["[package]", 'name = "%s"' % name, 'version = "0.0.0"', 'edition = "2024"', "", "[lib]",
-                 'path = "%s"' % (os.environ["SW_EVM_SRC"] if name == "evm" and "SW_EVM_SRC" in os.environ else clauses.root(name, WORK, CRATES)), "", "[dependencies]"]
-        lines += ['%s = { path = "../%s" }' % (dep, dep) for dep in deps_of(name)]
-        lines += ["", "[lints.rust]", 'unexpected_cfgs = "allow"']
-        settle(os.path.join(directory, "Cargo.toml"), "\n".join(lines) + "\n")
-    directory = os.path.join(WORK, "replay_driver")
-    os.makedirs(directory, exist_ok=True)
-    lines = ["[package]", 'name = "replay_driver"', 'version = "0.0.0"', 'edition = "2024"', "", "[[bin]]",
-             'name = "replay_driver"', 'path = "%s"' % os.path.join(HERE, "driver.rs"), "",
-             "[dependencies]"]
-    lines += ['%s = { path = "../%s" }' % (dep, dep)
-              for dep in ["executor", "evm", "chainspec", "u256", "keccak", "keyed", "types", "l1fee", "native", "sched", "forge", "json", "tracer"]]
-    settle(os.path.join(directory, "Cargo.toml"), "\n".join(lines) + "\n")
-    workspace = ["[workspace]", 'resolver = "2"',
-                 "members = [" + ", ".join('"%s"' % member for member in members + ["replay_driver"]) + "]", "",
-                 "[profile.release]", "overflow-checks = true", ""]
-    settle(os.path.join(WORK, "Cargo.toml"), "\n".join(workspace))
-    env = dict(os.environ)
-    env.setdefault("RUSTUP_TOOLCHAIN", "stable")
-    env["PATH"] = os.path.expanduser("~/.cargo/bin") + os.pathsep + env.get("PATH", "")
-    subprocess.run(["cargo", "build", "-q", "--release", "-p", "replay_driver"], cwd=WORK, env=env, check=True)
-    return os.path.join(WORK, "target", "release", "replay_driver")
+    return workspace.build(WORK, {"replay_driver": os.path.join(HERE, "driver.rs")}, ("overflow-checks = true",))[0]
 
 
 def block_files():
@@ -326,7 +133,7 @@ def driver_input(record, prestate, codes):
 
 def parse_output(text):
     result = {"misses": [], "error": None, "receipts": [], "accounts": {}, "destroyed": [], "codes": {},
-              "storage": {}, "natives": [], "native_txs": set(), "parallel": None, "conflicts": []}
+              "storage": {}, "natives": [], "native_txs": set(), "parallel": None}
     for line in text.splitlines():
         fields = line.split(" ")
         kind = fields[0]
@@ -344,14 +151,8 @@ def parse_output(text):
             result["parallel"] = {"match": fields[1] == "1"}
         elif kind == "time":
             result["parallel"].update(serial_ns=int(fields[1]), parallel_ns=int(fields[2]), repeat=int(fields[3]))
-        elif kind == "traced":
-            result["parallel"].setdefault("traced", {})[fields[1]] = (int(fields[2]), int(fields[3]))
         elif kind == "sched":
             result["parallel"].update(zip(SCHED_FIELDS, (int(field) for field in fields[1:])))
-        elif kind == "ahead":
-            result["parallel"]["ahead"] = [int(field) for field in fields[1:]]
-        elif kind == "conflict":
-            result["conflicts"].append((fields[1], fields[2], int(fields[3])))
         elif kind in ("gas_used", "blob_gas_used", "receipts_root", "logs_bloom"):
             result[kind] = fields[1]
         elif kind == "receipt":
@@ -381,8 +182,6 @@ def run_driver(driver, text, parallel=None):
     elif parallel is not None:
         command += ["--parallel", str(parallel[0]), str(parallel[1])]
     done = subprocess.run(command, input=text.encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    if os.environ.get('SW_NATIVE_TRACE'):
-        open(os.environ['SW_NATIVE_TRACE'], 'ab').write(done.stderr)
     if done.returncode != 0:
         return {"misses": [], "error": "driver crashed: %s" % done.stderr.decode()[-400:], "receipts": []}
     return parse_output(done.stdout.decode())
@@ -390,29 +189,17 @@ def run_driver(driver, text, parallel=None):
 
 def fetch_misses(misses, prestate, codes, number):
     tag = hex(number - 1)
-    source = overlay()
     calls = []
     plans = []
     for miss in misses:
         if miss[0] == "account":
             address = "0x" + miss[1]
-            known = source.account(miss[1], number) if source else None
-            if known is None:
-                plans.append(("account", miss[1], len(calls)))
-                calls += [("eth_getBalance", [address, tag]), ("eth_getTransactionCount", [address, tag]),
-                          ("eth_getCode", [address, tag])]
-            elif known[2] is None:
-                plans.append(("known", miss[1], known, None))
-            else:
-                plans.append(("known", miss[1], known, len(calls)))
-                calls += [("eth_getCode", [address, "latest"]), ("eth_getCode", [address, tag])]
+            plans.append(("account", miss[1], len(calls)))
+            calls += [("eth_getBalance", [address, tag]), ("eth_getTransactionCount", [address, tag]),
+                      ("eth_getCode", [address, tag])]
         elif miss[0] == "storage":
-            known = source.storage(miss[1], miss[2], number) if source else None
-            if known is None:
-                plans.append(("storage", miss[1], miss[2], len(calls)))
-                calls.append(("eth_getStorageAt", ["0x" + miss[1], "0x" + miss[2], tag]))
-            else:
-                prestate["storage"].setdefault(miss[1], {})[miss[2]] = "%064x" % known
+            plans.append(("storage", miss[1], miss[2], len(calls)))
+            calls.append(("eth_getStorageAt", ["0x" + miss[1], "0x" + miss[2], tag]))
         else:
             plans.append(("blockhash", miss[1], len(calls)))
             calls.append(("eth_getBlockByNumber", [hex(int(miss[1])), False]))
@@ -421,29 +208,6 @@ def fetch_misses(misses, prestate, codes, number):
         if plan[0] == "account":
             at = plan[2]
             balance, nonce, code = int(answers[at], 16), int(answers[at + 1], 16), strip(answers[at + 2])
-            if balance == 0 and nonce == 0 and code == "":
-                prestate["accounts"][plan[1]] = None
-            else:
-                name = store_code(code)
-                codes[name] = code
-                prestate["accounts"][plan[1]] = {"balance": "%x" % balance, "nonce": nonce, "code": name}
-        elif plan[0] == "known":
-            balance, nonce, code_hash = plan[2]
-            code = ""
-            if code_hash is not None:
-                candidates = [strip(answers[plan[3]]), strip(answers[plan[3] + 1])]
-                matching = [candidate for candidate in candidates if code_keccak(candidate) == code_hash]
-                if not matching:
-                    matching = ["ef0100" + target for target in delegation_candidates()
-                                if keccak256(bytes.fromhex("ef0100" + target)).hex() == code_hash]
-                if not matching:
-                    stored = [open(os.path.join(CODE_DIR, name)).read() for name in sorted(os.listdir(CODE_DIR))]
-                    matching = [text for text in stored
-                                if text.startswith("ef0100") and len(text) == 46 and code_keccak(text) == code_hash]
-                if matching:
-                    code = matching[0]
-                else:
-                    prestate.setdefault("unresolved", []).append("code %s hash %s" % (plan[1], code_hash))
             if balance == 0 and nonce == 0 and code == "":
                 prestate["accounts"][plan[1]] = None
             else:
@@ -569,46 +333,31 @@ def expected_post_state(prestate, codes, result):
 def compare_post_state(number, prestate, codes, result):
     accounts, storage = expected_post_state(prestate, codes, result)
     tag = hex(number)
-    source = overlay()
     calls = []
     node_accounts = {}
     node_storage = {}
     for address, (_, _, code) in accounts.items():
-        known = source.account(address, number + 1) if source else None
-        if known is None:
-            node_accounts[address] = len(calls)
-            calls += [("eth_getBalance", ["0x" + address, tag]), ("eth_getTransactionCount", ["0x" + address, tag])]
-            if code is not None:
-                calls.append(("eth_getCode", ["0x" + address, tag]))
-        else:
-            node_accounts[address] = known
+        node_accounts[address] = len(calls)
+        calls += [("eth_getBalance", ["0x" + address, tag]), ("eth_getTransactionCount", ["0x" + address, tag])]
+        if code is not None:
+            calls.append(("eth_getCode", ["0x" + address, tag]))
     for address, slot in storage:
-        known = source.storage(address, slot, number + 1) if source else None
-        if known is None:
-            node_storage[(address, slot)] = ("rpc", len(calls))
-            calls.append(("eth_getStorageAt", ["0x" + address, "0x" + slot, tag]))
-        else:
-            node_storage[(address, slot)] = ("known", known)
+        node_storage[(address, slot)] = len(calls)
+        calls.append(("eth_getStorageAt", ["0x" + address, "0x" + slot, tag]))
     answers = rpc_batch(calls)
     problems = []
     for address, (balance, nonce, code) in accounts.items():
         known = node_accounts[address]
-        if isinstance(known, tuple):
-            node_balance, node_nonce, node_hash = known
-            if code is not None and code_keccak(code) != (node_hash or EMPTY_CODE_HASH):
-                problems.append("post code %s" % address)
-        else:
-            node_balance, node_nonce = int(answers[known], 16), int(answers[known + 1], 16)
-            if code is not None and strip(answers[known + 2]) != code:
-                problems.append("post code %s" % address)
+        node_balance, node_nonce = int(answers[known], 16), int(answers[known + 1], 16)
+        if code is not None and strip(answers[known + 2]) != code:
+            problems.append("post code %s" % address)
         if node_balance != balance:
             problems.append("post balance %s node=%d ours=%d diff=%d" % (address, node_balance, balance,
                                                                        balance - node_balance))
         if node_nonce != nonce:
             problems.append("post nonce %s node=%d ours=%d" % (address, node_nonce, nonce))
     for key, value in storage.items():
-        kind, known = node_storage[key]
-        node_value = known if kind == "known" else int(answers[known], 16)
+        node_value = int(answers[node_storage[key]], 16)
         if node_value != value:
             problems.append("post storage %s %s node=%x ours=%x" % (key[0], key[1], node_value, value))
     return problems, len(accounts) + len(storage)
@@ -619,12 +368,11 @@ def prestate_path(number):
 
 
 def replay_block(job):
-    driver, record_location, number, offline, check_state, refresh, use_overlay, parallel = job
-    OVERLAY_HANDLE[1] = use_overlay
+    driver, record_location, number, offline, parallel = job
     record = load_block({number: record_location}, number)
     path = prestate_path(number)
     codes = {}
-    if os.path.exists(path) and not refresh:
+    if os.path.exists(path):
         prestate = json.load(open(path))
         for account in prestate["accounts"].values():
             if account and account["code"] and account["code"] not in codes:
@@ -655,10 +403,9 @@ def replay_block(job):
         if measured is None or not measured.get("match"):
             problems.append("parallel execution differs from serial: %s" % result.get("parallel_error", "output"))
         else:
-            measured["conflicts"] = result["conflicts"]
             measured["gas_used"] = int(result.get("gas_used", 0))
     keys = 0
-    if check_state and not offline and not result.get("error"):
+    if not offline and not result.get("error"):
         state_problems, keys = compare_post_state(number, prestate, codes, result)
         problems += state_problems
     if problems and result.get("natives"):
@@ -669,14 +416,6 @@ def replay_block(job):
 def quantile(values, fraction):
     ordered = sorted(values)
     return ordered[min(len(ordered) - 1, int(fraction * len(ordered)))] if ordered else 0
-
-
-def conflict_class(address):
-    if address in FEE_ACCOUNTS:
-        return FEE_ACCOUNTS[address]
-    if address.startswith("b2" + "00" * 9):
-        return "b20-token"
-    return "contract"
 
 
 def parallel_summary(workers, measurements):
@@ -700,47 +439,9 @@ def parallel_summary(workers, measurements):
         quantile([row["parallel_ns"] for row in heavy], 0.5) / 1e3,
         sum(row["serial_ns"] for row in heavy) / max(1, sum(row["parallel_ns"] for row in heavy))))
     scheduled = max(1, sums["transactions"])
-    lines.append("  scheduled txs %d over %d runs: executions %.4f/tx, validations %.4f/tx, aborts %.4f/tx, "
-                 "suspensions %.4f/tx, estimate retries %.4f/tx, tainted %.4f/tx, serial fallbacks at commit %.4f/tx" % (
-                     sums["transactions"], runs, sums["executions"] / scheduled, sums["validations"] / scheduled,
-                     sums["aborts"] / scheduled, sums["suspensions"] / scheduled, sums["retries"] / scheduled,
-                     sums["tainted"] / scheduled, sums["fallbacks"] / scheduled))
-    if "ahead" in measurements[0]:
-        ahead = [sum(row["ahead"][at] for row in measurements) for at in range(5)]
-        lines.append("  runahead: copies %d, guesses %d, reads posted %d, posted reads used %d, calls run by scouts %d" % tuple(ahead))
-    places = {}
-    classes = {}
-    for row in measurements:
-        for address, slot, fields in row["conflicts"]:
-            key = (address, slot if slot != "-" else "account fields %d" % fields)
-            places[key] = places.get(key, 0) + 1
-            kind = conflict_class(address)
-            classes[kind] = classes.get(kind, 0) + 1
-    total = max(1, sum(places.values()))
-    lines.append("  abort causes by class: %s" % " ".join(
-        "%s=%.1f%%" % (kind, 100.0 * count / total) for kind, count in sorted(classes.items(), key=lambda item: -item[1])))
-    by_address = {}
-    for (address, _), count in places.items():
-        by_address[address] = by_address.get(address, 0) + count
-    lines.append("  top conflicting accounts (share of aborts):")
-    for address, count in sorted(by_address.items(), key=lambda item: -item[1])[:12]:
-        lines.append("    %s %5.1f%% %s" % (address, 100.0 * count / total, conflict_class(address)))
-    lines.append("  top conflicting locations (share of aborts):")
-    for (address, slot), count in sorted(places.items(), key=lambda item: -item[1])[:12]:
-        lines.append("    %s %s %5.1f%%" % (address, slot, 100.0 * count / total))
-    return lines
-
-
-def traced_summary(measurements):
-    gas = sum(measured["gas_used"] for measured in measurements)
-    lines = ["traced %d blocks, %d gas; milliseconds a block and bytes a block by tracer" % (len(measurements), gas)]
-    unrecorded = [measured["traced"].pop("unrecorded")[1] for measured in measurements]
-    lines.append("  reads of absent accounts that only the prestate tracers make: %d in %d blocks" % (sum(unrecorded), sum(map(bool, unrecorded))))
-    for name in measurements[0]["traced"]:
-        nanos = [measured["traced"][name][0] for measured in measurements]
-        size = [measured["traced"][name][1] for measured in measurements]
-        lines.append("  %-8s mean %9.3f  p99 %9.3f  bytes %d" % (
-            name, sum(nanos) / len(nanos) / 1e6, quantile(nanos, 0.99) / 1e6, sum(size) // len(size)))
+    lines.append("  scheduled txs %d over %d runs: executions %.4f/tx, committed while workers ran %.4f/tx, "
+                 "run again in order %.4f/tx" % (sums["transactions"], runs, sums["executions"] / scheduled,
+                                                 sums["led"] / scheduled, sums["refused"] / scheduled))
     return lines
 
 
@@ -749,40 +450,25 @@ def main():
     parser.add_argument("--from", dest="first", type=int, required=True)
     parser.add_argument("--to", dest="last", type=int, required=True)
     parser.add_argument("--offline", action="store_true")
-    parser.add_argument("--no-state-check", action="store_true")
-    parser.add_argument("--refresh", action="store_true")
     parser.add_argument("--jobs", type=int, default=8)
-    parser.add_argument("--verbose", type=int, default=12)
     parser.add_argument("--parallel", type=int)
     parser.add_argument("--traced", action="store_true")
-    parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--driver")
     arguments = parser.parse_args()
     driver = os.path.abspath(arguments.driver) if arguments.driver else build_driver()
     index = index_blocks()
-    use_overlay = False
     stages = None
     if not arguments.offline:
         stages = stage_blocks()
         if stages is not None and stages[1] < stages[0]:
-            source = Overlay(OVERLAY)
-            if source.tip != stages[0]:
-                raise SystemExit("overlay tip %d differs from the node execution checkpoint %d; rebuild it with "
-                                 "tools/replay/overlay.py" % (source.tip, stages[0]))
-            if arguments.first < source.first:
-                raise SystemExit("overlay starts at %d" % source.first)
-            use_overlay = True
-            print("node history is behind execution (%d < %d): reading changesets through the overlay" % (
-                stages[1], stages[0]))
+            raise SystemExit("node history is behind execution (%d < %d): the state at a block cannot be asked yet" % (stages[1], stages[0]))
     jobs = []
     for number in range(arguments.first, arguments.last + 1):
         if number not in index:
             print("%d missing block data" % number)
             continue
-        jobs.append((driver, index[number], number, arguments.offline, not arguments.no_state_check,
-                     arguments.refresh, use_overlay,
-                     "traced" if arguments.traced else
-                     (arguments.parallel, arguments.repeat) if arguments.parallel else None))
+        jobs.append((driver, index[number], number, arguments.offline,
+                     "traced" if arguments.traced else (arguments.parallel, REPEAT) if arguments.parallel else None))
     matched = 0
     failed = []
     native = []
@@ -801,12 +487,12 @@ def main():
             if problems and problems[0].startswith("touches native"):
                 native.append(number)
                 print("%d NATIVE rounds=%d problems=%d" % (number, rounds, len(problems)))
-                for problem in problems[:arguments.verbose]:
+                for problem in problems[:SHOWN]:
                     print("    " + problem)
             elif problems:
                 failed.append(number)
                 print("%d MISMATCH rounds=%d problems=%d" % (number, rounds, len(problems)))
-                for problem in problems[:arguments.verbose]:
+                for problem in problems[:SHOWN]:
                     print("    " + problem)
             else:
                 matched += 1
@@ -816,9 +502,7 @@ def main():
         matched, len(jobs), len(native), failed))
     print("transactions matched %d of %d; mismatched transactions without a native precompile touch: %s" % (
         matched_transactions, total_transactions, unexplained[:40]))
-    if measurements and arguments.traced:
-        print("\n".join(traced_summary(measurements)))
-    elif measurements:
+    if measurements and not arguments.traced:
         print("\n".join(parallel_summary(arguments.parallel, measurements)))
     if not arguments.offline and stage_blocks() != stages:
         print("node sync stages moved during the run; prestate fetched in this run is unreliable")

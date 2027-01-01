@@ -2,11 +2,10 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.bal.crate.given use
-    list-first_code-given, list-first_from-given, list-hash_codes-given, list-starts_of-given, list-impl-Bal-a-place-given, list-impl-Bal-a-read_place-given, list-impl-Bal-a-slot_place-given, parse-parse-given, parse-read_codes-given, parse-read_nonces-given, parse-read_only_and_changed-given, parse-read_reads-given,
+    list-first_code-given, list-first_from-given, list-hash_codes-given, list-impl-Bal-a-place-given, list-impl-Bal-a-read_place-given, list-impl-Bal-a-slot_place-given, parse-parse-given, parse-read_codes-given, parse-read_nonces-given, parse-read_only_and_changed-given, parse-read_reads-given,
     parse-read_slots-given, parse-read_words-given, builder-impl-Builder-finish-given
 from Rattle.bal.specs use
     All, Hashed, Kept, Rises, code_shown, get_elem?, indices, mapped, num, of_big_endian, pair_shown, place, rest, stored, word_shown
-from Rattle.bal.specs.Lemmas.Bucketing use Counts, Sums
 from Rattle.bal.specs.Lemmas.Changing use Changing
 from Rattle.bal.specs.Lemmas.Fitting use plain-num
 from Rattle.bal.specs.Lemmas.Gathering use Gathered
@@ -137,14 +136,6 @@ list-impl-Bal-a-read_place = record {
         → Early value now.self.now.reads (value now.key.now) now.entry.now.reads.from now.entry.now.reads.to now.low
           × Late value now.self.now.reads (value now.key.now) now.entry.now.reads.from now.entry.now.reads.to now.high);
   loop-low-measure = λ now. now.high - now.low;
-}
-
-abbrev pub list-starts_of {𝓁} : list-starts_of-given {𝓁, _}
-list-starts_of = record {
-  loop-at = λ now. (now.at ≤ length now.accounts.now) × Counts (take now.at now.accounts.now) now.starts;
-  loop-bucket = λ now. (now.bucket ≤ 65536) × Sums now.accounts.now now.bucket now.starts;
-  loop-at-measure = λ now. length now.accounts - now.at;
-  loop-bucket-measure = λ now. 65536 - now.bucket;
 }
 
 abbrev pub list-first_code {𝓁} : list-first_code-given {𝓁, _}

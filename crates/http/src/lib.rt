@@ -1,20 +1,33 @@
 #![dialect(Rust)]
 #![never_panics]
-mod download;
+mod connection;
 mod head;
+pub mod jwt;
 mod request;
 mod response;
+mod server;
+pub mod ws;
 
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod vectors;
 
-pub use download::Download;
+pub use connection::Chunk;
+pub use connection::Connection;
+pub use connection::Cors;
+pub use connection::Desk;
+pub use connection::Policy;
+pub use connection::Push;
+pub use connection::Scope;
+pub use connection::Service;
+pub use connection::Stage;
+pub use connection::Submitted;
+pub use connection::Transport;
+pub use connection::DEFAULT_MAX_RESPONSE_BYTES;
+pub use connection::PUBLIC_LIMITS;
+pub use connection::UNSENT_LIMIT;
 pub use head::equals_ignore_case;
 pub use head::has_token;
 pub use head::Error;
-pub use head::Header;
 pub use head::Headers;
 pub use head::Limits;
 pub use head::Span;
@@ -28,8 +41,8 @@ pub use request::Request;
 pub use response::parse_response;
 pub use response::reason_phrase;
 pub use response::status_for_error;
+pub use response::write_head;
 pub use response::write_response;
-pub use response::write_response_head;
-pub use response::write_response_head_with_headers;
-pub use response::write_upgrade_response;
 pub use response::Response;
+pub use server::Server;
+pub use server::DEFAULT_MAX_CONNECTIONS;

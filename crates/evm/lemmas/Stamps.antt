@@ -2,7 +2,7 @@ from Rattle.evm.specs use Undo
 from Rattle.evm.specs use
     Account, Begins, Op, World, adjust, cooled, create, destroy, emit, fresh_account, fresh_slot, load_account,
     load_code, load_slot, load_transient, next_tx, noted, on_account, revert, rewind, set_balance, set_code, set_nonce,
-    set_tag, step, store, store_transient, touch, u32, undone, unless, unstamped, warm_account, warm_slot, warmed,
+    step, store, store_transient, touch, u32, undone, unless, unstamped, warm_account, warm_slot, warmed,
     with_slot
 from Rattle.evm.specs.Lemmas.Grown use
     Every, every_adjust, every_append, every_at, every_drop, every_push, every_take, every_weaken
@@ -78,7 +78,7 @@ undone_stamped (SlotWarmed i j) w _ = changed_stamped i _ w (λ a. slot_stamped 
 undone_stamped (Balance i _) w _ = changed_stamped i _ w (λ _ fine. fine)
 undone_stamped (Nonce i _) w _ = changed_stamped i _ w (λ _ fine. fine)
 undone_stamped (Code i _) w _ = changed_stamped i _ w (λ _ fine. fine)
-undone_stamped (Storage i j _ _) w _ = changed_stamped i _ w (λ a. slot_stamped j _ w.tx a (λ _ fine. fine))
+undone_stamped (Storage i j _) w _ = changed_stamped i _ w (λ a. slot_stamped j _ w.tx a (λ _ fine. fine))
 undone_stamped (Transient _ _) _ _ = λ all. all
 undone_stamped (Touched i) w _ = changed_stamped i _ w (λ _ fine. fine)
 undone_stamped (Created i _ cleared count) w early =
@@ -108,7 +108,7 @@ step_stamped (warm_account i) w =
 step_stamped (warm_slot i j) w =
     noting_stamped i _ _ w (λ a. slot_stamped j _ w.tx a (warmed_stamped w.tx))
       (λ a _. noted_stamped w.tx _ (get_elem? a.slots j) (λ _ _. unless_stamped w.tx _ _ tt))
-step_stamped (store i j _ _) w =
+step_stamped (store i j _) w =
     noting_stamped i _ _ w (λ a. slot_stamped j _ w.tx a (λ _ it. it))
       (λ a _. noted_stamped w.tx _ (get_elem? a.slots j) (λ _ _. unless_stamped w.tx _ _ tt))
 step_stamped (store_transient p _) w = λ fine. record {
@@ -133,8 +133,6 @@ step_stamped (load_slot i key word from_base) w = λ fine. record {
     undo = fine.undo
 }
 step_stamped (load_transient _ _) w = λ fine. record { accounts = fine.accounts; undo = fine.undo }
-step_stamped (set_tag i j _) w = λ fine.
-    record { accounts = changed_stamped i _ w (λ a. slot_stamped j _ w.tx a (λ _ it. it)) fine.accounts; undo = fine.undo }
 
 pub rewind_stamped : (entries : List Undo) (w : World)
     → Every (EntryStamped w.tx) entries

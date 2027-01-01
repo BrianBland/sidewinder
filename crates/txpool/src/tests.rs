@@ -6,7 +6,7 @@ use crate::Refusal;
 #[test]
 fn a_full_inbox_admits_one_more_after_a_take() {
     let mut inbox = Inbox::new();
-    let arrival = |peer| Arrival { peer, raw: vec![2], cells: None };
+    let arrival = |peer| Arrival { peer, raw: vec![2] };
     for peer in 0..8_192 {
         assert!(inbox.push(arrival(peer), None));
     }
@@ -29,7 +29,7 @@ fn refusal_memory_expires_on_the_right_head() {
     for hash in hashes {
         assert!(memory.expect(hash));
     }
-    assert_eq!(memory.remember(&origins, &refused.map(Err), &refused.map(Err)), (0, 3));
+    memory.remember(&origins, &refused.map(Err), &refused.map(Err));
     assert!(memory.knows(&hashes[0]) && memory.knows(&hashes[1]) && !memory.knows(&hashes[2]));
     memory.turn(false, &[], vec![hashes[2]]);
     assert!(memory.knows(&hashes[0]) && !memory.knows(&hashes[1]) && memory.knows(&hashes[2]));

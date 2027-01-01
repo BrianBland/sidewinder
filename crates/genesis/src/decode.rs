@@ -293,7 +293,7 @@ fn fork_time(config: &Value, key: &'static str) -> Result<u64, Error> {
     u64_or(config, key, u64::MAX)
 }
 
-fn chain_config(config: &Value, timestamp: u64, gas_limit: u64) -> Result<ChainConfig, Error> {
+fn chain_config(config: &Value, timestamp: u64) -> Result<ChainConfig, Error> {
     let chain_id = match optional_u64(config, "chainId")? {
         Some(id) => id,
         None => return Err(Error::MissingField("chainId")),
@@ -316,17 +316,12 @@ fn chain_config(config: &Value, timestamp: u64, gas_limit: u64) -> Result<ChainC
         l1_chain_id: 0,
         block_time: 0,
         seq_window_size: 0,
-        max_sequencer_drift: 0,
-        channel_timeout: 0,
-        bedrock_block: 0,
         regolith_timestamp: fork_time(config, "regolithTime")?,
         canyon_timestamp: canyon,
-        delta_timestamp: u64_or(config, "deltaTime", canyon)?,
         ecotone_timestamp: fork_time(config, "ecotoneTime")?,
         fjord_timestamp: fork_time(config, "fjordTime")?,
         granite_timestamp: fork_time(config, "graniteTime")?,
         holocene_timestamp: fork_time(config, "holoceneTime")?,
-        pectra_blob_schedule_timestamp: optional_u64(config, "pectraBlobScheduleTime")?,
         isthmus_timestamp: fork_time(config, "isthmusTime")?,
         jovian_timestamp: fork_time(config, "jovianTime")?,
         azul_timestamp: None,
@@ -334,30 +329,21 @@ fn chain_config(config: &Value, timestamp: u64, gas_limit: u64) -> Result<ChainC
         cobalt_timestamp: None,
         denim_timestamp: None,
         everest_timestamp: None,
-        genesis_l1_hash: [0u8; 32],
         genesis_l1_number: 0,
         genesis_l2_hash: [0u8; 32],
         genesis_l2_number: 0,
         genesis_l2_time: timestamp,
         genesis_batcher_address: [0u8; 20],
-        genesis_overhead: 0,
-        genesis_scalar: 0,
-        genesis_gas_limit: gas_limit,
         eip1559_elasticity: elasticity,
         eip1559_denominator: denominator,
         eip1559_denominator_canyon: denominator_canyon,
         batch_inbox_address: [0u8; 20],
         deposit_contract_address: address_or_zero(config, "depositContractAddress")?,
         system_config_address: [0u8; 20],
-        protocol_versions_address: [0u8; 20],
         unsafe_block_signer: None,
         activation_registry_admin: None,
         sequencer_fee_vault: chainspec::SEQUENCER_FEE_VAULT,
-        base_fee_vault: chainspec::BASE_FEE_VAULT,
-        l1_fee_vault: chainspec::L1_FEE_VAULT,
-        operator_fee_vault: chainspec::OPERATOR_FEE_VAULT,
         base_time: chainspec::BASE_TIME,
-        base_time_implementation: chainspec::BASE_TIME_IMPLEMENTATION,
         depositor_account: chainspec::DEPOSITOR_ACCOUNT,
     })
 }
@@ -418,7 +404,7 @@ pub fn decode(input: &[u8]) -> Result<Genesis, Error> {
         None => None,
     };
     Ok(Genesis {
-        config: chain_config(&config, timestamp, gas_limit)?,
+        config: chain_config(&config, timestamp)?,
         accounts: accounts_of(&root)?,
         nonce: u64_or(&root, "nonce", 0)?,
         timestamp,

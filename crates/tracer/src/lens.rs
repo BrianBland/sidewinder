@@ -9,7 +9,6 @@ use evm::Watch;
 
 use crate::frames::Frames;
 use crate::lookups::Lookups;
-use crate::ops::Ops;
 use crate::steps::Steps;
 
 const BEAT: u32 = 4096;
@@ -31,7 +30,6 @@ pub struct Parts {
     pub frames: Option<Frames>,
     pub steps: Option<Steps>,
     pub lookups: Option<Lookups>,
-    pub ops: Option<Ops>,
 }
 
 impl Parts {
@@ -39,7 +37,6 @@ impl Parts {
         self.frames.as_ref().is_some_and(|part| part.full)
             || self.steps.as_ref().is_some_and(|part| part.full)
             || self.lookups.as_ref().is_some_and(|part| part.full)
-            || self.ops.as_ref().is_some_and(|part| part.full)
     }
 }
 
@@ -69,9 +66,6 @@ impl<P: Pulse, const STEPS: bool> Watch for Lens<'_, P, STEPS> {
         if let Some(part) = &mut self.parts.lookups {
             part.enter(entered);
         }
-        if let Some(part) = &mut self.parts.ops {
-            part.enter(entered);
-        }
     }
 
     fn leave<D: Database>(&mut self, journal: &mut Journal<D>, left: &Left) {
@@ -79,9 +73,6 @@ impl<P: Pulse, const STEPS: bool> Watch for Lens<'_, P, STEPS> {
             part.leave(journal, left);
         }
         if let Some(part) = &mut self.parts.steps {
-            part.leave(left);
-        }
-        if let Some(part) = &mut self.parts.ops {
             part.leave(left);
         }
     }
@@ -103,9 +94,6 @@ impl<P: Pulse, const STEPS: bool> Watch for Lens<'_, P, STEPS> {
         if let Some(part) = &mut self.parts.lookups {
             on &= part.step(sight);
         }
-        if let Some(part) = &mut self.parts.ops {
-            on &= part.step(sight);
-        }
         on
     }
 
@@ -116,9 +104,6 @@ impl<P: Pulse, const STEPS: bool> Watch for Lens<'_, P, STEPS> {
         }
         if let Some(part) = &mut self.parts.lookups {
             part.stepped(journal, stepped);
-        }
-        if let Some(part) = &mut self.parts.ops {
-            part.stepped(stepped);
         }
     }
 

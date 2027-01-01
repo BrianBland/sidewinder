@@ -1,5 +1,6 @@
 #![dialect(Rust)]
 
+use beacon::signing::signing_root;
 use std::sync::Arc;
 
 use beacon::hash::hash_bytes;
@@ -35,9 +36,9 @@ use crate::refusal::div;
 use crate::refusal::ensure;
 use crate::refusal::item;
 use crate::refusal::mul;
-use crate::refusal::refuse;
 use crate::refusal::rem;
 use crate::refusal::sub;
+use crate::refusal::there;
 use crate::registry;
 use crate::signatures::Keys;
 use crate::signatures::Signatures;
@@ -90,7 +91,7 @@ pub fn randao(ctx: &Context, state: &mut BeaconState, reveal: &[u8], sets: &mut 
     let preset = ctx.preset();
     let epoch = access::current_epoch(preset, state);
     let proposer = ctx.proposer_index(state)?;
-    let message = access::signing_root(&number_chunk(epoch), &access::domain(state, &access::DOMAIN_RANDAO, epoch));
+    let message = signing_root(&number_chunk(epoch), &access::domain(state, &access::DOMAIN_RANDAO, epoch));
     sets.validator(proposer, message, signature_at(reveal, 0));
     let mut mix = access::randao_mix(preset, state, epoch);
     let digest = hash_bytes(reveal);
@@ -107,12 +108,7 @@ pub fn eth1_data(ctx: &Context, state: &mut BeaconState, vote: &[u8]) -> Result<
     ensure((state.record_count(records::ETH1_DATA_VOTES) as u64) < limit, "the eth1 votes are full")?;
     ensure(state.push_record(records::ETH1_DATA_VOTES, vote), "the eth1 vote is not well formed")?;
     let held = state.record_bytes(records::ETH1_DATA_VOTES);
-    let mut same: u64 = 0;
-    for cast in held.chunks_exact(72) {
-        if cast == vote {
-            same = same.saturating_add(1);
-        }
-    }
+    let same = held.chunks_exact(72).filter(|cast| *cast == vote).count() as u64;
     if same.saturating_mul(2) > limit {
         state.set_blob(blob::ETH1_DATA, vote);
     }
@@ -126,15 +122,12 @@ pub fn time_at_slot(ctx: &Context, state: &BeaconState) -> Result<u64, Refusal> 
 
 pub fn execution_payload(ctx: &Context, state: &mut BeaconState, body: &Body, execution_valid: bool) -> Result<(), Refusal> {
     let forms = state.forms().clone();
-    let schema = &forms.schema;
+    let schema = &forms.types.schema;
     let preset = ctx.preset();
     let payload = views::body_part(body, views::FULU_BODY_PAYLOAD)?;
-    let parts = views::parts(schema, forms.payload, payload)?;
+    let parts = views::parts(schema, forms.types.payload, payload)?;
     let parts = parts.as_slice();
-    let header_form = match forms.payload_header {
-        Some(form) => form,
-        None => return refuse("no payload header in this fork"),
-    };
+    let header_form = there(forms.types.execution_header, "no payload header in this fork")?;
     let held = views::parts(schema, header_form, state.blob(blob::LATEST_EXECUTION))?;
     ensure(views::field(parts, views::PAYLOAD_PARENT_HASH)? == views::field(held.as_slice(), views::PAYLOAD_BLOCK_HASH)?, "the payload does not build on the latest one")?;
     let epoch = access::current_epoch(preset, state);
@@ -181,7 +174,7 @@ pub fn pending_partial_withdrawals(ctx: &Context, state: &BeaconState, expected:
     let prior = expected.withdrawals.len() as u64;
     let wide = add(prior, preset.max_pending_partials_per_withdrawals_sweep)?;
     let narrow = sub(preset.max_withdrawals_per_payload, 1)?;
-    let limit = if wide < narrow { wide } else { narrow };
+    let limit = wide.min(narrow);
     ensure(prior <= limit, "too many withdrawals before the partial ones")?;
     let held = state.record_bytes(records::PENDING_PARTIAL_WITHDRAWALS);
     for pending in held.chunks_exact(24) {
@@ -195,8 +188,7 @@ pub fn pending_partial_withdrawals(ctx: &Context, state: &BeaconState, expected:
         let least = preset.min_activation_balance;
         if state.epoch_of(EXIT, index) == FAR && item(state.effective_balances(), index)? >= least && balance > least {
             let wanted = u64_at(pending, 8);
-            let spare = balance.saturating_sub(least);
-            let amount = if spare < wanted { spare } else { wanted };
+            let amount = balance.saturating_sub(least).min(wanted);
             expected.withdrawals.push(Withdrawal {
                 index: *next_index,
                 validator_index: index as u64,
@@ -214,7 +206,7 @@ pub fn validators_sweep(ctx: &Context, state: &BeaconState, expected: &mut Expec
     let preset = ctx.preset();
     let epoch = access::current_epoch(preset, state);
     let count = state.validator_count() as u64;
-    let bound = if count < preset.max_validators_per_withdrawals_sweep { count } else { preset.max_validators_per_withdrawals_sweep };
+    let bound = count.min(preset.max_validators_per_withdrawals_sweep);
     let limit = preset.max_withdrawals_per_payload;
     ensure((expected.withdrawals.len() as u64) < limit, "too many withdrawals before the sweep")?;
     let mut index = state.scalar(scalar::NEXT_WITHDRAWAL_VALIDATOR_INDEX);
@@ -225,10 +217,7 @@ pub fn validators_sweep(ctx: &Context, state: &BeaconState, expected: &mut Expec
         }
         ensure(index < count, "no such validator")?;
         let at = index as usize;
-        let credentials = match state.credentials().get(at) {
-            Some(credentials) => credentials,
-            None => return refuse("no such validator"),
-        };
+        let credentials = there(state.credentials().get(at), "no such validator")?;
         let balance = balance_after(state, at, expected.withdrawals.as_slice())?;
         let ceiling = access::max_effective_balance(preset, credentials);
         let execution = access::has_execution_credential(credentials);
@@ -305,26 +294,17 @@ pub fn sync_members(ctx: &mut Context, state: &mut BeaconState) -> Result<Arc<Sy
 {
     ctx.refresh(state);
     let root = state.blob_root(blob::CURRENT_SYNC_COMMITTEE);
-    if let Some(held) = ctx.sync.as_ref() {
-        if held.root == root {
-            return Ok(held.clone());
-        }
+    if let Some(held) = ctx.sync.as_ref().filter(|held| held.root == root) {
+        return Ok(held.clone());
     }
     let bytes = state.blob(blob::CURRENT_SYNC_COMMITTEE).to_vec();
     let size = ctx.preset().sync_committee_size as usize;
-    let (keys, whole) = match bytes.len().checked_sub(48) {
-        Some(end) if end.checked_div(48) == Some(size) && end % 48 == 0 => match bytes.split_at_checked(end) {
-            Some(halves) => halves,
-            None => return refuse("the sync committee is not well formed"),
-        },
-        _ => return refuse("the sync committee is not well formed"),
-    };
+    let end = size.saturating_mul(48);
+    ensure(bytes.len() == end.saturating_add(48), "the sync committee is not well formed")?;
+    let (keys, whole) = there(bytes.split_at_checked(end), "the sync committee is not well formed")?;
     let mut indices: Vec<u32> = Vec::with_capacity(size);
     for key in keys.chunks_exact(48) {
-        match state.find_validator(&key_at(key, 0)) {
-            Some(index) => indices.push(index as u32),
-            None => return refuse("a sync committee member is not a validator"),
-        }
+        indices.push(there(state.find_validator(&key_at(key, 0)), "a sync committee member is not a validator")? as u32);
     }
     let made = Arc::new(SyncMembers { root: root, indices: indices, aggregate: public_key(whole) });
     ctx.sync = Some(made.clone());
@@ -341,41 +321,26 @@ pub fn sync_aggregate(ctx: &mut Context, state: &mut BeaconState, aggregate: &[u
     let members = sync_members(ctx, state)?;
     ensure(members.indices.len() == size, "the sync committee is not well formed")?;
     let signed = signature_at(aggregate, bits_len);
-    let mut set: usize = 0;
-    let mut at: usize = 0;
-    while at < size {
-        if views::bit(aggregate, at) {
-            set = set.saturating_add(1);
-        }
-        at += 1;
-    }
+    let set = (0..size).filter(|at| views::bit(aggregate, *at)).count();
     if sets.wanted {
         let previous_slot = access::slot(state).saturating_sub(1);
         let domain = access::domain(state, &access::DOMAIN_SYNC_COMMITTEE, access::epoch_at(&preset, previous_slot));
-        let message = access::signing_root(&access::block_root_at_slot(&preset, state, previous_slot)?, &domain);
+        let message = signing_root(&access::block_root_at_slot(&preset, state, previous_slot)?, &domain);
         if set == 0 {
             ensure(signed == registry::infinity_signature(), "the empty sync aggregate is signed")?;
         } else if set == size {
-            match members.aggregate {
-                Some(point) => sets.push(Keys::Point(point), message, signed),
-                None => return refuse("the sync committee key is not a valid key"),
-            }
+            sets.push(Keys::Point(there(members.aggregate, "the sync committee key is not a valid key")?), message, signed);
         } else {
             let most = set > size / 2;
             let mut total = G1_INFINITY;
             for (at, member) in members.indices.iter().enumerate() {
                 if views::bit(aggregate, at) != most {
-                    match state.point(*member as usize) {
-                        Some(point) => total = g1_add_affine(&total, &point),
-                        None => return refuse("a sync committee key is not a valid key"),
-                    }
+                    total = g1_add_affine(&total, &there(state.point(*member as usize), "a sync committee key is not a valid key")?);
                 }
             }
             let point = if most {
-                match members.aggregate {
-                    Some(whole) => g1_to_affine(&g1_add_affine(&g1_from_affine(&whole), &g1_affine_neg(&g1_to_affine(&total)))),
-                    None => return refuse("the sync committee key is not a valid key"),
-                }
+                let whole = there(members.aggregate, "the sync committee key is not a valid key")?;
+                g1_to_affine(&g1_add_affine(&g1_from_affine(&whole), &g1_affine_neg(&g1_to_affine(&total))))
             } else {
                 g1_to_affine(&total)
             };
@@ -411,7 +376,7 @@ pub fn process_block(ctx: &mut Context, state: &mut BeaconState, block: &Block, 
     let forms = state.forms().clone();
     let body = &block.body;
     block_header(ctx, state, block)?;
-    let payload = views::parts(&forms.schema, forms.payload, views::body_part(body, views::FULU_BODY_PAYLOAD)?)?;
+    let payload = views::parts(&forms.types.schema, forms.types.payload, views::body_part(body, views::FULU_BODY_PAYLOAD)?)?;
     withdrawals(ctx, state, views::field(payload.as_slice(), views::PAYLOAD_WITHDRAWALS)?)?;
     execution_payload(ctx, state, body, execution_valid)?;
     randao(ctx, state, views::body_part(body, views::BODY_RANDAO)?, sets)?;

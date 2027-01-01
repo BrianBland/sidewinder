@@ -107,13 +107,6 @@ pub fn push_pair(out: &mut Vec<u8>, page: u32, word: u32, sum: u64) {
     push_u64(out, sum);
 }
 
-pub fn push_run(out: &mut Vec<u8>, page: u32, word: u32, count: u32, lsn: u32) {
-    push_u32(out, page);
-    push_u32(out, word);
-    push_u32(out, count);
-    push_u32(out, lsn);
-}
-
 pub fn push_drop(out: &mut Vec<u8>, page: u32, order: u32) {
     push_u32(out, page);
     push_u32(out, order);

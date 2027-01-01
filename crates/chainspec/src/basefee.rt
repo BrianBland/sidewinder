@@ -25,7 +25,6 @@ pub struct Eip1559Params {
 pub enum ExtraDataError {
     InvalidLength,
     InvalidVersion(u8),
-    InvalidParams,
 }
 
 #[derive(Clone, Copy)]
@@ -89,17 +88,6 @@ pub fn decode_jovian_extra_data(extra_data: &[u8]) -> Result<Eip1559Params, Extr
 }
 
 #[total]
-pub fn decode_extra_data(extra_data: &[u8], fork: Fork) -> Result<Eip1559Params, ExtraDataError>
-    ensures { result ≡ specs.decode_extra_data_spec extra_data.now fork }
-{
-    if fork.is_at_least(Fork::Jovian) {
-        decode_jovian_extra_data(extra_data)
-    } else {
-        decode_holocene_extra_data(extra_data)
-    }
-}
-
-#[total]
 fn store_u32(out: &mut [u8], at: usize, value: u32)
     requires { at + 4 ≤ length out.old }
     ensures { out.new ≡ take at out.old ++ specs.be_bytes_u32 value ++ drop (at + 4) out.old }
@@ -121,22 +109,6 @@ fn resolved_pair(denominator: u32, elasticity: u32, defaults: BaseFeeParams) -> 
         return Some((defaults.max_change_denominator as u32, defaults.elasticity_multiplier as u32));
     }
     Some((denominator, elasticity))
-}
-
-#[total]
-pub fn encode_holocene_extra_data(denominator: u32, elasticity: u32, defaults: BaseFeeParams) -> Option<[u8; 9]>
-    ensures { result ≡ specs.encode_holocene_spec denominator elasticity defaults }
-{
-    match resolved_pair(denominator, elasticity, defaults) {
-        Some((resolved_denominator, resolved_elasticity)) => {
-            let mut out = [0u8; 9];
-            out[0] = HOLOCENE_EXTRA_DATA_VERSION;
-            store_u32(&mut out, 1, resolved_denominator);
-            store_u32(&mut out, 5, resolved_elasticity);
-            Some(out)
-        }
-        None => None,
-    }
 }
 
 #[total]

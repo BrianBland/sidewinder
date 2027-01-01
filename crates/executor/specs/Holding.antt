@@ -1,9 +1,7 @@
 from Prim.Native.Nat use suc, zero
 from Rattle.evm.types use
-    journal-AccountRead as AccountRead, journal-Predicate as Predicate, journal-ReadSet as ReadSet, journal-StorageRead as StorageRead,
-    journal-Test, types-AccountInfo as AccountInfo
-from Rattle.executor.types use speculative-SlotGuard as SlotGuard
-from Rattle.evm.types.journal-Test use Eq, Gt, IsZero, Lt
+    journal-AccountRead as AccountRead, journal-ReadSet as ReadSet, journal-StorageRead as StorageRead,
+    types-AccountInfo as AccountInfo
 from Rattle.evm.specs use Base, World, account_place, empty_info
 pub from Rattle.evm.specs use now_info, now_word
 from Rattle.u256.specs use value
@@ -46,20 +44,6 @@ Agrees seen now fields floor =
 abbrev pub plus : ℕ → ℕ → ℕ
 plus a b = (a + b) % 2 ^ 256
 
-abbrev pub outcome : Predicate → ℕ → Bool
-outcome guard slot =
-  let left = plus slot (value guard.offset) in
-  let right = cond guard.same (plus slot (value guard.operand)) (value guard.operand) in
-  elim guard.test [
-      Lt ↦ ltb left right
-    | Gt ↦ ltb right left
-    | Eq ↦ eqb left right
-    | IsZero ↦ eqb left 0
-    ]
-
-abbrev pub Upheld : Predicate → ℕ → Type 0
-Upheld guard slot = outcome guard slot ≡ guard.holds
-
 -- The marked reads were answered from this state.
 pub record Beneath (b : Base) (reads : ReadSet) : Type 0 where
   pub accounts : (i : ℕ) (r : AccountRead) → get_elem? reads.accounts i ≡ Some r → r.from_base ≡ true → r.info ≡ b.info r.address
@@ -85,9 +69,6 @@ Stands base w reads = Every_one (Same_account base w) reads.accounts × Every_on
 -- What is remembered of the last account looked up.
 abbrev pub Places : World → Option (List ℕ × Option ℕ) → Type 0
 Places w cached = (it : List ℕ × Option ℕ) → cached ≡ Some it → it.1 ≡ account_place it.0 w
-
-abbrev pub Guarded : Base → World → SlotGuard → Type 0
-Guarded base w g = Upheld g.predicate (value (now_word base w g.address g.key.field-0))
 
 pub eq_list_same : (xs : List ℕ) → eq_list xs xs ≡ true
 eq_list_same [] = refl

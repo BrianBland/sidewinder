@@ -67,28 +67,6 @@ pub fn blob_entry(blob: &[u8], at: usize) -> Option<(&[u8], &[u8], usize)>
 
 #[total]
 #[total]
-pub fn blob_search<'a>(blob: &'a [u8], slot_key: &[u8; 32]) -> Option<Option<&'a [u8]>>
-    ensures {
-        (slots : _) → specs.IsBlob blob.now slots → (found : _) × (result ≡ Some found) × (specs.mapped found (λ it. it.now) ≡ specs.held slots slot_key.now)
-    }
-{
-    let mut at = 0usize;
-    while at < blob.len() {
-        let (key, value, next) = blob_entry(blob, at)?;
-        let order = compare(key, slot_key.as_slice());
-        if order == 0 {
-            return Some(Some(value));
-        }
-        if order > 0 {
-            return Some(None);
-        }
-        at = next;
-    }
-    Some(None)
-}
-
-#[total]
-#[total]
 pub fn blob_push(out: &mut Vec<u8>, key: &[u8], value: &[u8])
     ensures { length value.now < 256 → out.new ≡ out.old ++ specs.slot_bytes (key.now, value.now) }
 {

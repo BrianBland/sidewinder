@@ -767,24 +767,6 @@ def ordered_trie_cases():
     return cases
 
 
-def keyed_trie_cases():
-    groups = []
-    for count in (1, 2, 3, 50):
-        pairs = [(keccak256(i.to_bytes(32, "big")), rlp(i + 1)) for i in range(count)]
-        groups.append(sorted(pairs))
-    for count in (2, 20):
-        pairs = [(keccak256(i.to_bytes(32, "big")), pattern_item(i, 45)) for i in range(count)]
-        groups.append(sorted(pairs))
-    groups.append([(b"\x12", b"\x01"), (b"\x12\x34", b"\x02"), (b"\x12\x35", bytes(40))])
-    groups.append([(b"\x12\x34", b"\x02"), (b"\x12\x35", b"\x03")])
-    groups.append([(b"", b"\x07"), (b"\x00", b"\x08"), (b"\xff", b"\x09")])
-    cases = []
-    for pairs in groups:
-        body = ", ".join("(%s, %s)" % (text(k), text(v)) for k, v in pairs)
-        cases.append("(&[%s], %s)" % (body, text(trie_root(pairs))))
-    return cases
-
-
 def main():
     check_keccak_against_cast()
     fixture = {}
@@ -825,11 +807,6 @@ def main():
     out.append("")
     out.append("pub const ORDERED_TRIE: &[(usize, usize, &str)] = &[")
     for case in ordered_trie_cases():
-        out.append("    " + case + ",")
-    out.append("];")
-    out.append("")
-    out.append("pub const KEYED_TRIE: &[(&[(&str, &str)], &str)] = &[")
-    for case in keyed_trie_cases():
         out.append("    " + case + ",")
     out.append("];")
     with open(OUTPUT, "w") as target:

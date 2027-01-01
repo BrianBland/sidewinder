@@ -12,15 +12,12 @@ REPO = os.path.normpath(os.path.join(HERE, "..", "..", ".."))
 FIXTURE = os.path.join(REPO, "fixtures", "large", "b71990000.jsonl")
 OUTPUT = os.path.join(HERE, "..", "src", "vectors.rs")
 BASE_RPC = os.environ.get("SW_BASE_RPC") or sys.exit("set SW_BASE_RPC to the JSON-RPC URL of a Base mainnet node")
-L1_RPC = os.environ.get("SW_L1_RPC") or sys.exit("set SW_L1_RPC to the JSON-RPC URL of an Ethereum mainnet node")
-BEACON = os.environ.get("SW_L1_BEACON") or sys.exit("set SW_L1_BEACON to the URL of an Ethereum beacon node")
 CAST = os.path.expanduser("~/.foundry/bin/cast")
 REFERENCE_ENVELOPE_SOURCE = os.path.join(os.path.expanduser(os.environ.get("BASE_REPO") or sys.exit("set BASE_REPO to a checkout of https://github.com/base/base")), "crates/common/rpc-types-engine/src/envelope.rs")
 CHAIN_ID = 8453
 TEST_KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
 BASE_BLOCKS = [("V1", 1000), ("V2", 9101527), ("V3", 11792527), ("V4", 30008527), ("V4", 71990000)]
 GOSSIP_BLOCKS = [1000, 9101527, 11792527, 30008527]
-L1_CHECKPOINT_SLOT = 15897664
 CANDIDATE_CHAIN_IDS = [10, 8453, 901]
 FIELD_PRIME = 2**256 - 2**32 - 977
 GROUP_ORDER = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
@@ -28,7 +25,6 @@ GENERATOR = (
     0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
     0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8,
 )
-ZERO = bytes(32)
 
 
 def call(url, method, params):
@@ -41,11 +37,6 @@ def call(url, method, params):
     return out["result"]
 
 
-def beacon(path):
-    with urllib.request.urlopen(BEACON + path, timeout=120) as response:
-        return json.load(response)
-
-
 def cast(*arguments):
     result = subprocess.run([CAST] + list(arguments), check=True, capture_output=True, text=True)
     return result.stdout.strip()
@@ -53,10 +44,6 @@ def cast(*arguments):
 
 def keccak256(data):
     return bytes.fromhex(cast("keccak", "0x" + data.hex())[2:])
-
-
-def sha(data):
-    return hashlib.sha256(data).digest()
 
 
 def unhex(text):
@@ -246,94 +233,6 @@ def encode_payload(version, payload):
     return out
 
 
-def zero_subtree(depth):
-    node = ZERO
-    for _ in range(depth):
-        node = sha(node + node)
-    return node
-
-
-def subtree(chunks, depth):
-    if not chunks:
-        return zero_subtree(depth)
-    if depth == 0:
-        return chunks[0]
-    half = 1 << (depth - 1)
-    return sha(subtree(chunks[:half], depth - 1) + subtree(chunks[half:], depth - 1))
-
-
-def merkleize(chunks, limit):
-    depth = 0
-    while (1 << depth) < limit:
-        depth += 1
-    return subtree(chunks, depth)
-
-
-def mix(root, length):
-    return sha(root + struct.pack("<Q", length) + bytes(24))
-
-
-def pack(data):
-    padded = data + bytes(-len(data) % 32)
-    return [padded[i : i + 32] for i in range(0, len(padded), 32)]
-
-
-def uint_chunk(value):
-    return value.to_bytes(32, "little")
-
-
-def transactions_tree_root(transactions):
-    roots = [mix(merkleize(pack(tx), 1 << 25), len(tx)) for tx in transactions]
-    return mix(merkleize(roots, 1 << 20), len(roots))
-
-
-def withdrawals_tree_root(withdrawals):
-    roots = [
-        merkleize(
-            [
-                uint_chunk(w["index"]),
-                uint_chunk(w["validator_index"]),
-                w["address"] + bytes(12),
-                uint_chunk(w["amount"]),
-            ],
-            4,
-        )
-        for w in withdrawals
-    ]
-    return mix(merkleize(roots, 16), len(roots))
-
-
-def payload_tree_root(version, payload, transactions_root=None, withdrawals_root=None):
-    if transactions_root is None:
-        transactions_root = transactions_tree_root(payload["transactions"])
-    if withdrawals_root is None:
-        withdrawals_root = withdrawals_tree_root(payload["withdrawals"])
-    fields = [
-        payload["parent_hash"],
-        payload["fee_recipient"] + bytes(12),
-        payload["state_root"],
-        payload["receipts_root"],
-        merkleize(pack(payload["logs_bloom"]), 8),
-        payload["prev_randao"],
-        uint_chunk(payload["block_number"]),
-        uint_chunk(payload["gas_limit"]),
-        uint_chunk(payload["gas_used"]),
-        uint_chunk(payload["timestamp"]),
-        mix(merkleize(pack(payload["extra_data"]), 1), len(payload["extra_data"])),
-        uint_chunk(payload["base_fee_per_gas"]),
-        payload["block_hash"],
-        transactions_root,
-    ]
-    if version != "V1":
-        fields.append(withdrawals_root)
-    if version in ("V3", "V4"):
-        fields.append(uint_chunk(payload["blob_gas_used"]))
-        fields.append(uint_chunk(payload["excess_blob_gas"]))
-    if version == "V4":
-        fields.append(payload["withdrawals_root"])
-    return merkleize(fields, len(fields))
-
-
 def load_base_block(number):
     block = call(BASE_RPC, "eth_getBlockByNumber", [hex(number), True])
     raw = None
@@ -372,66 +271,6 @@ def long_text(data):
 
 def option(data):
     return "None" if data is None else "Some(" + text(data) + ")"
-
-
-def l1_case():
-    slot = L1_CHECKPOINT_SLOT
-    root = beacon(f"/eth/v1/beacon/blocks/{slot}/root")["data"]["root"]
-    header = beacon(f"/eth/v1/beacon/light_client/bootstrap/{root}")["data"]["header"]
-    source = beacon(f"/eth/v2/beacon/blocks/{slot}")["data"]["message"]["body"]["execution_payload"]
-    payload = {
-        "parent_hash": unhex(source["parent_hash"]),
-        "fee_recipient": unhex(source["fee_recipient"]),
-        "state_root": unhex(source["state_root"]),
-        "receipts_root": unhex(source["receipts_root"]),
-        "logs_bloom": unhex(source["logs_bloom"]),
-        "prev_randao": unhex(source["prev_randao"]),
-        "block_number": int(source["block_number"]),
-        "gas_limit": int(source["gas_limit"]),
-        "gas_used": int(source["gas_used"]),
-        "timestamp": int(source["timestamp"]),
-        "extra_data": unhex(source["extra_data"]),
-        "base_fee_per_gas": int(source["base_fee_per_gas"]),
-        "block_hash": unhex(source["block_hash"]),
-        "transactions": [unhex(tx) for tx in source["transactions"]],
-        "withdrawals": [
-            {
-                "index": int(w["index"]),
-                "validator_index": int(w["validator_index"]),
-                "address": unhex(w["address"]),
-                "amount": int(w["amount"]),
-            }
-            for w in source["withdrawals"]
-        ],
-        "blob_gas_used": int(source["blob_gas_used"]),
-        "excess_blob_gas": int(source["excess_blob_gas"]),
-    }
-    execution = header["execution"]
-    if unhex(execution["block_hash"]) != payload["block_hash"]:
-        raise SystemExit("light client header is for a different block")
-    header_root = payload_tree_root(
-        "V3", payload, unhex(execution["transactions_root"]), unhex(execution["withdrawals_root"])
-    )
-    node = header_root
-    index = 25
-    for sibling in header["execution_branch"]:
-        sibling = unhex(sibling)
-        node = sha(sibling + node) if index & 1 else sha(node + sibling)
-        index >>= 1
-    if index != 1 or node != unhex(header["beacon"]["body_root"]):
-        raise SystemExit("execution header does not prove into the beacon body root")
-    full_root = payload_tree_root("V3", payload)
-    if full_root != header_root:
-        raise SystemExit("full payload root disagrees with the proven header root")
-    block = call(L1_RPC, "eth_getBlockByHash", [source["block_hash"], False])
-    return {
-        "ssz": encode_payload("V3", payload),
-        "root": full_root,
-        "transactions_trie_root": unhex(block["transactionsRoot"]),
-        "withdrawals_trie_root": unhex(block["withdrawalsRoot"]),
-        "withdrawal_count": len(payload["withdrawals"]),
-        "first_withdrawal": payload["withdrawals"][0],
-    }
 
 
 def reference_envelopes():
@@ -475,7 +314,6 @@ def main():
     lines.append("    pub requests_hash: Option<&'static str>,")
     lines.append("    pub transaction_count: usize,")
     lines.append("    pub last_transaction_hash: &'static str,")
-    lines.append("    pub hash_tree_root: &'static str,")
     lines.append("}")
     lines.append("")
     lines.append("pub struct GossipCase {")
@@ -503,7 +341,7 @@ def main():
     lines.append(f"pub const TEST_SIGNER: &str = {text(signer)};")
     lines.append(f"pub const EMPTY_OMMERS_HASH: &str = {text(keccak256(bytes([0xc0])))};")
     lines.append(f"pub const EMPTY_TRIE_ROOT: &str = {text(keccak256(bytes([0x80])))};")
-    lines.append(f"pub const EMPTY_REQUESTS_HASH: &str = {text(sha(b''))};")
+    lines.append(f"pub const EMPTY_REQUESTS_HASH: &str = {text(hashlib.sha256(b'').digest())};")
     lines.append("")
     payloads = {}
     lines.append("pub const BLOCKS: &[BlockCase] = &[")
@@ -525,7 +363,6 @@ def main():
         lines.append(f"        requests_hash: {option(unhex(requests_hash) if requests_hash else None)},")
         lines.append(f"        transaction_count: {len(raw)},")
         lines.append(f"        last_transaction_hash: {text(unhex(block['transactions'][-1]['hash']))},")
-        lines.append(f"        hash_tree_root: {text(payload_tree_root(version, payload))},")
         lines.append("    },")
     lines.append("];")
     lines.append("")
@@ -605,18 +442,6 @@ def main():
     mutant("V4", 30008527, "BlockHashMismatch", lambda p: p.update(withdrawals_root=bytes(32)))
     mutant("V4", 30008527, "BlockHashMismatch", lambda p: p.update(prev_randao=bytes(32)))
     lines.append("];")
-    lines.append("")
-    l1 = l1_case()
-    first = l1["first_withdrawal"]
-    lines.append(f"pub const L1_PAYLOAD_SSZ: &str = {text(l1['ssz'])};")
-    lines.append(f"pub const L1_PAYLOAD_HASH_TREE_ROOT: &str = {text(l1['root'])};")
-    lines.append(f"pub const L1_TRANSACTIONS_TRIE_ROOT: &str = {text(l1['transactions_trie_root'])};")
-    lines.append(f"pub const L1_WITHDRAWALS_TRIE_ROOT: &str = {text(l1['withdrawals_trie_root'])};")
-    lines.append(f"pub const L1_WITHDRAWAL_COUNT: usize = {l1['withdrawal_count']};")
-    lines.append(
-        "pub const L1_FIRST_WITHDRAWAL: (u64, u64, &str, u64) = "
-        f"({first['index']}, {first['validator_index']}, {text(first['address'])}, {first['amount']});"
-    )
     with open(OUTPUT, "w") as out:
         out.write("\n".join(lines) + "\n")
 

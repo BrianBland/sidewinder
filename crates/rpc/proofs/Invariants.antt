@@ -1,36 +1,10 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.rpc.crate.given use
-    ethereum-encode_block-given, render-write_quantity_word-given, render-write_l1_fee_scalar-given,
-    render-write_log_with_removed-given, trace-list_of-given
+from Rattle.rpc.crate.given use ethereum-encode_block-given
 from RattleGenerated.Prelude use length, ◌+◌, ◌≤◌
 
 abbrev pub ethereum-encode_block {𝓁} : ethereum-encode_block-given {𝓁, _}
 ethereum-encode_block = record {
-  loop-index = λ now. now.listed ≤ length now.out;
-}
-
-abbrev pub render-write_quantity_word {𝓁} : render-write_quantity_word-given {𝓁, _}
-render-write_quantity_word = record {
-  loop-first = λ now. now.first ≤ 63;
-  loop-first-2 = λ now. (now.count ≤ (now.first + 3)) × (now.first ≤ 64);
-}
-
-abbrev pub render-write_l1_fee_scalar {𝓁} : render-write_l1_fee_scalar-given {𝓁, _}
-render-write_l1_fee_scalar = record {
-  loop-first = λ now. now.first ≤ 20;
-  loop-pos = λ now. (now.first ≤ 20) × (now.pos ≤ 27);
-  loop-len = λ now. (now.first ≤ 20) × (21 ≤ now.len) × (now.len ≤ 27);
-}
-
-abbrev pub render-write_log_with_removed {𝓁} : render-write_log_with_removed-given {𝓁, _}
-render-write_log_with_removed = record {
-  loop-topic = λ now. now.count ≤ 4;
-}
-
-abbrev pub trace-list_of {𝓁} : trace-list_of-given {𝓁, _}
-trace-list_of = record {
-  loop-entries = λ now. now.size ≤ 4096;
-  loop-items = λ now. now.size ≤ 4096;
+  loop-raw = λ now. (now.whole ≤ now.listed) × (now.listed ≤ length now.out);
 }

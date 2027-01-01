@@ -99,11 +99,11 @@ pub fn transactions(input: &[u8]) -> u64 {
         Some((0, rest)) => rest,
         _ => input,
     };
-    let canonical = types::validate_canonical(raw);
+    let canonical = types::decode(raw).map(|_| ());
     digest.text(&canonical);
     if let Ok(transaction) = types::decode(raw) {
         digest.bytes(&transaction.hash());
-        digest.text(&(transaction.signing_hash(), transaction.signature(), transaction.check_permitted_in_base_block()));
+        digest.text(&(transaction.signing_hash(), transaction.signature()));
         digest.text(&transaction.effective_gas_price(U256::from_u64(1000)).map(|price| price.0));
         let mut entries = transaction.access_list();
         while let Some(entry) = entries.next() {
@@ -120,18 +120,17 @@ pub fn transactions(input: &[u8]) -> u64 {
         }
     }
     let mut writer = json::Writer::new();
-    if rpc::write_transaction(&mut writer, raw, &[1; 20], None, None) {
+    if rpc::write_transaction_named(&mut writer, raw, &types::tx_hash(raw), &[1; 20], None, None) {
         assert!(json::Document::parse(writer.as_slice()).is_ok());
         digest.bytes(writer.as_slice());
     }
-    let mut pool = builder::Pool::new();
-    match pool.insert(raw, 1) {
-        Ok(hash) => {
+    let law = txpool::Law { chain_id: 8453, spec: evm::Spec::osaka(), most_blobs: 0, gas_limit: 400_000_000, base_fee: 0, blob_fee: 0, rollup: true };
+    match txpool::vet_rollup(raw.to_vec(), None, &law) {
+        Ok(transaction) => {
             assert!(canonical.is_ok());
-            assert!(pool.holds(&hash));
-            digest.word(0);
+            digest.bytes(&transaction.sender);
         }
-        Err(error) => digest.text(&error),
+        Err(refusal) => digest.text(&refusal),
     }
     digest.word(fastlz::flz_compress_len(raw) as u64);
     digest.finish()
@@ -155,25 +154,24 @@ pub fn headers(input: &[u8]) -> u64 {
         }
         let mut writer = json::Writer::new();
         writer.begin_object();
-        rpc::write_header_fields(&mut writer, &header, &[1; 32]);
+        rpc::write_header_fields(&mut writer, &header, &[1; 32], None);
         writer.end_object();
         assert!(json::Document::parse(writer.as_slice()).is_ok());
         digest.bytes(writer.as_slice());
-        for fork in [chainspec::Fork::Holocene, chainspec::Fork::Jovian] {
-            digest.word(chainspec::decode_extra_data(header.extra_data, fork).is_ok() as u64);
-        }
+        digest.word(chainspec::decode_holocene_extra_data(header.extra_data).is_ok() as u64);
+        digest.word(chainspec::decode_jovian_extra_data(header.extra_data).is_ok() as u64);
     }
     if let (Some(header), Some(known)) = (node::parse_header(input), node::parse_header(&sample_header())) {
         digest.text(&node::header_fault(&chainspec::BASE_MAINNET, &known, input));
         digest.text(&node::header_fault(&chainspec::BASE_SEPOLIA, &header, &sample_header()));
     }
-    let light = elnet::chain::parse_header(input);
+    let light = elnet::chain::read_header(input);
     let running = node::parse_header(input);
     digest.word(light.is_ok() as u64 | (running.is_some() as u64) << 1);
     if let Ok(header) = types::decode_header(input) {
-        if header.optional_field_count() == 6 {
+        if header.requests_hash.is_some() && header.block_access_list_hash.is_none() {
             let (light, running) = (light.unwrap(), running.unwrap());
-            assert_eq!((light.hash, light.parent_hash, light.number, light.timestamp), (header.hash(), header.parent_hash, header.number, header.timestamp));
+            assert_eq!((light.hash, light.parent, light.number), (header.hash(), header.parent_hash, header.number));
             assert_eq!((running.parent_hash, running.state_root, running.receipts_root, running.number), (header.parent_hash, header.state_root, header.receipts_root, header.number));
             assert_eq!((running.coinbase, running.gas_limit, running.gas_used, running.timestamp), (header.beneficiary, header.gas_limit, header.gas_used, header.timestamp));
             assert_eq!((Some(running.base_fee), running.blob_gas_used, running.withdrawals_root), (header.base_fee, header.blob_gas_used, header.withdrawals_root));
@@ -191,11 +189,12 @@ const HISTORY_SEED: u64 = 0x5eed;
 
 pub fn state_files(input: &[u8]) -> u64 {
     let mut digest = Digest::new();
-    let Some((kind, bytes)) = input.split_first() else { return digest.finish() };
-    match kind & 1 {
-        0 => digest.word(annals::check_chunk(bytes).unwrap().map_or(0, |entries| entries + 1)),
-        _ => digest.word(annals::check_index(bytes).unwrap() as u64),
+    for (tag, place) in annals::entries(input).unwrap_or_default() {
+        assert!((place as usize) < input.len());
+        digest.word(tag.fold() ^ place as u64);
     }
+    let (names, plain) = input.split_at(input.len() / 3);
+    digest.word(annals::walk(names, plain).unwrap_or(0));
     digest.finish()
 }
 
@@ -209,15 +208,28 @@ pub fn state_file_seeds() -> Vec<Vec<u8>> {
                 step.keep(&[trie * 16; 32], &[slot * 3; 32], &[slot; 32][..slot as usize]);
             }
         }
-        let (chunk, index) = annals::image(step);
-        seeds.push([&[1], index.as_slice()].concat());
-        seeds.extend(Some(chunk).filter(|chunk| !chunk.is_empty()).map(|chunk| [&[0], chunk.as_slice()].concat()));
+        assert!(annals::entries(step.payload()).is_some());
+        seeds.push(step.payload().to_vec());
     }
     seeds
 }
 
+fn packs_back(block: &ledger::Block) {
+    let ledger::pack::Packed { head, signatures, body } = ledger::pack::pack(block);
+    let mut again = ledger::pack::unpack_head(block.number, &block.hash, &head).unwrap();
+    ledger::pack::unpack_body(&mut again, block.receipts.len(), &signatures, &body).unwrap();
+    again.tx_hashes.clone_from(&block.tx_hashes);
+    assert!(again == *block);
+}
+
 pub fn history_records(input: &[u8]) -> u64 {
     let mut digest = Digest::new();
+    let (head, body) = input.split_at(input.len().min(80));
+    if let Some(mut block) = ledger::pack::unpack_head(7, &[3; 32], head) {
+        for count in [1, 3] {
+            digest.word(ledger::pack::unpack_body(&mut block, count, head, body).is_some() as u64);
+        }
+    }
     let mut record = input.to_vec();
     digest.word(ledger::decode(&record, HISTORY_SEED, ledger::Depth::Whole).is_some() as u64);
     ledger::seal(&mut record, HISTORY_SEED);
@@ -226,6 +238,7 @@ pub fn history_records(input: &[u8]) -> u64 {
     let Some(whole) = ledger::decode(&record, HISTORY_SEED, ledger::Depth::Whole) else { return digest.finish() };
     assert!(header.is_some_and(|header| (header.number, header.hash, header.header) == (whole.number, whole.hash, whole.header.clone())));
     assert!(logs.is_some_and(|logs| logs.tx_hashes == whole.tx_hashes && logs.receipts.len() == whole.receipts.len()));
+    packs_back(&whole);
     let draft = ledger::Draft {
         number: whole.number,
         hash: &whole.hash,
@@ -292,6 +305,15 @@ pub fn compression(input: &[u8]) -> u64 {
     let Some((kind, data)) = input.split_first() else { return 0 };
     let mut out = Vec::new();
     let limit = 1 << 20;
+    if kind & 4 != 0 {
+        let (past, plain) = data.split_at(data.len() * (*kind as usize >> 3) / 31);
+        let samples: Vec<Vec<u8>> = past.chunks(64).map(|sample| sample.to_vec()).collect();
+        let past = zstd::Past::trained(past.to_vec(), &samples);
+        let (dictionary, mut packed) = (zstd::Dictionary::parse(&past.dictionary()).unwrap(), Vec::new());
+        zstd::Encoder::new().compress(plain, Some(&past), &mut packed);
+        assert!(zstd::decompress(&packed, Some(&dictionary), plain.len(), &mut out).is_ok() && out == plain);
+        return digest.finish();
+    }
     match kind & 3 {
         0 => digest.text(&brotli::decompress(data, limit, &mut out)),
         1 => digest.text(&inflate::decompress_zlib(data, limit, &mut out)),
@@ -308,8 +330,7 @@ pub fn compression_seeds() -> Vec<Vec<u8>> {
     let raw = [vec![2], zlib[3..zlib.len() - 4].to_vec()].concat();
     let brotli = vec![0, 0x0b, 0x02, 0x80, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x03];
     let stored = vec![2, 1, 3, 0, 0xfc, 0xff, 7, 8, 9];
-    let zstd = vec![3, 0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x05, 0x29, 0x00, 0x00, b'h', b'e', b'l', b'l', b'o'];
-    vec![zlib, raw, brotli, stored, zstd]
+    vec![zlib, raw, brotli, stored]
 }
 
 pub fn derive_frames(input: &[u8]) -> u64 {
@@ -324,10 +345,9 @@ pub fn derive_frames(input: &[u8]) -> u64 {
         }
         return digest.finish();
     }
-    let config = &chainspec::BASE_MAINNET;
     if kind & 2 != 0 {
-        if let Ok(mut reader) = derive::BatchReader::new(data, 1 << 20, true) {
-            while let Some(batch) = reader.next_batch(config) {
+        if let Ok(mut reader) = derive::BatchReader::new(data) {
+            while let Some(batch) = reader.next_batch() {
                 digest.text(&batch);
             }
         }
@@ -341,10 +361,10 @@ pub fn derive_frames(input: &[u8]) -> u64 {
         }
         if let Some(first) = frames.first() {
             let mut channel = derive::Channel::new(first.id, 5);
-            for frame in frames {
-                digest.word(channel.add_frame(frame, 6).is_ok() as u64);
+            for frame in &frames {
+                digest.text(&channel.add_frame(frame));
             }
-            digest.word(channel.is_ready() as u64);
+            digest.bytes(&channel.data);
         }
     }
     digest.finish()
@@ -368,7 +388,7 @@ pub fn derive_seeds() -> Vec<Vec<u8>> {
 
 pub fn derive_batch(input: &[u8]) -> u64 {
     let mut digest = Digest::new();
-    match derive::decode_batch(input, &chainspec::BASE_MAINNET) {
+    match derive::decode_batch(input) {
         Ok(batch) => digest.text(&batch),
         Err(error) => digest.text(&error),
     }
@@ -376,23 +396,7 @@ pub fn derive_batch(input: &[u8]) -> u64 {
 }
 
 pub fn batch_seeds() -> Vec<Vec<u8>> {
-    let mut span = vec![1];
-    for word in [1000u64, 5] {
-        derive::write_uvarint(&mut span, word);
-    }
-    span.extend_from_slice(&[1; 40]);
-    derive::write_uvarint(&mut span, 2);
-    span.push(0);
-    for word in [1u64, 0] {
-        derive::write_uvarint(&mut span, word);
-    }
-    span.extend_from_slice(&[0, 0]);
-    span.extend_from_slice(&[0x11; 64]);
-    span.extend_from_slice(&[0xc0; 20]);
-    span.extend_from_slice(&[2, 0xc8, 0x83, 1, 2, 3, 0x80, 0x80, 0x80, 0xc0]);
-    derive::write_uvarint(&mut span, 7);
-    derive::write_uvarint(&mut span, 100_000);
-    vec![sample_single(), span]
+    vec![sample_single()]
 }
 
 const PRECOMPILES: [u16; 20] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 0x100, 5, 8];

@@ -10,25 +10,26 @@ use crate::range::Verifier;
 use crate::range::NO_CELLS;
 use crate::stream::depth_for;
 use crate::stream::estimate;
-use crate::stream::successor;
 use crate::Error;
 use keccak::keccak256;
 use keccak::keccak256_batch;
 
 const ZERO: [u8; 32] = [0u8; 32];
 const HASH_BATCH: usize = 64;
+const LEAST_LARGE_DEPTH: usize = 2;
 
 #[derive(Clone, Copy)]
 pub struct Rules {
     pub account_leaves: u64,
     pub storage_leaves: u64,
     pub deepest: usize,
-    pub large_slots: u64,
+    pub least_large: u64,
+    pub part_slots: u64,
 }
 
 pub struct Worker {
-    pub verifier: Verifier,
-    pub rules: Rules,
+    verifier: Verifier,
+    rules: Rules,
 }
 
 impl Worker {
@@ -54,45 +55,67 @@ pub fn slot_value(body: &[u8]) -> Option<[u8; 32]> {
     Some(out)
 }
 
-pub enum Task {
-    Survey { pivot: usize, root: [u8; 32] },
-    Accounts { shard: usize, serial: u64, pivot: usize, root: [u8; 32], origin: [u8; 32], depth: usize },
-    Storage { shard: usize, serial: u64, first: usize, keys: Vec<[u8; 32]>, roots: Vec<[u8; 32]>, large_slots: u64 },
-    Tail { shard: usize, serial: u64, want: usize, root: [u8; 32], origin: [u8; 32], slots: Leaves },
-    Part { large: usize, part: usize, pivot: usize, root: [u8; 32], origin: [u8; 32], depth: usize },
-    Refetch { large: usize, pivot: usize, root: [u8; 32], key: [u8; 32] },
-    Codes { hashes: Vec<[u8; 32]> },
-    Headers { mark: usize, expect: [u8; 32], count: u64 },
-    Lists { first: usize, wanted: Vec<[u8; 32]> },
+#[derive(Clone, Copy)]
+pub struct Want {
+    pub account: usize,
+    pub key: [u8; 32],
+    pub root: [u8; 32],
 }
 
-pub struct Stored {
+#[derive(Clone, Copy)]
+pub struct Link {
+    pub number: u64,
+    pub hash: [u8; 32],
+    pub list_hash: [u8; 32],
+}
+
+pub enum Item {
+    Headers { expect: [u8; 32], need: u64 },
+    Lists(Vec<Link>),
+    Accounts { shard: usize },
+    Storage { shard: usize, serial: u64, wants: Vec<Want> },
+    Part { large: usize, part: usize },
+    Root { large: usize },
+    Codes(Vec<[u8; 32]>),
+}
+
+#[derive(Clone, Copy)]
+pub struct Ask {
+    pub mark: usize,
+    pub root: [u8; 32],
+    pub origin: [u8; 32],
+    pub depth: Option<usize>,
+    pub bytes: u64,
+}
+
+pub struct Slots {
+    pub account: usize,
     pub slots: Leaves,
     pub cells: Vec<Cell>,
-    pub depth: usize,
+    pub depth: u8,
 }
 
-pub struct Opened {
-    pub slots: Leaves,
+pub struct Range {
+    pub leaves: Leaves,
+    pub accounts: Vec<Account>,
+    pub cells: Vec<Cell>,
+    pub outcome: Outcome,
+    pub depth: usize,
     pub estimate: u64,
-    pub large: Option<(Vec<Cell>, Outcome, usize)>,
 }
 
 pub enum Out {
-    Nothing,
-    Accounts { leaves: Leaves, accounts: Vec<Account>, cells: Vec<Cell>, outcome: Outcome, depth: usize, estimate: u64 },
-    Storage { done: Vec<Stored>, open: Option<Opened> },
-    Tail { slots: Leaves, added: usize, complete: Option<(Vec<Cell>, usize)>, next: [u8; 32] },
-    Part { slots: Leaves, cells: Vec<Cell>, outcome: Outcome },
-    Refetch { root: Option<[u8; 32]> },
-    Codes { codes: Vec<(usize, Vec<u8>)> },
-    Headers { headers: Vec<(Header, Vec<u8>)> },
-    Lists { lists: Vec<Vec<u8>> },
+    Headers(Vec<(Header, Vec<u8>)>),
+    Lists(Vec<Vec<u8>>),
+    Accounts(Range),
+    Storage { done: Vec<Slots>, open: Option<Range> },
+    Part(Range),
+    Root(Option<[u8; 32]>),
+    Codes(Vec<(usize, Vec<u8>)>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Verdict {
-    Good,
+pub enum Refusal {
     Empty,
     Lie(Error),
 }
@@ -100,19 +123,29 @@ pub enum Verdict {
 pub struct Job {
     pub peer: u64,
     pub sent_at: u64,
-    pub asked: u64,
+    pub item: Item,
+    pub ask: Ask,
     pub data: Vec<u8>,
-    pub task: Task,
 }
 
 pub struct Done {
     pub peer: u64,
     pub sent_at: u64,
-    pub asked: u64,
+    pub item: Item,
+    pub ask: Ask,
     pub bytes: u64,
-    pub task: Task,
-    pub verdict: Verdict,
-    pub out: Out,
+    pub result: Result<Out, Refusal>,
+}
+
+pub fn weight(leaves: &Leaves) -> u64 {
+    (leaves.bytes.len() as u64).saturating_add(32u64.saturating_mul(leaves.len() as u64))
+}
+
+fn honest<T>(result: Result<T, Error>) -> Result<T, Refusal> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) => Err(Refusal::Lie(error)),
+    }
 }
 
 fn read_entries<'a>(entries: &mut wire::Entries<'a>, leaves: &mut Leaves) -> Result<(), Error> {
@@ -125,7 +158,7 @@ fn read_entries<'a>(entries: &mut wire::Entries<'a>, leaves: &mut Leaves) -> Res
     }
 }
 
-fn read_accounts(data: &[u8], leaves: &mut Leaves, accounts: &mut Vec<Account>) -> Result<usize, Error> {
+fn read_accounts<'a>(data: &'a [u8], leaves: &mut Leaves, accounts: &mut Vec<Account>) -> Result<Vec<&'a [u8]>, Error> {
     let range = wire::decode_account_range(data)?;
     let mut entries = range.accounts;
     let mut full: Vec<u8> = Vec::new();
@@ -144,18 +177,7 @@ fn read_accounts(data: &[u8], leaves: &mut Leaves, accounts: &mut Vec<Account>) 
     }
     let mut proof: Vec<&[u8]> = Vec::new();
     range.proof.collect(&mut proof)?;
-    Ok(proof.len())
-}
-
-fn proof_of<'a>(data: &'a [u8]) -> Result<Vec<&'a [u8]>, Error> {
-    let range = wire::decode_account_range(data)?;
-    let mut proof: Vec<&[u8]> = Vec::new();
-    range.proof.collect(&mut proof)?;
     Ok(proof)
-}
-
-fn cut_of(depth: usize) -> usize {
-    if depth == 0 { NO_CELLS } else { depth }
 }
 
 fn all_words(slots: &Leaves) -> bool {
@@ -174,233 +196,145 @@ fn all_words(slots: &Leaves) -> bool {
     true
 }
 
-fn accounts_task(worker: &mut Worker, data: &[u8], root: &[u8; 32], origin: &[u8; 32], fixed: Option<usize>) -> Result<Out, Verdict> {
+fn accounts_task(worker: &mut Worker, data: &[u8], ask: &Ask) -> Result<Range, Refusal> {
     let mut leaves = Leaves::new();
     let mut accounts: Vec<Account> = Vec::new();
-    let nodes = match read_accounts(data, &mut leaves, &mut accounts) {
-        Ok(nodes) => nodes,
-        Err(error) => return Err(Verdict::Lie(error)),
-    };
-    if leaves.len() == 0 && nodes == 0 {
-        return Err(Verdict::Empty);
+    let proof = honest(read_accounts(data, &mut leaves, &mut accounts))?;
+    if leaves.len() == 0 && proof.len() == 0 {
+        return Err(Refusal::Empty);
     }
-    let proof = match proof_of(data) {
-        Ok(proof) => proof,
-        Err(error) => return Err(Verdict::Lie(error)),
-    };
     if !leaves.formed() {
-        return Err(Verdict::Lie(Error::Order));
+        return Err(Refusal::Lie(Error::Order));
     }
     let count = leaves.len() as u64;
-    let guess = if nodes == 0 {
-        count
-    } else {
-        match leaves.keys.last() {
-            Some(last) => estimate(count, last),
-            None => count,
-        }
+    let guess = match leaves.keys.last() {
+        Some(last) if proof.len() > 0 => estimate(count, last),
+        _ => count,
     };
-    let depth = match fixed {
+    let depth = match ask.depth {
         Some(depth) => depth,
         None => depth_for(guess, worker.rules.account_leaves, worker.rules.deepest),
     };
     let mut cells: Vec<Cell> = Vec::new();
-    match worker.verifier.verify(root, origin, &leaves, proof.as_slice(), depth, &mut cells) {
-        Ok(outcome) => Ok(Out::Accounts { leaves: leaves, accounts: accounts, cells: cells, outcome: outcome, depth: depth, estimate: guess }),
-        Err(error) => Err(Verdict::Lie(error)),
-    }
+    let outcome = honest(worker.verifier.verify(&ask.root, &ask.origin, &leaves, proof.as_slice(), depth, &mut cells))?;
+    Ok(Range { leaves: leaves, accounts: accounts, cells: cells, outcome: outcome, depth: depth, estimate: guess })
 }
 
-fn read_sets<'a>(data: &'a [u8], limit: usize) -> Result<(Vec<Leaves>, Vec<&'a [u8]>), Verdict> {
-    let reply = match wire::decode_storage_ranges(data) {
-        Ok(reply) => reply,
-        Err(error) => return Err(Verdict::Lie(error)),
-    };
+fn read_sets<'a>(data: &'a [u8], limit: usize) -> Result<(Vec<Leaves>, Vec<&'a [u8]>), Error> {
+    let reply = wire::decode_storage_ranges(data)?;
     let mut sets: Vec<Leaves> = Vec::new();
     let mut lists = reply.slots;
-    loop {
-        match lists.next() {
-            None => break,
-            Some(Err(error)) => return Err(Verdict::Lie(error)),
-            Some(Ok(mut entries)) => {
-                if sets.len() == limit {
-                    return Err(Verdict::Lie(Error::TrailingField));
-                }
-                let mut set = Leaves::new();
-                match read_entries(&mut entries, &mut set) {
-                    Ok(()) => {}
-                    Err(error) => return Err(Verdict::Lie(error)),
-                }
-                if !all_words(&set) {
-                    return Err(Verdict::Lie(Error::EmptyValue));
-                }
-                sets.push(set);
-            }
+    while let Some(entries) = lists.next() {
+        let mut entries = entries?;
+        if sets.len() == limit {
+            return Err(Error::TrailingField);
         }
+        let mut set = Leaves::new();
+        read_entries(&mut entries, &mut set)?;
+        if !set.formed() {
+            return Err(Error::Order);
+        }
+        if !all_words(&set) {
+            return Err(Error::EmptyValue);
+        }
+        sets.push(set);
     }
     let mut proof: Vec<&[u8]> = Vec::new();
-    match reply.proof.collect(&mut proof) {
-        Ok(()) => {}
-        Err(error) => return Err(Verdict::Lie(error)),
-    }
+    reply.proof.collect(&mut proof)?;
     Ok((sets, proof))
 }
 
-fn whole_storage(worker: &mut Worker, root: &[u8; 32], slots: Leaves) -> Result<Stored, Verdict> {
+fn whole_storage(worker: &mut Worker, want: &Want, slots: Leaves) -> Result<Slots, Error> {
     if slots.len() == 0 {
-        return Err(Verdict::Lie(Error::Root));
+        return Err(Error::Root);
     }
     if !slots.formed() {
-        return Err(Verdict::Lie(Error::Order));
+        return Err(Error::Order);
     }
     let depth = depth_for(slots.len() as u64, worker.rules.storage_leaves, worker.rules.deepest);
+    let cut = if depth == 0 { NO_CELLS } else { depth };
     let mut cells: Vec<Cell> = Vec::new();
-    match worker.verifier.whole(root, &slots, cut_of(depth), &mut cells) {
-        Ok(()) => Ok(Stored { slots: slots, cells: cells, depth: depth }),
-        Err(error) => Err(Verdict::Lie(error)),
-    }
+    worker.verifier.whole(&want.root, &slots, cut, &mut cells)?;
+    Ok(Slots { account: want.account, slots: slots, cells: cells, depth: depth as u8 })
 }
 
-fn storage_task(worker: &mut Worker, data: &[u8], roots: &[[u8; 32]], large_slots: u64) -> Result<Out, Verdict> {
-    let (mut sets, proof) = read_sets(data, roots.len())?;
-    if sets.len() == 0 {
-        return Err(Verdict::Empty);
+fn storage_task(worker: &mut Worker, data: &[u8], wants: &[Want], asked: u64) -> Result<Out, Refusal> {
+    let (mut sets, proof) = honest(read_sets(data, wants.len()))?;
+    let open = if proof.len() > 0 { sets.pop() } else { None };
+    let mut done: Vec<Slots> = Vec::new();
+    for set in sets.into_iter() {
+        let Some(want) = wants.get(done.len()) else { return Err(Refusal::Lie(Error::TrailingField)) };
+        done.push(honest(whole_storage(worker, want, set))?);
     }
-    let mut last: Option<Leaves> = None;
-    if proof.len() > 0 {
-        last = sets.pop();
-    }
-    let mut done: Vec<Stored> = Vec::new();
-    let mut index: usize = 0;
-    let mut taken: Vec<Leaves> = Vec::new();
-    core::mem::swap(&mut taken, &mut sets);
-    for set in taken.into_iter() {
-        let root = match roots.get(index) {
-            Some(root) => root,
-            None => return Err(Verdict::Lie(Error::TrailingField)),
-        };
-        done.push(whole_storage(worker, root, set)?);
-        index = index.saturating_add(1);
-    }
-    let slots = match last {
-        Some(slots) => slots,
-        None => return Ok(Out::Storage { done: done, open: None }),
+    let Some(slots) = open else {
+        return if done.len() == 0 { Err(Refusal::Empty) } else { Ok(Out::Storage { done: done, open: None }) };
     };
-    let root = match roots.get(index) {
-        Some(root) => root,
-        None => return Err(Verdict::Lie(Error::TrailingField)),
-    };
+    let Some(want) = wants.get(done.len()) else { return Err(Refusal::Lie(Error::TrailingField)) };
     if !slots.formed() {
-        return Err(Verdict::Lie(Error::Order));
+        return Err(Refusal::Lie(Error::Order));
     }
-    let mut scratch: Vec<Cell> = Vec::new();
-    let outcome = match worker.verifier.verify(root, &ZERO, &slots, proof.as_slice(), NO_CELLS, &mut scratch) {
-        Ok(outcome) => outcome,
-        Err(error) => return Err(Verdict::Lie(error)),
+    let count = slots.len() as u64;
+    let guess = match slots.keys.last() {
+        Some(last) => estimate(count, last),
+        None => 0,
     };
+    let depth = depth_for(guess, worker.rules.storage_leaves, worker.rules.deepest);
+    let depth = if depth < LEAST_LARGE_DEPTH { LEAST_LARGE_DEPTH } else { depth };
+    let mut cells: Vec<Cell> = Vec::new();
+    let outcome = honest(worker.verifier.verify(&want.root, &ZERO, &slots, proof.as_slice(), depth, &mut cells))?;
     if !outcome.more {
-        done.push(whole_storage(worker, root, slots)?);
+        done.push(honest(whole_storage(worker, want, slots))?);
         return Ok(Out::Storage { done: done, open: None });
     }
-    if slots.len() == 0 {
-        return Err(Verdict::Lie(Error::Stray));
+    if count == 0 {
+        return Err(Refusal::Lie(Error::Stray));
     }
-    let guess = estimate(slots.len() as u64, &slots.keys[slots.len() - 1]);
-    if guess < large_slots {
-        return Ok(Out::Storage { done: done, open: Some(Opened { slots: slots, estimate: guess, large: None }) });
+    let whole = weight(&slots) as u128 * guess as u128 / count as u128;
+    let small = guess < worker.rules.least_large;
+    if done.len() > 0 && (small || whole < asked as u128) {
+        return Ok(Out::Storage { done: done, open: None });
     }
-    let mut depth = depth_for(guess, worker.rules.storage_leaves, worker.rules.deepest);
-    if depth < 2 {
-        depth = 2;
+    if small {
+        return Err(Refusal::Empty);
     }
+    Ok(Out::Storage { done: done, open: Some(Range { leaves: slots, accounts: Vec::new(), cells: cells, outcome: outcome, depth: depth, estimate: guess }) })
+}
+
+fn part_task(worker: &mut Worker, data: &[u8], ask: &Ask) -> Result<Range, Refusal> {
+    let (mut sets, proof) = honest(read_sets(data, 1))?;
+    let leaves = match sets.pop() {
+        Some(set) => set,
+        None => Leaves::new(),
+    };
+    if leaves.len() == 0 && proof.len() == 0 {
+        return Err(Refusal::Empty);
+    }
+    if !leaves.formed() {
+        return Err(Refusal::Lie(Error::Order));
+    }
+    let Some(depth) = ask.depth else { return Err(Refusal::Empty) };
     let mut cells: Vec<Cell> = Vec::new();
-    let outcome = match worker.verifier.verify(root, &ZERO, &slots, proof.as_slice(), depth, &mut cells) {
-        Ok(outcome) => outcome,
-        Err(error) => return Err(Verdict::Lie(error)),
-    };
-    Ok(Out::Storage { done: done, open: Some(Opened { slots: slots, estimate: guess, large: Some((cells, outcome, depth)) }) })
+    let outcome = honest(worker.verifier.verify(&ask.root, &ask.origin, &leaves, proof.as_slice(), depth, &mut cells))?;
+    Ok(Range { leaves: leaves, accounts: Vec::new(), cells: cells, outcome: outcome, depth: depth, estimate: 0 })
 }
 
-fn one_set<'a>(data: &'a [u8]) -> Result<(Leaves, Vec<&'a [u8]>), Verdict> {
-    let (mut sets, proof) = read_sets(data, 1)?;
-    match sets.pop() {
-        Some(set) => Ok((set, proof)),
-        None => {
-            if proof.len() == 0 {
-                return Err(Verdict::Empty);
-            }
-            Ok((Leaves::new(), proof))
-        }
+fn root_task(worker: &mut Worker, data: &[u8], ask: &Ask) -> Result<Option<[u8; 32]>, Refusal> {
+    let range = accounts_task(worker, data, ask)?;
+    match (range.leaves.keys.first(), range.accounts.first()) {
+        (Some(key), Some(account)) if *key == ask.origin => Ok(Some(account.storage_root)),
+        _ => Ok(None),
     }
 }
 
-fn tail_task(worker: &mut Worker, data: &[u8], root: &[u8; 32], origin: &[u8; 32], slots: &mut Leaves) -> Result<Out, Verdict> {
-    let (set, proof) = one_set(data)?;
-    if !set.formed() {
-        return Err(Verdict::Lie(Error::Order));
-    }
-    let mut scratch: Vec<Cell> = Vec::new();
-    let outcome = match worker.verifier.verify(root, origin, &set, proof.as_slice(), NO_CELLS, &mut scratch) {
-        Ok(outcome) => outcome,
-        Err(error) => return Err(Verdict::Lie(error)),
-    };
-    slots.append(&set);
-    let mut all = Leaves::new();
-    core::mem::swap(&mut all, slots);
-    if outcome.more && set.len() > 0 {
-        match successor(&set.keys[set.len() - 1]) {
-            Some(next) => return Ok(Out::Tail { slots: all, added: set.len(), complete: None, next: next }),
-            None => {}
-        }
-    }
-    let stored = whole_storage(worker, root, all)?;
-    Ok(Out::Tail { slots: stored.slots, added: set.len(), complete: Some((stored.cells, stored.depth)), next: ZERO })
-}
-
-fn part_task(worker: &mut Worker, data: &[u8], root: &[u8; 32], origin: &[u8; 32], depth: usize) -> Result<Out, Verdict> {
-    let (set, proof) = one_set(data)?;
-    if !set.formed() {
-        return Err(Verdict::Lie(Error::Order));
-    }
-    let mut cells: Vec<Cell> = Vec::new();
-    match worker.verifier.verify(root, origin, &set, proof.as_slice(), depth, &mut cells) {
-        Ok(outcome) => Ok(Out::Part { slots: set, cells: cells, outcome: outcome }),
-        Err(error) => Err(Verdict::Lie(error)),
-    }
-}
-
-fn refetch_task(worker: &mut Worker, data: &[u8], root: &[u8; 32], key: &[u8; 32]) -> Result<Out, Verdict> {
-    match accounts_task(worker, data, root, key, Some(NO_CELLS))? {
-        Out::Accounts { leaves, accounts, .. } => {
-            match (leaves.keys.first(), accounts.first()) {
-                (Some(first), Some(account)) => {
-                    if first == key {
-                        return Ok(Out::Refetch { root: Some(account.storage_root) });
-                    }
-                }
-                _ => {}
-            }
-            Ok(Out::Refetch { root: None })
-        }
-        _ => Err(Verdict::Empty),
-    }
-}
-
-fn codes_task(data: &[u8], hashes: &[[u8; 32]]) -> Result<Out, Verdict> {
-    let reply = match wire::decode_byte_codes(data) {
-        Ok(reply) => reply,
-        Err(error) => return Err(Verdict::Lie(error)),
-    };
+fn codes_task(data: &[u8], hashes: &[[u8; 32]]) -> Result<Vec<(usize, Vec<u8>)>, Refusal> {
+    let reply = honest(wire::decode_byte_codes(data))?;
     let mut blobs: Vec<&[u8]> = Vec::new();
-    match reply.codes.collect(&mut blobs) {
-        Ok(()) => {}
-        Err(error) => return Err(Verdict::Lie(error)),
-    }
+    honest(reply.codes.collect(&mut blobs))?;
     if blobs.len() == 0 {
-        return Err(Verdict::Empty);
+        return Err(Refusal::Empty);
     }
     if blobs.len() > hashes.len() {
-        return Err(Verdict::Lie(Error::TrailingField));
+        return Err(Refusal::Lie(Error::TrailingField));
     }
     let mut found: Vec<[u8; 32]> = Vec::new();
     found.resize(blobs.len(), ZERO);
@@ -410,11 +344,11 @@ fn codes_task(data: &[u8], hashes: &[[u8; 32]]) -> Result<Out, Verdict> {
         match (blobs.get(start..stop), found.get_mut(start..stop)) {
             (Some(from), Some(into)) => {
                 if into.len() < from.len() {
-                    return Err(Verdict::Lie(Error::Root));
+                    return Err(Refusal::Lie(Error::Root));
                 }
                 keccak256_batch(from, into);
             }
-            _ => return Err(Verdict::Lie(Error::Root)),
+            _ => return Err(Refusal::Lie(Error::Root)),
         }
         start = stop;
     }
@@ -424,13 +358,13 @@ fn codes_task(data: &[u8], hashes: &[[u8; 32]]) -> Result<Out, Verdict> {
     while index < blobs.len() {
         let hash = match found.get(index) {
             Some(hash) => *hash,
-            None => return Err(Verdict::Lie(Error::Root)),
+            None => return Err(Refusal::Lie(Error::Root)),
         };
         while at < hashes.len() && hashes[at] != hash {
             at += 1;
         }
         if at >= hashes.len() {
-            return Err(Verdict::Lie(Error::Root));
+            return Err(Refusal::Lie(Error::Root));
         }
         let mut code: Vec<u8> = Vec::new();
         code.extend_from_slice(blobs[index]);
@@ -438,33 +372,22 @@ fn codes_task(data: &[u8], hashes: &[[u8; 32]]) -> Result<Out, Verdict> {
         at += 1;
         index += 1;
     }
-    Ok(Out::Codes { codes: codes })
+    Ok(codes)
 }
 
-fn headers_task(data: &[u8], expect: &[u8; 32], count: u64) -> Result<Out, Verdict> {
-    let reply = match wire::decode_headers(data) {
-        Ok(reply) => reply,
-        Err(error) => return Err(Verdict::Lie(error)),
-    };
-    let mut items = reply.headers;
+fn headers_task(data: &[u8], expect: &[u8; 32], count: u64) -> Result<Vec<(Header, Vec<u8>)>, Refusal> {
+    let mut items = honest(wire::decode_headers(data))?.headers;
     let mut headers: Vec<(Header, Vec<u8>)> = Vec::new();
     let mut wanted = *expect;
     let mut number: u64 = 0;
-    loop {
-        let raw = match items.next() {
-            None => break,
-            Some(Err(error)) => return Err(Verdict::Lie(error)),
-            Some(Ok(raw)) => raw,
-        };
+    while let Some(raw) = items.next() {
+        let raw = honest(raw)?;
         if headers.len() as u64 == count {
-            return Err(Verdict::Lie(Error::TrailingField));
+            return Err(Refusal::Lie(Error::TrailingField));
         }
-        let decoded = match header::decode(raw) {
-            Ok(decoded) => decoded,
-            Err(error) => return Err(Verdict::Lie(error)),
-        };
+        let decoded = honest(header::decode(raw))?;
         if decoded.hash != wanted || (headers.len() > 0 && decoded.number.checked_add(1) != Some(number)) {
-            return Err(Verdict::Lie(Error::Root));
+            return Err(Refusal::Lie(Error::Root));
         }
         wanted = decoded.parent_hash;
         number = decoded.number;
@@ -472,64 +395,47 @@ fn headers_task(data: &[u8], expect: &[u8; 32], count: u64) -> Result<Out, Verdi
         copy.extend_from_slice(raw);
         headers.push((decoded, copy));
     }
-    if headers.len() == 0 {
-        return Err(Verdict::Empty);
-    }
-    Ok(Out::Headers { headers: headers })
+    if headers.len() == 0 { Err(Refusal::Empty) } else { Ok(headers) }
 }
 
-fn lists_task(data: &[u8], wanted: &[[u8; 32]]) -> Result<Out, Verdict> {
-    let reply = match wire::decode_block_access_lists(data) {
-        Ok(reply) => reply,
-        Err(error) => return Err(Verdict::Lie(error)),
-    };
-    let mut items = reply.lists;
+fn lists_task(data: &[u8], links: &[Link]) -> Result<Vec<Vec<u8>>, Refusal> {
+    let mut items = honest(wire::decode_block_access_lists(data))?.lists;
     let mut lists: Vec<Vec<u8>> = Vec::new();
-    loop {
-        let raw = match items.next() {
-            None => break,
-            Some(Err(error)) => return Err(Verdict::Lie(error)),
-            Some(Ok(raw)) => raw,
-        };
+    while let Some(raw) = items.next() {
+        let raw = honest(raw)?;
         if raw.len() == 0 {
             break;
         }
-        let hash = match wanted.get(lists.len()) {
-            Some(hash) => hash,
-            None => return Err(Verdict::Lie(Error::TrailingField)),
-        };
-        if keccak256(raw) != *hash {
-            return Err(Verdict::Lie(Error::Root));
+        let Some(link) = links.get(lists.len()) else { return Err(Refusal::Lie(Error::TrailingField)) };
+        if keccak256(raw) != link.list_hash {
+            return Err(Refusal::Lie(Error::Root));
         }
         let mut copy: Vec<u8> = Vec::new();
         copy.extend_from_slice(raw);
         lists.push(copy);
     }
-    if lists.len() == 0 {
-        return Err(Verdict::Empty);
+    if lists.len() == 0 { Err(Refusal::Empty) } else { Ok(lists) }
+}
+
+pub fn headers_of(need: u64) -> u64 {
+    if need < wire::MAX_HEADERS_PER_REQUEST { need } else { wire::MAX_HEADERS_PER_REQUEST }
+}
+
+fn answer(worker: &mut Worker, data: &[u8], item: &Item, ask: &Ask) -> Result<Out, Refusal> {
+    match item {
+        Item::Headers { expect, need } => Ok(Out::Headers(headers_task(data, expect, headers_of(*need))?)),
+        Item::Lists(links) => Ok(Out::Lists(lists_task(data, links.as_slice())?)),
+        Item::Accounts { .. } => Ok(Out::Accounts(accounts_task(worker, data, ask)?)),
+        Item::Storage { wants, .. } => storage_task(worker, data, wants.as_slice(), ask.bytes),
+        Item::Part { .. } => Ok(Out::Part(part_task(worker, data, ask)?)),
+        Item::Root { .. } => Ok(Out::Root(root_task(worker, data, ask)?)),
+        Item::Codes(hashes) => Ok(Out::Codes(codes_task(data, hashes.as_slice())?)),
     }
-    Ok(Out::Lists { lists: lists })
 }
 
 impl Job {
     pub fn run(self, worker: &mut Worker) -> Done {
-        let mut task = self.task;
-        let data = self.data;
-        let result = match &mut task {
-            Task::Survey { root, .. } => accounts_task(worker, data.as_slice(), root, &ZERO, None),
-            Task::Accounts { root, origin, depth, .. } => accounts_task(worker, data.as_slice(), root, origin, Some(*depth)),
-            Task::Storage { roots, large_slots, .. } => storage_task(worker, data.as_slice(), roots.as_slice(), *large_slots),
-            Task::Tail { root, origin, slots, .. } => tail_task(worker, data.as_slice(), root, origin, slots),
-            Task::Part { root, origin, depth, .. } => part_task(worker, data.as_slice(), root, origin, *depth),
-            Task::Refetch { root, key, .. } => refetch_task(worker, data.as_slice(), root, key),
-            Task::Codes { hashes } => codes_task(data.as_slice(), hashes.as_slice()),
-            Task::Headers { expect, count, .. } => headers_task(data.as_slice(), expect, *count),
-            Task::Lists { wanted, .. } => lists_task(data.as_slice(), wanted.as_slice()),
-        };
-        let (verdict, out) = match result {
-            Ok(out) => (Verdict::Good, out),
-            Err(verdict) => (verdict, Out::Nothing),
-        };
-        Done { peer: self.peer, sent_at: self.sent_at, asked: self.asked, bytes: data.len() as u64, task: task, verdict: verdict, out: out }
+        let result = answer(worker, self.data.as_slice(), &self.item, &self.ask);
+        Done { peer: self.peer, sent_at: self.sent_at, item: self.item, ask: self.ask, bytes: self.data.len() as u64, result: result }
     }
 }

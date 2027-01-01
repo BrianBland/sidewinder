@@ -264,10 +264,8 @@ fn unary_matches_vectors() {
         assert!(a.is_zero() == flagged(row, UNARY_FLAGS, UNARY_FLAG_ZERO));
         assert!(a.iszero() == flagged(row, UNARY_FLAGS, UNARY_FLAG_ZERO));
         assert!(a.fits_u64() == flagged(row, UNARY_FLAGS, UNARY_FLAG_FITS_U64));
-        assert!(a.fits_usize() == flagged(row, UNARY_FLAGS, UNARY_FLAG_FITS_U64));
         assert!(a.is_negative() == flagged(row, UNARY_FLAGS, UNARY_FLAG_NEGATIVE));
         assert!(a.as_u64_saturating() == row[UNARY_SATURATED]);
-        assert!(a.as_usize_saturating() as u64 == row[UNARY_SATURATED]);
         assert!(a.low_u64() == row[UNARY_A]);
         index += 1;
     }
@@ -299,46 +297,6 @@ fn big_endian_slices_match_vectors() {
         let bytes = &padded[0..length];
         let expected = word(&SLICE_VALUE[index], 0);
         assert!(same(U256::from_be_slice(bytes), expected));
-        match U256::try_from_be_slice(bytes) {
-            Some(value) => assert!(length <= 32 && same(value, expected)),
-            None => assert!(length > 32),
-        }
-        index += 1;
-    }
-}
-
-#[test]
-fn decimal_text_matches_vectors() {
-    let mut index = 0usize;
-    while index < DEC_VALUE_COUNT {
-        let expected = word(&DEC_VALUE[index], 0);
-        match U256::from_dec_str(DEC_TEXT[index]) {
-            Some(value) => assert!(same(value, expected)),
-            None => assert!(false),
-        }
-        index += 1;
-    }
-    index = 0;
-    while index < REJECTED_DEC_COUNT {
-        assert!(U256::from_dec_str(REJECTED_DEC[index]).is_none());
-        index += 1;
-    }
-}
-
-#[test]
-fn hex_text_matches_vectors() {
-    let mut index = 0usize;
-    while index < HEX_VALUE_COUNT {
-        let expected = word(&HEX_VALUE[index], 0);
-        match U256::from_hex_str(HEX_TEXT[index]) {
-            Some(value) => assert!(same(value, expected)),
-            None => assert!(false),
-        }
-        index += 1;
-    }
-    index = 0;
-    while index < REJECTED_HEX_COUNT {
-        assert!(U256::from_hex_str(REJECTED_HEX[index]).is_none());
         index += 1;
     }
 }
@@ -439,12 +397,7 @@ fn u64_imm_ops_match_full_ops() {
         let a = edge_word(&mut state);
         let imm = edge_limb(&mut state);
         let w = U256::from_u64(imm);
-        assert!(same(a.add_u64(imm), a.add(w)));
-        assert!(same(a.sub_u64(imm), a.sub(w)));
-        assert!(same(a.rsub_u64(imm), w.sub(a)));
         assert_eq!(a.eq_u64(imm), a.eq(w));
-        assert_eq!(a.lt_u64(imm), a.lt(w));
-        assert_eq!(a.gt_u64(imm), a.gt(w));
         index += 1;
     }
 }

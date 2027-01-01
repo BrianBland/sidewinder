@@ -1,50 +1,28 @@
 use crate::handshake::{self, Random, Secrets};
 use crate::mac::KeccakState;
-use crate::p2p::{self, Capability, LocalCapability, Session};
+use crate::p2p::{self, Capability, Session};
 use crate::vectors::*;
 use crate::{ecies, frame, Error, FrameCodec};
-
-fn hex_digit(digit: u8) -> u8 {
-    if digit >= b'0' && digit <= b'9' {
-        digit - b'0'
-    } else if digit >= b'a' && digit <= b'f' {
-        digit - b'a' + 10
-    } else {
-        panic!("vector holds a character that is not a lowercase hex digit");
-    }
-}
+use keyops::Native;
 
 fn unhex(text: &str) -> Vec<u8> {
     unhex_bytes(text.as_bytes())
 }
 
 fn unhex_bytes(digits: &[u8]) -> Vec<u8> {
-    assert!(digits.len() % 2 == 0);
-    let mut bytes = Vec::with_capacity(digits.len() / 2);
-    let mut index = 0;
-    while index < digits.len() {
-        bytes.push(hex_digit(digits[index]) * 16 + hex_digit(digits[index + 1]));
-        index += 2;
-    }
-    bytes
+    digits.chunks(2).map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap()).collect()
 }
 
 fn unhex16(text: &str) -> [u8; 16] {
-    let mut fixed = [0u8; 16];
-    fixed.copy_from_slice(unhex(text).as_slice());
-    fixed
+    unhex(text).try_into().unwrap()
 }
 
 fn unhex32(text: &str) -> [u8; 32] {
-    let mut fixed = [0u8; 32];
-    fixed.copy_from_slice(unhex(text).as_slice());
-    fixed
+    unhex(text).try_into().unwrap()
 }
 
 fn unhex64(text: &str) -> [u8; 64] {
-    let mut fixed = [0u8; 64];
-    fixed.copy_from_slice(unhex(text).as_slice());
-    fixed
+    unhex(text).try_into().unwrap()
 }
 
 fn key_of(secret: &str) -> [u8; 64] {
@@ -61,7 +39,7 @@ fn error_name(error: Error) -> &'static str {
         Error::Rlp(_) => "Rlp",
         Error::MissingField => "MissingField",
         Error::InvalidSignature => "InvalidSignature",
-        Error::EphemeralKeyMismatch => "EphemeralKeyMismatch",
+        Error::ProtocolVersion => "ProtocolVersion",
         Error::FrameTooLarge => "FrameTooLarge",
         Error::InvalidFrameHeader => "InvalidFrameHeader",
         Error::InvalidMessageId => "InvalidMessageId",
@@ -123,28 +101,28 @@ fn ecies_matches_the_python_oracle_in_both_directions() {
         let mut sealed = Vec::new();
         let plain = unhex(plaintext);
         let mac_data = unhex(shared);
-        assert!(ecies::encrypt(&key_of(secret), &unhex32(ephemeral), &unhex16(iv), plain.as_slice(), mac_data.as_slice(), &mut sealed).is_ok());
+        assert!(ecies::encrypt_by::<Native>(&key_of(secret), &unhex32(ephemeral), &unhex16(iv), plain.as_slice(), mac_data.as_slice(), &mut sealed).is_ok());
         assert!(sealed == unhex(message));
         let mut opened = Vec::new();
-        assert!(ecies::decrypt(&unhex32(secret), sealed.as_slice(), mac_data.as_slice(), &mut opened).is_ok());
+        assert!(ecies::decrypt_by::<Native>(&unhex32(secret), sealed.as_slice(), mac_data.as_slice(), &mut opened).is_ok());
         assert!(opened == plain);
         let mut position = 0;
         while position < sealed.len() {
             let mut mutated = sealed.clone();
             mutated[position] ^= 4;
             let mut garbage = Vec::new();
-            assert!(ecies::decrypt(&unhex32(secret), mutated.as_slice(), mac_data.as_slice(), &mut garbage).is_err());
+            assert!(ecies::decrypt_by::<Native>(&unhex32(secret), mutated.as_slice(), mac_data.as_slice(), &mut garbage).is_err());
             position += 7;
         }
         let mut garbage = Vec::new();
-        assert!(ecies::decrypt(&unhex32(secret), sealed.as_slice(), b"x", &mut garbage) == Err(Error::MacMismatch));
-        assert!(ecies::decrypt(&unhex32(secret), &sealed.as_slice()[0..sealed.len() - 1], mac_data.as_slice(), &mut garbage).is_err());
+        assert!(ecies::decrypt_by::<Native>(&unhex32(secret), sealed.as_slice(), b"x", &mut garbage) == Err(Error::MacMismatch));
+        assert!(ecies::decrypt_by::<Native>(&unhex32(secret), &sealed.as_slice()[0..sealed.len() - 1], mac_data.as_slice(), &mut garbage).is_err());
         index += 1;
     }
 }
 
 fn auth_error(secret: &[u8; 32], wire: &[u8]) -> Option<Error> {
-    match handshake::read_auth(secret, wire) {
+    match handshake::read_auth_by::<Native>(secret, wire) {
         Ok(_) => None,
         Err(error) => Some(error),
     }
@@ -153,42 +131,32 @@ fn auth_error(secret: &[u8; 32], wire: &[u8]) -> Option<Error> {
 #[test]
 fn eip8_auth_vectors_are_read_by_the_recipient() {
     let secret = unhex32(EIP8_STATIC_KEY_B);
-    let cases = [(EIP8_AUTH_LEGACY, true, 4u64), (EIP8_AUTH_EIP8, false, 4u64), (EIP8_AUTH_EIP8_EXTRA, false, EIP8_AUTH_EXTRA_VERSION)];
+    let cases = [EIP8_AUTH_EIP8, EIP8_AUTH_EIP8_EXTRA];
     let mut index = 0;
     while index < cases.len() {
-        let (wire, legacy, version) = cases[index];
+        let wire = cases[index];
         let bytes = unhex(wire);
-        let auth = handshake::read_auth(&secret, bytes.as_slice()).unwrap();
+        let auth = handshake::read_auth_by::<Native>(&secret, bytes.as_slice()).unwrap();
         assert!(auth.remote_key == key_of(EIP8_STATIC_KEY_A));
         assert!(auth.remote_ephemeral_key == key_of(EIP8_EPHEMERAL_KEY_A));
         assert!(auth.remote_nonce == unhex32(EIP8_NONCE_A));
-        assert!(auth.version == version);
-        assert!(auth.legacy == legacy);
         assert!(auth.wire_len == bytes.len());
-        let wrong_recipient = auth_error(&unhex32(EIP8_STATIC_KEY_A), bytes.as_slice());
-        if legacy {
-            assert!(wrong_recipient == Some(Error::NeedMore(handshake::eip8_packet_len(bytes.as_slice()))));
-        } else {
-            assert!(wrong_recipient == Some(Error::MacMismatch));
-        }
+        assert!(auth_error(&unhex32(EIP8_STATIC_KEY_A), bytes.as_slice()) == Some(Error::MacMismatch));
         index += 1;
     }
-    assert!(EIP8_AUTH_EXTRA_VERSION != 4);
 }
 
 #[test]
 fn eip8_ack_vectors_are_read_by_the_initiator() {
     let secret = unhex32(EIP8_STATIC_KEY_A);
-    let cases = [(EIP8_ACK_LEGACY, true, 4u64), (EIP8_ACK_EIP8, false, 4u64), (EIP8_ACK_EIP8_EXTRA, false, EIP8_ACK_EXTRA_VERSION)];
+    let cases = [EIP8_ACK_EIP8, EIP8_ACK_EIP8_EXTRA];
     let mut index = 0;
     while index < cases.len() {
-        let (wire, legacy, version) = cases[index];
+        let wire = cases[index];
         let bytes = unhex(wire);
-        let ack = handshake::read_ack(&secret, bytes.as_slice()).unwrap();
+        let ack = handshake::read_ack_by::<Native>(&secret, bytes.as_slice()).unwrap();
         assert!(ack.remote_ephemeral_key == key_of(EIP8_EPHEMERAL_KEY_B));
         assert!(ack.remote_nonce == unhex32(EIP8_NONCE_B));
-        assert!(ack.version == version);
-        assert!(ack.legacy == legacy);
         assert!(ack.wire_len == bytes.len());
         index += 1;
     }
@@ -198,7 +166,7 @@ fn eip8_ack_vectors_are_read_by_the_initiator() {
 fn eip8_secrets_and_ingress_mac_match_the_specification() {
     let auth = unhex(EIP8_AUTH_EIP8);
     let ack = unhex(EIP8_ACK_EIP8);
-    let secrets = handshake::derive_secrets(
+    let secrets = handshake::derive_secrets_by::<Native>(
         false,
         &unhex32(EIP8_EPHEMERAL_KEY_B),
         &key_of(EIP8_EPHEMERAL_KEY_A),
@@ -236,9 +204,9 @@ fn both_sides(case: usize) -> (Secrets, Secrets) {
     let random_a = random_of(row[2], row[4], row[6], row[7], padding_a);
     let random_b = random_of(row[3], row[5], row[8], row[9], padding_b);
     let mut auth = Vec::new();
-    assert!(handshake::write_auth(&unhex32(row[0]), &key_of(row[1]), &random_a, &mut auth).is_ok());
+    assert!(handshake::write_auth_by::<Native>(&unhex32(row[0]), &key_of(row[1]), &random_a, &mut auth).is_ok());
     assert!(auth == unhex(row[10]));
-    let seen = match handshake::read_auth(&unhex32(row[1]), auth.as_slice()) {
+    let seen = match handshake::read_auth_by::<Native>(&unhex32(row[1]), auth.as_slice()) {
         Ok(seen) => seen,
         Err(_) => panic!("the responder could not read the auth packet"),
     };
@@ -246,15 +214,15 @@ fn both_sides(case: usize) -> (Secrets, Secrets) {
     assert!(seen.remote_ephemeral_key == key_of(row[2]));
     assert!(seen.remote_nonce == random_a.nonce);
     let mut ack = Vec::new();
-    assert!(handshake::write_ack(&seen.remote_key, &random_b, &mut ack).is_ok());
+    assert!(handshake::write_ack_by::<Native>(&seen.remote_key, &random_b, &mut ack).is_ok());
     assert!(ack == unhex(row[11]));
-    let answered = match handshake::read_ack(&unhex32(row[0]), ack.as_slice()) {
+    let answered = match handshake::read_ack_by::<Native>(&unhex32(row[0]), ack.as_slice()) {
         Ok(answered) => answered,
         Err(_) => panic!("the initiator could not read the ack packet"),
     };
     assert!(answered.remote_ephemeral_key == key_of(row[3]));
     assert!(answered.remote_nonce == random_b.nonce);
-    let initiator = handshake::derive_secrets(
+    let initiator = handshake::derive_secrets_by::<Native>(
         true,
         &random_a.ephemeral_secret,
         &answered.remote_ephemeral_key,
@@ -263,7 +231,7 @@ fn both_sides(case: usize) -> (Secrets, Secrets) {
         auth.as_slice(),
         ack.as_slice(),
     );
-    let responder = handshake::derive_secrets(
+    let responder = handshake::derive_secrets_by::<Native>(
         false,
         &random_b.ephemeral_secret,
         &seen.remote_ephemeral_key,
@@ -384,7 +352,7 @@ fn malformed_auth_packets_are_rejected_with_the_expected_reason() {
     while index < AUTH_REJECTED.len() {
         let (expected, wire) = AUTH_REJECTED[index];
         let bytes = unhex(wire);
-        match handshake::read_auth(&secret, bytes.as_slice()) {
+        match handshake::read_auth_by::<Native>(&secret, bytes.as_slice()) {
             Ok(auth) => {
                 assert!(expected == "Accepted");
                 assert!(auth.remote_key == unhex64(AUTH_REJECTED_INITIATOR));
@@ -428,7 +396,6 @@ fn hello_matches_the_python_oracle_and_the_eip8_vector() {
             Ok(hello) => hello,
             Err(_) => panic!("hello did not decode"),
         };
-        assert!(hello.protocol_version == p2p::PROTOCOL_VERSION);
         assert!(hello.client_id == unhex(client).as_slice());
         assert!(hello.listen_port == port as u64);
         assert!(hello.node_key == unhex64(key));
@@ -452,7 +419,6 @@ fn hello_matches_the_python_oracle_and_the_eip8_vector() {
         Ok(hello) => hello,
         Err(_) => panic!("the EIP-8 hello did not decode"),
     };
-    assert!(hello.protocol_version == EIP8_HELLO_VERSION);
     assert!(hello.client_id == unhex(EIP8_HELLO_CLIENT).as_slice());
     assert!(hello.listen_port == EIP8_HELLO_PORT);
     assert!(hello.node_key == unhex64(EIP8_HELLO_NODE_KEY));
@@ -493,64 +459,8 @@ fn disconnect_reasons_decode_in_both_wire_shapes() {
         index += 1;
     }
     let mut encoded = Vec::new();
-    p2p::encode_disconnect(p2p::DISCONNECT_TOO_MANY_PEERS, &mut encoded);
+    p2p::encode_disconnect(4, &mut encoded);
     assert!(encoded == unhex(DISCONNECTS[1].0));
-}
-
-#[test]
-fn capability_negotiation_matches_the_python_model() {
-    let mut index = 0;
-    while index < NEGOTIATIONS.len() {
-        let (local_rows, remote_rows, expected) = NEGOTIATIONS[index];
-        let mut names: Vec<Vec<u8>> = Vec::new();
-        let mut at = 0;
-        while at < local_rows.len() {
-            names.push(unhex(local_rows[at].0));
-            at += 1;
-        }
-        let mut local: Vec<LocalCapability> = Vec::new();
-        at = 0;
-        while at < local_rows.len() {
-            local.push(LocalCapability { name: names[at].as_slice(), version: local_rows[at].1, message_count: local_rows[at].2 });
-            at += 1;
-        }
-        let mut remote_names: Vec<Vec<u8>> = Vec::new();
-        at = 0;
-        while at < remote_rows.len() {
-            remote_names.push(unhex(remote_rows[at].0));
-            at += 1;
-        }
-        let mut remote: Vec<Capability> = Vec::new();
-        at = 0;
-        while at < remote_rows.len() {
-            remote.push(Capability { name: remote_names[at].as_slice(), version: remote_rows[at].1 });
-            at += 1;
-        }
-        let mut hello = Vec::new();
-        p2p::encode_hello(b"peer", remote.as_slice(), 0, &[1u8; 64], &mut hello);
-        let decoded = match p2p::decode_hello(hello.as_slice()) {
-            Ok(decoded) => decoded,
-            Err(_) => panic!("hello did not decode"),
-        };
-        let mut shared = Vec::new();
-        p2p::negotiate(local.as_slice(), decoded.capabilities, &mut shared);
-        assert!(shared.len() == expected.len());
-        at = 0;
-        while at < expected.len() {
-            let (local_index, version, offset, message_count) = expected[at];
-            assert!(shared[at] == p2p::SharedCapability { local_index: local_index, version: version, offset: offset, message_count: message_count });
-            assert!(p2p::route(shared.as_slice(), offset) == Some((at, 0)));
-            assert!(p2p::route(shared.as_slice(), offset + message_count - 1) == Some((at, message_count - 1)));
-            at += 1;
-        }
-        assert!(p2p::route(shared.as_slice(), 15).is_none());
-        let mut end = 16;
-        if expected.len() > 0 {
-            end = expected[expected.len() - 1].2 + expected[expected.len() - 1].3;
-        }
-        assert!(p2p::route(shared.as_slice(), end).is_none());
-        index += 1;
-    }
 }
 
 fn fixed_secrets(swap: bool) -> Secrets {
@@ -666,10 +576,4 @@ fn a_small_message_cannot_claim_a_large_size_and_packed_bytes_go_out_as_they_are
     assert!(alice.write_packed(0x21, &[0xff, 0xff, 0xff, 0xff, 0x0f, 0x00], &mut wire) == Err(Error::MessageTooLarge));
     assert!(alice.write_packed(0x21, &[0x80], &mut wire) == Err(Error::Snappy(snappy::SnappyError::TruncatedLength)));
     assert!(wire.len() == before);
-    let mut plain = Session::new(&initiator);
-    let mut plain_reader = Session::new(&responder);
-    let mut open = Vec::new();
-    assert!(plain.write_packed(0x05, tight.as_slice(), &mut open).is_ok());
-    assert!(read_message(&mut plain_reader, open.as_slice(), &mut data) == Ok(0x05));
-    assert!(data == zeros);
 }

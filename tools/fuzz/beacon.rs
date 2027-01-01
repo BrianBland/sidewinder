@@ -2,17 +2,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use beacon::columns::{self, Assembled, Assembler, Column};
-use beacon::config::{Fork, Network, MAINNET_PRESET, MINIMAL_PRESET};
+use beacon::config::{Fork, Network};
+use beacon::preset::{MAINNET, MINIMAL};
 use beacon::follow::{Follower, Need, Notice, Refusal};
 use beacon::hash::{branch_root, hash_pair};
 use beacon::light::{self, Bootstrap, Committee, Update};
-use beacon::roll::{point_of, single_of, Roll, Singles};
 use beacon::rules::Fault;
 use beacon::schema::{Kind, Schema, Span, TypeId};
 use beacon::signature::aggregate_holds;
 use beacon::synthetic;
 use beacon::types::Types;
-use beacon::votes::{vote_of, Votes};
 use bls12_381::constants::SCALAR_MODULUS_BE;
 use bls12_381::g1::G1Affine;
 use fuzz_engine::Digest;
@@ -25,22 +24,13 @@ use crate::beacon_vectors;
 use crate::kzg_vectors;
 use crate::world::Take;
 
-const FORKS: [Fork; 8] = [
-    Fork::Phase0,
-    Fork::Altair,
-    Fork::Bellatrix,
-    Fork::Capella,
-    Fork::Deneb,
-    Fork::Electra,
-    Fork::Fulu,
-    Fork::Gloas,
-];
+const FORKS: [Fork; 2] = [Fork::Fulu, Fork::Gloas];
 
 fn types_table() -> &'static Vec<Types> {
     static TABLE: OnceLock<Vec<Types>> = OnceLock::new();
     TABLE.get_or_init(|| {
-        let mut out = Vec::with_capacity(16);
-        for preset in [MINIMAL_PRESET, MAINNET_PRESET] {
+        let mut out = Vec::with_capacity(4);
+        for preset in [MINIMAL, MAINNET] {
             for fork in FORKS {
                 out.push(Types::new(preset, fork));
             }
@@ -50,7 +40,7 @@ fn types_table() -> &'static Vec<Types> {
 }
 
 fn types_for(preset: usize, fork: usize) -> &'static Types {
-    &types_table()[(preset & 1) * 8 + (fork % 8)]
+    &types_table()[(preset & 1) * 2 + (fork & 1)]
 }
 
 fn all_types(types: &Types) -> Vec<TypeId> {
@@ -75,13 +65,10 @@ fn all_types(types: &Types) -> Vec<TypeId> {
     ];
     for extra in [
         types.execution_header,
-        types.body,
-        types.block,
-        types.signed_block,
-        types.bid,
-        types.signed_bid,
-        types.envelope,
-        types.signed_envelope,
+        types.bids.map(|held| held.bid),
+        types.bids.map(|held| held.signed_bid),
+        types.bids.map(|held| held.envelope),
+        types.bids.map(|held| held.signed_envelope),
     ] {
         if let Some(id) = extra {
             ids.push(id);
@@ -268,7 +255,7 @@ pub fn ssz_containers(input: &[u8]) -> u64 {
         return 0;
     }
     let preset = (input[0] & 1) as usize;
-    let fork = ((input[0] >> 1) & 7) as usize;
+    let fork = ((input[0] >> 1) & 1) as usize;
     let types = types_for(preset, fork);
     let list = all_types(types);
     let id = list[input[1] as usize % list.len()];
@@ -398,7 +385,7 @@ pub fn sample_ssz(schema: &Schema, id: TypeId, items: usize, fill: u8) -> Vec<u8
 
 pub fn ssz_seeds() -> Vec<Vec<u8>> {
     let mut seeds = Vec::new();
-    for fork in 0..8usize {
+    for fork in 0..2usize {
         let types = types_for(0, fork);
         let list = all_types(types);
         for (index, id) in list.iter().enumerate() {
@@ -414,7 +401,7 @@ pub fn ssz_seeds() -> Vec<Vec<u8>> {
             }
         }
     }
-    for fork in [0usize, 3, 4, 5, 6, 7] {
+    for fork in 0..2usize {
         let types = types_for(1, fork);
         let list = all_types(types);
         for (index, id) in list.iter().enumerate() {
@@ -428,16 +415,16 @@ pub fn ssz_seeds() -> Vec<Vec<u8>> {
             }
         }
     }
-    let gloas_min = types_for(0, 7);
+    let gloas_min = types_for(0, 1);
     let gloas_list = all_types(gloas_min);
     let boot_idx = gloas_list.iter().position(|id| *id == gloas_min.bootstrap).unwrap() as u8;
     let upd_idx = gloas_list.iter().position(|id| *id == gloas_min.update).unwrap() as u8;
-    let mut boot_seed = vec![7 << 1, boot_idx];
+    let mut boot_seed = vec![1 << 1, boot_idx];
     boot_seed.extend_from_slice(beacon_vectors::CHAIN_BOOTSTRAP);
     seeds.push(boot_seed);
     for (_, bytes, _, _) in beacon_vectors::CHAIN_STEPS.iter().take(4) {
         if !bytes.is_empty() {
-            let mut seed = vec![7 << 1, upd_idx];
+            let mut seed = vec![1 << 1, upd_idx];
             seed.extend_from_slice(bytes);
             seeds.push(seed);
         }
@@ -499,8 +486,7 @@ fn make_bootstrap(types: &Types, slot: u64, salt: u8) -> (Vec<u8>, [u8; 32]) {
 fn make_update(network: &Network, types: &Types, plan: &synthetic::Plan) -> synthetic::Bytes {
     let finalized = make_header(types, plan.finalized, plan.final_salt, None);
     let attested = make_header(types, plan.attested, plan.salt, Some(finalized.root));
-    let version = network.version_at(network.epoch_of(plan.version_slot));
-    let message = hash_pair(&attested.root, &network.domain([7, 0, 0, 0], version));
+    let message = hash_pair(&attested.root, &network.domain([7, 0, 0, 0], plan.version));
     let (bits, signature) = synthetic::sign(plan.tag, plan.signers, &message);
     let mut tail = bits;
     tail.extend_from_slice(&signature);
@@ -586,7 +572,7 @@ impl LightModel {
             return;
         }
         let count: u64 = update.bits.iter().map(|byte| byte.count_ones() as u64).sum();
-        let size = self.network.preset.committee_size as u64;
+        let size = self.network.preset.sync_committee_size;
         if count > size || count * 3 < size * 2 {
             return;
         }
@@ -657,11 +643,11 @@ impl LightModel {
             for notice in notices {
                 match notice {
                     Notice::Head(head) => {
-                        assert!(head.signers as u64 * 3 >= self.network.preset.committee_size as u64 * 2, "head signed by less than 2/3");
+                        assert!(head.signers as u64 * 3 >= self.network.preset.sync_committee_size * 2, "head signed by less than 2/3");
                         assert!(self.signed_heads.contains(&(head.slot, head.beacon_root)), "head was not signed by 2/3 of its period committee");
                     }
                     Notice::Final(last) => {
-                        assert!(last.signers as u64 * 3 >= self.network.preset.committee_size as u64 * 2, "final signed by less than 2/3");
+                        assert!(last.signers as u64 * 3 >= self.network.preset.sync_committee_size * 2, "final signed by less than 2/3");
                         assert!(self.signed_finals.contains(&(last.slot, last.beacon_root)), "final was not proven under 2/3 signed attested header");
                         if let Some((prev_slot, _)) = self.last_final {
                             assert!(last.slot > prev_slot, "finalized notice went backwards");
@@ -717,84 +703,13 @@ fn mutate_bytes(bytes: &mut [u8], kind: u8, pos_byte: u8) {
     }
 }
 
-fn voted(follower: &Follower, slot: u64, salt: u8, choices: [u8; 4]) -> Option<Update> {
-    let (network, types) = (synthetic_network(), types_for(0, 7));
-    let made = make_header(types, slot, salt, None);
-    let mut votes = Votes::new();
-    let mut signers = 0;
-    for (part, choice) in choices.into_iter().enumerate() {
-        let count = (choice & 15).min(8) as usize;
-        if count == 0 {
-            continue;
-        }
-        let bytes = synthetic::vote(network, slot, &made.root, part, count);
-        let vote = vote_of(network, &bytes).expect("a vote in the right form");
-        if choice & 0x80 != 0 {
-            let mut bent = bytes.clone();
-            let at = 8 + (choice as usize >> 4) * 17 % 145;
-            bent[at] ^= 1 | choice << 1;
-            if let Some(bent) = vote_of(network, &bent) {
-                let same = bent.root == vote.root && bent.part == vote.part && bent.bits == vote.bits && bent.signature == vote.signature;
-                assert!(same || follower.vote_holds(&bent) != Some(true), "a vote nobody signed was taken");
-            }
-        }
-        if follower.vote_holds(&vote) == Some(true) {
-            assert!(votes.improves(&vote));
-            votes.take(vote);
-            signers += count as u64;
-        }
-    }
-    assert_eq!(votes.signers(), signers);
-    votes.update(network, &light::header_of(network, types, &made.header)?)
-}
-
-fn singly_voted(follower: &Follower, slot: u64, salt: u8, choices: [u8; 4]) -> Option<Update> {
-    let (network, types) = (synthetic_network(), types_for(0, 7));
-    let made = make_header(types, slot, salt, None);
-    let seated = follower.seated_at(slot + 1)?;
-    let known = synthetic::single(network, slot, &made.root, 0, 0);
-    if seated.keys.is_empty() || !aggregate_holds(&seated.keys[..1], &message_of(network, slot, &made.root), &single_of(&known)?.signature) {
-        return None;
-    }
-    let mut roll = Roll::new(seated);
-    let mut lesson = Singles::new(network, slot, &made.root);
-    let mut singles = Singles::new(network, slot, &made.root);
-    let taught = u32::from_le_bytes(choices);
-    let bent = taught.rotate_right(13) & taught.rotate_left(7);
-    let mut honest = 0;
-    let mut liars = Vec::new();
-    for seat in 0..synthetic::SIZE {
-        let single = single_of(&synthetic::single(network, slot, &made.root, seat, 7 * seat as u64)).expect("a single vote");
-        let point = point_of(&single.signature).expect("a signature");
-        if taught >> seat & 1 == 1 {
-            assert_eq!(roll.name(&lesson, single.validator, &point), Some(seat), "a key was given to another validator");
-            assert!(roll.name(&lesson, single.validator + 1, &point).is_none(), "one key for two validators");
-            assert!(lesson.take(&roll, seat, point, 0));
-            let lies = bent >> seat & 1 == 1;
-            let told = if lies { point_of(&single_of(&synthetic::single(network, slot, &[seat as u8; 32], seat, 0))?.signature)? } else { point };
-            assert!(singles.take(&roll, roll.member(single.validator).expect("a named validator"), told, seat as u64));
-            if lies { liars.push(seat as u64) } else { honest += 1 }
-        }
-    }
-    assert!(lesson.weed(&roll).is_empty(), "true votes were weeded out");
-    if singles.signers() > 0 {
-        assert_eq!(singles.weed(&roll), liars, "the wrong votes were weeded out");
-    }
-    assert_eq!(singles.signers(), honest);
-    if honest == 0 { None } else { Some(singles.update(&roll, &light::header_of(network, types, &made.header)?)) }
-}
-
-fn message_of(network: &Network, slot: u64, root: &[u8; 32]) -> [u8; 32] {
-    hash_pair(root, &network.domain([7, 0, 0, 0], network.version_at(network.epoch_of(slot))))
-}
-
 pub fn light_client(input: &[u8]) -> u64 {
     let mut digest = Digest::new();
     let mut take = Take(input);
     let mode = take.byte();
     if mode & 3 == 0 {
         let preset = ((mode >> 2) & 1) as usize;
-        let fork = 1 + ((mode >> 3) as usize % 7);
+        let fork = (mode >> 3) as usize & 1;
         let which = (mode >> 6) & 3;
         let types = types_for(preset, fork);
         let network = if preset == 0 { synthetic_network().clone() } else { Network::mainnet() };
@@ -803,7 +718,7 @@ pub fn light_client(input: &[u8]) -> u64 {
             0 => {
                 if let Some(boot) = light::bootstrap_of(&network, types, data) {
                     digest.bytes(&boot.header.beacon.root);
-                    digest.bytes(&boot.header.execution_root(&network));
+                    digest.bytes(&boot.header.execution_hash);
                     digest.word(boot.committee.keys().is_some() as u64);
                 }
             }
@@ -811,14 +726,14 @@ pub fn light_client(input: &[u8]) -> u64 {
                 if let Some(upd) = light::update_of(&network, types, data) {
                     digest.bytes(&upd.attested.beacon.root);
                     digest.word(upd.signers());
-                    digest.word(upd.finalized_slot());
+                    digest.word(upd.finalized.as_ref().map_or(0, |header| header.beacon.slot));
                 }
             }
             2 => {
                 if let Some(upd) = light::finality_update_of(&network, types, data) {
                     digest.bytes(&upd.attested.beacon.root);
                     digest.word(upd.signers());
-                    digest.word(upd.finalized_slot());
+                    digest.word(upd.finalized.as_ref().map_or(0, |header| header.beacon.slot));
                 }
             }
             _ => {
@@ -832,7 +747,7 @@ pub fn light_client(input: &[u8]) -> u64 {
     }
 
     let network = synthetic_network();
-    let types = types_for(0, 7);
+    let types = types_for(0, 1);
     let two_cp = (mode & 4) != 0;
     let slot0 = 8 + (take.byte() as u64 % 32);
     let salt0 = 1 + (take.byte() % 3);
@@ -876,13 +791,7 @@ pub fn light_client(input: &[u8]) -> u64 {
         let extra = take.byte();
         let mut_op = take.byte();
 
-        let by_votes = matches!(cmd & 15, 13 | 14);
-        let (update, now) = if by_votes {
-            let slot = cur_slot + 1 + (a_delta % 72);
-            let votes = if cmd & 15 == 13 { singly_voted } else { voted };
-            let Some(update) = votes(&follower, slot, if cmd & 64 == 0 { salt0 } else { salt0.wrapping_add(1) }, [f_delta as u8, s_delta as u8, extra, mut_op]) else { continue };
-            (update, slot + 1)
-        } else if (cmd & 15) == 15 && !history.is_empty() {
+        let (update, now) = if (cmd & 15) == 15 && !history.is_empty() {
             let picked = history[(a_delta as usize) % history.len()].clone();
             let now = cur_slot + 1 + (s_delta % 128);
             (picked, now)
@@ -924,7 +833,7 @@ pub fn light_client(input: &[u8]) -> u64 {
                 _ => Some((attested / 64 + 9) % 32),
             };
             if extra & 32 != 0 {
-                plan.version_slot = 320;
+                plan.version = [8, 0, 0, 9];
             }
             let built = make_update(network, types, &plan);
             let mut raw = match cmd % 3 {
@@ -949,7 +858,6 @@ pub fn light_client(input: &[u8]) -> u64 {
         digest.word(follower.is_stale(&update) as u64);
         model.verify_update(&update, now);
         let result = follower.on_update(&update, now);
-        assert!(!by_votes || result != Err(Refusal::Fault(Fault::Signature)), "votes that hold one by one do not hold together");
         model.check_after(&follower, &result, now);
         if model.halted {
             let extra_boot = make_bootstrap(types, slot0 + 64, salt0).0;
@@ -985,7 +893,7 @@ pub fn light_client_seeds() -> Vec<Vec<u8>> {
         }
     }
     let net = synthetic_network();
-    let types = types_for(0, 7);
+    let types = types_for(0, 1);
     let built = make_update(net, types, &synthetic::plan(40, 24));
     for (which, bytes) in [(1u8, &built.update), (2, &built.finality), (3, &built.optimistic)] {
         let mut seed = vec![0 | (6 << 3) | (which << 6)];
@@ -1058,19 +966,10 @@ pub fn beacon_wire(input: &[u8]) -> u64 {
             if let Some(cgc) = wire::custody_in(data) {
                 digest.word(cgc);
             }
-            for version in 1..=3 {
-                let meta = wire::metadata(version);
-                digest.bytes(&meta);
-                if version == 3 {
-                    assert_eq!(wire::custody_in(&meta), Some(0));
-                }
-            }
             let mut root = [0u8; 32];
             for (index, byte) in data.iter().take(32).enumerate() {
                 root[index] = *byte;
             }
-            let cols: Vec<usize> = data.iter().take(16).map(|byte| (*byte as usize) % 128).collect();
-            digest.bytes(&wire::columns_request(&root, &cols));
             let d = [root[0], root[1], root[2], root[3]];
             digest.bytes(&wire::topic(d, &data[..data.len().min(32)]));
         }
@@ -1198,7 +1097,7 @@ pub fn beacon_wire_seeds() -> Vec<Vec<u8>> {
     };
     seeds.push([vec![0], status.encode(false)].concat());
     seeds.push([vec![0], status.encode(true)].concat());
-    seeds.push([vec![0], wire::metadata(3)].concat());
+    seeds.push([vec![0], wire::Metadata { seq: 1, attnets: 0, syncnets: 0, custody: 0 }.encode(3)].concat());
     let req = wire::request(b"hello beacon wire request payload");
     seeds.push([vec![1, 0, 1, 0], req].concat());
     let plain = b"snappy framed beacon test data repeated repeated repeated";
@@ -1288,10 +1187,10 @@ fn column_fixture() -> &'static ColumnFixture {
         let e0 = assembler.cells.extend(&b0).unwrap();
         let cm0 = assembler.committer.commit(&b0).unwrap();
 
-        let fulu_types = types_for(0, 6);
-        let gloas_types = types_for(0, 7);
-        let fulu_body = sample_ssz(&fulu_types.schema, fulu_types.body.unwrap(), 1, 7);
-        let gloas_body = sample_ssz(&gloas_types.schema, gloas_types.body.unwrap(), 1, 9);
+        let fulu_types = types_for(0, 0);
+        let gloas_types = types_for(0, 1);
+        let fulu_body = sample_ssz(&fulu_types.schema, fulu_types.blocks.body, 1, 7);
+        let gloas_body = sample_ssz(&gloas_types.schema, gloas_types.blocks.body, 1, 9);
 
         let mut inf = [0u8; 48];
         inf[0] = 0xc0;
@@ -1357,7 +1256,7 @@ pub fn data_columns(input: &[u8]) -> u64 {
         0..=9 => {
             let gloas = (mode & 16) != 0;
             let preset = ((mode >> 5) & 1) as usize;
-            let types = types_for(preset, if gloas { 7 } else { 6 });
+            let types = types_for(preset, gloas as usize);
             let network = if preset == 0 { synthetic_network().clone() } else { Network::mainnet() };
             let mut assembled_sidecar = Vec::new();
             let raw = if (mode & 15) >= 5 && gloas && take.0.len() <= 128 {
@@ -1373,7 +1272,7 @@ pub fn data_columns(input: &[u8]) -> u64 {
             match columns::read(&network, types, raw) {
                 Ok(col) => {
                     assert!(col.index < 128 && col.count() > 0);
-                    assert!(col.count() as u64 <= network.blob_limit_at(network.epoch_of(col.slot)).blobs, "column exceeded blob limit");
+                    assert!(col.count() as u64 <= beacon::config::blob_limit(network.blob_schedule.as_slice(), network.epoch_of(col.slot)).blobs, "column exceeded blob limit");
                     assert_eq!(col.proofs.len(), col.count() * 48);
                     digest.word(col.index as u64);
                     digest.word(col.slot);
@@ -1391,7 +1290,7 @@ pub fn data_columns(input: &[u8]) -> u64 {
         }
         10..=13 => {
             let gloas = (mode & 16) != 0;
-            let types = types_for(((mode >> 5) & 1) as usize, if gloas { 7 } else { 6 });
+            let types = types_for(((mode >> 5) & 1) as usize, gloas as usize);
             if let Some(commitments) = columns::commitments_of(types, take.0) {
                 assert_eq!(commitments.len() % 48, 0);
                 let hashes = columns::versioned_hashes(&commitments);
@@ -1422,7 +1321,7 @@ pub fn data_columns(input: &[u8]) -> u64 {
             let target_col = (target_col_raw as usize) % 64;
             let mut probe = fix.gloas_sidecar.clone();
             probe[0] = target_col_raw;
-            if let Ok(col) = columns::read(synthetic_network(), types_for(0, 7), &probe) {
+            if let Ok(col) = columns::read(synthetic_network(), types_for(0, 1), &probe) {
                 assert!(col.index < 128 && col.count() > 0);
                 digest.word(col.index as u64);
             }

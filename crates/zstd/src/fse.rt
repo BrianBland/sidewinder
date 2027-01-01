@@ -23,6 +23,25 @@ pub static MATCH_LENGTH_DEFAULT: [i16; 53] = [
 pub static OFFSET_DEFAULT: [i16; 29] =
     [1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1];
 
+pub struct Kind {
+    pub usual: &'static [i16],
+    pub usual_log: u32,
+    pub max_log: u32,
+    pub codes: usize,
+}
+
+pub fn literal_lengths() -> Kind {
+    Kind { usual: &LITERAL_LENGTH_DEFAULT, usual_log: 6, max_log: LITERAL_LENGTH_LOG, codes: LITERAL_LENGTH_CODES }
+}
+
+pub fn match_lengths() -> Kind {
+    Kind { usual: &MATCH_LENGTH_DEFAULT, usual_log: 6, max_log: MATCH_LENGTH_LOG, codes: MATCH_LENGTH_CODES }
+}
+
+pub fn offsets() -> Kind {
+    Kind { usual: &OFFSET_DEFAULT, usual_log: 5, max_log: OFFSET_LOG, codes: OFFSET_CODES }
+}
+
 pub static LITERAL_LENGTH_BASE: [u32; 36] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024,
     2048, 4096, 8192, 16384, 32768, 65536,

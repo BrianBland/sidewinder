@@ -176,17 +176,3 @@ pub(crate) fn hash(cursor: &mut ListCursor) -> Result<[u8; 32], Error>
         Err(error) => Err(Error::Rlp(error)),
     }
 }
-
-#[total]
-pub(crate) fn flag(cursor: &mut ListCursor) -> Result<bool, Error>
-    ensures reads { (b : Bool) → result ≡ Ok b → specs.Took (encoded (specs.number (cond b 1 0))) cursor.old cursor.new }
-    ensures complete {
-        (b : Bool) (more : specs.Bytes) → specs.Kept cursor.old → specs.rest cursor.old ≡ encoded (specs.number (cond b 1 0)) ++ more
-            → (result ≡ Ok b) × specs.Left cursor.new more
-    }
-{
-    match required(cursor)?.as_bool() {
-        Ok(flag) => Ok(flag),
-        Err(error) => Err(Error::Rlp(error)),
-    }
-}

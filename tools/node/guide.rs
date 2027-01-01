@@ -1,46 +1,34 @@
-use crate::{hex, sender_key, Item};
+use crate::{hex, Item};
+use elnet::blocks::{Fate, Floor, Target};
 use evm::B256;
+use keyed::lawful::HashSet;
 use std::collections::{BTreeMap, VecDeque};
 
 const SECOND: u64 = 1_000_000_000;
-const LONG_GAP: u64 = 8192;
+const AHEAD: u64 = 32_768;
 const LONGEST_GAP: u64 = 200_000_000;
 const CANDIDATES: usize = 4;
 const REMEMBERED: usize = 64;
 const QUIET_NS: u64 = 4 * SECOND;
-const STALL_NS: u64 = 4 * SECOND;
 const ABANDON_NS: u64 = 20 * SECOND;
 const HOPELESS_NS: u64 = 30 * SECOND;
 const FIRM_RANGES: usize = 3;
-
-pub enum Stop {
-    Block(String),
-    Node(String),
-}
-
-impl From<String> for Stop {
-    fn from(reason: String) -> Stop {
-        Stop::Node(reason)
-    }
-}
-
-impl Stop {
-    pub fn reason(self) -> String {
-        match self {
-            Stop::Block(reason) | Stop::Node(reason) => reason,
-        }
-    }
-}
+const FIRST_SPAN: u64 = 64;
+const SPAN_NS: u64 = 20 * SECOND;
+const SHUN_NS: u64 = 5 * SECOND;
+const SHUN_AT_MOST_NS: u64 = 600 * SECOND;
+const DEEP_REFUSALS: u32 = 3;
 
 pub struct Shelf {
+    recovery: node::Recovery,
     items: BTreeMap<u64, Vec<Item>>,
     fetched_bytes: usize,
     heard_bytes: usize,
 }
 
 impl Shelf {
-    pub fn new() -> Shelf {
-        Shelf { items: BTreeMap::new(), fetched_bytes: 0, heard_bytes: 0 }
+    pub fn new(recovery: node::Recovery) -> Shelf {
+        Shelf { recovery, items: BTreeMap::new(), fetched_bytes: 0, heard_bytes: 0 }
     }
 
     fn count(&mut self, item: &Item, arriving: bool) {
@@ -69,7 +57,7 @@ impl Shelf {
         self.items.range(next..).find_map(|(number, items)| items.iter().find(|item| item.vouched).map(|item| (*number, item.parent_hash)))
     }
 
-    pub fn put(&mut self, item: Item, recovery: &mut node::Recovery) {
+    pub fn put(&mut self, mut item: Item) {
         let held = self.items.entry(item.number).or_default();
         if let Some(same) = held.iter_mut().find(|other| other.hash == item.hash) {
             same.vouched |= item.vouched;
@@ -83,39 +71,34 @@ impl Shelf {
             }
         }
         if let Some(old) = displaced {
-            self.lose(&old, recovery);
+            self.count(&old, false);
         }
-        recovery.submit(sender_key(&item.hash), item.body.as_slice());
+        item.signers = self.recovery.submit(&item.body);
         self.count(&item, true);
         self.items.entry(item.number).or_default().push(item);
     }
 
-    fn lose(&mut self, item: &Item, recovery: &mut node::Recovery) {
-        self.count(item, false);
-        recovery.forget(sender_key(&item.hash));
-    }
-
-    pub fn clear(&mut self, number: u64, recovery: &mut node::Recovery) {
+    pub fn clear(&mut self, number: u64) {
         for item in self.items.remove(&number).unwrap_or_default() {
-            self.lose(&item, recovery);
+            self.count(&item, false);
         }
     }
 
-    pub fn clear_below(&mut self, next: u64, recovery: &mut node::Recovery) {
+    pub fn clear_below(&mut self, next: u64) {
         while let Some((&number, _)) = self.items.first_key_value() {
             if number >= next {
                 return;
             }
-            self.clear(number, recovery);
+            self.clear(number);
         }
     }
 
-    pub fn clear_unvouched(&mut self, recovery: &mut node::Recovery) {
+    pub fn clear_unvouched(&mut self) {
         let numbers: Vec<u64> = self.items.keys().copied().collect();
         for number in numbers {
             let (kept, lost): (Vec<Item>, Vec<Item>) = self.items.remove(&number).unwrap_or_default().into_iter().partition(|item| item.vouched);
             for item in lost {
-                self.lose(&item, recovery);
+                self.count(&item, false);
             }
             if !kept.is_empty() {
                 self.items.insert(number, kept);
@@ -123,34 +106,21 @@ impl Shelf {
         }
     }
 
-    pub fn shed(&mut self, limit: usize, above: u64, recovery: &mut node::Recovery) {
+    pub fn shed(&mut self, limit: usize, above: u64) {
         while self.heard_bytes > limit {
             let Some(number) = self.items.range(above.saturating_add(1)..).find(|(_, items)| items.iter().any(|item| item.received_ms != 0)).map(|(number, _)| *number) else { return };
-            self.clear(number, recovery);
+            self.clear(number);
         }
     }
 
-    pub fn take_next(&mut self, next: u64, parent: &B256, recovery: &mut node::Recovery) -> Result<Option<Item>, Vec<Item>> {
-        self.clear_below(next, recovery);
+    pub fn take_next(&mut self, next: u64, parent: &B256) -> Result<Option<Item>, Vec<Item>> {
+        self.clear_below(next);
         let Some(mut candidates) = self.items.remove(&next) else { return Ok(None) };
         for item in candidates.iter() {
             self.count(item, false);
         }
         let taken = candidates.extract_if(.., |item| item.parent_hash == *parent).next();
-        match taken {
-            Some(taken) => {
-                for item in candidates.iter() {
-                    recovery.forget(sender_key(&item.hash));
-                }
-                Ok(Some(taken))
-            }
-            None => {
-                for item in candidates.iter() {
-                    recovery.forget(sender_key(&item.hash));
-                }
-                Err(candidates)
-            }
-        }
+        if taken.is_some() { Ok(taken) } else { Err(candidates) }
     }
 }
 
@@ -163,6 +133,44 @@ pub struct View {
     pub tip: u64,
     pub estimate: u64,
     pub limit: u64,
+    pub reach: Reach,
+}
+
+#[derive(Clone, Copy)]
+pub struct Reach {
+    pub lowest: u64,
+    pub stop: u64,
+    pub by_undo: bool,
+}
+
+#[derive(Clone, Copy)]
+pub enum Purpose {
+    Older,
+    Rival { signed: bool },
+}
+
+pub struct Span {
+    pub purpose: Purpose,
+    pub first: u64,
+    pub last: u64,
+    pub anchor: B256,
+    pub items: Vec<Item>,
+    began: u64,
+}
+
+struct Shunned {
+    rival: B256,
+    until: u64,
+    pause: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Word {
+    Few,
+    Agreed,
+    Firm,
+    Signed,
+    Milestone,
 }
 
 #[derive(Clone, Copy)]
@@ -170,18 +178,14 @@ struct Goal {
     first: u64,
     last: u64,
     anchor: B256,
-    vouched: bool,
-    agreed: bool,
-    firm: bool,
-    milestone: bool,
+    word: Word,
 }
 
-#[derive(Clone, Copy)]
 enum State {
     Idle,
     Vote(u64),
-    Walk(Goal),
     Fetch(Goal),
+    Gather(Span),
 }
 
 pub struct Guide {
@@ -193,35 +197,109 @@ pub struct Guide {
     began: u64,
     heard_at: u64,
     attempts: u64,
-    mark: (u64, usize),
+    mark: (u64, u64),
     moved_at: u64,
-    retried: bool,
     proven: u64,
     signed: u64,
     first_word: u64,
     waiting_said_at: u64,
     refused: VecDeque<(B256, Vec<[u8; 2]>)>,
     refused_at: Option<(u64, u64)>,
-    doubtful: Option<u64>,
+    shunned: Option<Shunned>,
+    too_deep: u32,
 }
 
 impl Guide {
     pub fn new(milestones: Vec<(u64, B256)>, listens: bool, undo: u64, first_word_s: u64, head: u64, now: u64) -> Guide {
-        Guide { milestones, state: State::Idle, listens, undo, rest_until: 0, began: now, heard_at: 0, attempts: 0, mark: (0, 0), moved_at: now, retried: false, proven: head, signed: head, first_word: first_word_s * SECOND, waiting_said_at: 0, refused: VecDeque::new(), refused_at: None, doubtful: None }
+        Guide { milestones, state: State::Idle, listens, undo, rest_until: 0, began: now, heard_at: 0, attempts: 0, mark: (0, 0), moved_at: now, proven: head, signed: head, first_word: first_word_s * SECOND, waiting_said_at: 0, refused: VecDeque::new(), refused_at: None, shunned: None, too_deep: 0 }
     }
 
     pub fn signed(&self) -> u64 {
         self.signed
     }
 
-    pub fn busy(&self) -> bool {
-        !matches!(self.state, State::Idle)
+    pub fn idle(&self) -> bool {
+        matches!(self.state, State::Idle)
+    }
+
+    pub fn weighing(&self) -> bool {
+        matches!(self.state, State::Gather(Span { purpose: Purpose::Rival { .. }, .. }))
+    }
+
+    pub fn keep(&mut self, item: Item) -> Option<Item> {
+        match &mut self.state {
+            State::Gather(span) if (span.first..=span.last).contains(&item.number) => {
+                span.items.push(item);
+                None
+            }
+            State::Idle | State::Vote(_) | State::Fetch(_) | State::Gather(_) => Some(item),
+        }
+    }
+
+    pub fn gather(&mut self, net: &mut elnet::Node, purpose: Purpose, (first, last, anchor): (u64, u64, B256), now: u64) {
+        net.start_fetch(Target { hash: anchor, number: Some(last) }, Floor::Count(last - first + 1));
+        self.state = State::Gather(Span { purpose, first, last, anchor, items: Vec::new(), began: now });
+    }
+
+    pub fn gathered(&mut self, now: u64) -> Option<Span> {
+        let State::Gather(span) = &self.state else { return None };
+        let whole = span.items.len() as u64 == span.last - span.first + 1;
+        if !whole && now - span.began < SPAN_NS {
+            return None;
+        }
+        let State::Gather(mut span) = std::mem::replace(&mut self.state, State::Idle) else { return None };
+        if whole {
+            span.items.sort_by_key(|item| item.number);
+            return Some(span);
+        }
+        println!("I\tancestors_late\t{}..{}\tgot\t{}", span.first, span.last, span.items.len());
+        if let Purpose::Rival { .. } = span.purpose {
+            self.shun(span.anchor, now);
+        }
+        None
+    }
+
+    fn shun(&mut self, rival: B256, now: u64) {
+        let pause = self.shunned.as_ref().filter(|shunned| shunned.rival == rival).map_or(SHUN_NS, |shunned| (shunned.pause * 2).min(SHUN_AT_MOST_NS));
+        self.shunned = Some(Shunned { rival, until: now + pause, pause });
+    }
+
+    fn give_up(&mut self, rival: B256, signed: bool, reach: Reach, now: u64) {
+        println!("I\trival_refused\t0x{}\tbelow\t{}", hex(&rival), reach.lowest);
+        self.too_deep += u32::from(signed && reach.by_undo);
+        self.shun(rival, now);
+    }
+
+    pub fn out_of_reach(&self) -> bool {
+        self.too_deep >= DEEP_REFUSALS
+    }
+
+    pub fn weigh(&mut self, net: &mut elnet::Node, reach: Reach, head: u64, rival: (B256, bool), now: u64) -> bool {
+        let (rival, signed) = rival;
+        if self.weighing() || self.shunned.as_ref().is_some_and(|shunned| shunned.rival == rival && now < shunned.until) {
+            return self.weighing();
+        }
+        if reach.lowest >= head {
+            self.give_up(rival, signed, reach, now);
+            return false;
+        }
+        println!("I\trival\t{}\t0x{}", head, hex(&rival));
+        self.gather(net, Purpose::Rival { signed }, (reach.stop.max((head + 1).saturating_sub(FIRST_SPAN)), head, rival), now);
+        true
+    }
+
+    pub fn widen(&mut self, net: &mut elnet::Node, reach: Reach, span: &Span, signed: bool, now: u64) {
+        if span.first <= reach.stop {
+            return self.give_up(span.anchor, signed, reach, now);
+        }
+        let length = (span.last + 1 - span.first) * 4;
+        self.gather(net, span.purpose, (reach.stop.max((span.last + 1).saturating_sub(length)), span.last, span.anchor), now);
     }
 
     fn goal(&self) -> Option<Goal> {
         match self.state {
-            State::Walk(goal) | State::Fetch(goal) => Some(goal),
-            State::Idle | State::Vote(_) => None,
+            State::Fetch(goal) => Some(goal),
+            State::Idle | State::Vote(_) | State::Gather(_) => None,
         }
     }
 
@@ -230,19 +308,15 @@ impl Guide {
     }
 
     pub fn vouched(&self) -> bool {
-        self.goal().is_some_and(|goal| goal.vouched)
+        self.goal().is_some_and(|goal| goal.word >= Word::Signed)
     }
 
     pub fn by_milestones(&self) -> bool {
-        self.goal().is_some_and(|goal| goal.milestone)
+        self.goal().is_some_and(|goal| goal.word == Word::Milestone)
     }
 
     pub fn agreed(&self) -> bool {
-        self.goal().is_some_and(|goal| goal.agreed)
-    }
-
-    pub fn reset(&mut self) {
-        self.state = State::Idle;
+        self.goal().is_some_and(|goal| goal.word >= Word::Agreed)
     }
 
     pub fn rest(&mut self, net: &mut elnet::Node, now: u64, seconds: u64) {
@@ -254,8 +328,9 @@ impl Guide {
     pub fn executed(&mut self, number: u64, vouched: bool) {
         if vouched {
             self.signed = self.signed.max(number);
+            self.too_deep = 0;
         }
-        if vouched || self.goal().is_some_and(|goal| goal.firm && number <= goal.last) {
+        if vouched || self.goal().is_some_and(|goal| goal.word >= Word::Firm && number <= goal.last) {
             self.proven = self.proven.max(number);
         }
         self.refused_at = None;
@@ -264,6 +339,7 @@ impl Guide {
     pub fn rewound(&mut self, target: u64) {
         self.proven = self.proven.min(target);
         self.signed = self.signed.min(target);
+        self.too_deep = 0;
         self.state = State::Idle;
     }
 
@@ -284,12 +360,13 @@ impl Guide {
         self.refused_at.is_some_and(|(_, since)| now - since > HOPELESS_NS)
     }
 
-    pub fn step(&mut self, net: &mut elnet::Node, view: &View) -> Option<(B256, bool)> {
+    pub fn step(&mut self, net: &mut elnet::Node, view: &View) -> Option<u64> {
         if view.lead.is_some() {
             self.heard_at = view.now;
         }
         match self.state {
-            State::Idle => {
+            State::Gather(Span { purpose: Purpose::Rival { .. }, .. }) => None,
+            State::Idle | State::Gather(Span { purpose: Purpose::Older, .. }) => {
                 self.choose(net, view);
                 None
             }
@@ -305,9 +382,13 @@ impl Guide {
                     }
                     Some(outcome) => {
                         println!("I\tvote\t{}\t0x{}\tranges\t{}/{}", number, hex(&outcome.hash), outcome.ranges, outcome.voters);
-                        let agreed = outcome.ranges >= 2 && outcome.ranges * 2 > outcome.voters;
+                        let word = match outcome.ranges {
+                            ranges if ranges < 2 || ranges * 2 <= outcome.voters => Word::Few,
+                            ranges if ranges < FIRM_RANGES => Word::Agreed,
+                            _ => Word::Firm,
+                        };
                         self.attempts = 0;
-                        self.fetch(net, view, Goal { first: view.next, last: number, anchor: outcome.hash, vouched: false, agreed, firm: agreed && outcome.ranges >= FIRM_RANGES, milestone: false });
+                        self.fetch(net, view, Goal { first: view.next, last: number, anchor: outcome.hash, word });
                     }
                     None => {
                         self.attempts += 1;
@@ -316,49 +397,40 @@ impl Guide {
                 }
                 None
             }
-            State::Walk(goal) => {
-                if goal.first != view.next {
-                    self.rest(net, view.now, 0);
-                    return None;
-                }
-                let Some(found) = net.walked_parent() else {
-                    self.watch(net, view, (view.next, net.walk_left().unwrap_or(0)));
-                    return None;
-                };
-                if found == view.parent && net.start_walked(found, goal.first, goal.last) {
-                    println!("I\twalked\t{}..{}", goal.first, goal.last);
-                    self.state = State::Fetch(goal);
-                    self.moved_at = view.now;
-                    return None;
-                }
-                println!("I\twalk_apart\t{}\t0x{}\tours\t0x{}\tagreed\t{}", goal.first - 1, hex(&found), hex(&view.parent), goal.agreed);
-                self.rest(net, view.now, 5);
-                Some((found, goal.vouched)).filter(|_| goal.agreed)
-            }
             State::Fetch(goal) => {
-                if goal.milestone && view.next <= view.limit {
+                if goal.word == Word::Milestone && view.next <= view.limit {
                     self.look_ahead(net, view, goal);
                 }
                 if view.next > self.last() {
                     self.state = State::Idle;
-                } else if !view.held {
-                    if net.is_done() {
-                        self.rest(net, view.now, 1);
-                    } else {
-                        self.watch(net, view, (view.next, net.verified_headers()));
-                    }
-                } else {
+                    return None;
+                }
+                if view.held {
                     self.moved_at = view.now;
-                    self.retried = false;
+                    return None;
+                }
+                match net.fate() {
+                    Fate::Going => return self.watch(net, view),
+                    Fate::Done | Fate::TooFar => self.rest(net, view.now, 1),
+                    Fate::Apart(found) => self.apart(net, view, goal, found),
                 }
                 None
             }
         }
     }
 
+    fn apart(&mut self, net: &mut elnet::Node, view: &View, goal: Goal, found: B256) {
+        println!("I\twalk_apart\t{}\t0x{}\tours\t0x{}\tagreed\t{}", goal.first - 1, hex(&found), hex(&view.parent), goal.word >= Word::Agreed);
+        self.rest(net, view.now, 5);
+        let is_rival = goal.word >= Word::Agreed && goal.first == view.next;
+        if !is_rival || !self.weigh(net, view.reach, view.next - 1, (found, goal.word >= Word::Signed), view.now) {
+            self.refuse(view.next, goal.anchor, None, view.now);
+        }
+    }
+
     fn milestone(&self, first: u64) -> Option<Goal> {
         let (last, anchor) = *self.milestones.get(self.milestones.partition_point(|(number, _)| *number < first))?;
-        Some(Goal { first, last, anchor, vouched: true, agreed: true, firm: true, milestone: true })
+        Some(Goal { first, last, anchor, word: Word::Milestone })
     }
 
     fn look_ahead(&mut self, net: &mut elnet::Node, view: &View, goal: Goal) {
@@ -366,40 +438,26 @@ impl Guide {
             return;
         }
         let Some(ahead) = self.milestone(goal.last + 1) else { return };
-        if !net.walks(ahead.first, ahead.last, &ahead.anchor) {
-            net.walk_ahead(ahead.first, ahead.last, ahead.anchor);
-        }
-        if net.is_done() && (view.held || view.next > goal.last) && net.walked_parent() == Some(goal.anchor) && net.start_walked(goal.anchor, ahead.first, ahead.last) {
-            println!("I\twalked\t{}..{}\tahead", ahead.first, ahead.last);
-            self.state = State::Fetch(ahead);
+        if goal.last - view.next.min(goal.last) < AHEAD {
+            net.reach(ahead.last, ahead.anchor);
+            println!("I\tahead\t{}..{}", ahead.first, ahead.last);
+            self.state = State::Fetch(Goal { first: goal.first, ..ahead });
         }
     }
 
-    fn watch(&mut self, net: &mut elnet::Node, view: &View, mark: (u64, usize)) {
+    fn watch(&mut self, net: &mut elnet::Node, view: &View) -> Option<u64> {
+        let mark = (view.next, net.fetched().map_or(0, |stats| stats.items));
+        let mut doubtful = None;
         if mark != self.mark {
             self.mark = mark;
             self.moved_at = view.now;
-            self.retried = false;
         } else if view.now - self.moved_at > ABANDON_NS {
             println!("I\tcatch_up_stalled\t{}..{}\tasking again", view.next, self.last());
             self.attempts += 1;
-            self.doubtful = Some(self.last() + 1).filter(|_| self.vouched());
+            doubtful = Some(self.last() + 1).filter(|_| self.vouched());
             self.rest(net, view.now, 1);
-        } else if !self.retried && view.now - self.moved_at >= STALL_NS {
-            if let State::Fetch(goal) = self.state {
-                if goal.vouched && !goal.milestone && goal.last.saturating_sub(goal.first) < LONG_GAP
-                    && net.sched_stats().is_some_and(every_request_failed)
-                {
-                    println!("I\tcatch_up_idle\t{}..{}\tasking again", view.next, goal.last);
-                    net.start_backfill_known(view.next, goal.last, Some(goal.anchor), goal.last);
-                    self.retried = true;
-                }
-            }
         }
-    }
-
-    pub fn take_doubtful(&mut self) -> Option<u64> {
-        self.doubtful.take()
+        doubtful
     }
 
     fn choose(&mut self, net: &mut elnet::Node, view: &View) {
@@ -412,7 +470,7 @@ impl Guide {
         }
         if let Some((number, hash)) = view.lead {
             if number > view.next {
-                self.fetch(net, view, Goal { first: view.next, last: number - 1, anchor: hash, vouched: true, agreed: true, firm: true, milestone: false });
+                self.fetch(net, view, Goal { first: view.next, last: number - 1, anchor: hash, word: Word::Signed });
             }
             return;
         }
@@ -435,7 +493,7 @@ impl Guide {
             if view.next > room {
                 if view.now - self.waiting_said_at > 60 * SECOND {
                     self.waiting_said_at = view.now;
-                    println!("E\tunproven\t{}\tblocks since {} rest on the word of too few peers: waiting for a signed block or for peers in {} address ranges that agree", view.next - 1 - self.proven, self.proven, FIRM_RANGES);
+                    news!("E\tunproven\t{}\tblocks since {} rest on the word of too few peers: waiting for a signed block or for peers in {} address ranges that agree", view.next - 1 - self.proven, self.proven, FIRM_RANGES);
                 }
                 if view.now - self.moved_at < 5 * SECOND {
                     return;
@@ -451,65 +509,37 @@ impl Guide {
 
     fn fetch(&mut self, net: &mut elnet::Node, view: &View, goal: Goal) {
         let room = self.proven + self.undo / 2;
-        if goal.last < view.next || goal.last - view.next > LONGEST_GAP || (self.listens && !goal.firm && goal.last > room) {
+        if goal.last < view.next || goal.last - view.next > LONGEST_GAP || (self.listens && goal.word < Word::Firm && goal.last > room) {
             self.rest(net, view.now, 2);
             return;
         }
-        net.set_anchor_certain(goal.vouched);
-        if goal.last - goal.first >= LONG_GAP {
-            net.start_walk(goal.first, goal.last, goal.anchor);
-            self.state = State::Walk(goal);
-        } else {
-            net.start_backfill_known(goal.first, goal.last, Some(goal.anchor), if goal.vouched { goal.last } else { 0 });
-            self.state = State::Fetch(goal);
-        }
+        let mut hashes = HashSet::default();
+        hashes.insert(view.parent);
+        net.start_fetch(Target { hash: goal.anchor, number: Some(goal.last) }, Floor::Known { hashes, lowest: goal.first });
+        self.state = State::Fetch(goal);
         self.mark = (view.next, 0);
         self.moved_at = view.now;
-        self.retried = false;
-        println!("I\tgap\t{}..{}\tvouched\t{}", goal.first, goal.last, goal.vouched as u8);
+        println!("I\tgap\t{}..{}\tvouched\t{}", goal.first, goal.last, u8::from(goal.word >= Word::Signed));
     }
-}
-
-fn every_request_failed(stats: elnet::sched::SchedStats) -> bool {
-    stats.requests.iter().zip(&stats.timeouts).zip(&stats.empty).zip(&stats.invalid).all(|(((sent, timed_out), empty), invalid)| {
-        *sent == timed_out.saturating_add(*empty).saturating_add(*invalid)
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use elnet::sched::{SchedConfig, Scheduler};
 
     #[test]
-    fn an_idle_fetch_retries_after_four_seconds_and_a_request_in_progress_is_left_alone() {
+    fn a_fetch_that_brings_nothing_for_twenty_seconds_is_given_up_and_its_end_is_doubted() {
         let mut config = elnet::Config::base_mainnet(&[1; 32], &[2; 32]);
         config.tcp_port = None;
         config.udp_port = None;
         let mut net = elnet::Node::new(config).expect("a node");
         let mut guide = Guide::new(Vec::new(), true, 64, 0, 10, SECOND);
-        let mut view = View { now: SECOND, next: 11, parent: [1; 32], lead: Some((12, [2; 32])), held: false, tip: 12, estimate: 0, limit: 12 };
+        let mut view = View { now: SECOND, next: 11, parent: [1; 32], lead: Some((12, [2; 32])), held: false, tip: 12, estimate: 0, limit: 12, reach: Reach { lowest: 0, stop: 0, by_undo: false } };
         guide.step(&mut net, &view);
-        assert!(guide.busy());
-        view.now = 5 * SECOND - 1;
-        guide.step(&mut net, &view);
-        assert!(!guide.retried);
+        assert!(!guide.idle() && net.fate() == Fate::Going);
+        view.now = 21 * SECOND;
+        assert!(guide.step(&mut net, &view).is_none() && !guide.idle());
         view.now += 1;
-        guide.step(&mut net, &view);
-        assert!(guide.retried);
-        assert!(guide.busy() && guide.take_doubtful().is_none());
-        view.now = 21 * SECOND + 1;
-        guide.step(&mut net, &view);
-        assert!(!guide.busy() && guide.take_doubtful() == Some(12));
-
-        let config = SchedConfig::new();
-        let mut scheduler = Scheduler::new(11, 11, Some([2; 32]), config);
-        scheduler.add_peer(1, 0, 12);
-        scheduler.add_peer(2, 0, 12);
-        scheduler.poll(0, &mut Vec::new());
-        scheduler.poll(4_000, &mut Vec::new());
-        assert!(!every_request_failed(scheduler.stats()));
-        assert_eq!(scheduler.stats().seconded, 1);
-        assert_eq!(scheduler.stats().timeouts, [0; 2]);
+        assert!(guide.step(&mut net, &view) == Some(12) && guide.idle());
     }
 }

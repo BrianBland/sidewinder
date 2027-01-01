@@ -1,127 +1,64 @@
 use std::sync::Arc;
 
 use evm::B256;
+use seglog::bytes::get_u64;
+use seglog::file::File;
+use seglog::{Dense, Error, Flaw, Gate, Key, Lock, Log, Loose, Pieces, Row, Segment, Settings, Slot, Tag, MARK};
+use zstd::Dictionary;
 
-use crate::book::{index_size, seed_of, Book, Row, PAGE};
-use crate::bytes::tag_of;
-use crate::error::Error;
-use crate::file::File;
-use crate::lock::{Held, Lock};
-use crate::storage::Stored;
-use crate::posting::{self, SearchError, Work};
-use crate::record::{decode, padded, list_in, list_of, Block, Depth, Extent, MOST_SECTION, SUM};
-use crate::table::{Key, Table, WHOLE_BLOCK};
+use crate::dense::{self, Index, Shelf, Shelves};
+use crate::posting::{candidates, tags_of, SearchError, Work};
+use crate::record::{append_block, decode, hash_in, list_in, list_of, shape_of, Block, Depth, Draft, Extent, Receipt, MOST_SECTION, SUM};
 
-pub struct Active {
-    pub seq: u64,
-    pub first: u64,
-    pub lowest: u64,
-    pub tail: u64,
-    pub rows: Vec<Row>,
-    pub keys: Table,
-    pub posts: Vec<Box<[u64]>>,
-    pub posting_count: u64,
+const DICTIONARIES: usize = 32;
+
+#[derive(Clone)]
+pub struct BlockRow {
+    extent: Extent,
+    hash: B256,
 }
 
-impl Active {
-    pub fn new(seq: u64) -> Active {
-        Active { seq, first: 0, lowest: u64::MAX, tail: PAGE as u64, rows: Vec::new(), keys: Table::new(), posts: Vec::new(), posting_count: 0 }
+pub fn tag_of(hash: &B256) -> Tag {
+    Tag { high: get_u64(hash.as_slice(), 0), low: get_u64(hash.as_slice(), 8) }
+}
+
+fn keys_of(hash: &B256, tx_hashes: &[B256], receipts: &[Receipt]) -> Vec<(Tag, u32)> {
+    let posts = tags_of(receipts);
+    let mut keys = Vec::with_capacity(posts.len().saturating_add(tx_hashes.len()).saturating_add(1));
+    keys.push((tag_of(hash), 0));
+    let mut place = 0u32;
+    for hash in tx_hashes {
+        place = place.saturating_add(1);
+        keys.push((tag_of(hash), place));
+    }
+    keys.extend(posts.into_iter().map(|high| (Tag { high, low: 0 }, MARK)));
+    keys
+}
+
+impl Row for BlockRow {
+    const LOOSE: &'static [u8] = b".blocks";
+    const DENSE: &'static [u8] = b".chapter";
+    type Index = Index;
+
+    fn index(chain: u64, _offset: u64, payload: &[u8]) -> Option<(BlockRow, Vec<(Tag, u32)>)> {
+        let (_, extent, _) = shape_of(payload)?;
+        let block = decode(payload, chain, Depth::Logs)?;
+        Some((BlockRow { extent, hash: hash_in(payload)? }, keys_of(&block.hash, block.tx_hashes.as_slice(), block.receipts.as_slice())))
     }
 
-    pub fn end(&self) -> u64 {
-        self.first.saturating_add(self.rows.len() as u64)
+    fn press<G: Gate>(loose: &Loose<BlockRow>, pieces: &mut Pieces<'_, G>) -> Result<Vec<u8>, Error> {
+        dense::press(loose, pieces)
     }
 
-    pub fn cut(&mut self, from: u64) {
-        self.lowest = self.lowest.min(from);
-        if self.rows.is_empty() || from >= self.end() {
-            return;
-        }
-        let keep = if from > self.first { (from - self.first) as usize } else { 0 };
-        while self.posts.len() > keep {
-            if let Some(tags) = self.posts.pop() {
-                self.posting_count = self.posting_count.saturating_sub(tags.len() as u64);
-            }
-        }
-        self.rows.truncate(keep);
-        self.keys.cut(keep as u32);
-    }
-
-    pub fn add(&mut self, number: u64, mut row: Row, tags: &[u64], posts: Vec<u64>) {
-        self.cut(number);
-        if self.rows.is_empty() {
-            self.first = number;
-        }
-        let rank = self.rows.last().map_or(0, |last| last.rank);
-        while self.end() < number {
-            let mut missing = Row::missing();
-            missing.rank = rank;
-            self.rows.push(missing);
-            self.posts.push(Vec::new().into_boxed_slice());
-        }
-        row.rank = rank.saturating_add(1);
-        let at = self.rows.len() as u32;
-        self.keys.insert(Key { tag: tag_of(&row.hash), row: at, place: WHOLE_BLOCK });
-        let mut place = 0;
-        while place < tags.len() {
-            self.keys.insert(Key { tag: tags[place], row: at, place: place as u32 });
-            place += 1;
-        }
-        self.rows.push(row);
-        self.posting_count = self.posting_count.saturating_add(posts.len() as u64);
-        self.posts.push(posts.into_boxed_slice());
-    }
-
-    pub fn size(&self) -> u64 {
-        self.tail.saturating_add(index_size(self.rows.len() as u64, self.keys.len() as u64)).saturating_add(posting::pages(self.posting_count).saturating_mul(PAGE as u64)).saturating_add(PAGE as u64)
+    fn load(index: &[u8]) -> Option<Index> {
+        Index::read(index)
     }
 }
 
-pub struct Shelf {
-    pub book: Arc<Book>,
-    pub end: u64,
-}
-
-pub struct State {
-    pub shelves: Vec<Shelf>,
-    pub active: Active,
-}
-
-impl State {
-    pub fn cut_shelves(&mut self, from: u64) {
-        for shelf in self.shelves.iter_mut() {
-            shelf.end = shelf.end.min(from);
-        }
-    }
-
-    pub fn take_dead(&mut self) -> Vec<u64> {
-        let mut dead = Vec::new();
-        let mut at = 0;
-        while at < self.shelves.len() {
-            if self.shelves[at].end <= self.shelves[at].book.first {
-                dead.push(self.shelves.remove(at).book.seq);
-            } else {
-                at += 1;
-            }
-        }
-        dead
-    }
-
-    pub fn reach(&self) -> u64 {
-        let mut reach = if self.active.rows.is_empty() { 0 } else { self.active.end() };
-        for shelf in self.shelves.iter() {
-            reach = reach.max(shelf.end);
-        }
-        reach
-    }
-
-    pub fn size(&self) -> u64 {
-        let mut size = self.active.size();
-        for shelf in self.shelves.iter() {
-            size = size.saturating_add(shelf.book.size);
-        }
-        size
-    }
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Spot {
+    Loose { offset: u64, extent: Extent },
+    Dense(Shelf),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,345 +66,311 @@ pub struct Place {
     pub number: u64,
     pub hash: B256,
     seq: u64,
-    offset: u64,
-    extent: Extent,
-    stored: Stored,
+    at: Spot,
 }
 
 impl Place {
-    fn of(seq: u64, number: u64, row: &Row) -> Place {
-        Place { number, hash: row.hash, seq, offset: row.offset, extent: row.extent, stored: row.stored }
+    fn loose(seq: u64, number: u64, slot: &Slot<BlockRow>) -> Option<Place> {
+        let row = slot.row.as_ref()?;
+        Some(Place { number, hash: row.hash, seq, at: Spot::Loose { offset: slot.offset, extent: row.extent } })
+    }
+
+    fn dense(segment: &Segment<BlockRow>, (row, shelf): (u32, Shelf)) -> Place {
+        Place { number: segment.first.saturating_add(row as u64), hash: shelf.hash, seq: segment.seq, at: Spot::Dense(shelf) }
     }
 
     pub fn transactions(&self) -> usize {
-        self.extent.transactions as usize
+        match &self.at {
+            Spot::Loose { extent, .. } => extent.transactions as usize,
+            Spot::Dense(shelf) => shelf.transactions as usize,
+        }
     }
 
     pub fn bytes(&self, depth: Depth) -> usize {
-        self.extent.upto(depth)
+        match &self.at {
+            Spot::Loose { extent, .. } => extent.upto(depth),
+            Spot::Dense(shelf) => shelf.size as usize,
+        }
     }
 }
 
 pub struct Ledger {
-    pub(crate) prefix: Vec<u8>,
-    pub(crate) chain: u64,
-    pub(crate) state: Lock<State>,
-}
-
-enum Spot {
-    Nowhere,
-    Here(Place),
-    In(Arc<Book>, u64),
+    log: Arc<Log<BlockRow>>,
+    dictionaries: Lock<Vec<(u64, Arc<Dictionary>)>>,
+    checked: Lock<Option<Block>>,
 }
 
 impl Ledger {
-    pub(crate) fn hold(&self) -> Held<'_, State> {
-        self.state.hold()
+    fn dictionary(&self, dense: &Dense<BlockRow>, file: &File) -> Result<Arc<Dictionary>, Error> {
+        if let Some((_, known)) = self.dictionaries.hold().iter().find(|known| known.0 == dense.seed) {
+            return Ok(Arc::clone(known));
+        }
+        let read = Arc::new(dense.index.dictionary(file, dense.seed)?);
+        let mut held = self.dictionaries.hold();
+        if held.len() >= DICTIONARIES {
+            held.remove(0);
+        }
+        held.push((dense.seed, Arc::clone(&read)));
+        Ok(read)
     }
 
-    fn open(&self, seq: u64) -> Result<File, Error> {
-        File::to_read(self.prefix.as_slice(), seq)
-    }
-
-    fn spot(&self, number: u64) -> Spot {
-        let state = self.hold();
-        let active = &state.active;
-        if let Some(row) = number.checked_sub(active.first).and_then(|at| active.rows.get(at as usize)) {
-            return if row.is_missing() { Spot::Nowhere } else { Spot::Here(Place::of(active.seq, number, row)) };
+    fn places(&self, segment: &Segment<BlockRow>, numbers: &[u64]) -> Result<Vec<Place>, Error> {
+        if let Some(dense) = &segment.dense {
+            let rows: Vec<u32> = numbers.iter().map(|number| number.saturating_sub(segment.first) as u32).collect();
+            let shelves = dense::shelves(dense, &self.log.dense_file(segment.seq)?, rows.as_slice())?;
+            return Ok(shelves.into_iter().map(|shelf| Place::dense(segment, shelf)).collect());
         }
-        for shelf in state.shelves.iter() {
-            if number < shelf.end {
-                if let Some(row) = number.checked_sub(shelf.book.first) {
-                    return Spot::In(Arc::clone(&shelf.book), row);
-                }
-            }
+        let mut places = Vec::with_capacity(numbers.len());
+        for number in numbers {
+            places.extend(self.log.slot(segment, *number)?.and_then(|slot| Place::loose(segment.seq, *number, &slot)));
         }
-        Spot::Nowhere
+        Ok(places)
     }
 
     pub fn by_number(&self, number: u64) -> Result<Option<Place>, Error> {
-        match self.spot(number) {
-            Spot::Nowhere => Ok(None),
-            Spot::Here(place) => Ok(Some(place)),
-            Spot::In(book, at) => {
-                let row = book.row(&self.open(book.seq)?, seed_of(self.chain, book.seq), at)?;
-                Ok(if row.is_missing() { None } else { Some(Place::of(book.seq, number, &row)) })
+        self.log.steady(|| {
+            for segment in self.log.segments(number, number) {
+                if let Some(place) = self.places(&segment, &[number])?.pop() {
+                    return Ok(Some(place));
+                }
             }
-        }
+            Ok(None)
+        })
     }
 
-    fn names(&self, file: &File, place: &Place, key: &Key, hash: &B256) -> Result<bool, Error> {
-        if key.place == WHOLE_BLOCK {
-            return Ok(place.hash == *hash);
-        }
-        if key.place >= place.extent.transactions {
-            return Err(Error::Damaged);
-        }
-        let mut found = [0u8; 32];
-        file.read_exact(found.as_mut_slice(), place.offset.saturating_add(place.extent.header_end as u64).saturating_add(32 * key.place as u64))?;
-        Ok(found == *hash)
+    pub fn is_stored(&self, number: u64) -> bool {
+        self.log.is_stored(number)
     }
 
-    pub fn by_hash(&self, hash: &B256, ceiling: u64) -> Result<Option<(Place, Option<usize>)>, Error> {
+    pub fn sync(&self) -> Result<(), Error> {
+        self.log.sync()
+    }
+
+    fn position(&self, segment: &Segment<BlockRow>, place: &Place, hash: &B256) -> Result<Option<usize>, Error> {
+        let block = self.read_in(segment, place, Depth::Whole)?;
+        let at = block.tx_hashes.iter().position(|found| found == hash);
+        if at.is_some() {
+            *self.checked.hold() = Some(block);
+        }
+        Ok(at)
+    }
+
+    fn rows_named(&self, segment: &Segment<BlockRow>, hash: &B256) -> Result<Vec<u64>, Error> {
         let tag = tag_of(hash);
-        let mut near: Vec<(Place, Key)> = Vec::new();
-        let mut far: Vec<(Arc<Book>, u64)> = Vec::new();
-        {
-            let state = self.hold();
-            let active = &state.active;
-            for key in active.keys.find(tag) {
-                if let Some(row) = active.rows.get(key.row as usize) {
-                    near.push((Place::of(active.seq, active.first.saturating_add(key.row as u64), row), key));
-                }
-            }
-            for shelf in state.shelves.iter() {
-                if shelf.book.filter.may_hold(tag) {
-                    far.push((Arc::clone(&shelf.book), shelf.end));
-                }
-            }
+        let Some(dense) = &segment.dense else {
+            let keys = self.log.keys_between(segment, Key { tag, row: 0, place: 0 }, &Key { tag, row: u32::MAX, place: MARK })?;
+            return Ok(keys.iter().filter(|key| key.place != MARK).map(|key| segment.first.saturating_add(key.row as u64)).collect());
+        };
+        if !dense.index.may_name(hash) {
+            return Ok(Vec::new());
         }
-        let mut trouble = None;
-        for (place, key) in near.iter() {
-            if place.number > ceiling {
-                continue;
-            }
-            let named = match self.open(place.seq) {
-                Ok(file) => self.names(&file, place, key, hash),
-                Err(error) => Err(error),
-            };
-            match named {
-                Ok(true) => return Ok(Some((place.clone(), index_of(key)))),
-                Ok(false) => {}
-                Err(error) => trouble = Some(error),
-            }
-        }
-        while let Some((book, end)) = far.pop() {
-            match self.search(&book, end, hash, tag, ceiling) {
-                Ok(Some(found)) => return Ok(Some(found)),
-                Ok(None) => {}
-                Err(error) => trouble = Some(error),
-            }
-        }
-        match trouble {
-            Some(Error::Gone) | None => Ok(None),
-            Some(error) => Err(error),
-        }
+        let rows = dense.index.names.rows(&self.log.dense_file(segment.seq)?, dense.seed, crate::table::print_of(tag.high))?;
+        Ok(rows.into_iter().map(|row| segment.first.saturating_add(row as u64)).collect())
     }
 
-    fn search(&self, book: &Book, end: u64, hash: &B256, tag: u64, ceiling: u64) -> Result<Option<(Place, Option<usize>)>, Error> {
-        let file = self.open(book.seq)?;
-        let seed = seed_of(self.chain, book.seq);
-        for key in book.find(&file, seed, tag)? {
-            let number = book.first.saturating_add(key.row as u64);
-            if number >= end || number > ceiling {
-                continue;
+    fn search(&self, segment: &Segment<BlockRow>, hash: &B256, ceiling: u64) -> Result<Option<(Place, Option<usize>)>, Error> {
+        let mut numbers = self.rows_named(segment, hash)?;
+        numbers.retain(|number| *number < segment.end && *number <= ceiling);
+        for place in self.places(segment, numbers.as_slice())? {
+            if place.hash == *hash {
+                return Ok(Some((place, None)));
             }
-            let row = book.row(&file, seed, key.row as u64)?;
-            if row.is_missing() {
-                return Err(Error::Damaged);
-            }
-            let place = Place::of(book.seq, number, &row);
-            if self.names(&file, &place, &key, hash)? {
-                return Ok(Some((place, index_of(&key))));
+            if let Some(at) = self.position(segment, &place, hash)? {
+                return Ok(Some((place, Some(at))));
             }
         }
         Ok(None)
     }
 
-    pub fn survey<F: FnMut(&[u8; 256]) -> bool>(&self, from: u64, to: u64, mut keep: F) -> Result<(u64, Vec<Place>), Error> {
-        let mut present: u64 = 0;
-        let mut kept: Vec<Place> = Vec::new();
-        let mut books: Vec<(Arc<Book>, u64)> = Vec::new();
-        let mut last: Vec<Place> = Vec::new();
-        {
-            let state = self.hold();
-            for shelf in state.shelves.iter() {
-                if shelf.end > from && shelf.book.first <= to {
-                    books.push((Arc::clone(&shelf.book), shelf.end));
+    pub fn by_hash(&self, hash: &B256, ceiling: u64) -> Result<Option<(Place, Option<usize>)>, Error> {
+        self.log.steady(|| {
+            let mut trouble = None;
+            for segment in self.log.segments(0, ceiling).iter().rev() {
+                match self.search(segment, hash, ceiling) {
+                    Ok(Some(found)) => return Ok(Some(found)),
+                    Ok(None) => {}
+                    Err(error) => trouble = Some(error),
                 }
             }
-            let active = &state.active;
-            let mut at = if from > active.first { (from - active.first) as usize } else { 0 };
-            while let Some(row) = active.rows.get(at) {
-                let number = active.first.saturating_add(at as u64);
-                if number > to {
-                    break;
-                }
-                if !row.is_missing() {
-                    present = present.saturating_add(1);
-                    if keep(&row.bloom) {
-                        last.push(Place::of(active.seq, number, row));
-                    }
-                }
-                at = at.saturating_add(1);
-            }
-        }
-        for (book, end) in books.iter() {
-            let first = from.saturating_sub(book.first);
-            let until = to.saturating_add(1).min(*end).saturating_sub(book.first);
-            book.each_row(&self.open(book.seq)?, seed_of(self.chain, book.seq), first, until, |at, row| {
-                if !row.is_missing() {
-                    present = present.saturating_add(1);
-                    if keep(&row.bloom) {
-                        kept.push(Place::of(book.seq, book.first.saturating_add(at), row));
-                    }
-                }
-            })?;
-        }
-        kept.append(&mut last);
-        Ok((present, kept))
+            trouble.map_or(Ok(None), Err)
+        })
     }
 
-    pub fn survey_logs<F: FnMut(&[u8; 256]) -> bool>(&self, from: u64, to: u64, groups: &[Vec<u64>], work: &mut Work, mut keep: F) -> Result<(u64, Vec<Place>), SearchError> {
+    fn present(&self, segment: &Segment<BlockRow>, from: u64, to: u64) -> Result<u64, Error> {
+        let (low, high) = (from.max(segment.first), to.saturating_add(1).min(segment.end));
+        match &segment.dense {
+            Some(dense) => Ok(dense.index.present(low.saturating_sub(segment.first) as u32, high.saturating_sub(segment.first) as u32)),
+            None => self.log.count(segment, low, high),
+        }
+    }
+
+    pub fn survey(&self, from: u64, to: u64) -> Result<(u64, Vec<Place>), Error> {
+        self.log.steady(|| {
+            let mut kept: Vec<Place> = Vec::new();
+            for segment in self.log.segments(from, to) {
+                let numbers: Vec<u64> = (from.max(segment.first)..to.saturating_add(1).min(segment.end)).collect();
+                kept.append(&mut self.places(&segment, numbers.as_slice())?);
+            }
+            Ok((kept.len() as u64, kept))
+        })
+    }
+
+    pub fn survey_logs(&self, from: u64, to: u64, groups: &[Vec<u64>], work: &mut Work) -> Result<(u64, Vec<Place>), SearchError> {
         if from > to || groups.is_empty() || groups.len() > 5 || groups.iter().any(|group| group.is_empty()) {
             return Ok((0, Vec::new()));
         }
-        let checks = groups.iter().fold(0u64, |count, group| count.saturating_add(group.len() as u64));
         let mut present = 0u64;
-        let mut kept = Vec::new();
-        let mut books = Vec::new();
-        let mut last = Vec::new();
-        {
-            let state = self.hold();
-            for shelf in state.shelves.iter() {
-                if shelf.end > from && shelf.book.first <= to {
-                    books.push((Arc::clone(&shelf.book), shelf.end));
-                }
-            }
-            let active = &state.active;
-            let mut at = from.saturating_sub(active.first) as usize;
-            while let Some(row) = active.rows.get(at) {
-                let number = active.first.saturating_add(at as u64);
-                if number > to {
-                    break;
-                }
-                work.spend(32)?;
-                if !row.is_missing() {
-                    present = present.saturating_add(1);
-                    work.spend(checks.saturating_mul(16))?;
-                    let tags = active.posts.get(at).ok_or(Error::Damaged)?;
-                    if groups.iter().all(|group| group.iter().any(|tag| posting::contains(tags.as_ref(), *tag))) {
-                        charge_logs(row, work)?;
-                        last.push(Place::of(active.seq, number, row));
-                    }
-                }
-                at = at.saturating_add(1);
-            }
-        }
-        for (book, end) in books.iter() {
-            let first = from.saturating_sub(book.first);
-            let until = to.saturating_add(1).min(*end).saturating_sub(book.first);
-            let file = self.open(book.seq)?;
-            let seed = seed_of(self.chain, book.seq);
-            let before = book.rank(&file, seed, first, work)?;
-            let after = book.rank(&file, seed, until, work)?;
-            let count = after.checked_sub(before).ok_or(Error::Damaged)?;
-            present = present.saturating_add(count);
-            book.matching(&file, seed, first, until, groups, work, |at, row, work| {
-                if !row.is_missing() {
-                    work.spend(checks.saturating_mul(4))?;
-                    if keep(&row.bloom) {
-                        charge_logs(row, work)?;
-                        kept.push(Place::of(book.seq, book.first.saturating_add(at), row));
-                    }
-                }
-                Ok(())
+        let mut kept: Vec<Place> = Vec::new();
+        for segment in self.log.segments(from, to) {
+            let (count, mut places) = self.log.steady(|| {
+                let segment = self.log.again(&segment)?;
+                let numbers = candidates(&self.log, &segment, from, to, groups)?;
+                Ok((self.present(&segment, from, to)?, self.places(&segment, numbers.as_slice())?))
             })?;
+            present = present.saturating_add(count);
+            work.spend(to.min(segment.end).saturating_sub(from.max(segment.first)).saturating_add(4096))?;
+            for place in places.iter() {
+                work.spend(place.bytes(Depth::Logs) as u64)?;
+            }
+            kept.append(&mut places);
         }
-        kept.append(&mut last);
         Ok((present, kept))
     }
 
-    pub fn read(&self, place: &Place, depth: Depth) -> Result<Block, Error> {
-        if place.extent.upto(depth) > MOST_SECTION {
-            return Err(Error::Damaged);
-        }
-        let file = self.open(place.seq)?;
-        let seed = seed_of(self.chain, place.seq);
-        let mut bytes = Vec::new();
-        if depth == Depth::Header {
-            bytes.resize(place.extent.upto(depth), 0);
-            file.read_exact(bytes.as_mut_slice(), place.offset)?;
-        } else {
-            let back = place.stored.back as usize;
-            if !place.stored.fits(&place.extent) {
-                return Err(Error::Damaged);
+    fn read_in(&self, segment: &Segment<BlockRow>, place: &Place, depth: Depth) -> Result<Block, Error> {
+        let block = match (&place.at, &segment.dense) {
+            (Spot::Loose { offset, extent }, None) => {
+                if extent.upto(depth) > MOST_SECTION {
+                    return Err(Error::Damaged);
+                }
+                let mut raw = Vec::new();
+                raw.resize(extent.upto(depth), 0u8);
+                self.log.read(&mut None, place.seq, *offset, raw.as_mut_slice())?;
+                decode(raw.as_slice(), self.log.chain(), depth).ok_or(Error::Damaged)?
             }
-            let at = place.offset.checked_sub(back as u64).ok_or(Error::Damaged)?;
-            let until = if depth == Depth::Logs { place.stored.logs_end(&place.extent) } else { place.stored.end(&place.extent) };
-            let mut packed = Vec::new();
-            packed.resize(back.saturating_add(until), 0);
-            file.read_exact(packed.as_mut_slice(), at)?;
-            let earlier = packed.get(..back).ok_or(Error::Damaged)?;
-            let record = packed.get(back..).ok_or(Error::Damaged)?;
-            place.stored.unpack(record, earlier, &place.extent, depth, seed, &mut bytes).ok_or(Error::Damaged)?;
-        }
-        match decode(bytes.as_slice(), seed_of(self.chain, place.seq), depth) {
-            Some(block) if block.number == place.number && block.hash == place.hash => Ok(block),
-            _ => Err(Error::Damaged),
+            (Spot::Dense(shelf), Some(dense)) => {
+                let file = self.log.dense_file(segment.seq)?;
+                shelf.read(&Shelves { file: &file, seed: dense.seed, dictionary: self.dictionary(dense, &file)?.as_ref() }, place.number, depth)?
+            }
+            (Spot::Loose { .. }, Some(_)) | (Spot::Dense(_), None) => return Err(Error::Gone),
+        };
+        if block.number == place.number && block.hash == place.hash { Ok(block) } else { Err(Error::Damaged) }
+    }
+
+    fn with<T, F: Fn(&Segment<BlockRow>, &Place) -> Result<T, Error>>(&self, place: &Place, look: F) -> Result<T, Error> {
+        self.log.steady(|| {
+            let some = self.log.segments(place.number, place.number);
+            let segment = some.iter().find(|segment| segment.seq == place.seq).ok_or(Error::Gone)?;
+            if segment.dense.is_some() == matches!(place.at, Spot::Dense(_)) {
+                return look(segment, place);
+            }
+            let now = self.places(segment, &[place.number])?.pop().filter(|now| now.hash == place.hash).ok_or(Error::Gone)?;
+            look(segment, &now)
+        })
+    }
+
+    pub fn read(&self, place: &Place, depth: Depth) -> Result<Block, Error> {
+        let checked = self.checked.hold().take_if(|block| block.hash == place.hash);
+        match checked {
+            Some(block) => Ok(block),
+            None => self.with(place, |segment, place| self.read_in(segment, place, depth)),
         }
     }
 
     pub fn access_list(&self, place: &Place) -> Result<Option<Vec<u8>>, Error> {
-        let file = self.open(place.seq)?;
-        let seed = seed_of(self.chain, place.seq);
-        if place.extent.upto(Depth::Header) > MOST_SECTION {
+        self.with(place, |segment, place| match (&place.at, &segment.dense) {
+            (Spot::Loose { offset, extent }, None) => self.loose_list(place, *offset, extent),
+            (Spot::Dense(shelf), Some(dense)) => {
+                let file = self.log.dense_file(segment.seq)?;
+                shelf.access_list(&Shelves { file: &file, seed: dense.seed, dictionary: self.dictionary(dense, &file)?.as_ref() })
+            }
+            (Spot::Loose { .. }, Some(_)) | (Spot::Dense(_), None) => Err(Error::Gone),
+        })
+    }
+
+    fn loose_list(&self, place: &Place, offset: u64, extent: &Extent) -> Result<Option<Vec<u8>>, Error> {
+        if extent.upto(Depth::Header) > MOST_SECTION {
             return Err(Error::Damaged);
         }
+        let mut file = None;
         let mut head = Vec::new();
-        head.resize(place.extent.upto(Depth::Header), 0u8);
-        file.read_exact(head.as_mut_slice(), place.offset)?;
-        let Some((_, len)) = list_of(head.as_slice(), seed) else { return Err(Error::Damaged) };
+        head.resize(extent.upto(Depth::Header), 0u8);
+        self.log.read(&mut file, place.seq, offset, head.as_mut_slice())?;
+        let Some((at, len)) = list_of(head.as_slice(), self.log.chain()) else { return Err(Error::Damaged) };
         if len == 0 {
             return Ok(None);
         }
-        if !place.stored.fits(&place.extent) {
-            return Err(Error::Damaged);
-        }
-        let at = padded(place.stored.end(&place.extent));
         let mut section = Vec::new();
         section.resize(len.saturating_add(SUM), 0u8);
-        file.read_exact(section.as_mut_slice(), place.offset.saturating_add(at as u64))?;
-        match list_in(section.as_slice(), &place.hash, seed) {
-            Some(list) => Ok(Some(list)),
-            None => Err(Error::Damaged),
-        }
+        self.log.read(&mut file, place.seq, offset.saturating_add(at as u64), section.as_mut_slice())?;
+        list_in(section.as_slice(), &place.hash, self.log.chain()).map(Some).ok_or(Error::Damaged)
     }
 
     pub fn oldest(&self) -> Option<u64> {
-        let state = self.hold();
-        let mut oldest = if state.active.rows.is_empty() { None } else { Some(state.active.first) };
-        for shelf in state.shelves.iter() {
-            oldest = Some(oldest.map_or(shelf.book.first, |number| number.min(shelf.book.first)));
-        }
-        oldest
+        self.log.oldest()
     }
 
     pub fn reach(&self) -> u64 {
-        self.hold().reach()
+        self.log.reach()
+    }
+
+    pub fn presser(&self) -> Presser {
+        Presser::new(Arc::clone(&self.log))
+    }
+
+    pub fn waiting(&self) -> usize {
+        self.log.waiting()
     }
 
     pub fn size(&self) -> u64 {
-        self.hold().size()
+        self.log.size()
+    }
+}
+
+pub type Presser = seglog::Presser<BlockRow>;
+
+pub struct Opened {
+    pub ledger: Arc<Ledger>,
+    pub writer: Writer,
+    pub refused: Vec<(u64, Flaw)>,
+    pub torn: Vec<u64>,
+    pub scanned: Vec<u64>,
+}
+
+pub struct Writer {
+    log: Arc<Log<BlockRow>>,
+    disk: seglog::Writer<BlockRow>,
+}
+
+pub fn open(settings: Settings, present: &[u64]) -> Opened {
+    let seglog::Opened { log, writer: disk, refused, torn, scanned } = seglog::open::<BlockRow>(settings, present);
+    let ledger = Arc::new(Ledger { log: Arc::clone(&log), dictionaries: Lock::new(Vec::new()), checked: Lock::new(None) });
+    Opened { ledger, writer: Writer { log, disk }, refused, torn, scanned }
+}
+
+impl Writer {
+    pub fn set_budget(&mut self, budget: u64) {
+        self.disk.set_budget(budget);
     }
 
-    pub fn memory(&self) -> usize {
-        let state = self.hold();
-        let mut bytes = state.active.rows.len().saturating_mul(std::mem::size_of::<Row>()).saturating_add(state.active.keys.memory()).saturating_add((state.active.posting_count as usize).saturating_mul(8))
-            .saturating_add(state.active.posts.len().saturating_mul(std::mem::size_of::<Box<[u64]>>()));
-        for shelf in state.shelves.iter() {
-            let tables = shelf.book.filter.len().saturating_add(shelf.book.fences.len()).saturating_mul(8);
-            bytes = bytes.saturating_add(std::mem::size_of::<Book>()).saturating_add(tables);
+    pub fn put(&mut self, draft: &Draft) -> bool {
+        if !draft.fits() || draft.number >= 1 << 62 {
+            self.log.cut(draft.number);
+            return false;
         }
-        bytes
+        let mut payload = Vec::new();
+        let extent = append_block(&mut payload, self.log.chain(), draft);
+        let keys = keys_of(draft.hash, draft.tx_hashes, draft.receipts);
+        self.log.reserve(draft.number, payload.len(), keys.len() as u64);
+        self.log.put(draft.number, payload.as_slice(), BlockRow { extent, hash: *draft.hash }, keys.as_slice());
+        true
     }
-}
 
-fn index_of(key: &Key) -> Option<usize> {
-    if key.place == WHOLE_BLOCK { None } else { Some(key.place as usize) }
-}
+    pub fn cut(&mut self, from: u64) {
+        self.log.cut(from);
+    }
 
-fn charge_logs(row: &Row, work: &mut Work) -> Result<(), SearchError> {
-    let read = (row.stored.back as u64).saturating_add(row.stored.logs_end(&row.extent) as u64);
-    work.spend(read.saturating_add(row.extent.logs_end as u64))
+    pub fn flush<G: Gate>(&mut self, gate: &G) -> Result<(), Error> {
+        self.disk.flush(gate)
+    }
 }

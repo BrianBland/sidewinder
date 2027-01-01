@@ -1,54 +1,16 @@
+use beacon::config::blob_limit;
+use beacon::config::BlobLimit;
+use beacon::config::Forks;
 use beacon::config::Network;
-
-use crate::preset::Preset;
-use crate::preset::MAINNET;
-use crate::preset::MINIMAL;
-
-pub const FAR_FUTURE_EPOCH: u64 = u64::MAX;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Fork {
-    Fulu,
-    Gloas,
-}
-
-impl Fork {
-    pub fn is_gloas(self) -> bool {
-        self == Fork::Gloas
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Fork::Fulu => "fulu",
-            Fork::Gloas => "gloas",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BlobLimit {
-    pub epoch: u64,
-    pub max_blobs_per_block: u64,
-}
+use beacon::config::Scheduled;
+pub use beacon::config::FAR_FUTURE_EPOCH;
+use beacon::preset::Preset;
+use beacon::preset::MINIMAL;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub preset: Preset,
-    pub genesis_fork_version: [u8; 4],
-    pub altair_fork_version: [u8; 4],
-    pub altair_fork_epoch: u64,
-    pub bellatrix_fork_version: [u8; 4],
-    pub bellatrix_fork_epoch: u64,
-    pub capella_fork_version: [u8; 4],
-    pub capella_fork_epoch: u64,
-    pub deneb_fork_version: [u8; 4],
-    pub deneb_fork_epoch: u64,
-    pub electra_fork_version: [u8; 4],
-    pub electra_fork_epoch: u64,
-    pub fulu_fork_version: [u8; 4],
-    pub fulu_fork_epoch: u64,
-    pub gloas_fork_version: [u8; 4],
-    pub gloas_fork_epoch: u64,
+    pub forks: Forks,
     pub slot_duration_ms: u64,
     pub min_validator_withdrawability_delay: u64,
     pub shard_committee_period: u64,
@@ -64,7 +26,6 @@ pub struct Config {
     pub churn_limit_quotient_gloas: u64,
     pub consolidation_churn_limit_quotient: u64,
     pub max_per_epoch_activation_churn_limit_gloas: u64,
-    pub max_blobs_per_block_electra: u64,
     pub blob_schedule: Vec<BlobLimit>,
 }
 
@@ -133,24 +94,11 @@ fn put_number(slot: &mut u64, text: &str) -> bool {
 
 impl Config {
     pub fn mainnet() -> Config {
+        let network = Network::mainnet();
         Config {
-            preset: MAINNET,
-            genesis_fork_version: [0, 0, 0, 0],
-            altair_fork_version: [1, 0, 0, 0],
-            altair_fork_epoch: 74240,
-            bellatrix_fork_version: [2, 0, 0, 0],
-            bellatrix_fork_epoch: 144896,
-            capella_fork_version: [3, 0, 0, 0],
-            capella_fork_epoch: 194048,
-            deneb_fork_version: [4, 0, 0, 0],
-            deneb_fork_epoch: 269568,
-            electra_fork_version: [5, 0, 0, 0],
-            electra_fork_epoch: 364032,
-            fulu_fork_version: [6, 0, 0, 0],
-            fulu_fork_epoch: 411392,
-            gloas_fork_version: [7, 0, 0, 0],
-            gloas_fork_epoch: 505600,
-            slot_duration_ms: 12000,
+            preset: network.preset,
+            forks: network.forks,
+            slot_duration_ms: network.slot_ms,
             min_validator_withdrawability_delay: 256,
             shard_committee_period: 256,
             min_builder_withdrawability_delay: 64,
@@ -165,32 +113,19 @@ impl Config {
             churn_limit_quotient_gloas: 32768,
             consolidation_churn_limit_quotient: 65536,
             max_per_epoch_activation_churn_limit_gloas: 256_000_000_000,
-            max_blobs_per_block_electra: 9,
-            blob_schedule: vec![
-                BlobLimit { epoch: 412672, max_blobs_per_block: 15 },
-                BlobLimit { epoch: 419072, max_blobs_per_block: 21 },
-            ],
+            blob_schedule: network.blob_schedule,
         }
     }
 
     pub fn minimal() -> Config {
         Config {
             preset: MINIMAL,
-            genesis_fork_version: [0, 0, 0, 1],
-            altair_fork_version: [1, 0, 0, 1],
-            altair_fork_epoch: FAR_FUTURE_EPOCH,
-            bellatrix_fork_version: [2, 0, 0, 1],
-            bellatrix_fork_epoch: FAR_FUTURE_EPOCH,
-            capella_fork_version: [3, 0, 0, 1],
-            capella_fork_epoch: FAR_FUTURE_EPOCH,
-            deneb_fork_version: [4, 0, 0, 1],
-            deneb_fork_epoch: FAR_FUTURE_EPOCH,
-            electra_fork_version: [5, 0, 0, 1],
-            electra_fork_epoch: FAR_FUTURE_EPOCH,
-            fulu_fork_version: [6, 0, 0, 1],
-            fulu_fork_epoch: FAR_FUTURE_EPOCH,
-            gloas_fork_version: [7, 0, 0, 1],
-            gloas_fork_epoch: FAR_FUTURE_EPOCH,
+            forks: Forks {
+                genesis: [0, 0, 0, 1],
+                capella: [3, 0, 0, 1],
+                fulu: Scheduled { epoch: FAR_FUTURE_EPOCH, version: [6, 0, 0, 1] },
+                gloas: Scheduled { epoch: FAR_FUTURE_EPOCH, version: [7, 0, 0, 1] },
+            },
             slot_duration_ms: 6000,
             min_validator_withdrawability_delay: 256,
             shard_committee_period: 64,
@@ -206,73 +141,23 @@ impl Config {
             churn_limit_quotient_gloas: 16,
             consolidation_churn_limit_quotient: 32,
             max_per_epoch_activation_churn_limit_gloas: 128_000_000_000,
-            max_blobs_per_block_electra: 9,
-            blob_schedule: Vec::new(),
+            blob_schedule: vec![BlobLimit { epoch: 0, blobs: 9 }],
         }
     }
 
     pub fn of(network: &Network) -> Option<Config> {
-        let mut config = if network.preset == beacon::config::MINIMAL_PRESET { Config::minimal() } else { Config::mainnet() };
-        let preset = &config.preset;
-        let same = network.preset.slots_per_epoch == preset.slots_per_epoch
-            && network.preset.epochs_per_period == preset.epochs_per_sync_committee_period
-            && network.preset.committee_size as u64 == preset.sync_committee_size
-            && network.preset.committees_per_slot as u64 == preset.max_committees_per_slot
-            && network.preset.withdrawals_per_payload == preset.max_withdrawals_per_payload
-            && network.preset.timeliness_committee_size as u64 == preset.ptc_size;
-        if !same || network.forks.len() != 8 {
-            return None;
-        }
-        let mut at: usize = 0;
-        while at < network.forks.len() {
-            if network.forks[at].fork.rank() as usize != at {
-                return None;
-            }
-            at += 1;
-        }
-        let forks = &network.forks;
-        config.genesis_fork_version = forks[0].version;
-        config.altair_fork_version = forks[1].version;
-        config.altair_fork_epoch = forks[1].epoch;
-        config.bellatrix_fork_version = forks[2].version;
-        config.bellatrix_fork_epoch = forks[2].epoch;
-        config.capella_fork_version = forks[3].version;
-        config.capella_fork_epoch = forks[3].epoch;
-        config.deneb_fork_version = forks[4].version;
-        config.deneb_fork_epoch = forks[4].epoch;
-        config.electra_fork_version = forks[5].version;
-        config.electra_fork_epoch = forks[5].epoch;
-        config.fulu_fork_version = forks[6].version;
-        config.fulu_fork_epoch = forks[6].epoch;
-        config.gloas_fork_version = forks[7].version;
-        config.gloas_fork_epoch = forks[7].epoch;
-        config.slot_duration_ms = network.slot_ms;
-        config.blob_schedule.clear();
-        at = 0;
-        while at < network.blob_schedule.len() {
-            config.schedule_blobs(network.blob_schedule[at].epoch, network.blob_schedule[at].blobs);
-            at += 1;
-        }
-        Some(config)
+        let rules = [Config::mainnet(), Config::minimal()].into_iter().find(|config: &Config| config.preset == network.preset)?;
+        Some(Config { forks: network.forks, slot_duration_ms: network.slot_ms, blob_schedule: network.blob_schedule.clone(), ..rules })
     }
 
     pub fn set(&mut self, key: &str, text: &str) -> bool {
         match key {
-            "GENESIS_FORK_VERSION" => put_version(&mut self.genesis_fork_version, text),
-            "ALTAIR_FORK_VERSION" => put_version(&mut self.altair_fork_version, text),
-            "ALTAIR_FORK_EPOCH" => put_number(&mut self.altair_fork_epoch, text),
-            "BELLATRIX_FORK_VERSION" => put_version(&mut self.bellatrix_fork_version, text),
-            "BELLATRIX_FORK_EPOCH" => put_number(&mut self.bellatrix_fork_epoch, text),
-            "CAPELLA_FORK_VERSION" => put_version(&mut self.capella_fork_version, text),
-            "CAPELLA_FORK_EPOCH" => put_number(&mut self.capella_fork_epoch, text),
-            "DENEB_FORK_VERSION" => put_version(&mut self.deneb_fork_version, text),
-            "DENEB_FORK_EPOCH" => put_number(&mut self.deneb_fork_epoch, text),
-            "ELECTRA_FORK_VERSION" => put_version(&mut self.electra_fork_version, text),
-            "ELECTRA_FORK_EPOCH" => put_number(&mut self.electra_fork_epoch, text),
-            "FULU_FORK_VERSION" => put_version(&mut self.fulu_fork_version, text),
-            "FULU_FORK_EPOCH" => put_number(&mut self.fulu_fork_epoch, text),
-            "GLOAS_FORK_VERSION" => put_version(&mut self.gloas_fork_version, text),
-            "GLOAS_FORK_EPOCH" => put_number(&mut self.gloas_fork_epoch, text),
+            "GENESIS_FORK_VERSION" => put_version(&mut self.forks.genesis, text),
+            "CAPELLA_FORK_VERSION" => put_version(&mut self.forks.capella, text),
+            "FULU_FORK_VERSION" => put_version(&mut self.forks.fulu.version, text),
+            "FULU_FORK_EPOCH" => put_number(&mut self.forks.fulu.epoch, text),
+            "GLOAS_FORK_VERSION" => put_version(&mut self.forks.gloas.version, text),
+            "GLOAS_FORK_EPOCH" => put_number(&mut self.forks.gloas.epoch, text),
             "SLOT_DURATION_MS" => put_number(&mut self.slot_duration_ms, text),
             "MIN_VALIDATOR_WITHDRAWABILITY_DELAY" => put_number(&mut self.min_validator_withdrawability_delay, text),
             "SHARD_COMMITTEE_PERIOD" => put_number(&mut self.shard_committee_period, text),
@@ -288,34 +173,11 @@ impl Config {
             "CHURN_LIMIT_QUOTIENT_GLOAS" => put_number(&mut self.churn_limit_quotient_gloas, text),
             "CONSOLIDATION_CHURN_LIMIT_QUOTIENT" => put_number(&mut self.consolidation_churn_limit_quotient, text),
             "MAX_PER_EPOCH_ACTIVATION_CHURN_LIMIT_GLOAS" => put_number(&mut self.max_per_epoch_activation_churn_limit_gloas, text),
-            "MAX_BLOBS_PER_BLOCK_ELECTRA" => put_number(&mut self.max_blobs_per_block_electra, text),
             _ => false,
         }
     }
 
-    pub fn schedule_blobs(&mut self, epoch: u64, max_blobs_per_block: u64) {
-        self.blob_schedule.push(BlobLimit { epoch: epoch, max_blobs_per_block: max_blobs_per_block });
-    }
-
     pub fn max_blobs_per_block(&self, epoch: u64) -> u64 {
-        let mut best: Option<BlobLimit> = None;
-        let mut index: usize = 0;
-        while index < self.blob_schedule.len() {
-            let entry = self.blob_schedule[index];
-            if epoch >= entry.epoch {
-                let later = match best {
-                    Some(held) => entry.epoch >= held.epoch,
-                    None => true,
-                };
-                if later {
-                    best = Some(entry);
-                }
-            }
-            index += 1;
-        }
-        match best {
-            Some(entry) => entry.max_blobs_per_block,
-            None => self.max_blobs_per_block_electra,
-        }
+        blob_limit(self.blob_schedule.as_slice(), epoch).blobs
     }
 }

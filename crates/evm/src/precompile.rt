@@ -44,11 +44,9 @@ pub struct NativeCall {
 
 pub trait NativeSet {
     const COMPILES: bool = false;
-    #[never_panics]
     fn ready(&self, _script: &Script, _cell: u32) -> u32 {
         0
     }
-    #[never_panics]
     fn fly<D: Database>(&self, _flight: Flight, _desk: &mut Desk<D>) -> Option<Landing> {
         None
     }
@@ -60,28 +58,13 @@ pub trait NativeSet {
         spec: &Spec,
         call: &NativeCall,
         input: &[u8],
-    ) -> PrecompileResult;
-    #[never_panics]
+    ) -> NativeResult;
     fn prewarmed(&self, address: &Address) -> bool {
         self.contains(address)
     }
-    #[never_panics]
-    fn run_native<D: Database>(
-        &self,
-        journal: &mut Journal<D>,
-        env: &Env,
-        spec: &Spec,
-        call: &NativeCall,
-        input: &[u8],
-    ) -> NativeResult {
-        let result = self.run(journal, env, spec, call, input);
-        NativeResult { status: result.status, gas_used: result.gas_used, gas_refund: 0, output: result.output }
-    }
-    #[never_panics]
     fn board<D: Database>(&self, _script: &Script, _gate: &mut Gate) -> bool {
         false
     }
-    #[never_panics]
     fn settle(&self, _script: &Script, _cell: u32, _gate: &mut Gate) -> u64 {
         0
     }
@@ -90,26 +73,23 @@ pub trait NativeSet {
 pub struct NoPrecompiles;
 
 impl PrecompileSet for NoPrecompiles {
-    #[never_panics]
     fn contains(&self, _address: &Address) -> bool {
         false
     }
 
-    #[never_panics]
     fn run(&self, _address: &Address, _input: &[u8], _gas_limit: u64, _spec: &Spec) -> PrecompileResult {
         PrecompileResult { status: PrecompileStatus::Failure, gas_used: 0, output: Vec::new() }
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct NoNatives;
 
 impl NativeSet for NoNatives {
-    #[never_panics]
     fn contains(&self, _address: &Address) -> bool {
         false
     }
 
-    #[never_panics]
     fn run<D: Database>(
         &self,
         _journal: &mut Journal<D>,
@@ -117,8 +97,8 @@ impl NativeSet for NoNatives {
         _spec: &Spec,
         _call: &NativeCall,
         _input: &[u8],
-    ) -> PrecompileResult {
-        PrecompileResult { status: PrecompileStatus::Failure, gas_used: 0, output: Vec::new() }
+    ) -> NativeResult {
+        NativeResult { status: PrecompileStatus::Failure, gas_used: 0, gas_refund: 0, output: Vec::new() }
     }
 }
 
@@ -127,7 +107,6 @@ pub struct IdentityOnly {
     pub warm_p256: bool,
 }
 
-#[never_panics]
 fn low_address_index(address: &Address) -> Option<u16> {
     let mut index: usize = 0;
     while index < 18 {
@@ -140,7 +119,6 @@ fn low_address_index(address: &Address) -> Option<u16> {
 }
 
 impl PrecompileSet for IdentityOnly {
-    #[never_panics]
     fn contains(&self, address: &Address) -> bool {
         match low_address_index(address) {
             Some(index) => {
@@ -150,7 +128,6 @@ impl PrecompileSet for IdentityOnly {
         }
     }
 
-    #[never_panics]
     fn run(&self, address: &Address, input: &[u8], gas_limit: u64, _spec: &Spec) -> PrecompileResult {
         match low_address_index(address) {
             Some(4) => {}

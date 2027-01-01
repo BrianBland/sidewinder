@@ -1,0 +1,283 @@
+#![dialect(Rust)]
+use crate::connection::drop_front;
+use crate::connection::Failure;
+use crate::connection::Keys;
+use crate::der;
+use crate::peer::PeerId;
+use gossipsub::protobuf;
+use gossipsub::protobuf::Body;
+use keyops::KeyOps;
+
+const PROTOCOL_NAME: &[u8; 32] = b"Noise_XX_25519_ChaChaPoly_SHA256";
+const STATIC_KEY_DOMAIN: &[u8; 24] = b"noise-libp2p-static-key:";
+const TAG_BYTES: usize = 16;
+pub const MAX_PLAINTEXT_BYTES: usize = 65535 - TAG_BYTES;
+const SEALED_KEY_BYTES: usize = 32 + TAG_BYTES;
+
+pub fn frame_at(input: &[u8], at: usize) -> Option<(&[u8], usize)>
+ensures { (found : _) → result ≡ Some found → found.1 ≤ length input.now }
+{
+    if at > input.len() || input.len() - at < 2 {
+        return None;
+    }
+    let length = ((input[at] as usize) << 8) | input[at + 1] as usize;
+    let start = at + 2;
+    if input.len() - start < length {
+        return None;
+    }
+    Some((&input[start..start + length], start + length))
+}
+
+fn put_frame(out: &mut Vec<u8>, body: &[u8]) {
+    out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    out.extend_from_slice(body);
+}
+
+fn mixed(hash: &[u8; 32], data: &[u8]) -> [u8; 32] {
+    let mut hasher = sha256::Sha256::new();
+    hasher.update(hash);
+    hasher.update(data);
+    hasher.finalize()
+}
+
+fn split_keys(chaining: &[u8; 32], material: &[u8]) -> ([u8; 32], [u8; 32]) {
+    let extracted = hmac::hkdf_extract(chaining, material);
+    let first = hmac::hmac_sha256(&extracted, &[1]);
+    let mut rest = [2u8; 33];
+    rest[..32].copy_from_slice(&first);
+    (first, hmac::hmac_sha256(&extracted, &rest))
+}
+
+struct Cipher {
+    key: [u8; 32],
+    used: u64,
+}
+
+impl Cipher {
+    fn new(key: [u8; 32]) -> Cipher {
+        Cipher { key, used: 0 }
+    }
+
+    fn next_nonce(&mut self) -> Option<[u8; 12]> {
+        if self.used == u64::MAX {
+            return None;
+        }
+        let mut nonce = [0u8; 12];
+        nonce[4..].copy_from_slice(&self.used.to_le_bytes());
+        self.used += 1;
+        Some(nonce)
+    }
+
+    fn seal(&mut self, aad: &[u8], plaintext: &[u8], out: &mut Vec<u8>) -> Option<()> {
+        let nonce = self.next_nonce()?;
+        if chacha20poly1305::seal(&self.key, &nonce, aad, plaintext, out) { Some(()) } else { None }
+    }
+
+    fn open(&mut self, aad: &[u8], sealed: &[u8], out: &mut Vec<u8>) -> Option<()> {
+        let nonce = self.next_nonce()?;
+        match chacha20poly1305::open(&self.key, &nonce, aad, sealed, out) {
+            Ok(()) => Some(()),
+            Err(_) => None,
+        }
+    }
+}
+
+struct Symmetric {
+    chaining: [u8; 32],
+    hash: [u8; 32],
+    cipher: Cipher,
+}
+
+impl Symmetric {
+    fn new(dialer_key: &[u8; 32], early: &[u8], acceptor_key: &[u8; 32], shared: &[u8; 32]) -> Symmetric {
+        let hash = mixed(&mixed(&mixed(&mixed(PROTOCOL_NAME, &[]), dialer_key), early), acceptor_key);
+        let (chaining, key) = split_keys(PROTOCOL_NAME, shared);
+        Symmetric { chaining, hash, cipher: Cipher::new(key) }
+    }
+
+    fn mix<K: KeyOps>(&mut self, secret: &[u8; 32], public: &[u8; 32]) -> Option<()> {
+        let shared = K::x25519_shared(secret, public)?;
+        let (chaining, key) = split_keys(&self.chaining, &shared);
+        self.chaining = chaining;
+        self.cipher = Cipher::new(key);
+        Some(())
+    }
+
+    fn seal(&mut self, plaintext: &[u8], out: &mut Vec<u8>) -> Option<()> {
+        let mut sealed = Vec::with_capacity(plaintext.len().saturating_add(TAG_BYTES));
+        self.cipher.seal(&self.hash, plaintext, &mut sealed)?;
+        self.hash = mixed(&self.hash, sealed.as_slice());
+        out.extend_from_slice(sealed.as_slice());
+        Some(())
+    }
+
+    fn open(&mut self, sealed: &[u8]) -> Option<Vec<u8>> {
+        let mut plain = Vec::new();
+        self.cipher.open(&self.hash, sealed, &mut plain)?;
+        self.hash = mixed(&self.hash, sealed);
+        Some(plain)
+    }
+
+    fn open_static(&mut self, sealed: &[u8]) -> Option<[u8; 32]> {
+        self.open(sealed)?.first_chunk::<32>().copied()
+    }
+
+    fn split(&self) -> (Cipher, Cipher) {
+        let (to_acceptor, to_dialer) = split_keys(&self.chaining, &[]);
+        (Cipher::new(to_acceptor), Cipher::new(to_dialer))
+    }
+}
+
+pub struct Ours {
+    pub static_secret: [u8; 32],
+    pub static_public: [u8; 32],
+    pub ephemeral_secret: [u8; 32],
+    pub ephemeral_public: [u8; 32],
+    pub payload: Vec<u8>,
+}
+
+enum Awaited {
+    First(Ours),
+    Second(Ours),
+    Third { symmetric: Symmetric, ephemeral_secret: [u8; 32] },
+}
+
+pub struct Handshake(Awaited);
+
+pub struct Secured {
+    pub transport: Transport,
+    pub remote_static: [u8; 32],
+    pub payload: Vec<u8>,
+}
+
+pub enum Turn {
+    Next(Handshake),
+    Done(Secured),
+}
+
+impl Ours {
+    pub fn new<K: KeyOps>(keys: &Keys) -> Option<Ours> {
+        let static_public = K::x25519_public(&keys.noise_static);
+        Some(Ours {
+            static_secret: keys.noise_static,
+            static_public,
+            ephemeral_secret: keys.noise_ephemeral,
+            ephemeral_public: K::x25519_public(&keys.noise_ephemeral),
+            payload: identity_payload::<K>(keys, &static_public)?,
+        })
+    }
+
+    fn seal<K: KeyOps>(&self, symmetric: &mut Symmetric, remote_ephemeral: &[u8; 32], message: &mut Vec<u8>) -> Option<()> {
+        symmetric.seal(&self.static_public, message)?;
+        symmetric.mix::<K>(&self.static_secret, remote_ephemeral)?;
+        symmetric.seal(self.payload.as_slice(), message)
+    }
+}
+
+impl Handshake {
+    pub fn dial(ours: Ours, out: &mut Vec<u8>) -> Handshake {
+        put_frame(out, &ours.ephemeral_public);
+        Handshake(Awaited::Second(ours))
+    }
+
+    pub fn accept(ours: Ours) -> Handshake {
+        Handshake(Awaited::First(ours))
+    }
+
+    pub fn read<K: KeyOps>(self, message: &[u8], out: &mut Vec<u8>) -> Option<Turn> {
+        match self.0 {
+            Awaited::First(ours) => {
+                let (remote_ephemeral, early) = message.split_first_chunk::<32>()?;
+                let shared = K::x25519_shared(&ours.ephemeral_secret, remote_ephemeral)?;
+                let mut symmetric = Symmetric::new(remote_ephemeral, early, &ours.ephemeral_public, &shared);
+                let mut reply = ours.ephemeral_public.to_vec();
+                ours.seal::<K>(&mut symmetric, remote_ephemeral, &mut reply)?;
+                put_frame(out, reply.as_slice());
+                Some(Turn::Next(Handshake(Awaited::Third { symmetric, ephemeral_secret: ours.ephemeral_secret })))
+            }
+            Awaited::Second(ours) => {
+                let (remote_ephemeral, rest) = message.split_first_chunk::<32>()?;
+                let (sealed_static, sealed_payload) = rest.split_at_checked(SEALED_KEY_BYTES)?;
+                let shared = K::x25519_shared(&ours.ephemeral_secret, remote_ephemeral)?;
+                let mut symmetric = Symmetric::new(&ours.ephemeral_public, &[], remote_ephemeral, &shared);
+                let remote_static = symmetric.open_static(sealed_static)?;
+                symmetric.mix::<K>(&ours.ephemeral_secret, &remote_static)?;
+                let payload = symmetric.open(sealed_payload)?;
+                let mut reply = Vec::new();
+                ours.seal::<K>(&mut symmetric, remote_ephemeral, &mut reply)?;
+                put_frame(out, reply.as_slice());
+                let (sending, receiving) = symmetric.split();
+                Some(Turn::Done(Secured { transport: Transport { sending, receiving }, remote_static, payload }))
+            }
+            Awaited::Third { mut symmetric, ephemeral_secret } => {
+                let (sealed_static, sealed_payload) = message.split_at_checked(SEALED_KEY_BYTES)?;
+                let remote_static = symmetric.open_static(sealed_static)?;
+                symmetric.mix::<K>(&ephemeral_secret, &remote_static)?;
+                let payload = symmetric.open(sealed_payload)?;
+                let (receiving, sending) = symmetric.split();
+                Some(Turn::Done(Secured { transport: Transport { sending, receiving }, remote_static, payload }))
+            }
+        }
+    }
+}
+
+pub struct Transport {
+    sending: Cipher,
+    receiving: Cipher,
+}
+
+impl Transport {
+    pub fn seal(&mut self, plaintext: &[u8], out: &mut Vec<u8>) -> Result<(), Failure> {
+        for part in plaintext.chunks(MAX_PLAINTEXT_BYTES) {
+            out.extend_from_slice(&((part.len() + TAG_BYTES) as u16).to_be_bytes());
+            if self.sending.seal(&[], part, out).is_none() {
+                return Err(Failure::Transport);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn open(&mut self, input: &mut Vec<u8>, out: &mut Vec<u8>) -> Result<(), Failure> {
+        let mut at = 0;
+        while let Some((sealed, next)) = frame_at(input.as_slice(), at) {
+            if self.receiving.open(&[], sealed, out).is_none() {
+                return Err(Failure::Transport);
+            }
+            at = next;
+        }
+        drop_front(input, at);
+        Ok(())
+    }
+}
+
+pub fn signing_digest(static_public: &[u8; 32]) -> [u8; 32] {
+    let mut hasher = sha256::Sha256::new();
+    hasher.update(STATIC_KEY_DOMAIN);
+    hasher.update(static_public);
+    hasher.finalize()
+}
+
+pub fn identity_payload<K: KeyOps>(keys: &Keys, static_public: &[u8; 32]) -> Option<Vec<u8>> {
+    let signature = K::sign(&keys.identity_secret, &signing_digest(static_public))?;
+    let mut encoded = Vec::new();
+    der::encode_ecdsa_signature(&signature, &mut encoded);
+    let mut payload = Vec::new();
+    protobuf::put_bytes_field(&mut payload, 1, keys.peer.to_protobuf().as_slice());
+    protobuf::put_bytes_field(&mut payload, 2, encoded.as_slice());
+    Some(payload)
+}
+
+pub fn identity_of<K: KeyOps>(payload: &[u8], remote_static: &[u8; 32]) -> Option<PeerId> {
+    let (mut key, mut signature): (&[u8], &[u8]) = (&[], &[]);
+    let mut reader = protobuf::Reader::new(payload);
+    while let Some(field) = reader.next().ok()? {
+        match field {
+            (1, Body::Bytes(body)) => key = body,
+            (2, Body::Bytes(body)) => signature = body,
+            _ => {}
+        }
+    }
+    let peer = PeerId::from_protobuf(key)?;
+    let public = K::decompress(&peer.0)?;
+    if K::verify(&signing_digest(remote_static), &der::decode_ecdsa_signature(signature)?, &public) { Some(peer) } else { None }
+}

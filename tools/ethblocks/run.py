@@ -6,21 +6,16 @@ Every block goes through the serial run, which also builds its access list, thro
 scheduler (before Amsterdam) and through the run that follows the access list. All must
 give the verdict of the fixture and its state root. --lies N changes the list of every
 valid block in every way of lies.rs, N times, and wants all of them refused.
---speed N runs synthetic blocks of 200 M gas N times on 1, 8 and 16 cores in both ways.
 --networks DIR checks the built-in networks against their genesis files instead.
 """
 import argparse
-import importlib.util
 import os
 import subprocess
 import sys
 
 here = os.path.dirname(os.path.abspath(__file__))
-spec = importlib.util.spec_from_file_location("eest_run", os.path.join(os.path.dirname(here), "eest", "run.py"))
-eest = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(eest)
-
-USES = ("bal", "chainspec", "ethereum", "evm", "executor", "genesis", "json", "keccak", "keyed", "record", "rlp", "sched", "types", "u256")
+sys.path.insert(0, os.path.dirname(here))
+import workspace
 
 
 def main():
@@ -29,16 +24,14 @@ def main():
     parser.add_argument("--work", default=os.environ.get("SW_ETHBLOCKS_DIR", "/tmp/sw-ethblocks"))
     parser.add_argument("--filter", default="")
     parser.add_argument("--networks", default="")
-    parser.add_argument("--speed", default="")
     parser.add_argument("--build-only", action="store_true")
     args, rest = parser.parse_known_args()
-    driver = eest.build(args.work, os.path.join(here, "driver.rs"), USES, "ethblocks_driver")
+    driver, = workspace.build(args.work, {"ethblocks_driver": os.path.join(here, "driver.rs")})
     if args.build_only:
         print(driver)
         return
-    if args.networks or args.speed:
-        words = ["--networks", args.networks] if args.networks else ["--speed", args.speed]
-        sys.exit(subprocess.run([driver] + words).returncode)
+    if args.networks:
+        sys.exit(subprocess.run([driver, "--networks", args.networks]).returncode)
     if not args.fixtures:
         parser.error("--fixtures or EEST_BLOCKS names the directory of the blockchain tests")
     files = []

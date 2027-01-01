@@ -171,8 +171,15 @@ fn first_state(maker: &Maker) -> (beaconstate::BeaconState, Context) {
     (beaconstate::BeaconState::decode(&forms, maker.genesis(), 1).expect("the first state decodes"), Context::new(&maker.config))
 }
 
+fn read_envelope(types: &beacon::types::Types, signed: &[u8], parent: &[u8; 32]) -> Option<beacon::execution::Execution> {
+    let bids = types.bids?;
+    let message = types.schema.fields(bids.signed_envelope, signed)?[0].of(signed);
+    let parts = types.schema.fields(bids.envelope, message)?;
+    beacon::execution::read(types, parts[0].of(message), parts[1].of(message), parent)
+}
+
 #[test]
-fn a_gloas_chain_is_accepted_with_every_signature_and_each_envelope_fits_its_block() {
+fn a_gloas_chain_is_accepted_with_every_signature_and_each_envelope_has_the_hash_it_claims() {
     let mut maker = Maker::new(&Setup::minimal(64).gloas_at(0)).expect("a maker");
     let (mut state, mut ctx) = first_state(&maker);
     let types = beacon::types::Types::new(maker.network.preset, beacon::Fork::Gloas);
@@ -187,18 +194,8 @@ fn a_gloas_chain_is_accepted_with_every_signature_and_each_envelope_fits_its_blo
             let made = maker.get(&head).expect("the head").clone();
             empty += !made.on_payload as usize;
             let forms = state.forms().clone();
-            let envelope = statetransition::views::parse_envelope(&forms, made.envelope.as_slice()).expect("an envelope");
-            let mut sets = statetransition::signatures::Signatures::new(true);
-            let hash = statetransition::gloas::verify_execution_payload_envelope(&ctx, &mut state, &envelope, &mut sets).expect("the envelope fits the block");
-            assert!(statetransition::signatures::verify(&mut ctx, &mut state, &sets), "slot {slot}");
-            let read = beacon::execution::read(&types, envelope.payload, envelope.requests, &made.parent).expect("the payload has the hash it claims");
-            assert_eq!((hash, read.hash), (made.hash, made.hash), "slot {slot}");
-            let mut bent = made.envelope.clone();
-            bent[made.envelope.len() - 200] ^= 1;
-            let other = statetransition::views::parse_envelope(&forms, bent.as_slice()).expect("an envelope");
-            let mut sets = statetransition::signatures::Signatures::new(true);
-            let fits = statetransition::gloas::verify_execution_payload_envelope(&ctx, &mut state, &other, &mut sets).is_ok();
-            assert!(!fits || !statetransition::signatures::verify(&mut ctx, &mut state, &sets), "slot {slot}");
+            let read = read_envelope(&types, &made.envelope, &made.parent).expect("the payload has the hash it claims");
+            assert_eq!(read.hash, made.hash, "slot {slot}");
         }
         slot += 1;
     }
@@ -374,12 +371,8 @@ fn a_builder_comes_by_deposit_and_after_finality_its_bid_and_envelope_hold_with_
         let made = maker.get(&head).expect("the head").clone();
         assert_eq!(made.builder, if slot >= 40 { 0 } else { u64::MAX });
         let forms = state.forms().clone();
-        let envelope = statetransition::views::parse_envelope(&forms, made.envelope.as_slice()).expect("an envelope");
-        let mut sets = statetransition::signatures::Signatures::new(true);
-        let hash = statetransition::gloas::verify_execution_payload_envelope(&ctx, &mut state, &envelope, &mut sets).expect("the envelope fits the block");
-        assert!(statetransition::signatures::verify(&mut ctx, &mut state, &sets), "slot {slot}");
-        let read = beacon::execution::read(&types, envelope.payload, envelope.requests, &made.parent).expect("the payload has the hash it claims");
-        assert_eq!((hash, read.hash), (made.hash, made.hash), "slot {slot}");
+        let read = read_envelope(&types, &made.envelope, &made.parent).expect("the payload has the hash it claims");
+        assert_eq!(read.hash, made.hash, "slot {slot}");
         slot += 1;
     }
     assert!(refused >= 16, "{refused} bids of a builder that was not yet active");

@@ -183,36 +183,6 @@ def rejected():
     return oracle.pubkey(secret), cases
 
 
-def distance(left, right):
-    return (int.from_bytes(left, "big") ^ int.from_bytes(right, "big")).bit_length()
-
-
-def table_model():
-    local_key = oracle.pubkey(rng.randbytes(32))
-    local_id = oracle.keccak256(local_key)
-    keys = [oracle.pubkey(rng.randbytes(32)) for _ in range(90)]
-    buckets = {}
-    placement = []
-    for key in keys:
-        bucket = distance(local_id, oracle.keccak256(key)) - 1
-        members = buckets.setdefault(bucket, [])
-        accepted = len(members) < 16
-        if accepted:
-            members.append(key)
-        placement.append((bucket, accepted))
-    assert any(not accepted for _, accepted in placement)
-    stored = [key for members in buckets.values() for key in members]
-    queries = []
-    targets = [oracle.keccak256(rng.randbytes(32)) for _ in range(6)] + [local_id, oracle.keccak256(stored[3])]
-    for target in targets:
-        for limit in (1, 16, 200):
-            ordered = sorted(
-                stored, key=lambda key: int.from_bytes(oracle.keccak256(key), "big") ^ int.from_bytes(target, "big")
-            )
-            queries.append((target, limit, [keys.index(key) for key in ordered[:limit]]))
-    return local_key, keys, placement, queries
-
-
 def main():
     out = []
     node_key = bytes.fromhex(eip8_packets.NODE_KEY)
@@ -235,27 +205,6 @@ def main():
     out.append(oracle.rust_hex("REJECTED_SENDER", sender))
     rows = "".join('    ("%s", "%s"),\n' % (name, packet.hex()) for name, packet in cases)
     out.append("pub const REJECTED: &[(&str, &str)] = &[\n%s];\n" % rows)
-
-    rows = []
-    for _ in range(24):
-        left = rng.randbytes(32)
-        prefix = rng.choice([0, 1, 7, 8, 9, 63, 64, 65, 128, 254, 255, 256])
-        mask = (1 << (256 - prefix)) - 1
-        right_value = (int.from_bytes(left, "big") & ~mask) | (rng.getrandbits(256) & mask)
-        right = (right_value % (1 << 256)).to_bytes(32, "big")
-        rows.append('    ("%s", "%s", %d),\n' % (left.hex(), right.hex(), distance(left, right)))
-    out.append("pub const DISTANCES: &[(&str, &str, usize)] = &[\n%s];\n" % "".join(rows))
-
-    local_key, keys, placement, queries = table_model()
-    out.append(oracle.rust_hex("TABLE_LOCAL_KEY", local_key))
-    out.append(oracle.rust_hex_list("TABLE_KEYS", keys))
-    rows = "".join("    (%d, %s),\n" % (bucket, "true" if accepted else "false") for bucket, accepted in placement)
-    out.append("pub const TABLE_PLACEMENT: &[(usize, bool)] = &[\n%s];\n" % rows)
-    rows = "".join(
-        '    ("%s", %d, &[%s]),\n' % (target.hex(), limit, ", ".join(str(i) for i in order))
-        for target, limit, order in queries
-    )
-    out.append("pub const TABLE_CLOSEST: &[(&str, usize, &[usize])] = &[\n%s];\n" % rows)
 
     with open(os.path.join(os.path.dirname(HERE), "src", "vectors.rs"), "w") as handle:
         handle.write("".join(out))

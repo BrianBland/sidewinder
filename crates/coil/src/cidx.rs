@@ -1,7 +1,6 @@
 pub use ::record::cidx::{ENTRY, HEADER, INDEX_MAGIC, MIN_SLOTS, tag_of};
 use ::record::cidx::{decode_header, encode_header, encode_pair, pair, position, table_bytes};
-use crate::io::{CORRUPT_CODE, Error, copy_bytes, io, read_full, write_all};
-use sys::numbers::{AT_FDCWD, ENOENT, O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR};
+use crate::io::{CORRUPT_CODE, Error, File, READ, copy_bytes, io, read_full, write_all};
 
 const CHUNK_SLOTS: usize = 1 << 16;
 const WINDOW_SLOTS: usize = 32;
@@ -12,47 +11,25 @@ struct Window {
 }
 
 pub struct IndexFile {
-    fd: i32,
+    file: File,
     pub first: u64,
     pub covered: u64,
     pub slots: u64,
     pub count: u64,
-    writable: bool,
-}
-
-impl Drop for IndexFile {
-    fn drop(&mut self) {
-        let _ = sys::file::close(self.fd);
-    }
 }
 
 impl IndexFile {
-    pub fn open(path_with_nul: &[u8], writable: bool) -> Result<Option<IndexFile>, Error> {
-        let flags = if writable { O_RDWR | O_CREAT | O_CLOEXEC } else { O_RDONLY | O_CLOEXEC };
-        let fd = match sys::file::openat(AT_FDCWD, path_with_nul, flags, 0o644) {
-            Ok(fd) => fd,
-            Err(errno) => {
-                if errno.0 == ENOENT && !writable {
-                    return Ok(None);
-                }
-                return Err(Error::Io(errno.0));
-            }
-        };
-        let mut index = IndexFile { fd, first: 0, covered: 0, slots: 0, count: 0, writable };
+    pub fn open(prefix: &[u8], flags: i64) -> Result<Option<IndexFile>, Error> {
+        let Some(file) = File::open(prefix, b".cidx", flags)? else { return Ok(None) };
         let mut head = [0u8; HEADER];
-        let got = read_full(fd, head.as_mut_slice(), 0)?;
-        let size = io(sysraw::file::size(fd))?;
-        if got != HEADER {
-            return Ok(if writable { Some(index) } else { None });
+        let got = read_full(file.0, head.as_mut_slice(), 0)?;
+        let size = io(sysraw::file::size(file.0))?;
+        let known = if got == HEADER { decode_header(&head, size) } else { None };
+        if known.is_none() && flags == READ {
+            return Ok(None);
         }
-        let Some((first, covered, slots, count)) = decode_header(&head, size) else {
-            return Ok(if writable { Some(index) } else { None });
-        };
-        index.first = first;
-        index.covered = covered;
-        index.slots = slots;
-        index.count = count;
-        Ok(Some(index))
+        let (first, covered, slots, count) = known.unwrap_or((0, 0, 0, 0));
+        Ok(Some(IndexFile { file, first, covered, slots, count }))
     }
 
     pub fn clear(&mut self) {
@@ -70,7 +47,7 @@ impl IndexFile {
         for _ in 0..self.slots {
             let base = slot & !(WINDOW_SLOTS as u64 - 1);
             if seen.base != Some(base) {
-                if read_full(self.fd, seen.bytes.as_mut_slice(), position(base).ok_or(Error::Corrupt(CORRUPT_CODE))?)? != WINDOW_SLOTS * ENTRY {
+                if read_full(self.file.0, seen.bytes.as_mut_slice(), position(base).ok_or(Error::Corrupt(CORRUPT_CODE))?)? != WINDOW_SLOTS * ENTRY {
                     return Err(Error::Corrupt(CORRUPT_CODE));
                 }
                 seen.base = Some(base);
@@ -92,7 +69,7 @@ impl IndexFile {
             let left = self.slots - slot;
             let count = if left < CHUNK_SLOTS as u64 { left as usize } else { CHUNK_SLOTS };
             let bytes = chunk.get_mut(0..count * ENTRY).ok_or(Error::TooLarge)?;
-            if read_full(self.fd, bytes, position(slot).ok_or(Error::Corrupt(CORRUPT_CODE))?)? != count * ENTRY {
+            if read_full(self.file.0, bytes, position(slot).ok_or(Error::Corrupt(CORRUPT_CODE))?)? != count * ENTRY {
                 return Err(Error::Corrupt(CORRUPT_CODE));
             }
             let mut at = 0usize;
@@ -115,9 +92,9 @@ impl IndexFile {
         }
         table.extend_from_slice(entries);
         let (slots, bytes) = table_bytes(table.as_slice()).ok_or(Error::TooLarge)?;
-        io(sys::file::ftruncate(self.fd, 0))?;
-        write_all(self.fd, bytes.as_slice(), HEADER as u64)?;
-        io(sys::file::fsync(self.fd))?;
+        io(sys::file::ftruncate(self.file.0, 0))?;
+        write_all(self.file.0, bytes.as_slice(), HEADER as u64)?;
+        self.file.sync()?;
         self.first = first;
         self.covered = first;
         self.slots = slots;
@@ -126,9 +103,6 @@ impl IndexFile {
     }
 
     pub fn persist(&mut self, first: u64, covered: u64, entries: &[(u64, u64)]) -> Result<(), Error> {
-        if !self.writable {
-            return Err(Error::Io(9));
-        }
         if !self.valid() || self.first != first {
             self.rewrite(first, entries, false)?;
         } else if self.count.checked_add(entries.len() as u64).ok_or(Error::TooLarge)? >= self.slots / 2 {
@@ -138,17 +112,17 @@ impl IndexFile {
             for &(tag, offset) in entries.iter() {
                 let slot = self.place(tag, offset, &mut seen)?;
                 let pair = encode_pair(tag, offset);
-                write_all(self.fd, pair.as_slice(), position(slot).ok_or(Error::Corrupt(CORRUPT_CODE))?)?;
+                write_all(self.file.0, pair.as_slice(), position(slot).ok_or(Error::Corrupt(CORRUPT_CODE))?)?;
                 let at = (slot % WINDOW_SLOTS as u64) as usize * ENTRY;
                 let target = seen.bytes.get_mut(at..at + ENTRY).ok_or(Error::Corrupt(CORRUPT_CODE))?;
                 copy_bytes(target, pair.as_slice()).ok_or(Error::Corrupt(CORRUPT_CODE))?;
             }
             self.count += entries.len() as u64;
-            io(sys::file::fsync(self.fd))?;
+            self.file.sync()?;
         }
         let head = encode_header(first, covered, self.slots, self.count);
-        write_all(self.fd, head.as_slice(), 0)?;
-        io(sys::file::fsync(self.fd))?;
+        write_all(self.file.0, head.as_slice(), 0)?;
+        self.file.sync()?;
         self.covered = covered;
         Ok(())
     }

@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
 use evm::apply_authorization;
+use evm::Address;
 use evm::AuthOutcome;
 use evm::Authorization;
 use evm::Database;
@@ -11,35 +12,30 @@ use types::Transaction;
 use u256::U256;
 
 use crate::transaction::SignatureRecoverer;
+use crate::validity::TxError;
 
-pub(crate) fn warm_access_list_checked<D: Database>(journal: &mut Journal<D>, tx: &Transaction) -> bool {
-    let mut cursor = tx.access_list();
-    while let Some(entry) = cursor.next() {
-        let account = match journal.held_account(&entry.address) {
-            Some(account) => account,
-            None => {
-                if journal.account_count() >= u32::MAX as usize {
-                    return false;
-                }
-                journal.fetch_account(&entry.address)
-            }
-        };
-        let _ = journal.warm_account(account);
-        let count = entry.storage_key_count();
-        let mut index: usize = 0;
-        while index < count {
-            let Some(acc) = journal.held_account(&entry.address) else {
-                return false;
-            };
-            if journal.account_count() >= u32::MAX as usize || journal.slot_count(acc) >= u32::MAX as usize {
-                return false;
-            }
-            let key = entry.storage_key(index);
-            journal.warm_slot(&entry.address, U256::from_be_bytes(&key));
-            index += 1;
-        }
+pub(crate) fn seat<D: Database>(journal: &mut Journal<D>, address: &Address) -> Result<usize, TxError>
+    ensures there { (i : _) → result ≡ Ok i → i < length journal.new.world.accounts }
+    ensures grew { length journal.old.world.accounts ≤ length journal.new.world.accounts }
+{
+    journal.seat(address).ok_or(TxError::ImpossibleState)
+}
+
+#[never_panics]
+pub(crate) fn authorizations_of(tx: &Transaction) -> Vec<Authorization> {
+    let mut authorizations = Vec::with_capacity(tx.authorization_count.min(tx.raw.len() / 26));
+    let mut items = tx.authorizations();
+    while let Some(item) = items.next() {
+        authorizations.push(Authorization {
+            chain_id: item.chain_id,
+            address: item.address,
+            nonce: item.nonce,
+            y_parity: item.y_parity,
+            r: U256::from_be_bytes(&item.r),
+            s: U256::from_be_bytes(&item.s),
+        });
     }
-    true
+    authorizations
 }
 
 pub(crate) fn apply_authorizations_checked<D: Database, R: RecoverAuthority>(
@@ -49,24 +45,12 @@ pub(crate) fn apply_authorizations_checked<D: Database, R: RecoverAuthority>(
     recoverer: &R,
 ) -> Option<u64> {
     let mut refund: u64 = 0;
-    let mut cursor = tx.authorizations();
-    while let Some(item) = cursor.next() {
+    for authorization in authorizations_of(tx).iter() {
         if journal.account_count() >= u32::MAX as usize {
             return None;
         }
-        let authorization = Authorization {
-            chain_id: item.chain_id,
-            address: item.address,
-            nonce: item.nonce,
-            y_parity: item.y_parity,
-            r: U256::from_be_bytes(&item.r),
-            s: U256::from_be_bytes(&item.s),
-        };
-        match apply_authorization(journal, chain_id, &authorization, recoverer) {
-            AuthOutcome::Applied { authority: _, refund: amount } => {
-                refund = refund.saturating_add(amount);
-            }
-            AuthOutcome::Invalid => {}
+        if let AuthOutcome::Applied { refund: amount, .. } = apply_authorization(journal, chain_id, authorization, recoverer) {
+            refund = refund.saturating_add(amount);
         }
     }
     Some(refund)

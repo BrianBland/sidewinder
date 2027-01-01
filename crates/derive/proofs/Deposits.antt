@@ -1,34 +1,28 @@
+
 from Prim.Native.Nat use suc, zero
-from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, take_next
+from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next
 from Rattle.core.specs.Numbers.Bits use of_big_endian
-from Rattle.derive.crate.proofs.Span use get_elem?_drop
-from Rattle.derive.crate.proofs.Varint use bit_or_add_shift
 from Rattle.derive.specs use
-    decode_deposit_log_spec, nat_list_eq, nat_list_eq_dep, padded_len_u64, topic_address_spec,
+    decode_deposit_log_spec, same_bytes, padded_len_u64, topic_address_spec,
     word_as_u64_spec
-from Rattle.derive.types use
-    InvalidOpaqueDataPadding, InvalidVersion, UnexpectedOpaqueDataLen,
-    deposits-DepositError as DepositError
+from Rattle.derive.types use InvalidOpaqueDataPadding, InvalidVersion, UnexpectedOpaqueDataLen
 from RattleGenerated.Prelude use
-    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_or, cond, drop, eqb, false, inl, inr,
-    leb, length, ltb, not, refl, take, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌,
-    ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+    Bool, Err, List, None, Ok, Some, [], bit_or, cond, drop, eqb, false, leb, length, ltb, not,
+    refl, take, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
 from native.Bits use bit_or_comm
-from native.List use get_elem?, get_or, length-append, length-drop, length-replicate, length-set, replicate, set
-from std.Path use ap, subst, sym, ◌∙◌
+from native.List use get_elem?, get_or, replicate, set
+from std.Path use ap, ◌∙◌
+from Rattle.derive.crate.proofs.Varint use
+    bit_or_add_shift
+from Rattle.derive.crate.proofs.Span use
+    get_elem?_drop
 
-pub nat_list_eq_dep_eq : (xs ys : List ℕ) → nat_list_eq_dep xs ys ≡ nat_list_eq xs ys
-nat_list_eq_dep_eq [] [] = refl
-nat_list_eq_dep_eq [] (_ ∷ _) = refl
-nat_list_eq_dep_eq (_ ∷ _) [] = refl
-nat_list_eq_dep_eq (x ∷ xs) (y ∷ ys) = ap (λ b. eqb x y && b) (nat_list_eq_dep_eq xs ys)
-
-pub nat_list_eq_dep_ne_len : (xs ys : List ℕ) → length xs ≢ length ys → nat_list_eq_dep xs ys ≡ false
-nat_list_eq_dep_ne_len [] [] h = absurd (h refl)
-nat_list_eq_dep_ne_len [] (_ ∷ _) _ = refl
-nat_list_eq_dep_ne_len (_ ∷ _) [] _ = refl
-nat_list_eq_dep_ne_len (x ∷ xs) (y ∷ ys) h =
-  let ih = nat_list_eq_dep_ne_len xs ys (λ e. h (ap suc e)) in
+pub same_bytes_ne_len : (xs ys : List ℕ) → length xs ≢ length ys → same_bytes xs ys ≡ false
+same_bytes_ne_len [] [] h = absurd (h refl)
+same_bytes_ne_len [] (_ ∷ _) _ = refl
+same_bytes_ne_len (_ ∷ _) [] _ = refl
+same_bytes_ne_len (x ∷ xs) (y ∷ ys) h =
+  let ih = same_bytes_ne_len xs ys (λ e. h (ap suc e)) in
   grind only (ih)
 
 pub take_replicate : {A : Type 0} (k n : ℕ) (x : A) → k ≤ n → take k (replicate n x) ≡ replicate k x
@@ -88,7 +82,7 @@ pub decode_deposit_log_after_len :
     (l1_block_hash : List ℕ) (log_index : ℕ) (topics : List (List ℕ)) (bs event_topic from to : List ℕ)
     (content_len : ℕ)
     → length topics ≡ 4
-    → nat_list_eq_dep (get_or topics 0 []) event_topic ≡ true
+    → same_bytes (get_or topics 0 []) event_topic ≡ true
     → 64 ≤ length bs
     → length bs % 32 ≡ 0
     → topic_address_spec (get_or topics 1 []) ≡ Some from
@@ -102,10 +96,10 @@ pub decode_deposit_log_after_len :
         let pad_ok : Bool =
           eqb (content_len % 32) 0
           || (leb padding_end (length bs)
-              && nat_list_eq_dep (take (padding_end - (64 + content_len)) (drop (64 + content_len) bs))
+              && same_bytes (take (padding_end - (64 + content_len)) (drop (64 + content_len) bs))
                    (replicate (padding_end - (64 + content_len)) 0)) in
         cond (not pad_ok) (Err InvalidOpaqueDataPadding)
-          (cond (not (nat_list_eq_dep (get_or topics 3 []) (replicate 32 0))) (Err InvalidVersion)
+          (cond (not (same_bytes (get_or topics 3 []) (replicate 32 0))) (Err InvalidVersion)
             (cond (ltb content_len 73) (Err UnexpectedOpaqueDataLen)
               (let opaque = take content_len (drop 64 bs) in
                let mint = of_big_endian (take 16 (drop 16 opaque)) in

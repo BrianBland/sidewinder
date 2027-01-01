@@ -2,13 +2,9 @@
 
 ghost { from native.List use get_elem? };
 
-use chainspec::ChainConfig;
 
-use crate::span::decode_span_batch;
-use crate::span::SpanBatch;
 
 pub const SINGLE_BATCH_TYPE: u8 = 0;
-pub const SPAN_BATCH_TYPE: u8 = 1;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SingleBatch {
@@ -19,48 +15,11 @@ pub struct SingleBatch {
     pub transactions: Vec<Vec<u8>>,
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum Batch {
-    Single(SingleBatch),
-    Span(SpanBatch),
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BatchError {
     EmptyBuffer,
     InvalidBatchType(u8),
     Rlp,
-    TooBigSpanBatchSize,
-    EmptySpanBatch,
-    BitfieldTooShort,
-    BitfieldTooLong,
-    RelativeTimestamp,
-    L1OriginNumber,
-    ParentCheck,
-    L1OriginCheck,
-    BlockCount,
-    BlockTxCounts,
-    TxNonces,
-    TxGases,
-    InvalidTransactionData,
-    InvalidTransactionType,
-    BaseTransactionUnsupported,
-    TimestampOverflow,
-    L1OriginUnderflow,
-}
-
-impl Batch {
-    pub fn timestamp(&self) -> u64
-        ensures single { (s : types.batch-SingleBatch) → self.now ≡ types.batch-Batch.Single s → result ≡ s.timestamp }
-    {
-        match self {
-            Batch::Single(single) => single.timestamp,
-            Batch::Span(span) => match span.batches.first() {
-                Some(first) => first.timestamp,
-                None => 0,
-            },
-        }
-    }
 }
 
 #[total]
@@ -127,7 +86,7 @@ pub fn decode_single_batch(data: &[u8]) -> Result<SingleBatch, BatchError>
         match entries.next() {
             None => break,
             Some(Ok(entry)) => match entry.as_bytes() {
-                Ok(bytes) => transactions.push(crate::varint::copy_bytes(bytes)),
+                Ok(bytes) => transactions.push(crate::bytes::copy_bytes(bytes)),
                 Err(_) => return Err(BatchError::Rlp),
             },
             Some(Err(_)) => return Err(BatchError::Rlp),
@@ -162,38 +121,28 @@ pub fn encode_single_batch(batch: &SingleBatch, out: &mut Vec<u8>)
     rlp::end_list(out, outer);
 }
 
-pub fn decode_batch(data: &[u8], cfg: &ChainConfig) -> Result<Batch, BatchError>
+#[total]
+pub fn decode_batch(data: &[u8]) -> Result<SingleBatch, BatchError>
     ensures empty { length data.now ≡ 0 → result ≡ Err types.batch-BatchError.EmptyBuffer }
     ensures invalid_type {
-        (t : ℕ) → get_elem? data.now 0 ≡ Some t → t ≢ 0 → t ≢ 1
+        (t : ℕ) → get_elem? data.now 0 ≡ Some t → t ≢ 0
             → result ≡ Err (types.batch-BatchError.InvalidBatchType t)
     }
-    ensures single_sound {
-        (b : types.batch-SingleBatch) → result ≡ Ok (types.batch-Batch.Single b)
+    ensures sound {
+        (b : types.batch-SingleBatch) → result ≡ Ok b
             → specs.ValidSingleBatch b × ((rest : List ℕ) × (data.now ≡ specs.single_batch_encode b ++ rest))
     }
-    ensures single_complete {
+    ensures complete {
         (b : types.batch-SingleBatch) (rest : List ℕ) → specs.ValidSingleBatch b
             → data.now ≡ specs.single_batch_encode b ++ rest
-            → result ≡ Ok (types.batch-Batch.Single b)
-    }
-    ensures span_type {
-        (s : _) → result ≡ Ok (types.batch-Batch.Span s) → get_elem? data.now 0 ≡ Some 1
+            → result ≡ Ok b
     }
 {
     if data.is_empty() {
         return Err(BatchError::EmptyBuffer);
     }
-    let body = &data[1..];
     match data[0] {
-        SINGLE_BATCH_TYPE => match decode_single_batch(body) {
-            Ok(single) => Ok(Batch::Single(single)),
-            Err(error) => Err(error),
-        },
-        SPAN_BATCH_TYPE => match decode_span_batch(body, cfg.block_time, cfg.genesis_l2_time, cfg.chain_id) {
-            Ok(span) => Ok(Batch::Span(span)),
-            Err(error) => Err(error),
-        },
+        SINGLE_BATCH_TYPE => decode_single_batch(&data[1..]),
         other => Err(BatchError::InvalidBatchType(other)),
     }
 }

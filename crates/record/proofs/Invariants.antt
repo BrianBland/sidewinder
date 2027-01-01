@@ -1,8 +1,8 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.record.crate.given use segment-starts-given, coded-coded_search-given, coded-pack-given, coded-unpack-given, blob-blob_search-given, blob-merge_blob-given, frame-finish-given, invert-invert_sections-given, invert-invert_slots-given, invert-skip_codes-given, word-trimmed_start-given
-from Rattle.record.crate.proofs.Loops use Merging, Searching, Seeking, coming, reach, waiting
+from Rattle.record.crate.given use segment-starts-given, coded-coded_search-given, coded-pack-given, coded-unpack-given, blob-merge_blob-given, frame-finish-given, invert-invert_sections-given, invert-invert_slots-given, invert-skip_codes-given, word-trimmed_start-given
+from Rattle.record.crate.proofs.Loops use Merging, Seeking, coming, reach, waiting
 from Rattle.record.crate.proofs.Walks use Walked
 from Rattle.record.specs use Change, Code, IsBlob, IsCodedBlob, IsChange, IsCode, IsRun, IsSection, Section, change_bytes, code_bytes, frame_sum, header_start, joined, map, mapped, sealed, section_bytes, span, swap, swapped, trimmed
 from native.List use replicate
@@ -13,12 +13,6 @@ word-trimmed_start = record {
   loop-start = λ now. (now.start ≤ length now.bytes.now)
       × (trimmed (drop now.start now.bytes.now) ≡ trimmed now.bytes.now);
   loop-start-measure = λ now. length now.bytes - now.start;
-}
-
-abbrev pub blob-blob_search {𝓁} : blob-blob_search-given {𝓁, _}
-blob-blob_search = record {
-  loop-at = λ now. (slots : _) → IsBlob now.blob.now slots → Searching now.blob.now slots now.slot_key.now now.at;
-  loop-at-measure = λ now. length now.blob - now.at;
 }
 
 abbrev pub coded-coded_search {𝓁} : coded-coded_search-given {𝓁, _}

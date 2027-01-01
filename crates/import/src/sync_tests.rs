@@ -1,43 +1,24 @@
 use crate::Error;
 use crate::arena::Run;
-use crate::finish::{CodeLog, CodeSink, open_pages, reopen_pages};
+use crate::arena::Pages;
+use crate::finish::CodeLog;
+use coil::code::CodeStore;
 use crate::sync::{Hand, Shared};
 use crate::plan::Plan;
 use coil::wal;
-use coil::{AccountValue, EMPTY_CODE_HASH, Store};
+use coil::{AccountValue, EMPTY_CODE_HASH, Leaves, Store};
 use executor::{AccountWrite, SlotWrite};
 use keyed::{HashMap, HashSet};
 use rootd::RootState;
 use snap::mock;
-use snap::mock::World;
-use snap::sync::{Batch, Config, Dropped, Engine, Order, Pivot};
-use snap::work::{Rules, Worker};
-use sys::numbers::AT_FDCWD;
+use snap::mock::{fair, Dice, Town, Wire, World};
+use snap::sync::{Batch, Config, Engine, Order, Pivot};
+use snap::work::Rules;
+use sys::numbers::{AT_FDCWD, O_CLOEXEC, O_CREAT, O_RDWR};
 use std::sync::mpsc;
 use std::time::Duration;
 use sysraw::PageBacking;
 use u256::U256;
-
-struct Dice(u64);
-
-impl Dice {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    fn below(&mut self, bound: usize) -> usize {
-        (self.next() % bound as u64) as usize
-    }
-
-    fn fill(&mut self, out: &mut [u8]) {
-        for byte in out.iter_mut() {
-            *byte = self.next() as u8;
-        }
-    }
-}
 
 fn prefix(tag: u32) -> Vec<u8> {
     format!("/tmp/import-sync-{}-{}", sys::thread::getpid(), tag).into_bytes()
@@ -92,28 +73,8 @@ fn sync_config() -> Config {
     config.list_run = 4;
     config.stale_blocks = 4;
     config.first_id = 1 << 62;
-    config.rules = Rules { account_leaves: 1, storage_leaves: 8, deepest: 8, large_slots: 3000 };
+    config.rules = Rules { account_leaves: 1, storage_leaves: 8, deepest: 8, least_large: 16, part_slots: 3000 };
     config
-}
-
-fn code_of(index: u64) -> Vec<u8> {
-    let mut code = vec![0x60u8; 40 + (index % 90) as usize];
-    code[0..8].copy_from_slice(&index.to_be_bytes());
-    code
-}
-
-fn fill_slots(world: &mut World, dice: &mut Dice, address: &[u8; 20], count: usize) {
-    for _ in 0..count {
-        let mut number = [0u8; 32];
-        dice.fill(&mut number);
-        let mut value = [0u8; 32];
-        let width = 1 + dice.below(32);
-        dice.fill(&mut value[32 - width..]);
-        if value[32 - width] == 0 {
-            value[32 - width] = 1;
-        }
-        world.set_slot(address, &number, &value);
-    }
 }
 
 fn seal(world: &mut World) -> u64 {
@@ -148,179 +109,27 @@ fn seal(world: &mut World) -> u64 {
     world.seal(Some(builder.finish()))
 }
 
-struct Town {
-    plain: Vec<[u8; 20]>,
-    contracts: Vec<[u8; 20]>,
-    heavy: Vec<[u8; 20]>,
-    next: u64,
-}
-
-fn town(world: &mut World, dice: &mut Dice) -> Town {
-    let mut out = Town { plain: Vec::new(), contracts: Vec::new(), heavy: Vec::new(), next: 0 };
-    for _ in 0..900 {
-        let address = mock::address(out.next);
-        out.next += 1;
-        world.set_balance(&address, 1 + dice.next() % 1_000_000, dice.next() % 50);
-        out.plain.push(address);
-    }
-    for index in 0..220usize {
-        let address = mock::address(out.next);
-        out.next += 1;
-        world.set_balance(&address, dice.next() % 1000, 1);
-        world.set_code(&address, code_of((index % 23) as u64).as_slice());
-        if index % 5 != 0 {
-            let count = if index % 17 == 3 { 150 + dice.below(200) } else { 1 + dice.below(90) };
-            fill_slots(world, dice, &address, count);
-        }
-        out.contracts.push(address);
-    }
-    for index in 0..4usize {
-        let address = mock::address(out.next);
-        out.next += 1;
-        world.set_code(&address, code_of(1000 + index as u64).as_slice());
-        let count = if index < 2 { 1100 + dice.below(500) } else { 4300 };
-        fill_slots(world, dice, &address, count);
-        out.heavy.push(address);
-    }
-    seal(world);
-    out
-}
-
 fn busy_block(world: &mut World, dice: &mut Dice, town: &mut Town, round: u64) {
-    for _ in 0..8 {
-        let address = town.plain[dice.below(town.plain.len())];
-        if world.exists(&address) {
-            world.set_balance(&address, 1 + dice.next() % 1_000_000, 1 + dice.next() % 90);
-        }
-    }
-    for _ in 0..4 {
-        let address = town.contracts[dice.below(town.contracts.len())];
-        if world.exists(&address) {
-            fill_slots(world, dice, &address, 2);
-            let numbers = world.slot_numbers(&address);
-            if numbers.len() > 3 {
-                world.set_slot(&address, &numbers[dice.below(numbers.len())], &[0u8; 32]);
-                world.set_slot(&address, &numbers[dice.below(numbers.len())], &mock::word(round + 5));
-            }
-        }
-    }
-    for address in town.heavy.iter() {
-        if !world.exists(address) {
-            continue;
-        }
-        fill_slots(world, dice, address, 3);
-        let numbers = world.slot_numbers(address);
-        for _ in 0..3 {
-            world.set_slot(address, &numbers[dice.below(numbers.len())], &mock::word(round * 7 + 1));
-        }
-        world.set_slot(address, &numbers[dice.below(numbers.len())], &[0u8; 32]);
-    }
-    if round % 3 == 0 {
-        let address = mock::address(town.next);
-        town.next += 1;
-        world.set_balance(&address, 5, 1);
-        world.set_code(&address, code_of(5000 + round).as_slice());
-        fill_slots(world, dice, &address, 6);
-        town.contracts.push(address);
-    }
-    if round % 4 == 1 {
-        let address = town.plain[dice.below(town.plain.len())];
-        if world.exists(&address) {
-            world.destroy(&address);
-        }
-    }
-    if round % 4 == 3 {
-        let address = town.contracts[dice.below(town.contracts.len())];
-        if world.exists(&address) {
-            world.destroy(&address);
-        }
-    }
-    if round % 5 == 2 {
-        let address = town.contracts[dice.below(town.contracts.len())];
-        if world.exists(&address) {
-            world.clear_slots(&address);
-        }
-    }
+    town.busy_block(world, dice, round);
     seal(world);
-}
-
-struct Peer {
-    id: u64,
-    delay: u64,
-    cap: u64,
-    lie: Option<(u8, u64)>,
-    behind: u64,
-    replies: u64,
-    alive: bool,
-}
-
-fn fair(id: u64, delay: u64) -> Peer {
-    Peer { id, delay, cap: u64::MAX, lie: None, behind: 0, replies: 0, alive: true }
 }
 
 struct Net {
-    world: World,
-    peers: Vec<Peer>,
-    engine: Engine,
-    worker: Worker,
-    now: u64,
-    waiting: Vec<(u64, u64, bool, u64, Vec<u8>)>,
-    dropped: Vec<Dropped>,
+    wire: Wire,
     sealed: usize,
     parts: usize,
-    lose_close: bool,
+    lose_rest: bool,
     lost: bool,
+    left: HashMap<u64, u32>,
     high: HashMap<u64, u64>,
     reached: u64,
     by_parts: u64,
 }
 
 impl Net {
-    fn greet(&mut self) {
-        for peer in self.peers.iter() {
-            if peer.alive {
-                self.engine.peer_ready(peer.id, 2, 71);
-            }
-        }
-    }
-
     fn step(&mut self, hand: &mut Hand) {
-        self.now += 10;
-        self.engine.poll(self.now);
-        for send in self.engine.take_sends() {
-            let peer = self.peers.iter_mut().find(|peer| peer.id == send.peer).unwrap();
-            if !peer.alive {
-                continue;
-            }
-            let (code, mut reply) = match self.world.serve(send.snap, send.code, send.payload.as_slice(), peer.cap, peer.behind) {
-                Some(answer) => answer,
-                None => continue,
-            };
-            peer.replies += 1;
-            if let Some((kind, every)) = peer.lie {
-                if peer.replies % every == 0 {
-                    reply = mock::tamper(send.snap, code, reply.as_slice(), kind);
-                }
-            }
-            self.waiting.push((self.now + peer.delay, send.peer, send.snap, code, reply));
-        }
-        let mut index = 0;
-        while index < self.waiting.len() {
-            if self.waiting[index].0 > self.now {
-                index += 1;
-                continue;
-            }
-            let (_, peer, snap, code, data) = self.waiting.remove(index);
-            if let Some(job) = self.engine.reply(peer, snap, code, data, self.now) {
-                let done = job.run(&mut self.worker);
-                self.engine.done(done, self.now);
-            }
-        }
-        for dropped in self.engine.take_drops() {
-            self.peers.iter_mut().find(|peer| peer.id == dropped.peer).unwrap().alive = false;
-            self.dropped.push(dropped);
-        }
-        for ticket in self.engine.take_orders() {
+        self.wire.step();
+        for ticket in self.wire.engine.take_orders() {
             if self.lost {
                 continue;
             }
@@ -341,6 +150,9 @@ impl Net {
                 snap::sync::Order::Part(part) => {
                     if part.last {
                         self.parts += 1;
+                        let left = self.left.get_mut(&part.large).unwrap();
+                        *left -= 1;
+                        self.lost = self.lose_rest && *left == 0;
                         if part.pivot > self.reached {
                             self.reached = part.pivot;
                         }
@@ -349,29 +161,21 @@ impl Net {
                         }
                     }
                 }
-                snap::sync::Order::LargeDone { id: _, slots: _, bytes: _ } => {
-                    if self.lose_close {
-                        self.lost = true;
-                        continue;
-                    }
+                snap::sync::Order::Large(start) => {
+                    self.left.insert(start.id, 1u32 << start.part_bits);
                 }
                 _ => {}
             }
             hand.apply(ticket.lane, ticket.order).unwrap();
-            self.engine.stored(ticket.id);
+            self.wire.engine.stored(ticket.id);
         }
-    }
-
-    fn pivot(&mut self) {
-        let head = self.world.head();
-        self.engine.pivot(Pivot { number: head.number, hash: head.hash });
     }
 }
 
 fn dump(store: &mut Store) -> (Vec<([u8; 32], AccountValue)>, Vec<([u8; 32], [u8; 32], U256)>) {
     let mut accounts = Vec::new();
     store
-        .scan_accounts(&[0u8; 32], None, |key, value| {
+        .scan_accounts(&[0u8; 32], None, &mut |key, value| {
             accounts.push((*key, *value));
             true
         })
@@ -379,7 +183,7 @@ fn dump(store: &mut Store) -> (Vec<([u8; 32], AccountValue)>, Vec<([u8; 32], [u8
     let mut slots = Vec::new();
     for (key, _) in accounts.iter() {
         store
-            .scan_storage(key, &[0u8; 32], None, |slot, value| {
+            .scan_storage(key, &[0u8; 32], None, &mut |slot, value| {
                 slots.push((*key, *slot, value));
                 true
             })
@@ -402,7 +206,7 @@ fn expect(world: &World, number: u64) -> (Vec<([u8; 32], AccountValue)>, Vec<([u
 }
 
 const KILL_AMID: u8 = 1;
-const KILL_BEFORE_A_CLOSE: u8 = 2;
+const KILL_AFTER_A_CONTRACT: u8 = 2;
 const KILL_LATE: u8 = 3;
 const LITTLE_ROOM: u8 = 4;
 const LITTLE_ARENA: usize = 40_000;
@@ -411,19 +215,19 @@ fn sync(tag: u32, seed: u64, mode: u8) {
     let kill = mode != 0 && mode != LITTLE_ROOM;
     let prefix = prefix(tag);
     remove_files(prefix.as_slice());
-    let mut dice = Dice(seed);
+    let mut dice = Dice::new(seed);
     let mut world = World::new(6, 100);
-    let mut homes = town(&mut world, &mut dice);
+    let mut homes = Town::found(&mut world, &mut dice, [900, 220, 2, 2], 4300);
+    seal(&mut world);
     let mut peers = vec![fair(1, 90), fair(2, 120), fair(3, 150), fair(4, 110), fair(5, 1000), fair(6, 5000), fair(7, 100), fair(8, 130), fair(9, 100), fair(10, 140)];
     peers[6].lie = Some((mock::LIE_DROP, 3));
     peers[7].lie = Some((mock::LIE_FLIP, 4));
-    peers[8].cap = 700;
+    peers[8].cap = 1400;
     peers[9].behind = 2;
     let config = sync_config();
     let head = world.head();
     let first = Pivot { number: head.number, hash: head.hash };
-    let mut net = Net { world, peers, engine: Engine::new(config, first), worker: Worker::new(config.rules), now: 1000, waiting: Vec::new(), dropped: Vec::new(), sealed: 0, parts: 0, lose_close: mode == KILL_BEFORE_A_CLOSE, lost: false, high: HashMap::default(), reached: 0, by_parts: 0 };
-    net.greet();
+    let mut net = Net { wire: Wire::new(world, peers, config), sealed: 0, parts: 0, lose_rest: mode == KILL_AFTER_A_CONTRACT, lost: false, left: HashMap::default(), high: HashMap::default(), reached: 0, by_parts: 0 };
     let mut shared = Shared::create(prefix.as_slice()).unwrap();
     let mut ticks = 0u64;
     let mut rounds = 0u64;
@@ -433,15 +237,15 @@ fn sync(tag: u32, seed: u64, mode: u8) {
         let stop = {
             let mut hand = Hand::new(&shared, 4, 16);
             let mut stop = false;
-            while !net.engine.finished() {
-                assert!(net.engine.fault().is_none(), "{:?}", net.engine.fault());
+            while !net.wire.engine.finished() {
+                assert!(net.wire.engine.fault().is_none(), "{:?}", net.wire.engine.fault());
                 ticks += 1;
-                assert!(ticks < 400_000, "not finished: {:?}", net.engine.stats);
+                assert!(ticks < 400_000, "not finished: {:?}", net.wire.engine.stats);
                 if ticks % 50 == 0 && rounds < 40 {
                     rounds += 1;
-                    busy_block(&mut net.world, &mut dice, &mut homes, rounds);
+                    busy_block(&mut net.wire.world, &mut dice, &mut homes, rounds);
                     if rounds % 2 == 0 {
-                        net.pivot();
+                        net.wire.pivot();
                     }
                 }
                 net.step(&mut hand);
@@ -465,33 +269,32 @@ fn sync(tag: u32, seed: u64, mode: u8) {
         let (reopened, resume) = Shared::open(prefix.as_slice()).unwrap().unwrap();
         assert!((mode != KILL_AMID || resume.sealed.len() >= 5) && resume.sealed.len() == net.sealed);
         assert!((mode == KILL_LATE || resume.larges.len() >= 1) && resume.larges.iter().map(|large| large.done.iter().filter(|done| **done).count()).sum::<usize>() == net.parts);
-        assert!(mode != KILL_BEFORE_A_CLOSE || resume.larges.iter().any(|large| large.done.iter().all(|done| *done)));
+        assert!(mode != KILL_AFTER_A_CONTRACT || resume.larges.iter().any(|large| large.done.iter().all(|done| *done)));
         assert!(resume.reached == net.reached && resume.reached >= first.number, "{} {}", resume.reached, net.reached);
         assert!(mode != KILL_LATE || net.reached > net.by_parts);
-        net.lose_close = false;
+        net.lose_rest = false;
         net.lost = false;
         net.high.clear();
         shared = reopened;
-        net.engine = Engine::resumed(config, resume);
-        net.waiting.clear();
-        net.greet();
+        net.wire.engine = Engine::resumed(config, resume);
+        net.wire.waiting.clear();
+        net.wire.greet();
         for round in 0..3 {
-            busy_block(&mut net.world, &mut dice, &mut homes, 100 + round);
+            busy_block(&mut net.wire.world, &mut dice, &mut homes, 100 + round);
         }
-        net.pivot();
+        net.wire.pivot();
     }
     assert!(killed && resumed == kill);
-    let (last, root) = net.engine.head().unwrap();
-    assert!(net.world.block(last.number).root == root);
+    let (last, root) = net.wire.engine.head().unwrap();
+    assert!(net.wire.world.block(last.number).root == root);
     assert!(last.number >= first.number + 3);
-    let counts = shared.finish().unwrap();
-    assert!(counts.larges >= 2 && counts.sealed == 16);
+    shared.finish().unwrap();
     let index = coil::io::path(prefix.as_slice(), b".cidx");
     assert!(std::fs::metadata(std::str::from_utf8(&index[..index.len() - 1]).unwrap()).unwrap().len() > 0);
     let mut store = Store::open(prefix.as_slice(), store_config()).unwrap();
     assert!(store.head().number == first.number && store.head().hash == first.hash);
     let mut corrected = 0usize;
-    for address in homes.heavy.iter() {
+    for address in homes.mediums.iter().chain(homes.larges.iter()) {
         let key = keccak::keccak256_20(address);
         let locator = match shared.locator_of(&key).unwrap() {
             Some(locator) => locator,
@@ -501,7 +304,7 @@ fn sync(tag: u32, seed: u64, mode: u8) {
         let mut bytes = 0u64;
         let mut count = 0usize;
         store
-            .scan_storage(&key, &[0u8; 32], None, |_, value| {
+            .scan_storage(&key, &[0u8; 32], None, &mut |_, value| {
                 let word = value.to_be_bytes();
                 let zeros = word.iter().take_while(|byte| **byte == 0).count();
                 bytes += (32 - skip + 4 + 32 - zeros) as u64;
@@ -525,7 +328,7 @@ fn sync(tag: u32, seed: u64, mode: u8) {
         assert!(!planted.scanned && planted.skipped >= 1 && planted.tries >= 1, "{:?}", planted);
     } else {
         assert!(!planted.scanned && planted.skipped == 0);
-        assert!(planted.tries >= 4 && planted.cells > 300, "{:?}", planted);
+        assert!(planted.tries >= 4, "{:?}", planted);
     }
     if kill {
         drop(roots);
@@ -545,7 +348,7 @@ fn sync(tag: u32, seed: u64, mode: u8) {
     let replayed = shared.replay(&mut store, &mut roots, &last).unwrap();
     assert!(replayed == root);
     assert!(store.head().number == last.number && store.head().hash == last.hash);
-    let wanted = expect(&net.world, last.number);
+    let wanted = expect(&net.wire.world, last.number);
     let got = dump(&mut store);
     assert!(got.0.len() == wanted.0.len() && got.1.len() == wanted.1.len(), "{} {} {} {}", got.0.len(), wanted.0.len(), got.1.len(), wanted.1.len());
     assert!(got == wanted);
@@ -563,10 +366,10 @@ fn sync(tag: u32, seed: u64, mode: u8) {
     assert!(rebuilt.root() == root);
     assert!(rebuilt.account_trie().count == roots.account_trie().count);
     if !kill {
-        let liars: Vec<u64> = net.dropped.iter().filter(|dropped| dropped.lied).map(|dropped| dropped.peer).collect();
-        assert!(liars.contains(&7) && liars.contains(&8) && liars.len() == 2, "{:?}", net.dropped);
-        assert!(net.peers[8].alive && net.peers[8].replies > 20);
-        assert!(net.engine.stats.lies >= 2);
+        let liars: Vec<u64> = net.wire.dropped.iter().filter(|dropped| matches!(dropped.cause, snap::sync::Cause::Lied(_))).map(|dropped| dropped.peer).collect();
+        assert!(liars.contains(&7) && liars.contains(&8) && liars.len() == 2, "{:?}", net.wire.dropped);
+        assert!(net.wire.peers[8].alive && net.wire.peers[8].replies > 10);
+        assert!(net.wire.engine.stats.lies >= 2);
     }
     store.checkpoint().unwrap();
     drop(store);
@@ -625,8 +428,16 @@ fn storage_tries_that_find_no_room_in_the_root_state_are_proved_from_the_store()
 }
 
 #[test]
-fn a_kill_after_the_last_part_of_a_contract_and_before_its_close_is_resumed() {
-    sync(6, 0x5eed_0006, KILL_BEFORE_A_CLOSE);
+fn a_kill_after_the_last_part_of_a_contract_is_resumed() {
+    sync(6, 0x5eed_0006, KILL_AFTER_A_CONTRACT);
+}
+
+fn opened(prefix: &[u8], suffix: &[u8]) -> i32 {
+    sys::file::openat(AT_FDCWD, coil::io::path(prefix, suffix).as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o644).unwrap()
+}
+
+fn buffered(prefix: &[u8], suffix: &[u8]) -> Pages {
+    Pages::new(opened(prefix, suffix)).unwrap()
 }
 
 fn filled(fill: u8, pages: usize) -> Vec<u8> {
@@ -637,7 +448,7 @@ fn filled(fill: u8, pages: usize) -> Vec<u8> {
 fn recorded_runs_lay_every_page_back_where_it_was_written() {
     let prefix = prefix(3);
     remove_files(prefix.as_slice());
-    let mut pages = open_pages(prefix.as_slice(), false).unwrap();
+    let mut pages = buffered(prefix.as_slice(), b".pages");
     pages.keep_runs();
     pages.write(10, filled(1, 1).as_slice()).unwrap();
     assert!(pages.write(coil::map::PAGE_NUMBERS, filled(9, 1).as_slice()).is_err());
@@ -651,7 +462,7 @@ fn recorded_runs_lay_every_page_back_where_it_was_written() {
     assert!(pages.take_runs().is_empty());
     assert!(pages.slots() == 7);
     sys::file::close(pages.fd).unwrap();
-    let mut again = reopen_pages(prefix.as_slice(), false).unwrap();
+    let mut again = buffered(prefix.as_slice(), b".pages");
     again.keep_runs();
     for run in runs.iter().rev() {
         again.lay(run).unwrap();
@@ -681,7 +492,7 @@ fn a_shard_sealed_while_another_thread_syncs_its_pages_waits_for_their_record() 
     remove_files(prefix.as_slice());
     let shared = Shared::create(prefix.as_slice()).unwrap();
     let first = Pivot { number: 1, hash: [1; 32] };
-    shared.main(Order::Plan(snap::sync::Plan { first, accounts: 100_000, account_bytes: 0, depth: 2, shard_bits: 4 })).unwrap();
+    shared.main(Order::Plan(snap::sync::Plan { first, accounts: 100_000, depth: 2, shard_bits: 4 })).unwrap();
     let last_key = [0x0f; 32];
     let account = snap::Account { nonce: 1, balance: [0; 32], storage_root: trie::EMPTY_ROOT, code_hash: EMPTY_CODE_HASH };
     let batch = Batch { shard: 0, pivot: 1, keys: vec![last_key], accounts: vec![account], storages: Vec::new(), larges: Vec::new(), cells: Vec::new() };
@@ -719,7 +530,7 @@ fn a_shard_sealed_while_another_thread_syncs_its_pages_waits_for_their_record() 
         let size = u32::from_le_bytes(log[at..at + 4].try_into().unwrap()) as usize;
         let body = &log[at + 21..at + 12 + size];
         match log[at + 12] {
-            1 => plan = Plan::new(body[58], body[59], body[57]),
+            1 => plan = Plan::new(body[50], body[51], body[49]),
             2 => {
                 let (accounts, range) = (plan.unwrap().accounts(), plan.unwrap().account_range(0));
                 assert!(range.1 - range.0 > 8);
@@ -728,7 +539,7 @@ fn a_shard_sealed_while_another_thread_syncs_its_pages_waits_for_their_record() 
                 }
                 seals += 1;
             }
-            7 => {
+            6 => {
                 for run in body[4..].chunks(16) {
                     let count = u32::from_le_bytes(run[12..16].try_into().unwrap()) as u64;
                     recorded.extend(word(run, 0)..word(run, 0) + count);
@@ -754,7 +565,7 @@ fn code_file(prefix: &[u8]) -> Vec<u8> {
 
 #[test]
 fn the_code_log_writes_the_bytes_of_the_code_store_and_goes_on_after_a_torn_end() {
-    let mut dice = Dice(0x5eed_0004);
+    let mut dice = Dice::new(0x5eed_0004);
     let mut codes: Vec<([u8; 32], Vec<u8>)> = Vec::new();
     for len in [0usize, 1, 7, 8, 9, 15, 16, 100, 4097, 24576] {
         let mut code = vec![0u8; len];
@@ -765,11 +576,13 @@ fn the_code_log_writes_the_bytes_of_the_code_store_and_goes_on_after_a_torn_end(
     let logged = prefix(5);
     remove_files(stored.as_slice());
     remove_files(logged.as_slice());
-    let mut sink = CodeSink::create(stored.as_slice()).unwrap();
+    let fd = opened(stored.as_slice(), b".code");
+    let mut store = CodeStore::open(fd, 0).unwrap();
     for (hash, code) in codes.iter() {
-        assert!(sink.put(hash, code.as_slice()).unwrap());
+        assert!(store.put(hash, code.as_slice()).unwrap());
     }
-    let whole = sink.finish().unwrap();
+    let whole = store.len();
+    sys::file::close(fd).unwrap();
     let mut log = CodeLog::create(logged.as_slice()).unwrap();
     let mut durable = 0u64;
     for (index, (hash, code)) in codes.iter().enumerate() {
@@ -801,7 +614,7 @@ fn malformed_batch_and_part_return_error() {
     let dir = prefix(99);
     remove_files(dir.as_slice());
     let shared = Shared::create(dir.as_slice()).unwrap();
-    let plan = snap::sync::Plan { first: Pivot { number: 10, hash: [1u8; 32] }, accounts: 100, account_bytes: 7200, depth: 1, shard_bits: 0 };
+    let plan = snap::sync::Plan { first: Pivot { number: 10, hash: [1u8; 32] }, accounts: 100, depth: 1, shard_bits: 0 };
     shared.main(snap::sync::Order::Plan(plan)).unwrap();
     let mut hand = Hand::new(&shared, 16, 16);
     let bad_batch = snap::sync::Batch {

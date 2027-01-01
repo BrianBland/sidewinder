@@ -1,0 +1,20 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "seglog",
+    crate_features = ["rattle"],
+    unproved_tests = ["tests"],
+    deps = [
+        "@rattle//library/std",
+        "//crates/sys",
+    ],
+)
+
+rattle_test(
+    name = "seglog_test",
+    size = "medium",
+    args = ["300"],
+    crate = ":seglog",
+    crate_features = ["rattle"],
+    proved = False,
+)

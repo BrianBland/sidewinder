@@ -24,151 +24,17 @@ pub const FIELD_NONCE: u8 = 2;
 pub const FIELD_CODE: u8 = 4;
 pub const FIELD_ALL: u8 = 7;
 pub const FIELD_LIVE: u8 = 8;
-pub const TAG_NONE: u32 = 0;
-pub const TAG_CONCRETE: u32 = u32::MAX;
-const TAG_OVERWRITTEN: u32 = 1 << 31;
-
-#[never_panics]
 fn slot_order(left: &(u32, U256), right: &(u32, U256)) -> std::cmp::Ordering {
     left.0.cmp(&right.0)
 }
 
-#[never_panics]
 fn same_slot_id(left: &mut (u32, U256), right: &mut (u32, U256)) -> bool {
     left.0 == right.0
 }
 
-#[never_panics]
-fn origin_of(tag: u32) -> u32 {
-    if tag == TAG_CONCRETE {
-        TAG_NONE
-    } else {
-        tag & !TAG_OVERWRITTEN
-    }
-}
-
-#[never_panics]
-fn overwritten(symbol: u32) -> u32 {
-    if symbol == TAG_NONE {
-        TAG_CONCRETE
-    } else {
-        symbol | TAG_OVERWRITTEN
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub enum Test {
-    Lt,
-    Gt,
-    Eq,
-    IsZero,
-}
-
-#[never_panics]
-fn test_tag(test: Test) -> u8 {
-    match test {
-        Test::Lt => 0,
-        Test::Gt => 1,
-        Test::Eq => 2,
-        Test::IsZero => 3,
-    }
-}
-
-impl PartialEq for Test {
-    #[never_panics]
-    fn eq(&self, other: &Test) -> bool {
-        test_tag(*self) == test_tag(*other)
-    }
-}
-
-impl Eq for Test {}
-
-#[derive(Clone, Copy, Debug)]
-pub struct Predicate {
-    pub symbol: u32,
-    pub test: Test,
-    pub offset: U256,
-    pub operand: U256,
-    pub same: bool,
-    pub holds: bool,
-}
-
-impl PartialEq for Predicate {
-    #[never_panics]
-    fn eq(&self, other: &Predicate) -> bool {
-        self.symbol == other.symbol
-            && self.test == other.test
-            && gas::same_word(self.offset, other.offset)
-            && gas::same_word(self.operand, other.operand)
-            && self.same == other.same
-            && self.holds == other.holds
-    }
-}
-
-impl Eq for Predicate {}
-
-impl Predicate {
-    #[never_panics]
-    pub fn holds_for(&self, base: U256) -> bool {
-        let x = base.add(self.offset);
-        let y = if self.same { base.add(self.operand) } else { self.operand };
-        let result = match self.test {
-            Test::Lt => x.lt(y),
-            Test::Gt => y.lt(x),
-            Test::Eq => x == y,
-            Test::IsZero => x.is_zero(),
-        };
-        result == self.holds
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct Symbol {
-    pub account: usize,
-    pub slot: usize,
-    pub address: Address,
-    pub key: U256,
-    pub value: U256,
-    pub pinned: bool,
-}
-
-impl PartialEq for Symbol {
-    #[never_panics]
-    fn eq(&self, other: &Symbol) -> bool {
-        self.account == other.account
-            && self.slot == other.slot
-            && same_address(&self.address, &other.address)
-            && gas::same_word(self.key, other.key)
-            && gas::same_word(self.value, other.value)
-            && self.pinned == other.pinned
-    }
-}
-
-impl Eq for Symbol {}
-
-#[derive(Clone, Copy, Debug)]
-pub enum Side {
-    Affine(U256),
-    Concrete(U256),
-}
-
-impl PartialEq for Side {
-    #[never_panics]
-    fn eq(&self, other: &Side) -> bool {
-        match (*self, *other) {
-            (Side::Affine(left), Side::Affine(right)) => gas::same_word(left, right),
-            (Side::Concrete(left), Side::Concrete(right)) => gas::same_word(left, right),
-            _ => false,
-        }
-    }
-}
-
-impl Eq for Side {}
-
 #[repr(C)]
 pub struct Slot {
     pub accessed_tx: u32,
-    pub tag: u32,
     pub key: U256,
     pub present: U256,
     pub original: U256,
@@ -192,7 +58,6 @@ pub struct AccountRead {
 }
 
 impl PartialEq for AccountRead {
-    #[never_panics]
     fn eq(&self, other: &AccountRead) -> bool {
         let same_info = match (self.info, other.info) {
             (Some(left), Some(right)) => left == right,
@@ -218,7 +83,6 @@ pub struct StorageRead {
 }
 
 impl PartialEq for StorageRead {
-    #[never_panics]
     fn eq(&self, other: &StorageRead) -> bool {
         same_address(&self.address, &other.address)
             && gas::same_word(self.slot, other.slot)
@@ -255,7 +119,6 @@ pub struct Checkpoint {
 }
 
 impl PartialEq for Checkpoint {
-    #[never_panics]
     fn eq(&self, other: &Checkpoint) -> bool {
         self.undo_len == other.undo_len && self.logs_len == other.logs_len
     }
@@ -271,7 +134,7 @@ enum Undo {
     Balance { account: u32, previous: U256 },
     Nonce { account: u32, previous: u64 },
     Code { account: u32, previous: Box<(B256, Option<Rc<Bytecode>>)> },
-    Storage { account: u32, slot: u32, previous_tag: u32, previous: U256 },
+    Storage { account: u32, slot: u32, previous: U256 },
     Transient { position: u32, previous: U256 },
     Touched { account: u32 },
     Created { account: u32, previous_created_tx: u64, previous_storage_cleared: bool, previous_slots: usize },
@@ -294,9 +157,6 @@ pub struct Journal<D> {
     world: World,
     reads: ReadSet,
     empty_code: Rc<Bytecode>,
-    tracing: bool,
-    symbols: Vec<Symbol>,
-    predicates: Vec<Predicate>,
     env_reads: u8,
     trailing: bool,
     trail: Vec<Trailed>,
@@ -308,137 +168,6 @@ pub struct Journal<D> {
           × ((k i : ℕ) (w : _) → get_elem? touches.slots k ≡ Some (i, w) → i < length world.accounts)
           × ((k i : ℕ) → get_elem? touches.doomed k ≡ Some i → i < length world.accounts)
     },
-}
-
-pub(crate) struct Past<'a> {
-    world: &'a World,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct PastSlot {
-    pub present: U256,
-    pub original: U256,
-    pub warm: bool,
-}
-
-pub(crate) enum Undone {
-    Slot { address: Address, key: U256, value: U256 },
-    SlotWarmth { address: Address, key: U256 },
-    Transient { address: Address, key: [u64; 4], value: U256 },
-    Balance { address: Address, value: U256 },
-    Nonce { address: Address, value: u64 },
-    Code { address: Address, hash: B256, code: Option<Rc<Bytecode>> },
-    AccountWarmth { address: Address },
-}
-
-impl<'a> Past<'a> {
-    #[never_panics]
-    pub(crate) fn account(&self, address: &Address) -> Option<&'a Account> {
-        match self.world.find(address) {
-            Some(position) => Some(self.world.account(position)),
-            None => None,
-        }
-    }
-
-    #[never_panics]
-    pub(crate) fn account_warm(&self, account: &Account) -> bool {
-        account.warm_tx == self.world.tx()
-    }
-
-    #[never_panics]
-    pub(crate) fn slot(&self, address: &Address, key: U256) -> Option<PastSlot> {
-        let account = match self.account(address) {
-            Some(account) => account,
-            None => return None,
-        };
-        match account.find(key) {
-            Some(position) => {
-                let slot = &account.slots[position];
-                let warm = slot.accessed_tx == self.world.tx() as u32;
-                Some(PastSlot { present: slot.present, original: if warm { slot.original } else { slot.present }, warm })
-            }
-            None => {
-                if account.storage_cleared {
-                    Some(PastSlot { present: U256::ZERO, original: U256::ZERO, warm: false })
-                } else {
-                    None
-                }
-            }
-        }
-    }
-
-    #[never_panics]
-    pub(crate) fn transient(&self, address: &Address, key: U256) -> U256 {
-        self.world.transient(address, key)
-    }
-
-    #[never_panics]
-    pub(crate) fn accounts(&self) -> &'a [Account] {
-        self.world.accounts()
-    }
-
-    #[never_panics]
-    pub(crate) fn passing(&self) -> Vec<(Address, [u64; 4], U256)> {
-        let fleetings = self.world.fleetings();
-        let mut out: Vec<(Address, [u64; 4], U256)> = Vec::with_capacity(fleetings.len());
-        let mut index: usize = 0;
-        while index < fleetings.len() {
-            let held = &fleetings[index];
-            out.push((held.address, held.key, held.present));
-            index += 1;
-        }
-        out
-    }
-
-    #[never_panics]
-    pub(crate) fn written_since(&self, checkpoint: Checkpoint) -> usize {
-        self.world.undo().len().saturating_sub(checkpoint.undo_len)
-    }
-
-    fn slot_name(&self, account: u32, slot: u32) -> (Address, U256)
-        panics_only_if { specs.HasSlot account slot self.now.world.now → ⊥ }
-    {
-        let account = self.world.account(account as usize);
-        (account.address, account.slots[slot as usize].key)
-    }
-
-    #[never_panics]
-    pub(crate) fn undone(&self, checkpoint: Checkpoint) -> Vec<Undone> {
-        let mut out: Vec<Undone> = Vec::new();
-        let undo = self.world.undo();
-        let mut index = undo.len();
-        while index > checkpoint.undo_len {
-            index -= 1;
-            match &undo[index] {
-                Undo::Storage { account, slot, previous, .. } => {
-                    let (address, key) = self.slot_name(*account, *slot);
-                    out.push(Undone::Slot { address, key, value: *previous })
-                }
-                Undo::SlotWarmed { account, slot } => {
-                    let (address, key) = self.slot_name(*account, *slot);
-                    out.push(Undone::SlotWarmth { address, key })
-                }
-                Undo::Transient { position, previous } => {
-                    let held = self.world.fleeting(*position as usize);
-                    out.push(Undone::Transient { address: held.address, key: held.key, value: *previous })
-                }
-                Undo::Balance { account, previous } => {
-                    out.push(Undone::Balance { address: self.world.account(*account as usize).address, value: *previous })
-                }
-                Undo::Nonce { account, previous } => {
-                    out.push(Undone::Nonce { address: self.world.account(*account as usize).address, value: *previous })
-                }
-                Undo::Code { account, previous } => {
-                    out.push(Undone::Code { address: self.world.account(*account as usize).address, hash: previous.0, code: previous.1.clone() })
-                }
-                Undo::AccountWarmed { account } => {
-                    out.push(Undone::AccountWarmth { address: self.world.account(*account as usize).address })
-                }
-                Undo::Touched { .. } | Undo::Created { .. } | Undo::Destroyed { .. } => {}
-            }
-        }
-        out
-    }
 }
 
 pub const ENV_NUMBER: u8 = 1;
@@ -458,9 +187,6 @@ impl<D: Database> Journal<D> {
             world: World::new(),
             reads: ReadSet { accounts: Vec::new(), storage: Vec::new() },
             empty_code: Rc::new(Bytecode::empty()),
-            tracing: false,
-            symbols: Vec::new(),
-            predicates: Vec::new(),
             env_reads: 0,
             trailing: false,
             trail: Vec::new(),
@@ -490,13 +216,6 @@ impl<D: Database> Journal<D> {
         panics_only_if { ⊥ }
     {
         self.db
-    }
-
-    pub(crate) fn past(&mut self) -> (&mut D, Past<'_>)
-        panics_only_if { ⊥ }
-        ensures world { self.new.world ≡ self.old.world }
-    {
-        (&mut self.db, Past { world: &self.world })
     }
 
     #[inline]
@@ -533,6 +252,18 @@ impl<D: Database> Journal<D> {
         match self.held_account(address) {
             Some(position) => position,
             None => self.fetch_account(address),
+        }
+    }
+
+    #[inline(always)]
+    pub fn seat(&mut self, address: &Address) -> Option<usize>
+        ensures there { (a : _) → result ≡ Some a → a < length self.new.world.accounts }
+        ensures grew { length self.old.world.accounts ≤ length self.new.world.accounts }
+    {
+        match self.held_account(address) {
+            Some(account) => Some(account),
+            None if self.account_count() >= u32::MAX as usize => None,
+            None => Some(self.fetch_account(address)),
         }
     }
 
@@ -590,7 +321,6 @@ impl<D: Database> Journal<D> {
     }
 
     #[inline]
-    #[never_panics]
     pub fn db_basic(&mut self, address: &Address) -> Option<AccountInfo>
         ensures world { self.new.world ≡ self.old.world }
         ensures read {
@@ -602,7 +332,6 @@ impl<D: Database> Journal<D> {
     }
 
     #[inline]
-    #[never_panics]
     pub fn db_storage(&mut self, address: &Address, key: &U256) -> U256
         ensures world { self.new.world ≡ self.old.world }
         ensures read {
@@ -615,7 +344,6 @@ impl<D: Database> Journal<D> {
     }
 
     #[inline]
-    #[never_panics]
     pub fn db_basic_since(&mut self, address: &Address, base: Option<AccountInfo>) -> Option<AccountInfo>
         ensures world { self.new.world ≡ self.old.world }
         ensures read {
@@ -627,7 +355,6 @@ impl<D: Database> Journal<D> {
     }
 
     #[inline]
-    #[never_panics]
     pub fn db_storage_since(&mut self, address: &Address, key: &U256, base: U256) -> U256
         ensures world { self.new.world ≡ self.old.world }
         ensures read {
@@ -793,39 +520,6 @@ impl<D: Database> Journal<D> {
         self.world.bring(account, key, db_value, value, &mut self.commit_touched);
     }
 
-    #[inline]
-    pub fn commit_delta(&mut self, account: usize, key: U256, delta: U256)
-        ensures value {
-            (it : specs.Behind) → D-Database.state self.old.db ≡ Some it
-              → specs.Added it.now account key delta self.old.world self.new.world × (D-Database.state self.new.db ≡ Some it)
-        }
-        ensures accounts_len { length self.new.world.accounts ≡ length self.old.world.accounts }
-        ensures kept { Underway self.old.commit_touched self.old.world → Underway self.new.commit_touched self.new.world }
-        ensures empty { self.new.empty_code ≡ self.old.empty_code }
-        spec {
-            λ run. partial (λ call self account _ _. panics_only_if (bounds-panic call ⊎ (
-                (length self.old.world.accounts ≤ account)
-                  ⊎ ((a : _) × (get_elem? self.old.world.accounts account ≡ Some a) × (2 ^ 32 ≤ length a.slots + 1))
-            ))) requires run ensures
-        }
-    {
-        let key = whole(key);
-        if let Some(position) = self.held_slot(account, key) {
-            let present = self.world.account(account).slots[position].present;
-            let next = whole(present.add(delta));
-            self.world.amend(account, position, next, &mut self.commit_touched);
-            return;
-        }
-        let db_value = if self.world.account(account).storage_cleared {
-            U256::ZERO
-        } else {
-            let address = self.world.account(account).address;
-            self.db.storage(&address, &key)
-        };
-        let next = whole(db_value.add(delta));
-        self.world.bring(account, key, db_value, next, &mut self.commit_touched);
-    }
-
     pub fn finish_commit(&mut self)
         panics_only_if { ⊥ }
         ensures db { self.new.db ≡ self.old.db }
@@ -868,7 +562,6 @@ impl<D: Database> Journal<D> {
     }
 
     #[cfg(test)]
-    #[never_panics]
     pub(crate) fn renumber(&mut self, tx: u64) {
         self.world.renumber(tx);
     }
@@ -1202,20 +895,6 @@ impl<D: Database> Journal<D> {
         self.world.credit(account, amount);
     }
 
-    pub fn sub_balance(&mut self, account: usize, amount: U256) -> bool
-        panics_only_if { length self.old.world.accounts ≤ account }
-        ensures accounts_len { length self.new.world.accounts ≡ length self.old.world.accounts }
-        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
-        ensures told { specs.Told 1 account self.old.world self.new.reads }
-    {
-        self.observe(account, FIELD_BALANCE);
-        if self.world.account(account).info.balance.lt(amount) {
-            return false;
-        }
-        self.world.debit(account, amount);
-        true
-    }
-
     pub fn transfer(&mut self, from: usize, to: usize, amount: U256) -> bool
         panics_only_if { length self.old.world.accounts ≤ from ⊎ length self.old.world.accounts ≤ to }
         ensures accounts_len { length self.new.world.accounts ≡ length self.old.world.accounts }
@@ -1311,10 +990,6 @@ impl<D: Database> Journal<D> {
         }
         let mut index: usize = 0;
         while index < self.world.account(account).slots.len() {
-            if self.tracing {
-                let tag = self.world.account(account).slots[index].tag;
-                self.trace_pin(tag);
-            }
             if !self.world.account(account).slots[index].present.is_zero() {
                 return true;
             }
@@ -1352,7 +1027,7 @@ impl<D: Database> Journal<D> {
         account.find(key)
     }
 
-    fn slot_position(&mut self, account: usize, key: U256) -> usize
+    pub(crate) fn slot_position(&mut self, account: usize, key: U256) -> usize
         ensures empty { self.new.empty_code ≡ self.old.empty_code }
         ensures fetched {
             (it : specs.Behind) → D-Database.state self.old.db ≡ Some it
@@ -1374,22 +1049,6 @@ impl<D: Database> Journal<D> {
         }
     }
 
-    pub fn slot_stalls(&mut self, account: usize, key: U256) -> bool
-        ensures behind { (it : specs.Behind) → D-Database.state self.old.db ≡ Some it → D-Database.state self.new.db ≡ Some it }
-        ensures world { self.new.world ≡ self.old.world }
-        ensures quiet { self.new.tracing ≡ self.old.tracing }
-        spec {
-            λ run. partial (λ call self account _. panics_only_if (bounds-panic call ⊎ (length self.old.world.accounts ≤ account))) requires run ensures
-        }
-    {
-        let key = whole(key);
-        if self.world.account(account).storage_cleared {
-            return false;
-        }
-        let address = self.world.account(account).address;
-        self.db.stalls(&address, Some(&key))
-    }
-
     pub fn fetch_slot(&mut self, account: usize, key: U256) -> usize
         ensures empty { self.new.empty_code ≡ self.old.empty_code }
         ensures fetched {
@@ -1398,7 +1057,6 @@ impl<D: Database> Journal<D> {
         }
         ensures has_slot { specs.HasSlot account result self.new.world }
         ensures accounts_len { length self.new.world.accounts ≡ length self.old.world.accounts }
-        ensures quiet { self.new.tracing ≡ self.old.tracing }
         ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
         spec {
             λ run. partial (λ call self account _. panics_only_if (bounds-panic call ⊎ (
@@ -1459,7 +1117,7 @@ impl<D: Database> Journal<D> {
     pub fn sload_at(&mut self, account: usize, slot: usize) -> (U256, bool)
         panics_only_if { specs.HasSlot account slot self.old.world → ⊥ }
         ensures db { self.new.db ≡ self.old.db }
-        ensures step { self.old.tracing ≡ false → self.new.world ≡ specs.step (specs.warm_slot account slot) self.old.world }
+        ensures step { self.new.world ≡ specs.step (specs.warm_slot account slot) self.old.world }
         ensures accounts_len { length self.new.world.accounts ≡ length self.old.world.accounts }
         ensures seen {
             (s : _) → specs.slot_at_place account slot self.old.world ≡ Some s → result ≡ (s.present, not (eqb s.accessed_tx (specs.u32 self.old.world.tx)))
@@ -1467,65 +1125,7 @@ impl<D: Database> Journal<D> {
         ensures there { specs.HasSlot account slot self.old.world }
         ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
     {
-        let loaded = self.world.sload(account, slot);
-        if self.tracing {
-            self.observe_slot(account, slot);
-        }
-        loaded
-    }
-
-    #[inline(never)]
-    fn observe_slot(&mut self, account: usize, slot: usize)
-        panics_only_if { specs.HasSlot account slot self.old.world → ⊥ }
-        ensures db { self.new.db ≡ self.old.db }
-        ensures accounts_len { length self.new.world.accounts ≡ length self.old.world.accounts }
-        ensures has_slot { specs.HasSlot account slot self.new.world }
-        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
-        ensures there { specs.HasSlot account slot self.old.world }
-        ensures world { (self.new.world ≡ self.old.world) ⊎ (self.new.world ≡ specs.step (specs.set_tag account slot 4294967295) self.old.world) }
-        ensures marked { (s : _) → specs.slot_at_place account slot self.new.world ≡ Some s → s.tag ≢ 0 }
-    {
-        let tag = self.world.account(account).slots[slot].tag;
-        if tag == TAG_NONE {
-            self.world.set_tag(account, slot, TAG_CONCRETE);
-        } else {
-            self.trace_pin(tag);
-        }
-    }
-
-    pub fn sload_traced(&mut self, account: usize, key: U256) -> (U256, bool, u32)
-        ensures accounts_len { length self.new.world.accounts ≡ length self.old.world.accounts }
-        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
-        spec {
-            λ run. partial (λ call self account _. panics_only_if (bounds-panic call ⊎ (
-                (length self.old.world.accounts ≤ account)
-                  ⊎ ((a : _) × (get_elem? self.old.world.accounts account ≡ Some a) × (2 ^ 32 ≤ length a.slots + 1))
-            ))) requires run ensures
-        }
-    {
-        let slot = self.slot_position(account, key);
-        let cold = self.warm_slot_at(account, slot);
-        let mut tag = TAG_NONE;
-        if self.tracing {
-            let _ = self.symbol_at(account, slot);
-            let current = self.world.account(account).slots[slot].tag;
-            if (current & TAG_OVERWRITTEN) == 0 {
-                tag = current;
-            }
-        }
-        (self.world.account(account).slots[slot].present, cold, tag)
-    }
-
-    pub fn set_tracing(&mut self, on: bool)
-        panics_only_if { ⊥ }
-    {
-        self.tracing = on;
-    }
-
-    pub fn tracing(&self) -> bool
-        panics_only_if { ⊥ }
-    {
-        self.tracing
+        self.world.sload(account, slot)
     }
 
     pub fn sstore(&mut self, account: usize, key: U256, value: U256) -> SstoreState
@@ -1552,10 +1152,7 @@ impl<D: Database> Journal<D> {
     pub fn sstore_at(&mut self, account: usize, slot: usize, value: U256) -> SstoreState
         panics_only_if { specs.HasSlot account slot self.old.world → ⊥ }
         ensures db { self.new.db ≡ self.old.db }
-        ensures step {
-            self.old.tracing ≡ false
-              → (tag : ℕ) × (self.new.world ≡ specs.run (specs.sstore account slot value tag (specs.unchanged account slot value self.old.world)) self.old.world)
-        }
+        ensures step { self.new.world ≡ specs.run (specs.sstore account slot value (specs.unchanged account slot value self.old.world)) self.old.world }
         ensures accounts_len { length self.new.world.accounts ≡ length self.old.world.accounts }
         ensures seen {
             (s : _) → specs.slot_at_place account slot self.old.world ≡ Some s → 
@@ -1565,201 +1162,7 @@ impl<D: Database> Journal<D> {
         ensures there { specs.HasSlot account slot self.old.world }
         ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
     {
-        if self.tracing {
-            return self.store_concrete(account, slot, value);
-        }
-        let tag = self.world.account(account).slots[slot].tag;
-        self.world.sstore(account, slot, value, tag)
-    }
-
-    #[inline(never)]
-    fn store_concrete(&mut self, account: usize, slot: usize, value: U256) -> SstoreState
-        panics_only_if { specs.HasSlot account slot self.old.world → ⊥ }
-        ensures db { self.new.db ≡ self.old.db }
-        ensures accounts_len { length self.new.world.accounts ≡ length self.old.world.accounts }
-        ensures seen {
-            (s : _) → specs.slot_at_place account slot self.old.world ≡ Some s → 
-              (result.present ≡ s.present) × (result.cold ≡ not (eqb s.accessed_tx (specs.u32 self.old.world.tx)))
-                × (result.original ≡ cond (eqb s.accessed_tx (specs.u32 self.old.world.tx)) s.original s.present)
-        }
-        ensures there { specs.HasSlot account slot self.old.world }
-        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
-    {
-        self.observe_slot(account, slot);
-        let tag = self.world.account(account).slots[slot].tag;
-        let symbol = origin_of(tag);
-        self.trace_pin(symbol);
-        self.store_at(account, slot, value, overwritten(symbol))
-    }
-
-    #[inline(always)]
-    fn store_at(&mut self, account: usize, slot: usize, value: U256, tag: u32) -> SstoreState
-        panics_only_if { specs.HasSlot account slot self.old.world → ⊥ }
-        ensures db { self.new.db ≡ self.old.db }
-        ensures step { self.new.world ≡ specs.run (specs.sstore account slot value tag (specs.unchanged account slot value self.old.world)) self.old.world }
-        ensures accounts_len { length self.new.world.accounts ≡ length self.old.world.accounts }
-        ensures seen {
-            (s : _) → specs.slot_at_place account slot self.old.world ≡ Some s → 
-              (result.present ≡ s.present) × (result.cold ≡ not (eqb s.accessed_tx (specs.u32 self.old.world.tx)))
-                × (result.original ≡ cond (eqb s.accessed_tx (specs.u32 self.old.world.tx)) s.original s.present)
-        }
-        ensures there { specs.HasSlot account slot self.old.world }
-        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
-    {
-        self.world.sstore(account, slot, value, tag)
-    }
-
-    pub fn symbols(&self) -> &[Symbol]
-        panics_only_if { ⊥ }
-        ensures { result.now ≡ self.now.symbols }
-    {
-        self.symbols.as_slice()
-    }
-
-    pub fn predicates(&self) -> &[Predicate]
-        panics_only_if { ⊥ }
-        ensures { result.now ≡ self.now.predicates }
-    {
-        self.predicates.as_slice()
-    }
-
-    fn symbol_at(&mut self, account: usize, slot: usize) -> u32
-        panics_only_if { specs.HasSlot account slot self.old.world → ⊥ }
-        ensures accounts_len { length self.new.world.accounts ≡ length self.old.world.accounts }
-        ensures has_slot { specs.HasSlot account slot self.new.world }
-        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
-    {
-        let tag = self.world.account(account).slots[slot].tag;
-        if tag != TAG_NONE {
-            return origin_of(tag);
-        }
-        if self.world.account(account).storage_cleared {
-            self.world.set_tag(account, slot, TAG_CONCRETE);
-            return TAG_NONE;
-        }
-        if self.symbols.len() >= (TAG_OVERWRITTEN - 1) as usize {
-            self.world.set_tag(account, slot, TAG_CONCRETE);
-            return TAG_NONE;
-        }
-        self.symbols.push(Symbol {
-            account,
-            slot,
-            address: self.world.account(account).address,
-            key: self.world.account(account).slots[slot].key,
-            value: self.world.account(account).slots[slot].present,
-            pinned: false,
-        });
-        let symbol = self.symbols.len() as u32;
-        self.world.set_tag(account, slot, symbol);
-        symbol
-    }
-
-    pub fn trace_pin(&mut self, tag: u32)
-        panics_only_if { ⊥ }
-        ensures db { self.new.db ≡ self.old.db }
-        ensures world { self.new.world ≡ self.old.world }
-        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
-        ensures reads { self.new.reads ≡ self.old.reads }
-    {
-        if tag != TAG_NONE && (tag & TAG_OVERWRITTEN) == 0 {
-            if let Some(entry) = self.symbols.get_mut((tag - 1) as usize) {
-                entry.pinned = true;
-            }
-        }
-    }
-
-    pub fn trace_live(&self, tag: u32) -> bool
-        panics_only_if { ⊥ }
-        ensures live { result ≡ true → (0 < tag) × (tag - 1 < length self.now.symbols) }
-    {
-        if tag == TAG_NONE || (tag & TAG_OVERWRITTEN) != 0 {
-            return false;
-        }
-        match self.symbols.get((tag - 1) as usize) {
-            Some(entry) => !entry.pinned,
-            None => false,
-        }
-    }
-
-    pub fn trace_test(&mut self, symbol: u32, test: Test, x: U256, y: Side, holds: bool)
-        panics_only_if { ⊥ }
-        ensures world { self.new.world ≡ self.old.world }
-        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
-    {
-        if !self.trace_live(symbol) {
-            return;
-        }
-        let base = self.symbols[(symbol - 1) as usize].value;
-        let (operand, same) = match y {
-            Side::Affine(value) => (value.sub(base), true),
-            Side::Concrete(value) => (value, false),
-        };
-        self.predicates.push(Predicate { symbol, test, offset: x.sub(base), operand, same, holds });
-    }
-
-    fn trace_equal(&mut self, symbol: u32, left: Side, right: Side)
-        panics_only_if { ⊥ }
-        ensures world { self.new.world ≡ self.old.world }
-        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
-    {
-        match (left, right) {
-            (Side::Affine(x), Side::Concrete(y)) | (Side::Concrete(y), Side::Affine(x)) => {
-                self.trace_test(symbol, Test::Eq, x, Side::Concrete(y), x == y);
-            }
-            _ => {}
-        }
-    }
-
-    fn trace_zero(&mut self, symbol: u32, side: Side)
-        panics_only_if { ⊥ }
-        ensures world { self.new.world ≡ self.old.world }
-        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
-    {
-        match side {
-            Side::Affine(x) => self.trace_test(symbol, Test::IsZero, x, Side::Concrete(U256::ZERO), x.is_zero()),
-            Side::Concrete(_) => {}
-        }
-    }
-
-    pub fn trace_store(&mut self, account: usize, key: U256, value: U256, value_tag: u32) -> SstoreState
-        ensures accounts_len { length self.new.world.accounts ≡ length self.old.world.accounts }
-        ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
-        spec {
-            λ run. partial (λ call self account _ _ _. panics_only_if (bounds-panic call ⊎ (
-                (length self.old.world.accounts ≤ account)
-                  ⊎ ((a : _) × (get_elem? self.old.world.accounts account ≡ Some a) × (2 ^ 32 ≤ length a.slots + 1))
-            ))) requires run ensures
-        }
-    {
-        let slot = self.slot_position(account, key);
-        if !self.tracing {
-            let tag = self.world.account(account).slots[slot].tag;
-            return self.store_at(account, slot, value, tag);
-        }
-        let symbol = self.symbol_at(account, slot);
-        let original = self.world.account(account).slots[slot].original;
-        let present = self.world.account(account).slots[slot].present;
-        let present_tag = self.world.account(account).slots[slot].tag;
-        if self.trace_live(symbol) {
-            if self.symbols[(symbol - 1) as usize].value != original {
-                self.trace_pin(symbol);
-            } else {
-                let original_side = Side::Affine(original);
-                let present_side = if present_tag == symbol { Side::Affine(present) } else { Side::Concrete(present) };
-                let value_side = if value_tag == symbol { Side::Affine(value) } else { Side::Concrete(value) };
-                self.trace_equal(symbol, present_side, value_side);
-                self.trace_equal(symbol, original_side, value_side);
-                self.trace_zero(symbol, present_side);
-                self.trace_zero(symbol, value_side);
-            }
-        }
-        let tag = if value_tag == symbol && self.trace_live(symbol) {
-            symbol
-        } else {
-            self.trace_pin(value_tag);
-            overwritten(symbol)
-        };
-        self.store_at(account, slot, value, tag)
+        self.world.sstore(account, slot, value)
     }
 
     pub fn tload(&self, address: &Address, key: U256) -> U256
@@ -1839,29 +1242,6 @@ impl<D: Database> Journal<D> {
         self.world.selfdestruct(account, beneficiary, gained, always);
     }
 
-    pub fn written_since(&self, checkpoint: Checkpoint, out: &mut Vec<(Address, U256, U256, U256)>)
-        panics_only_if { ⊥ }
-    {
-        let first = out.len();
-        let undo = self.world.undo();
-        let mut index = checkpoint.undo_len;
-        while index < undo.len() {
-            if let Undo::Storage { account, slot, previous, .. } = &undo[index] {
-                let holder = self.world.account(*account as usize);
-                let address = holder.address;
-                let entry = &holder.slots[*slot as usize];
-                let mut seen = first;
-                while seen < out.len() && (out[seen].0 != address || out[seen].1 != entry.key) {
-                    seen += 1;
-                }
-                if seen == out.len() {
-                    out.push((address, entry.key, *previous, entry.present));
-                }
-            }
-            index += 1;
-        }
-    }
-
     pub fn checkpoint(&self) -> Checkpoint
         panics_only_if { ⊥ }
         ensures undo { result.undo_len ≡ length self.now.world.undo }
@@ -1901,13 +1281,8 @@ impl<D: Database> Journal<D> {
         ensures world { self.new.world ≡ self.old.world }
     {
         self.trail.clear();
-        let mut trailed_map: HashMap<u32, Trailed> = HashMap::default();
-        let mut order: Vec<u32> = Vec::new();
-        let undo = self.world.undo();
-        let mut index: usize = 0;
-        while index < undo.len() {
-            let entry = &undo[index];
-            index += 1;
+        let mut places: HashMap<u32, usize> = HashMap::default();
+        for entry in self.world.undo().iter() {
             let account = match entry {
                 Undo::Balance { account, .. }
                 | Undo::Nonce { account, .. }
@@ -1917,31 +1292,27 @@ impl<D: Database> Journal<D> {
                 | Undo::Destroyed { account } => *account,
                 _ => continue,
             };
-            if !trailed_map.contains_key(&account) {
-                order.push(account);
-                trailed_map.insert(
-                    account,
-                    Trailed { account: account as usize, balance: None, nonce: None, code_hash: None, renewed: false, slots: Vec::new() },
-                );
-            }
-            if let Some(trailed) = trailed_map.get_mut(&account) {
-                match entry {
-                    Undo::Balance { previous, .. } => trailed.balance = trailed.balance.or(Some(*previous)),
-                    Undo::Nonce { previous, .. } => trailed.nonce = trailed.nonce.or(Some(*previous)),
-                    Undo::Code { previous, .. } => trailed.code_hash = trailed.code_hash.or(Some(previous.0)),
-                    Undo::Storage { slot, previous, .. } => trailed.slots.push((*slot, *previous)),
-                    _ => trailed.renewed = true,
+            let place = match places.get(&account) {
+                Some(place) => *place,
+                None => {
+                    let place = self.trail.len();
+                    places.insert(account, place);
+                    self.trail.push(Trailed { account: account as usize, balance: None, nonce: None, code_hash: None, renewed: false, slots: Vec::new() });
+                    place
                 }
+            };
+            let Some(trailed) = self.trail.get_mut(place) else { continue };
+            match entry {
+                Undo::Balance { previous, .. } => trailed.balance = trailed.balance.or(Some(*previous)),
+                Undo::Nonce { previous, .. } => trailed.nonce = trailed.nonce.or(Some(*previous)),
+                Undo::Code { previous, .. } => trailed.code_hash = trailed.code_hash.or(Some(previous.0)),
+                Undo::Storage { slot, previous, .. } => trailed.slots.push((*slot, *previous)),
+                _ => trailed.renewed = true,
             }
         }
-        let mut pos: usize = 0;
-        while pos < order.len() {
-            if let Some(mut trailed) = trailed_map.remove(&order[pos]) {
-                trailed.slots.sort_by(slot_order);
-                trailed.slots.dedup_by(same_slot_id);
-                self.trail.push(trailed);
-            }
-            pos += 1;
+        for trailed in self.trail.iter_mut() {
+            trailed.slots.sort_by(slot_order);
+            trailed.slots.dedup_by(same_slot_id);
         }
     }
 
@@ -1972,9 +1343,6 @@ impl<D: Database> Journal<D> {
 
     pub fn finalize(&mut self) -> StateDiff
         panics_only_if { ⊥ } {
-        if self.trailing {
-            self.follow_undo();
-        }
         self.commit_touched.clear();
         let on = self.touches.on;
         self.touches = Touches::new(on);

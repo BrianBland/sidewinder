@@ -272,45 +272,17 @@ impl Status {
     }
 }
 
-pub fn metadata(version: usize) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::with_capacity(25);
-    out.extend_from_slice(1u64.to_le_bytes().as_slice());
-    out.extend_from_slice([0u8; 8].as_slice());
-    if version >= 2 {
-        out.push(0);
-    }
-    if version >= 3 {
-        out.extend_from_slice(0u64.to_le_bytes().as_slice());
-    }
-    out
-}
-
 pub fn custody_in(metadata: &[u8]) -> Option<u64> {
     if metadata.len() == 25 { Some(number(metadata, 17)) } else { None }
-}
-
-pub fn columns_request(root: &[u8; 32], columns: &[usize]) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::with_capacity(columns.len().saturating_mul(8).saturating_add(40));
-    out.extend_from_slice(4u32.to_le_bytes().as_slice());
-    out.extend_from_slice(root.as_slice());
-    out.extend_from_slice(36u32.to_le_bytes().as_slice());
-    let mut index: usize = 0;
-    while index < columns.len() {
-        out.extend_from_slice((columns[index] as u64).to_le_bytes().as_slice());
-        index += 1;
-    }
-    out
 }
 
 pub fn topic(digest: [u8; 4], name: &[u8]) -> Vec<u8> {
     let digits = b"0123456789abcdef";
     let mut out: Vec<u8> = Vec::with_capacity(64);
     out.extend_from_slice(b"/eth2/");
-    let mut index: usize = 0;
-    while index < 4 {
-        out.push(digits[(digest[index] >> 4) as usize]);
-        out.push(digits[(digest[index] & 15) as usize]);
-        index += 1;
+    for byte in digest {
+        out.push(digits[(byte >> 4) as usize]);
+        out.push(digits[(byte & 15) as usize]);
     }
     out.push(b'/');
     out.extend_from_slice(name);
@@ -388,50 +360,37 @@ requires { at + 4 ≤ length bytes.now }
 }
 
 fn roots_of(bytes: &[u8], most: usize) -> Option<Vec<[u8; 32]>> {
-    if bytes.len() % 32 != 0 || bytes.len() / 32 > most {
-        return None;
-    }
-    let mut roots: Vec<[u8; 32]> = Vec::with_capacity(bytes.len() / 32);
-    let mut at: usize = 0;
-    while bytes.len() - at >= 32 {
-        roots.push(beacon::hash::array32(&bytes[at..at + 32]));
-        at += 32;
-    }
-    Some(roots)
+    let (roots, rest) = bytes.as_chunks::<32>();
+    if rest.is_empty() && roots.len() <= most { Some(roots.to_vec()) } else { None }
 }
 
 fn columns_of(bytes: &[u8]) -> Option<Vec<u64>> {
-    if bytes.len() % 8 != 0 || bytes.len() / 8 > COLUMN_COUNT {
+    let (numbers, rest) = bytes.as_chunks::<8>();
+    if !rest.is_empty() || numbers.len() > COLUMN_COUNT {
         return None;
     }
-    let mut columns: Vec<u64> = Vec::with_capacity(bytes.len() / 8);
+    let mut columns: Vec<u64> = Vec::with_capacity(numbers.len());
     let mut seen: u128 = 0;
-    let mut at: usize = 0;
-    while bytes.len() - at >= 8 {
-        let column = number(bytes, at);
+    for number in numbers {
+        let column = u64::from_le_bytes(*number);
         if column >= COLUMN_COUNT as u64 || seen >> column & 1 == 1 {
             return None;
         }
         seen |= 1u128 << column;
         columns.push(column);
-        at += 8;
     }
     Some(columns)
 }
 
 fn put_roots(out: &mut Vec<u8>, roots: &[[u8; 32]]) {
-    let mut index: usize = 0;
-    while index < roots.len() {
-        out.extend_from_slice(roots[index].as_slice());
-        index += 1;
+    for root in roots {
+        out.extend_from_slice(root.as_slice());
     }
 }
 
 fn put_columns(out: &mut Vec<u8>, columns: &[u64]) {
-    let mut index: usize = 0;
-    while index < columns.len() {
-        out.extend_from_slice(columns[index].to_le_bytes().as_slice());
-        index += 1;
+    for column in columns {
+        out.extend_from_slice(column.to_le_bytes().as_slice());
     }
 }
 
@@ -476,15 +435,7 @@ impl Asked {
             Asked::BlocksByRange { count, .. } | Asked::EnvelopesByRange { count, .. } => *count,
             Asked::BlocksByRoot { roots } | Asked::EnvelopesByRoot { roots } => roots.len() as u64,
             Asked::ColumnsByRange { count, columns, .. } => count.saturating_mul(columns.len() as u64),
-            Asked::ColumnsByRoot { wanted } => {
-                let mut total: u64 = 0;
-                let mut index: usize = 0;
-                while index < wanted.len() {
-                    total = total.saturating_add(wanted[index].1.len() as u64);
-                    index += 1;
-                }
-                total
-            }
+            Asked::ColumnsByRoot { wanted } => wanted.iter().fold(0, |total: u64, (_, columns)| total.saturating_add(columns.len() as u64)),
         }
     }
 
@@ -505,18 +456,14 @@ impl Asked {
             }
             Asked::ColumnsByRoot { wanted } => {
                 let mut at = wanted.len().saturating_mul(4);
-                let mut index: usize = 0;
-                while index < wanted.len() {
+                for (_, columns) in wanted {
                     out.extend_from_slice((at as u32).to_le_bytes().as_slice());
-                    at = at.saturating_add(wanted[index].1.len().saturating_mul(8).saturating_add(36));
-                    index += 1;
+                    at = at.saturating_add(columns.len().saturating_mul(8).saturating_add(36));
                 }
-                index = 0;
-                while index < wanted.len() {
-                    out.extend_from_slice(wanted[index].0.as_slice());
+                for (root, columns) in wanted {
+                    out.extend_from_slice(root.as_slice());
                     out.extend_from_slice(36u32.to_le_bytes().as_slice());
-                    put_columns(&mut out, wanted[index].1.as_slice());
-                    index += 1;
+                    put_columns(&mut out, columns.as_slice());
                 }
             }
             Asked::EnvelopesByRange { start, count } => {

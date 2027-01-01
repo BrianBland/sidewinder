@@ -1,25 +1,17 @@
 import argparse
 import concurrent.futures
 import os
-import re
-import shutil
 import subprocess
 import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import clauses
+import workspace
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 HERE = os.path.join(ROOT, "tools", "fuzz")
-CRATES = os.path.join(ROOT, "crates")
 BUILD = os.environ.get("SW_FUZZ_BUILD", "/tmp/sw-fuzz-build")
 WORK = os.environ.get("SW_FUZZ_DIR", "/var/tmp/sw-fuzz")
-DIRECT = ["aes", "aesgcm", "annals", "bal", "beacon", "beaconapi", "beaconjson", "beaconnet", "beaconstate", "beaconwire", "bls12_381", "brotli", "builder", "chainspec", "clnet", "derive",
-          "discv4", "discv5", "elnet", "engine", "enr", "ethbuilder", "ethmaker", "ethereum", "ethsim", "ethwire", "evm", "executor", "fastlz", "follow", "forge", "gossiprules",
-          "gossipsub", "http", "identify", "inflate", "json", "jwt", "keccak", "keyed", "keyops", "kzg", "l1rpc", "ledger", "lightclient", "multiaddr", "multistream", "native",
-          "node", "noise", "payload", "poolmodel", "poolservice", "precompiles", "protobuf", "record", "rlp", "rlpx", "rpc", "sched", "secp256k1", "sha256", "snap", "snappy", "statetransition",
-          "tls", "tracer", "txpool", "types", "u256", "x25519", "yamux", "zstd"]
 COVERAGE = ["-Cpasses=sancov-module", "-Cllvm-args=-sanitizer-coverage-level=3", "-Cllvm-args=-sanitizer-coverage-inline-8bit-counters",
             "-Cllvm-args=-sanitizer-coverage-pc-table", "-Cllvm-args=-sanitizer-coverage-trace-compares"]
 KINDS = {
@@ -30,57 +22,16 @@ KINDS = {
 }
 
 
-def deps_of(name):
-    text = open(os.path.join(CRATES, name, "BUILD.bazel")).read()
-    return sorted(set(re.findall(r'"//crates/([a-z0-9_]+)"', text)))
-
-
-def closure(names):
-    seen = []
-    queue = list(names)
-    while queue:
-        name = queue.pop()
-        if name not in seen:
-            seen.append(name)
-            queue.extend(deps_of(name))
-    return sorted(seen)
-
-
-def manifest(directory, name, kind, path, deps):
-    os.makedirs(directory, exist_ok=True)
-    lines = ["[package]", f'name = "{name}"', 'version = "0.0.0"', 'edition = "2024"', "", kind, f'name = "{name}"', f'path = "{path}"', "",
-             "[dependencies]"]
-    lines += [f'{dep} = {{ path = "../{dep}" }}' for dep in deps]
-    lines += ["", "[lints.rust]", 'unexpected_cfgs = "allow"', ""]
-    text = "\n".join(lines)
-    path = os.path.join(directory, "Cargo.toml")
-    if not os.path.exists(path) or open(path).read() != text:
-        open(path, "w").write(text)
-
-
 def build(kind):
     flags, covered = KINDS[kind]
-    members = closure(DIRECT)
-    for name in members:
-        manifest(os.path.join(BUILD, name), name, "[lib]", clauses.root(name, BUILD, CRATES), deps_of(name))
-    manifest(os.path.join(BUILD, "fuzz_engine"), "fuzz_engine", "[lib]", os.path.join(HERE, "engine.rs"), [])
-    manifest(os.path.join(BUILD, "fuzz_driver"), "fuzz_driver", "[[bin]]", os.path.join(HERE, "driver.rs"), DIRECT + ["fuzz_engine"])
-    workspace = ["[workspace]", 'resolver = "2"', "members = [" + ", ".join(f'"{name}"' for name in members + ["fuzz_engine", "fuzz_driver"]) + "]", "",
-                 "[profile.release]", "opt-level = 3", "debug = 1", "overflow-checks = true", ""]
-    path = os.path.join(BUILD, "Cargo.toml")
-    text = "\n".join(workspace)
-    if not os.path.exists(path) or open(path).read() != text:
-        open(path, "w").write(text)
+    workspace.write(BUILD, {"fuzz_driver": os.path.join(HERE, "driver.rs")}, ["[profile.release]", *workspace.CHECKED], {"fuzz_engine": os.path.join(HERE, "engine.rs")})
     wrapper = os.path.join(BUILD, "covered.sh")
     if not os.path.exists(wrapper):
         plain = " ".join(f"'{flag}'" for flag in COVERAGE)
         script = '#!/bin/sh\ncase " $* " in\n*" --crate-name fuzz_engine "*) exec "$@" ;;\n*" --crate-name "*) exec "$@" ' + plain + ' ;;\nesac\nexec "$@"\n'
         open(wrapper, "w").write(script)
         os.chmod(wrapper, 0o755)
-    env = dict(os.environ)
-    env.setdefault("RUSTUP_TOOLCHAIN", "stable")
-    env["PATH"] = os.path.expanduser("~/.cargo/bin") + os.pathsep + env.get("PATH", "")
-    env["RUSTFLAGS"] = " ".join(flags + ["-Awarnings"])
+    env = dict(workspace.toolchain(), RUSTFLAGS=" ".join(flags + ["-Awarnings"]))
     if covered:
         env["RUSTC_WORKSPACE_WRAPPER"] = wrapper
     if kind == "asan":

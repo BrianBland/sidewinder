@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use crate::number::{BLOCK, get_u32, padded, push_u32, put_u64};
+use crate::number::{BLOCK, get_u32, padded, put_u64};
 use page::bytes::get_u64;
 use page::sum::{checksum, wide_sum};
 
@@ -139,11 +139,6 @@ pub fn dir_sound(dir: &[u8], head: &TableHead) -> bool {
         granule += 1;
     }
     (next - 1) as u64 == head.chunks
-}
-
-pub fn push_fix(out: &mut Vec<u8>, page: u32, word: u32) {
-    push_u32(out, page);
-    push_u32(out, word);
 }
 
 pub fn fix_at(fixes: &[u8], index: usize) -> (u32, u32)

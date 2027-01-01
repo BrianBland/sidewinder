@@ -1,24 +1,22 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use beacon::Network;
 use beaconchain::gossip::Kind as Topic;
 use beaconchain::{anchor, Head, Root};
 use beaconmaker::{Maker, Setup, Who, With};
-use beaconnet::rangesync::{Got, Judgement, Part, Segment};
+use beaconrun::Disk as _;
+use beaconnet::rangesync::{Got, Judgement, Part, Segment, Senders};
 use beaconwire::wire::{Asked, Chunk};
 use forkchoice::{Checkpoint, Verdict};
 use gossiprules::verdict::Kind as Ruling;
 use keyed::HashMap;
 
-use crate::beacon_api::{Answer, Shelf};
-use crate::beacon_chain::{Clock, Disk, Event, Pass, Runner, Shut, Word};
+use crate::beacon_chain::{Clock, Disk, Ends, Event, Pass, Runner, Shut, Word};
 use crate::beacon_checks::Heard;
-use crate::beacon_door::{Ask, Body, Desk};
-use crate::beacon_routes::Api;
 use crate::beacon_serve::Errand;
-use crate::beacon_view::Hub;
+use crate::worker::Hands;
 
 const CHAIN: u64 = 77;
 
@@ -33,7 +31,6 @@ struct Node {
     words: Arc<Mutex<Vec<Word>>>,
     events: Sender<Event>,
     runner: Option<Runner>,
-    hub: Option<Arc<Hub>>,
     ticket: u64,
     serial: u64,
     sampled: Vec<u64>,
@@ -81,7 +78,6 @@ impl Node {
             words: Arc::new(Mutex::new(Vec::new())),
             events,
             runner: None,
-            hub: None,
             ticket: 0,
             serial: 0,
             sampled: sampled.to_vec(),
@@ -96,9 +92,6 @@ impl Node {
     fn start(&mut self, first: bool) -> Result<(), String> {
         let mut disk = Disk::open(&self.folder, &self.network, CHAIN)?;
         disk.clock = Clock::held(&self.clock);
-        if let Some(hub) = &self.hub {
-            disk.show_to(Arc::clone(hub));
-        }
         let anchor = match disk.newest_state(1) {
             Some(anchor) => anchor,
             None => anchor::read(&self.network, &self.genesis, 1).map_err(|fault| format!("the first state: {fault:?}"))?,
@@ -110,7 +103,7 @@ impl Node {
         let (events, arrivals) = channel();
         let words = Arc::clone(&self.words);
         let tell = Box::new(move |word| words.lock().expect("the words").push(word));
-        let mut runner = Runner::alone(anchor, &self.network, disk, &[7; 32], (events.clone(), arrivals), tell, None)?;
+        let mut runner = Runner::new(anchor, disk, &[7; 32], Ends { events: (events.clone(), arrivals), tell, feeder: None, hands: Hands::Here })?;
         if first {
             runner.keep_start()?;
         }
@@ -137,7 +130,7 @@ impl Node {
         loop {
             let runner = self.runner.as_mut().expect("a runner");
             let idle = runner.pass(false).expect("the runner goes on") == Pass::Idle;
-            assert!(runner.times_lost() <= self.may_lose, "the chain thread lost its way and began again");
+            assert!(runner.inner.times_lost() <= self.may_lose, "the chain thread lost its way and began again");
             seen(&self.folder, self.clock.load(Ordering::Relaxed), idle);
             if idle {
                 break;
@@ -177,8 +170,7 @@ impl Node {
                 self.serial += 1;
                 let start = blocks.first().map_or(0, |block| block.slot);
                 let count = blocks.last().map_or(0, |block| block.slot + 1 - start);
-                let bytes = blocks.iter().map(|block| block.bytes.len()).sum();
-                let segment = Segment { serial: self.serial, start, count, blocks: blocks.clone(), columns: columns.clone(), envelopes: envelopes.clone(), blocks_from: Vec::new(), columns_from: Vec::new(), envelopes_from: Vec::new(), bytes };
+                let segment = Segment { serial: self.serial, start, count, blocks: blocks.clone(), columns: columns.clone(), envelopes: envelopes.clone(), from: nobody() };
                 Some(Event::Segment(Box::new(segment)))
             }
         }
@@ -366,9 +358,14 @@ impl Bench {
     }
 
     fn range_with_payloads(&mut self, roots: &[Root], payloads: &[Root]) -> u64 {
+        self.range_with_all(roots, payloads, &[])
+    }
+
+    fn range_with_all(&mut self, roots: &[Root], payloads: &[Root], columns: &[u64]) -> u64 {
         let blocks: Vec<Got> = roots.iter().map(|root| self.got(root)).collect();
         let envelopes = payloads.iter().map(|root| Chunk { code: 0, digest: self.got(root).digest, plain: self.maker.envelope(root).to_vec() }).collect();
-        self.node.act(&Deed::Segment(blocks, Vec::new(), envelopes));
+        let chunks = self.chunks(&blocks, columns);
+        self.node.act(&Deed::Segment(blocks, chunks, envelopes));
         self.node.serial
     }
 
@@ -548,61 +545,6 @@ fn a_block_waits_for_the_columns_it_samples_and_asks_for_them_when_they_are_late
     assert_eq!(bench.head().node.root, made[0]);
     bench.at(2, 9_000);
     assert!(asked_columns(&bench.said()).is_empty());
-}
-
-struct Kept(Vec<(Root, Vec<u8>)>);
-
-impl crate::beacon_api::Library for Kept {
-    fn fetch(&self, _slot: u64, wanted: &[Root]) -> Answer {
-        let found: Vec<Vec<u8>> = wanted.iter().filter_map(|hash| self.0.iter().find(|(name, _)| name == hash)).map(|(_, blob)| blob.clone()).collect();
-        if found.len() == wanted.len() { Answer::Blobs(found) } else { Answer::Failed(String::from("no peer has them")) }
-    }
-
-    fn is_final(&self, _slot: u64) -> bool {
-        false
-    }
-}
-
-#[test]
-fn the_blobs_of_a_block_are_asked_for_by_the_commitments_in_it() {
-    let mut bench = Bench::sampling("api-blobs", &Setup::minimal(64), &SAMPLED);
-    let made = bench.with_blobs(&bench.maker.genesis_root(), 1..=3, &[0, 1]);
-    bench.stop();
-    let hub = Arc::new(Hub::new(&bench.maker.network, "minimal", CHAIN, &bench.node.folder, false).expect("a hub"));
-    bench.node.hub = Some(Arc::clone(&hub));
-    bench.start(false);
-    let shelf = Arc::new(OnceLock::new());
-    let api = Api::new(hub, Arc::clone(&shelf));
-    let ask = |path: String, query: &str, accept: &str| {
-        let reply = api.answer(&Ask { post: false, path: path.as_bytes(), query: query.as_bytes(), accept: Some(accept.as_bytes()), kind: None, version: None, body: &[] });
-        let Body::Whole(body) = reply.body else { panic!("a whole body") };
-        (reply.status, body)
-    };
-    let (json, bytes) = ("application/json", "application/octet-stream");
-    for (slot, root) in [(1, &made[0]), (2, &made[1])] {
-        bench.at(slot, 500);
-        bench.gossip(root);
-        for index in SAMPLED {
-            bench.column(root, index);
-        }
-        assert_eq!(bench.head().node.root, *root);
-    }
-    let blobs: Vec<(Root, Vec<u8>)> = [0, 1].iter().map(|number| beaconmaker::blobs::blob(*number).expect("a blob")).map(|blob| (beacon::columns::versioned_hashes(&blob.commitment)[0], blob.cells[..131_072].to_vec())).collect();
-    let name = |hash: &Root| hash.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-    let _ = shelf.set(Shelf { store: None, library: Box::new(Kept(blobs.clone())) });
-    assert!(ask(String::from("/eth/v1/beacon/blobs/head"), "", bytes) == (200, [blobs[0].1.clone(), blobs[1].1.clone()].concat()));
-    assert!(ask(String::from("/eth/v1/beacon/blobs/1"), "", bytes) == (200, blobs[0].1.clone()));
-    let both = format!("versioned_hashes=0x{}&versioned_hashes=0x{}", name(&blobs[1].0), name(&blobs[0].0));
-    let (status, reply) = ask(String::from("/eth/v1/beacon/blobs/2"), &both, json);
-    assert_eq!(status, 200);
-    assert!(l1rpc::decode_blobs(&reply).ok() == Some(vec![blobs[0].1.clone(), blobs[1].1.clone()]));
-    let one = format!("versioned_hashes=0x{}", name(&blobs[1].0));
-    assert!(ask(format!("/eth/v1/beacon/blobs/0x{}", name(&made[1])), &one, bytes) == (200, blobs[1].1.clone()));
-    assert_eq!(ask(String::from("/eth/v1/beacon/blobs/1"), &format!("versioned_hashes=0x{}", "11".repeat(32)), bytes), (200, Vec::new()));
-    assert_eq!(ask(String::from("/eth/v1/beacon/blobs/1"), "versioned_hashes=0x12", json).0, 400);
-    assert_eq!(ask(String::from("/eth/v1/beacon/blobs/3"), "", json).0, 404);
-    let bare = Api::new(Arc::clone(&api.hub), Arc::new(OnceLock::from(Shelf { store: None, library: Box::new(Kept(Vec::new())) })));
-    assert_eq!(bare.answer(&Ask { post: false, path: b"/eth/v1/beacon/blobs/1", query: b"", accept: None, kind: None, version: None, body: &[] }).status, 503);
 }
 
 #[test]
@@ -905,7 +847,7 @@ fn started_below_its_head(name: &str, again: bool, quiet: u64) {
     let after = bench.head();
     assert!(bench.node.anchor.1 != lost, "the node began again from the state of a block that lost");
     assert_eq!((after.node.root, after.justified, after.finalized), (before.node.root, before.justified, before.finalized));
-    assert_eq!(bench.node.runner.as_ref().expect("a runner").times_lost(), 0);
+    assert_eq!(bench.node.runner.as_ref().expect("a runner").inner.times_lost(), 0);
     bench.stop();
     let disk = Disk::open(&bench.node.folder, &bench.node.network, CHAIN).expect("the folder opens");
     assert_eq!(disk.leads_to(&before.finalized.root, 128, &lost), Some(false));
@@ -1237,55 +1179,34 @@ fn gloas() -> Setup {
     Setup::minimal(64).gloas_at(0)
 }
 
-fn optimistic_api(bench: &mut Bench) -> Api {
-    bench.stop();
-    let hub = Arc::new(Hub::new(&bench.maker.network, "minimal", CHAIN, &bench.node.folder, true).expect("a hub"));
-    bench.node.hub = Some(Arc::clone(&hub));
-    bench.start(false);
-    Api::new(hub, Arc::new(OnceLock::new()))
-}
-
-fn check_optimistic(api: &Api, slot: u64, expected: bool) {
-    let path = format!("/eth/v1/beacon/blocks/{slot}/root");
-    let reply = api.answer(&Ask { post: false, path: path.as_bytes(), query: b"", accept: None, kind: None, version: None, body: &[] });
-    let Body::Whole(body) = reply.body else { panic!("a whole body") };
-    let body = std::str::from_utf8(&body).expect("JSON");
-    assert_eq!(reply.status, 200, "{body}");
-    assert!(body.contains(&format!("\"execution_optimistic\":{expected}")), "{body}");
-}
-
 #[test]
-fn gloas_beacon_api_uses_the_parent_hash_until_the_envelope_arrives() {
-    let mut bench = Bench::new("api-gloas-optimistic", &gloas());
-    let api = optimistic_api(&mut bench);
+fn a_gloas_head_is_optimistic_by_its_parents_payload_until_its_own_arrives() {
+    let mut bench = Bench::new("gloas-optimistic", &gloas());
     let made = bench.chain(&bench.maker.genesis_root(), 1..=2, &Who::All);
     bench.at(1, 500);
     bench.gossip(&made[0]);
-    check_optimistic(&api, 1, false);
+    assert!(!bench.head().optimistic);
     bench.payload(&made[0]);
     assert_eq!(bench.head().node.status, forkchoice::Status::Full);
-    check_optimistic(&api, 1, true);
+    assert!(bench.head().optimistic);
     bench.at(2, 500);
     bench.gossip(&made[1]);
-    check_optimistic(&api, 1, true);
-    check_optimistic(&api, 2, true);
+    assert!(bench.head().optimistic);
     let hash = bench.maker.get(&made[0]).expect("the parent").hash;
     bench.send(Event::Judged(hash, Verdict::Valid));
-    check_optimistic(&api, 1, false);
-    check_optimistic(&api, 2, false);
+    assert!(!bench.head().optimistic);
 }
 
 #[test]
-fn the_beacon_api_uses_a_pre_gloas_blocks_own_payload_verdict() {
-    let mut bench = Bench::new("api-payload-optimistic", &Setup::minimal(64));
-    let api = optimistic_api(&mut bench);
+fn a_head_before_gloas_is_optimistic_until_its_own_payload_is_judged() {
+    let mut bench = Bench::new("payload-optimistic", &Setup::minimal(64));
     let made = bench.chain(&bench.maker.genesis_root(), 1..=1, &Who::All);
     bench.at(1, 500);
     bench.gossip(&made[0]);
-    check_optimistic(&api, 1, true);
+    assert!(bench.head().optimistic);
     let hash = bench.maker.get(&made[0]).expect("the block").hash;
     bench.send(Event::Judged(hash, Verdict::Valid));
-    check_optimistic(&api, 1, false);
+    assert!(!bench.head().optimistic);
 }
 
 #[test]
@@ -1308,6 +1229,143 @@ fn gloas_blocks_and_their_payloads_heard_in_order_become_a_full_head_and_finaliz
     }
     let standing = bench.head();
     assert!(standing.finalized.epoch >= 2 && standing.justified.epoch > standing.finalized.epoch, "{standing:?}");
+}
+
+const FORK: u64 = 16;
+
+fn forking() -> Setup {
+    Setup::minimal(64).gloas_at(FORK / 8)
+}
+
+#[test]
+fn a_node_that_starts_before_gloas_follows_blocks_votes_and_payloads_across_the_fork_and_after_a_restart() {
+    let mut bench = Bench::new("fork-in-order", &forking());
+    let mut head = bench.maker.genesis_root();
+    for slot in 1..=44 {
+        bench.at(slot, 500);
+        if slot % 9 == 4 {
+            continue;
+        }
+        head = bench.maker.extend(&head, slot, &Who::All).expect("a block");
+        let signed = bench.maker.signed(&head).to_vec();
+        assert_eq!(hear(&mut bench, Topic::Block, &signed), Some(Ruling::Accept), "slot {slot}");
+        if slot >= FORK {
+            let envelope = bench.maker.envelope(&head).to_vec();
+            assert_eq!(hear(&mut bench, Topic::Payload, &envelope), Some(Ruling::Accept), "slot {slot}");
+            let member = bench.maker.payload_committee(&head).expect("a committee")[0];
+            let vote = bench.maker.payload_vote(&head, member, true, true).expect("a vote");
+            assert_eq!(hear(&mut bench, Topic::PayloadAttestation, &vote), Some(Ruling::Accept), "slot {slot}");
+        }
+        let votes = bench.maker.votes(&head, slot, &Who::All).expect("votes");
+        let aggregate = bench.maker.aggregate(&votes, 0).expect("an aggregate").expect("an aggregator");
+        assert_eq!(hear(&mut bench, Topic::Aggregate, &aggregate), Some(Ruling::Accept), "slot {slot}");
+        let before = bench.node.sight();
+        assert_eq!(before.0, head, "slot {slot}");
+        if slot % 3 == 0 || slot.abs_diff(FORK) < 3 {
+            bench.stop();
+            bench.start(false);
+            assert_eq!(bench.node.sight(), before, "slot {slot} after a restart");
+        }
+    }
+    assert!(bench.head().finalized.epoch > FORK / 8, "{:?}", bench.head());
+}
+
+#[test]
+fn blocks_asked_for_backwards_across_the_fork_are_taken_while_the_head_is_still_before_it() {
+    let mut bench = Bench::new("fork-backwards", &forking());
+    let made = bench.chain(&bench.maker.genesis_root(), 1..=FORK + 4, &Who::All);
+    let library = bench.library(&made);
+    for (at, root) in made[..10].iter().enumerate() {
+        bench.at(at as u64 + 1, 500);
+        bench.gossip(root);
+    }
+    bench.at(FORK + 4, 500);
+    drop(bench.said());
+    bench.give(&made[FORK as usize + 3]);
+    while bench.node.help(&library) {}
+    assert_eq!(blames(&bench.said()), Vec::<u64>::new());
+    assert_eq!(bench.head().node.root, made[FORK as usize + 3]);
+}
+
+#[test]
+fn a_range_across_the_fork_brings_the_blocks_of_both_forks() {
+    let mut bench = Bench::new("fork-range", &forking());
+    let made = bench.chain(&bench.maker.genesis_root(), 1..=FORK + 12, &Who::All);
+    bench.at(FORK + 12, 500);
+    let first = FORK as usize - 1;
+    let across = bench.range_with_payloads(&made[..first + 5], &made[first..first + 5]);
+    assert_eq!(judged(&bench.said(), across), Some(Judgement::Good));
+    assert_eq!((bench.head().node.root, bench.head().node.status), (made[first + 4], forkchoice::Status::Full));
+    let after = bench.range_with_payloads(&made[first + 5..], &made[first + 5..]);
+    assert_eq!(judged(&bench.said(), after), Some(Judgement::Good));
+    assert_eq!((bench.head().node.root, bench.head().node.status), (made[first + 12], forkchoice::Status::Full));
+}
+
+#[test]
+fn a_gloas_payload_counts_only_when_the_sampled_columns_of_its_block_are_there() {
+    let mut bench = Bench::sampling("gloas-columns", &gloas(), &SAMPLED);
+    let made = bench.with_blobs(&bench.maker.genesis_root(), 1..=3, &[0, 1, 2]);
+    bench.at(1, 500);
+    bench.gossip(&made[0]);
+    let ticket = bench.payload(&made[0]);
+    assert_eq!(verdict_of(&bench.said(), ticket), Some(Ruling::Accept));
+    assert_eq!((bench.head().node.root, bench.head().node.status), (made[0], forkchoice::Status::Empty));
+    bench.at(1, 2_500);
+    assert_eq!(asked_columns(&bench.said()), vec![(made[0], SAMPLED.to_vec())]);
+    for index in &SAMPLED[..3] {
+        bench.column(&made[0], *index);
+    }
+    bench.at(2, 500);
+    let early = bench.gossip(&made[1]);
+    assert_eq!(verdict_of(&bench.said(), early), None);
+    assert_eq!((bench.head().node.root, bench.head().node.status), (made[0], forkchoice::Status::Empty));
+    bench.column(&made[0], SAMPLED[3]);
+    assert_eq!(verdict_of(&bench.said(), early), Some(Ruling::Accept));
+    assert_eq!((bench.head().node.root, bench.head().node.status), (made[1], forkchoice::Status::Empty));
+    for index in SAMPLED {
+        bench.column(&made[1], index);
+    }
+    bench.payload(&made[1]);
+    assert_eq!((bench.head().node.root, bench.head().node.status), (made[1], forkchoice::Status::Full));
+    bench.at(3, 500);
+    bench.gossip(&made[2]);
+    for index in SAMPLED {
+        bench.column(&made[2], index);
+    }
+    bench.payload(&made[2]);
+    let standing = bench.node.sight();
+    assert_eq!((standing.0, standing.1), (made[2], forkchoice::Status::Full));
+    bench.stop();
+    bench.start(false);
+    assert_eq!(bench.node.sight(), standing);
+}
+
+#[test]
+fn a_gloas_payload_without_its_columns_is_not_there_after_a_restart() {
+    let mut bench = Bench::sampling("gloas-columns-restart", &gloas(), &SAMPLED);
+    let made = bench.with_blobs(&bench.maker.genesis_root(), 1..=1, &[0, 1]);
+    bench.at(1, 500);
+    bench.gossip(&made[0]);
+    bench.payload(&made[0]);
+    let standing = bench.node.sight();
+    assert_eq!((standing.0, standing.1), (made[0], forkchoice::Status::Empty));
+    bench.stop();
+    bench.start(false);
+    assert_eq!(bench.node.sight(), standing);
+}
+
+#[test]
+fn a_range_of_gloas_payloads_without_their_columns_is_bad_and_one_with_them_mends_it() {
+    let mut bench = Bench::sampling("gloas-range-columns", &gloas(), &SAMPLED);
+    let made = bench.with_blobs(&bench.maker.genesis_root(), 1..=5, &[0, 1, 2]);
+    bench.at(5, 500);
+    let lacking = bench.range_with_all(&made, &made, &SAMPLED[..2]);
+    assert_eq!(judged(&bench.said(), lacking), Some(Judgement::Bad(Part::Columns)));
+    assert_eq!((bench.head().node.root, bench.head().node.status), (made[0], forkchoice::Status::Empty));
+    bench.send(Event::SegmentsFrom(bench.node.serial + 1));
+    let whole = bench.range_with_all(&made, &made, &SAMPLED);
+    assert_eq!(judged(&bench.said(), whole), Some(Judgement::Good));
+    assert_eq!((bench.head().node.root, bench.head().node.status), (made[4], forkchoice::Status::Full));
 }
 
 #[test]
@@ -1439,7 +1497,7 @@ fn a_range_that_reaches_below_finality_with_payloads_is_not_called_bad() {
     let both = bench.range_with_payloads(&made[30..], &made[30..]);
     assert_eq!(judged(&bench.said(), both), Some(Judgement::Good));
     assert_eq!((bench.head().node.root, bench.head().node.status), (made[39], forkchoice::Status::Full));
-    assert_eq!(bench.node.runner.as_ref().expect("a runner").times_lost(), 0);
+    assert_eq!(bench.node.runner.as_ref().expect("a runner").inner.times_lost(), 0);
 }
 
 #[test]
@@ -1481,7 +1539,7 @@ fn a_chain_thread_that_loses_its_way_begins_again_from_its_folder_and_has_its_he
     assert_eq!((before.0, before.2.epoch), (made[29], 2));
     bench.node.may_lose = 1;
     assert_eq!(poison(&mut bench, &made[29]), Ok(Pass::Busy));
-    assert_eq!(bench.node.runner.as_ref().expect("a runner").times_lost(), 1);
+    assert_eq!(bench.node.runner.as_ref().expect("a runner").inner.times_lost(), 1);
     bench.node.settle();
     assert_eq!(bench.node.sight(), before);
     let next = bench.maker.extend(&made[29], 31, &Who::All).expect("a block");
@@ -1492,13 +1550,13 @@ fn a_chain_thread_that_loses_its_way_begins_again_from_its_folder_and_has_its_he
     bench.node.may_lose = 7;
     for times in 2..=6 {
         assert_eq!(poison(&mut bench, &next), Ok(Pass::Busy), "time {times}");
-        assert_eq!(bench.node.runner.as_ref().expect("a runner").times_lost(), times);
+        assert_eq!(bench.node.runner.as_ref().expect("a runner").inner.times_lost(), times);
     }
     let ended = poison(&mut bench, &next).expect_err("the seventh time within an hour ends the thread");
     assert!(ended.contains("6 times within an hour"), "{ended}");
     bench.node.clock.fetch_add(3_600_001, Ordering::Relaxed);
     assert_eq!(poison(&mut bench, &next), Ok(Pass::Busy));
-    assert_eq!(bench.node.runner.as_ref().expect("a runner").times_lost(), 1);
+    assert_eq!(bench.node.runner.as_ref().expect("a runner").inner.times_lost(), 1);
     bench.node.settle();
     assert_eq!(bench.head().node.root, next);
 }
@@ -1577,7 +1635,8 @@ fn a_stored_block_that_is_refused_in_the_replay_is_set_aside_and_the_start_goes_
     assert_eq!(header_root(13, good.proposer, &good.parent, &good.state_root, &good.body_root), good.root);
     let mut disk = Disk::open(&bench.node.folder, &bench.maker.network, CHAIN).expect("the folder opens");
     disk.hold(13, &root, beaconstore::Kind::Block, &bent);
-    disk.sync().expect("the folder is written");
+    disk.sync();
+    assert!(disk.broken().is_none(), "the folder is written");
     drop(disk);
     bench.node.clock.store(bench.maker.slot_ms(13) + 100, Ordering::Relaxed);
     bench.start(false);
@@ -1597,7 +1656,7 @@ fn a_stored_block_that_is_refused_in_the_replay_is_set_aside_and_the_start_goes_
 fn more_ranges_than_can_be_due_are_sent_back_to_be_asked_again() {
     let mut bench = Bench::new("many-ranges", &Setup::minimal(64));
     for serial in 1..=300u64 {
-        let segment = Segment { serial, start: 0, count: 0, blocks: Vec::new(), columns: Vec::new(), envelopes: Vec::new(), blocks_from: Vec::new(), columns_from: Vec::new(), envelopes_from: Vec::new(), bytes: 0 };
+        let segment = Segment { serial, start: 0, count: 0, blocks: Vec::new(), columns: Vec::new(), envelopes: Vec::new(), from: nobody() };
         bench.node.events.send(Event::Segment(Box::new(segment))).expect("the runner listens");
     }
     bench.node.settle();
@@ -1645,7 +1704,7 @@ fn what_comes_from_outside_waits_for_the_chain_thread_up_to_a_limit_and_is_taken
     bench.node.settle();
     assert_eq!(gate.send(Event::AskedBlock { conn: PEER, root: unknown, bytes: vec![0; large] }).err(), None);
     bench.node.settle();
-    let empty = Segment { serial: 0, start: 1, count: 0, blocks: Vec::new(), columns: Vec::new(), envelopes: Vec::new(), blocks_from: Vec::new(), columns_from: Vec::new(), envelopes_from: Vec::new(), bytes: 0 };
+    let empty = Segment { serial: 0, start: 1, count: 0, blocks: Vec::new(), columns: Vec::new(), envelopes: Vec::new(), from: nobody() };
     assert!(!gate.segments_wait());
     assert_eq!(gate.send(Event::Segment(Box::new(empty))).err(), None);
     assert!(gate.segments_wait());
@@ -1741,7 +1800,8 @@ fn a_block_of_a_slot_far_in_the_future_is_set_aside_by_the_clock_on_every_way_in
     bench.stop();
     let mut disk = Disk::open(&bench.node.folder, &bench.maker.network, CHAIN).expect("the folder opens");
     disk.hold(FAR, &root, beaconstore::Kind::Block, &bent);
-    disk.sync().expect("the folder is written");
+    disk.sync();
+    assert!(disk.broken().is_none(), "the folder is written");
     drop(disk);
     bench.start(false);
     assert_eq!(bench.node.sight(), before);
@@ -2019,7 +2079,7 @@ fn a_first_state_that_claims_a_slot_at_the_end_of_time_is_refused_without_a_cras
         bytes[40..48].copy_from_slice(&slot.to_le_bytes());
         let anchor = anchor::read(&maker.network, &bytes, 1).expect("a state in form");
         let disk = Disk::open(&folder, &maker.network, CHAIN).expect("the folder opens");
-        let made = Runner::alone(anchor, &maker.network, disk, &[7; 32], channel(), Box::new(|_| ()), None);
+        let made = Runner::new(anchor, disk, &[7; 32], Ends { events: channel(), tell: Box::new(|_| ()), feeder: None, hands: Hands::Here });
         assert!(fits || made.is_err(), "slot {slot}");
     }
     let _ = std::fs::remove_dir_all(&folder);
@@ -2048,24 +2108,12 @@ fn bent(bytes: &[u8], at: usize) -> Vec<u8> {
 }
 
 #[test]
-fn single_votes_and_aggregates_are_accepted_once_and_changed_ones_are_rejected() {
+fn aggregates_are_accepted_once_and_changed_ones_are_rejected() {
     let mut bench = Bench::new("votes-heard", &Setup::minimal(64));
     let made = follow(&mut bench, 3);
     bench.at(3, 2_500);
     let votes = bench.maker.votes(&made[2], 3, &Who::All).expect("votes");
     assert!(votes.committees.len() >= 2);
-    let member = votes.committees[0][0];
-    let outsider = (0..64u32).find(|index| !votes.committees[0].contains(index)).expect("someone else");
-    let subnet = bench.maker.vote_subnet(&votes, 0);
-    let single = bench.maker.single_vote(&votes, 0, member).expect("a vote");
-    assert_eq!(single.len(), 240);
-    assert_eq!(hear(&mut bench, Topic::Attestation((subnet + 1) % 64), &single), Some(Ruling::Reject));
-    assert_eq!(hear(&mut bench, Topic::Attestation(subnet), &bent(&single, 16 + 100)), Some(Ruling::Reject));
-    assert_eq!(hear(&mut bench, Topic::Attestation(subnet), &bent(&single, 200)), Some(Ruling::Reject));
-    let stranger = bench.maker.single_vote(&votes, 0, outsider).expect("a vote");
-    assert_eq!(hear(&mut bench, Topic::Attestation(subnet), &stranger), Some(Ruling::Reject));
-    assert_eq!(hear(&mut bench, Topic::Attestation(subnet), &single), Some(Ruling::Accept));
-    assert_eq!(hear(&mut bench, Topic::Attestation(subnet), &single), Some(Ruling::Ignore));
     for committee in 0..votes.committees.len() {
         let aggregate = bench.maker.aggregate(&votes, committee).expect("an aggregate").expect("an aggregator");
         assert_eq!(hear(&mut bench, Topic::Aggregate, &bent(&aggregate, 50)), Some(Ruling::Reject), "committee {committee}");
@@ -2083,7 +2131,7 @@ fn single_votes_and_aggregates_are_accepted_once_and_changed_ones_are_rejected()
 #[test]
 fn a_branch_that_the_records_let_go_is_let_go_by_the_fork_choice_too() {
     let mut bench = Bench::new("branch-let-go", &Setup::minimal(64));
-    bench.node.runner.as_mut().expect("a runner").limit_records(12);
+    bench.node.runner.as_mut().expect("a runner").inner.limit_records(12);
     let made = follow(&mut bench, 3);
     let mut side = vec![made[2]];
     for slot in 4..=6 {
@@ -2098,16 +2146,16 @@ fn a_branch_that_the_records_let_go_is_let_go_by_the_fork_choice_too() {
         bench.at(at as u64 + 7, 500);
         bench.gossip(root);
     }
-    assert_eq!((bench.head().node.root, bench.node.runner.as_ref().expect("a runner").held()), (main[4], (12, 12)));
+    assert_eq!((bench.head().node.root, bench.node.runner.as_ref().expect("a runner").inner.chain().held()), (main[4], (12, 12)));
     bench.at(12, 500);
     bench.gossip(&main[5]);
-    assert_eq!((bench.head().node.root, bench.node.runner.as_ref().expect("a runner").held()), (main[5], (10, 10)));
+    assert_eq!((bench.head().node.root, bench.node.runner.as_ref().expect("a runner").inner.chain().held()), (main[5], (10, 10)));
     let late = bench.maker.block(&side[3], 13, &With::tagged(2)).expect("a block on the branch that was let go");
     bench.at(13, 500);
     bench.said();
     bench.gossip(&late);
     assert!(bench.asked().contains(&side[3]));
-    assert_eq!(bench.node.runner.as_ref().expect("a runner").held(), (10, 10));
+    assert_eq!(bench.node.runner.as_ref().expect("a runner").inner.chain().held(), (10, 10));
 }
 
 #[test]
@@ -2133,11 +2181,8 @@ fn votes_heard_by_gossip_decide_between_two_blocks() {
     assert_eq!(bench.head().node.root, other);
     let back = bench.maker.votes(&head, 6, &Who::All).expect("votes");
     for committee in 0..back.committees.len() {
-        for member in back.committees[committee].clone() {
-            let subnet = bench.maker.vote_subnet(&back, committee);
-            let single = bench.maker.single_vote(&back, committee, member).expect("a vote");
-            assert_eq!(hear(&mut bench, Topic::Attestation(subnet), &single), Some(Ruling::Accept));
-        }
+        let aggregate = bench.maker.aggregate(&back, committee).expect("an aggregate").expect("an aggregator");
+        assert_eq!(hear(&mut bench, Topic::Aggregate, &aggregate), Some(Ruling::Accept));
     }
     bench.at(7, 500);
     assert_eq!(bench.head().node.root, head);
@@ -2151,84 +2196,6 @@ fn votes_heard_by_gossip_decide_between_two_blocks() {
 }
 
 #[test]
-fn sync_messages_and_contributions_are_accepted_in_their_slot_on_their_subnet() {
-    let mut bench = Bench::new("sync-heard", &Setup::minimal(64));
-    let made = follow(&mut bench, 3);
-    bench.at(3, 2_500);
-    let head = made[2];
-    let committee = bench.maker.sync_committee(&head, 3).expect("the committee");
-    assert_eq!(committee.len(), 32);
-    let member = committee[0];
-    let subnets = bench.maker.sync_subnets(&head, 3, member).expect("subnets");
-    assert_eq!(subnets.first(), Some(&0));
-    let message = bench.maker.sync_message(&head, 3, member).expect("a message");
-    assert_eq!(message.len(), 144);
-    if let Some(other) = (0..4u64).find(|subnet| !subnets.contains(subnet)) {
-        assert_eq!(hear(&mut bench, Topic::SyncMessage(other), &message), Some(Ruling::Reject));
-    }
-    assert_eq!(hear(&mut bench, Topic::SyncMessage(0), &bent(&message, 100)), Some(Ruling::Reject));
-    assert_eq!(hear(&mut bench, Topic::SyncMessage(0), &bent(&message, 10)), Some(Ruling::Reject));
-    let before = bench.maker.sync_message(&made[1], 2, member).expect("a message");
-    assert_eq!(hear(&mut bench, Topic::SyncMessage(0), &before), Some(Ruling::Ignore));
-    assert_eq!(hear(&mut bench, Topic::SyncMessage(0), &message), Some(Ruling::Accept));
-    assert_eq!(hear(&mut bench, Topic::SyncMessage(0), &message), Some(Ruling::Ignore));
-    for subcommittee in 0..4u64 {
-        let contribution = bench.maker.contribution(&head, 3, subcommittee, &Who::All).expect("a contribution").expect("an aggregator");
-        assert_eq!(contribution.len(), 8 + 48 + 1 + 96 + 96 + 96);
-        assert_eq!(hear(&mut bench, Topic::Contribution, &bent(&contribution, contribution.len() - 50)), Some(Ruling::Reject), "subcommittee {subcommittee}");
-        assert_eq!(hear(&mut bench, Topic::Contribution, &bent(&contribution, 100)), Some(Ruling::Reject), "subcommittee {subcommittee}");
-        assert_eq!(hear(&mut bench, Topic::Contribution, &bent(&contribution, 20)), Some(Ruling::Reject), "subcommittee {subcommittee}");
-        assert_eq!(hear(&mut bench, Topic::Contribution, &contribution), Some(Ruling::Accept), "subcommittee {subcommittee}");
-        assert_eq!(hear(&mut bench, Topic::Contribution, &contribution), Some(Ruling::Ignore), "subcommittee {subcommittee}");
-    }
-    let some = bench.maker.contribution(&head, 3, 1, &Who::Below(32)).expect("a contribution");
-    if let Some(covered) = some {
-        assert_eq!(hear(&mut bench, Topic::Contribution, &covered), Some(Ruling::Ignore));
-    }
-}
-
-#[test]
-fn a_change_of_old_credentials_is_accepted_once_and_then_goes_into_a_block() {
-    let mut bench = Bench::new("bls-heard", &Setup::minimal(64).with_old_credentials(4));
-    let made = follow(&mut bench, 2);
-    bench.at(2, 2_500);
-    let change = bench.maker.bls_change(62, &[0x77; 20]).expect("a change");
-    assert_eq!(change.len(), 172);
-    let foreign = bench.maker.bls_change(3, &[0x77; 20]).expect("a change");
-    assert_eq!(hear(&mut bench, Topic::BlsChange, &foreign), Some(Ruling::Reject));
-    assert_eq!(hear(&mut bench, Topic::BlsChange, &bent(&change, 60)), Some(Ruling::Reject));
-    assert_eq!(hear(&mut bench, Topic::BlsChange, &bent(&change, 120)), Some(Ruling::Reject));
-    assert_eq!(hear(&mut bench, Topic::BlsChange, &change), Some(Ruling::Accept));
-    assert_eq!(hear(&mut bench, Topic::BlsChange, &change), Some(Ruling::Ignore));
-    let mut with = bench.maker.honest(&made[1], 3, &Who::All).expect("votes for a block");
-    with.bls_changes.push(change);
-    let block = bench.maker.block(&made[1], 3, &with).expect("a block with the change");
-    bench.at(3, 500);
-    let ticket = bench.gossip(&block);
-    assert_eq!(verdict_of(&bench.said(), ticket), Some(Ruling::Accept));
-    assert_eq!(bench.head().node.root, block);
-}
-
-#[test]
-fn slashings_heard_by_gossip_are_accepted_once() {
-    let mut bench = Bench::new("slashings-heard", &Setup::minimal(64));
-    let made = follow(&mut bench, 2);
-    let one = bench.maker.block(&made[1], 3, &With::tagged(1)).expect("a block");
-    let other = bench.maker.block(&made[1], 3, &With::tagged(2)).expect("the same proposer's other block");
-    bench.at(3, 2_500);
-    let slashing = bench.maker.proposer_slashing(&one, &other).expect("two headers");
-    assert_eq!(hear(&mut bench, Topic::ProposerSlashing, &bent(&slashing, 150)), Some(Ruling::Reject));
-    assert_eq!(hear(&mut bench, Topic::ProposerSlashing, &slashing), Some(Ruling::Accept));
-    assert_eq!(hear(&mut bench, Topic::ProposerSlashing, &slashing), Some(Ruling::Ignore));
-    let twice = bench.maker.votes(&one, 3, &Who::All).expect("votes");
-    let again = bench.maker.votes(&other, 3, &Who::All).expect("votes for the other block");
-    let double = bench.maker.attester_slashing(&twice, &again).expect("two votes");
-    assert_eq!(hear(&mut bench, Topic::AttesterSlashing, &bent(&double, double.len() - 40)), Some(Ruling::Reject));
-    assert_eq!(hear(&mut bench, Topic::AttesterSlashing, &double), Some(Ruling::Accept));
-    assert_eq!(hear(&mut bench, Topic::AttesterSlashing, &double), Some(Ruling::Ignore));
-}
-
-#[test]
 fn votes_for_blocks_nobody_has_cause_asks_only_up_to_a_limit_and_are_judged_when_their_block_comes() {
     let mut bench = Bench::new("votes-ask", &Setup::minimal(64));
     let made = follow(&mut bench, 3);
@@ -2238,9 +2205,8 @@ fn votes_for_blocks_nobody_has_cause_asks_only_up_to_a_limit_and_are_judged_when
     for tag in 1..=40u8 {
         let block = bench.maker.block(&made[2], 4, &With::tagged(tag)).expect("a block nobody sends");
         let votes = bench.maker.votes(&block, 4, &Who::All).expect("votes");
-        let subnet = bench.maker.vote_subnet(&votes, 0);
-        let single = bench.maker.single_vote(&votes, 0, votes.committees[0][0]).expect("a vote");
-        bench.node.act(&Deed::Heard(Topic::Attestation(subnet), single));
+        let aggregate = bench.maker.aggregate(&votes, 0).expect("an aggregate").expect("an aggregator");
+        bench.node.act(&Deed::Heard(Topic::Aggregate, aggregate));
         tickets.push((bench.node.ticket, block));
         let words = bench.said();
         assert_eq!(verdict_of(&words, bench.node.ticket), None, "block {tag}");
@@ -2254,7 +2220,7 @@ fn votes_for_blocks_nobody_has_cause_asks_only_up_to_a_limit_and_are_judged_when
 }
 
 #[test]
-fn a_builder_that_came_by_deposit_bids_by_gossip_and_its_block_and_payload_are_followed() {
+fn a_builder_that_came_by_deposit_and_its_block_and_payload_are_followed() {
     let mut bench = Bench::new("builder", &gloas());
     let mut head = bench.maker.genesis_root();
     let deposit = bench.maker.builder_deposit(0, 10_000_000_000).expect("a deposit");
@@ -2272,41 +2238,13 @@ fn a_builder_that_came_by_deposit_bids_by_gossip_and_its_block_and_payload_are_f
     }
     assert!(bench.head().finalized.epoch >= 1);
     assert_eq!(bench.maker.builder_index(&head, 0).expect("the builders"), Some(0));
-    let slot = 37;
-    let limit = beaconmaker::genesis::GAS_LIMIT;
-    let wish = [0x99u8; 20];
     let builder = (0, 0, 1_000_000_000);
-    let proposer = bench.maker.proposer(&head, slot).expect("a proposer");
-    let dependent = bench.maker.dependent_root(&head, slot).expect("the dependent block");
-    let preferences = bench.maker.preferences(&dependent, slot, proposer, &wish, limit).expect("preferences");
-    let bid = bench.maker.bid(&head, slot, builder, true, &wish, limit, 0xb1).expect("a bid");
     bench.at(36, 3_000);
     for member in bench.maker.payload_committee(&head).expect("the committee") {
         let vote = bench.maker.payload_vote(&head, member, true, true).expect("a vote");
         let heard = hear(&mut bench, Topic::PayloadAttestation, &vote);
         assert!(heard == Some(Ruling::Accept) || heard == Some(Ruling::Ignore), "{heard:?}");
     }
-    assert_eq!(hear(&mut bench, Topic::Bid, &bid), Some(Ruling::Ignore));
-    bench.at(36, 5_000);
-    assert_eq!(hear(&mut bench, Topic::Bid, &bid), Some(Ruling::Ignore));
-    let foreign = bench.maker.preferences(&dependent, slot, (proposer + 1) % 64, &wish, limit).expect("preferences");
-    assert_eq!(hear(&mut bench, Topic::Preferences, &foreign), Some(Ruling::Reject));
-    assert_eq!(hear(&mut bench, Topic::Preferences, &bent(&preferences, 100)), Some(Ruling::Reject));
-    assert_eq!(hear(&mut bench, Topic::Preferences, &preferences), Some(Ruling::Accept));
-    assert_eq!(hear(&mut bench, Topic::Preferences, &preferences), Some(Ruling::Ignore));
-    let forged = bench.maker.bid(&head, slot, (0, 1, 1_000_000_000), true, &wish, limit, 0xb1).expect("a bid");
-    assert_eq!(hear(&mut bench, Topic::Bid, &forged), Some(Ruling::Reject));
-    let elsewhere = bench.maker.bid(&head, slot, builder, true, &[0x98; 20], limit, 0xb1).expect("a bid");
-    assert_eq!(hear(&mut bench, Topic::Bid, &elsewhere), Some(Ruling::Ignore));
-    let unknown = bench.maker.bid(&head, slot, (5, 0, 1_000_000_000), true, &wish, limit, 0xb1).expect("a bid");
-    assert_eq!(hear(&mut bench, Topic::Bid, &unknown), Some(Ruling::Reject));
-    let greedy = bench.maker.bid(&head, slot, (0, 0, 9_500_000_000), true, &wish, limit, 0xb1).expect("a bid");
-    assert_eq!(hear(&mut bench, Topic::Bid, &greedy), Some(Ruling::Ignore));
-    assert_eq!(hear(&mut bench, Topic::Bid, &bid), Some(Ruling::Accept));
-    let lower = bench.maker.bid(&head, slot, (0, 0, 500_000_000), true, &wish, limit, 0xb2).expect("a bid");
-    assert_eq!(hear(&mut bench, Topic::Bid, &lower), Some(Ruling::Ignore));
-    let higher = bench.maker.bid(&head, slot, (0, 0, 2_000_000_000), true, &wish, limit, 0xb3).expect("a bid");
-    assert_eq!(hear(&mut bench, Topic::Bid, &higher), Some(Ruling::Accept));
     for slot in 37..=41 {
         bench.at(slot, 500);
         let mut with = bench.maker.honest(&head, slot, &Who::All).expect("votes");
@@ -2325,6 +2263,10 @@ fn a_builder_that_came_by_deposit_bids_by_gossip_and_its_block_and_payload_are_f
     bench.stop();
     bench.start(false);
     assert_eq!(bench.node.sight(), before);
+}
+
+fn nobody() -> Senders {
+    Senders { blocks: 0, columns: Vec::new(), envelopes: Vec::new() }
 }
 
 enum Chore {
@@ -2354,36 +2296,42 @@ impl Watch {
         let settings = beaconnet::Settings { network: network.clone(), bootnodes: Vec::new(), target_peers: 4, discovery: false, custody_groups: 0, standing, bounds: beaconnet::Bounds::USUAL };
         let mut net = beaconnet::BeaconNet::new(settings, &[seed; 32], now).expect("a network node");
         net.swarm().add_static_peer(None, [127, 0, 0, 1], peer);
-        let handle = beaconservice::Handle::start(net, ([127, 0, 0, 1], 0), Some(([127, 0, 0, 1], 0)), 4_096, 1 << 26).expect("its sockets");
+        let wires = clnet::reactor::Wires::new(net, ([127, 0, 0, 1], 0), Some(([127, 0, 0, 1], 0))).expect("its sockets");
         let (chores, inbox) = std::sync::mpsc::channel();
-        let thread = std::thread::spawn(move || Watch::run(handle, inbox));
+        let thread = std::thread::spawn(move || Watch::run(wires, inbox));
         Watch { chores, thread: Some(thread) }
     }
 
-    fn run(mut handle: beaconservice::Handle, inbox: std::sync::mpsc::Receiver<Chore>) {
-        use beaconnet::service::Do;
+    fn run(mut wires: clnet::reactor::Wires<beaconnet::BeaconNet>, inbox: std::sync::mpsc::Receiver<Chore>) {
+        use clnet::reactor::clock;
         use std::time::{Duration, Instant};
         let mut asked = 0u64;
         let mut looking: Option<Looking> = None;
         loop {
             match inbox.try_recv() {
                 Ok(Chore::Publish(bytes)) => {
-                    handle.send(Do::Publish { kind: beaconnet::Kind::Block, bytes });
+                    wires.node_mut().publish(beaconnet::Kind::Block, bytes.as_slice(), clock());
                 }
                 Ok(Chore::Holds(root, within, answer)) => looking = Some(Looking { root, until: Instant::now() + within, answer, flying: None, next: Instant::now() }),
                 Ok(Chore::Stop) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    handle.stop();
+                    wires.node_mut().farewell(clock());
+                    for _ in 0..20 {
+                        wires.run_once(20);
+                    }
+                    wires.shutdown();
                     return;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
-            for out in handle.wait(64, 10) {
+            wires.node_mut().flush();
+            wires.run_once(10);
+            for out in wires.node_mut().take_outs() {
                 match out {
                     beaconnet::Out::Question { ticket, .. } => {
-                        handle.send(Do::Answer { ticket, reply: beaconnet::Reply::Chunks { chunks: Vec::new(), last: true } });
+                        wires.node_mut().answer(ticket, beaconnet::Reply::Chunks { chunks: Vec::new(), last: true }, clock());
                     }
                     beaconnet::Out::Arrival { ticket, .. } => {
-                        handle.send(Do::Verdict { ticket, outcome: gossipsub::Validation::Ignore });
+                        wires.node_mut().verdict(ticket, gossipsub::Validation::Ignore, clock());
                     }
                     beaconnet::Out::Answered { id, chunks, .. } => {
                         if looking.as_ref().is_some_and(|one| one.flying.is_some_and(|flying| flying.0 == id)) {
@@ -2412,7 +2360,7 @@ impl Watch {
                 } else if one.flying.is_none() && now >= one.next {
                     asked += 1;
                     one.flying = Some((asked, now));
-                    handle.send(Do::Ask { id: asked, asked: Asked::BlocksByRoot { roots: vec![one.root] }, preferred: Vec::new(), avoid: Vec::new(), budget: 1 << 22 });
+                    let _ = wires.node_mut().ask(asked, Asked::BlocksByRoot { roots: vec![one.root] }, &[], &[], 1 << 22, clock());
                 }
             }
         }
@@ -2454,16 +2402,14 @@ fn whole(network: &Network, folder: &str, state: &str, port: u16, statics: &[u16
         name: "pair",
         chain_id: CHAIN,
         folder: folder.to_string(),
-        sources: vec![state.to_string()],
-        blocks_from: String::new(),
+        state: Some(state.to_string()),
         port,
         peers: 4,
-        api: None,
         statics: statics.iter().map(|port| ([127, 0, 0, 1], *port)).collect(),
     };
     let full = crate::beacon_full::Full::start(wish, None).expect("a whole client");
     let last = beacon::follow::Confirmed { hash: [0; 32], slot: vouched.0, beacon_root: vouched.1, signers: 0 };
-    full.hear(&crate::consensus::Sight::Head(lightclient::HeadEvent::Finalized(last)));
+    full.ear.hear(&crate::consensus::Sight::Head(lightclient::HeadEvent::Finalized(last)));
     listening(port);
     full
 }
@@ -2501,11 +2447,11 @@ fn a_second_client_syncs_from_the_first_follows_it_by_gossip_and_serves_it_when_
     let ahead = network.slot_at(crate::beacon_chain::unix_ms());
     assert!(ahead >= PAST && ahead < AWAY - 4, "slot {ahead}");
     for slot in 1..=ahead {
-        first.events.send(Event::Block(maker.signed(&root_of(slot)).to_vec())).expect("the first client listens");
+        first.ear.events.send(Event::Block(maker.signed(&root_of(slot)).to_vec())).expect("the first client listens");
     }
     let mut watch_first = Watch::start(&network, 0xa1, first_port);
     assert!(watch_first.holds(&root_of(ahead), Duration::from_secs(15)), "the first client has the chain");
-    let second = whole(&network, &second_folder, &second_state, second_port, &[first_port], (24, root_of(24)));
+    let mut second = whole(&network, &second_folder, &second_state, second_port, &[first_port], (24, root_of(24)));
     let mut watch_second = Watch::start(&network, 0xa2, second_port);
     let mut by_gossip = (0, 0);
     for slot in ahead + 1..=LAST {
@@ -2551,5 +2497,5 @@ fn a_second_client_syncs_from_the_first_follows_it_by_gossip_and_serves_it_when_
     let _ = std::fs::remove_dir_all(&base);
 }
 
-#[path = "beacon_walk.rs"]
+#[path = "tests/beacon_walk.rs"]
 mod walk;

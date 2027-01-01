@@ -1,13 +1,1 @@
-from RattleGenerated.Prelude use ThisTarget
-mod proofs ⦃this_target : ThisTarget⦄ where
-
-from Rattle.annals.crate.needs use chart-impl-Annals-hold-lock-allowed-goal, writer-impl-Writer-write-on_disk-allowed-goal
-from Rattle.annals.specs use relocked
-
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
-
-pub chart-impl-Annals-hold-lock-allowed {𝓁} : chart-impl-Annals-hold-lock-allowed-goal {𝓁}
-chart-impl-Annals-hold-lock-allowed known = λ _. relocked
-
-pub writer-impl-Writer-write-on_disk-allowed {𝓁} : writer-impl-Writer-write-on_disk-allowed-goal {𝓁}
-writer-impl-Writer-write-on_disk-allowed generics known = λ _. relocked

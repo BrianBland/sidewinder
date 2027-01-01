@@ -8,13 +8,11 @@ use crate::gas::{
     amsterdam_sstore, call_gas, copy_cost, create_cost, Meter, ACCOUNT_WRITE, CODE_COPY, COLD_ACCOUNT, COLD_SLOAD,
     CREATE_ACCESS, NEW_ACCOUNT_STATE, SSTORE_SENTRY, VALUE_CALL, WARM_ACCESS,
 };
-use crate::host::{access_held, copy_padded, CallKind, CallRequest, CreateRequest, Frame, Step, STACK_LIMIT};
+use crate::host::{access_account, access_slot, copy_padded, CallKind, CallRequest, CreateRequest, Frame, Step, STACK_LIMIT};
 use crate::journal::Journal;
 use crate::opcode::OpInfo;
 use crate::precompile::{NativeSet, PrecompileSet};
-use crate::runahead::{run_ahead, Backdrop, Rules, Stall};
-use crate::types::{address_to_word, word_to_address, Address, Database, Env, HaltReason, Log, Spec};
-use step::memory::memory_region;
+use crate::types::{address_to_word, word_to_address, Address, Database, HaltReason, Log, Spec};
 use step::stack::{peek, poke, poke_low};
 
 pub const OPERAND: u8 = 0x0c;
@@ -32,30 +30,25 @@ const TRANSFER_TOPIC: [u8; 32] = [
 ];
 
 #[inline(always)]
-#[never_panics]
 pub fn is_outer(op: u8) -> bool {
     matches!(op, FIRST_OUTER..=LAST_OUTER)
 }
 
 #[inline]
-#[never_panics]
 pub fn plain_of(op: u8) -> u8 {
     if op >= FIRST_OUTER && op <= LAST_OUTER { OUTER[(op - FIRST_OUTER) as usize] } else { op }
 }
 
-#[never_panics]
 fn outer_of(op: u8) -> Option<u8> {
     OUTER.iter().position(|plain| *plain == op).map(|at| FIRST_OUTER + at as u8)
 }
 
 #[inline(always)]
-#[never_panics]
 pub fn takes_operand(op: u8) -> bool {
     matches!(op, 0xe6..=0xe8)
 }
 
 #[inline]
-#[never_panics]
 pub fn single(operand: u8) -> Option<usize>
     ensures { (d : _) → result ≡ Some d → (1 ≤ d) × (d ≤ 235) }
 {
@@ -63,7 +56,6 @@ pub fn single(operand: u8) -> Option<usize>
 }
 
 #[inline]
-#[never_panics]
 pub fn pair(operand: u8) -> Option<(usize, usize)>
     ensures { (u : _) (l : _) → result ≡ Some (u, l) → (1 ≤ u) × (u < l) × (l ≤ 29) }
 {
@@ -80,12 +72,10 @@ pub fn pair(operand: u8) -> Option<(usize, usize)>
 }
 
 #[inline]
-#[never_panics]
 fn lawful(op: u8, operand: u8) -> bool {
     if op == 0xe8 { pair(operand).is_some() } else { single(operand).is_some() }
 }
 
-#[never_panics]
 pub fn rendered(padded: &[u8], len: usize, table: &[OpInfo; 256]) -> Vec<u8>
     ensures { length result ≡ length padded.now }
     ensures tail_zeros {
@@ -125,14 +115,12 @@ pub fn rendered(padded: &[u8], len: usize, table: &[OpInfo; 256]) -> Vec<u8>
     out
 }
 
-#[never_panics]
 pub fn reading_table(table: &[OpInfo; 256]) -> [OpInfo; 256] {
     let mut reading = *table;
     reading[OPERAND as usize] = OpInfo { gas: 0, pops: 0, pushes: 0, valid: true };
     reading
 }
 
-#[never_panics]
 pub fn moves_of(op: u8, operand: u8, sp: usize) -> Result<(usize, usize), HaltReason>
     ensures {
         (u : _) (l : _) → result ≡ Ok (u, l)
@@ -142,10 +130,7 @@ pub fn moves_of(op: u8, operand: u8, sp: usize) -> Result<(usize, usize), HaltRe
     }
 {
     let moves = if op == 0xe8 { pair(operand) } else { single(operand).map(|depth| (0, depth)) };
-    let (upper, lower) = match moves {
-        Some(moves) => moves,
-        None => return Err(HaltReason::InvalidOpcode),
-    };
+    let (upper, lower) = moves.ok_or(HaltReason::InvalidOpcode)?;
     let extra = (op != 0xe6) as usize;
     if sp < extra || sp - extra < lower {
         return Err(HaltReason::StackUnderflow);
@@ -156,7 +141,6 @@ pub fn moves_of(op: u8, operand: u8, sp: usize) -> Result<(usize, usize), HaltRe
     Ok((upper, lower))
 }
 
-#[never_panics]
 pub fn shuffle(op: u8, operand: u8, stack: &mut [U256; STACK_LIMIT], sp: usize) -> Result<usize, HaltReason> {
     if sp > STACK_LIMIT {
         return Err(HaltReason::StackOverflow);
@@ -171,7 +155,6 @@ pub fn shuffle(op: u8, operand: u8, stack: &mut [U256; STACK_LIMIT], sp: usize) 
     Ok(sp)
 }
 
-#[never_panics]
 pub fn transfer_log(from: &Address, to: &Address, value: U256) -> Log {
     Log {
         address: LOG_ADDRESS,
@@ -190,13 +173,11 @@ pub fn overflows<D: Database>(journal: &Journal<D>, heir: usize, value: U256) ->
 
 impl Frame {
     #[inline(always)]
-    #[never_panics]
     pub fn meter(&self) -> Meter {
         Meter { gas: self.gas, reserve: self.reserve }
     }
 
     #[inline(always)]
-    #[never_panics]
     pub fn put_meter(&mut self, meter: Meter)
         ensures base { (self.new.memory_base ≡ self.old.memory_base) × (self.new.input_offset ≡ self.old.input_offset) × (self.new.input_len ≡ self.old.input_len) × (self.new.account ≡ self.old.account) }
     {
@@ -205,7 +186,6 @@ impl Frame {
     }
 
     #[inline(always)]
-    #[never_panics]
     fn pay(&mut self, amount: u64) -> Result<(), Step>
         ensures base { (self.new.memory_base ≡ self.old.memory_base) × (self.new.input_offset ≡ self.old.input_offset) × (self.new.input_len ≡ self.old.input_len) × (self.new.account ≡ self.old.account) }
     {
@@ -217,7 +197,6 @@ impl Frame {
     }
 
     #[inline(always)]
-    #[never_panics]
     pub fn pay_state(&mut self, amount: u64) -> Result<(), Step>
         ensures base { (self.new.memory_base ≡ self.old.memory_base) × (self.new.input_offset ≡ self.old.input_offset) × (self.new.input_len ≡ self.old.input_len) × (self.new.account ≡ self.old.account) }
     {
@@ -264,95 +243,26 @@ impl Frame {
     }
 }
 
-pub struct Scene<'a, 'b, D, P, N> {
+pub struct Scene<'a, D, P, N> {
     pub frame: &'a mut Frame,
     pub stack: &'a mut [U256; STACK_LIMIT],
     pub memory: &'a mut Vec<u8>,
-    pub return_data: &'a [u8],
     pub journal: &'a mut Journal<D>,
-    pub env: &'a Env,
     pub spec: &'a Spec,
     pub table: &'a [OpInfo; 256],
     pub precompiles: &'a P,
     pub natives: &'a N,
-    pub backdrop: &'a mut Backdrop<'b>,
 }
 
-impl<'a, 'b, D: Database, P: PrecompileSet, N: NativeSet> Scene<'a, 'b, D, P, N> {
-    #[cold]
-    #[never_panics]
-    fn ahead(&mut self, owed: u64)
-        requires { owed ≤ self.old.frame.old.gas }
+impl<'a, D: Database, P: PrecompileSet, N: NativeSet> Scene<'a, D, P, N> {
+    fn reach(&mut self, address: &Address) -> Option<(usize, u64)>
+        ensures cost_range { (a : _) (c : _) → result ≡ Some (a, c) → 100 ≤ c }
         ensures kept { (self.new.memory.old ≡ self.old.memory.old) × (self.new.memory.new ≡ self.old.memory.new) × (self.new.frame.new ≡ self.old.frame.new) × (self.new.frame.old.memory_base ≡ self.old.frame.old.memory_base) × (self.new.frame.old.input_offset ≡ self.old.frame.old.input_offset) × (self.new.frame.old.input_len ≡ self.old.frame.old.input_len) × (self.new.frame.old.account ≡ self.old.frame.old.account) × (length self.old.journal.old.world.accounts ≤ length self.new.journal.old.world.accounts) × (self.new.journal.new ≡ self.old.journal.new) }
     {
-        run_ahead(
-            Stall {
-                frame: self.frame,
-                pc: self.frame.pc.wrapping_sub(1),
-                sp: self.frame.sp,
-                gas: self.frame.gas - owed,
-                stack: self.stack,
-                memory: self.memory.as_slice(),
-                return_data: self.return_data,
-            },
-            self.journal,
-            Rules { env: self.env, spec: self.spec, table: self.table, precompiles: self.precompiles, natives: self.natives },
-            self.backdrop,
-        )
+        let (account, cost) = access_account(self.journal, self.precompiles, self.natives, address)?;
+        Some((account, if cost == WARM_ACCESS { WARM_ACCESS } else { COLD_ACCOUNT }))
     }
 
-    #[never_panics]
-    fn reach(&mut self, address: &Address, owed: u64) -> Option<(usize, u64, bool)>
-        requires { owed ≤ self.old.frame.old.gas }
-        ensures cost_range { (a : _) (c : _) (s : _) → result ≡ Some (a, c, s) → 100 ≤ c }
-        ensures kept { (self.new.memory.old ≡ self.old.memory.old) × (self.new.memory.new ≡ self.old.memory.new) × (self.new.frame.new ≡ self.old.frame.new) × (self.new.frame.old.memory_base ≡ self.old.frame.old.memory_base) × (self.new.frame.old.input_offset ≡ self.old.frame.old.input_offset) × (self.new.frame.old.input_len ≡ self.old.frame.old.input_len) × (self.new.frame.old.account ≡ self.old.frame.old.account) × (length self.old.journal.old.world.accounts ≤ length self.new.journal.old.world.accounts) × (self.new.journal.new ≡ self.old.journal.new) }
-    {
-        let mut stalled = false;
-        let account = match self.journal.held_account(address) {
-            Some(account) => account,
-            None => {
-                if self.journal.db.stalls(address, None) {
-                    self.ahead(owed);
-                    stalled = true;
-                }
-                if self.journal.account_count() >= u32::MAX as usize {
-                    return None;
-                }
-                self.journal.fetch_account(address)
-            }
-        };
-        let cost = access_held(self.journal, self.precompiles, self.natives, account, address);
-        Some((account, if cost == WARM_ACCESS { WARM_ACCESS } else { COLD_ACCOUNT }, stalled))
-    }
-
-    #[never_panics]
-    fn reach_slot(&mut self, key: U256) -> Option<(usize, bool)>
-        ensures has_slot { (slot : _) (stalled : _) → result ≡ Some (slot, stalled) → specs.HasSlot self.new.frame.old.account slot self.new.journal.old.world }
-        ensures kept { (self.new.memory.old ≡ self.old.memory.old) × (self.new.memory.new ≡ self.old.memory.new) × (self.new.frame.new ≡ self.old.frame.new) × (self.new.frame.old.memory_base ≡ self.old.frame.old.memory_base) × (self.new.frame.old.input_offset ≡ self.old.frame.old.input_offset) × (self.new.frame.old.input_len ≡ self.old.frame.old.input_len) × (self.new.frame.old.account ≡ self.old.frame.old.account) × (length self.old.journal.old.world.accounts ≤ length self.new.journal.old.world.accounts) × (self.new.journal.new ≡ self.old.journal.new) }
-    {
-        if self.frame.account >= self.journal.account_count() {
-            return None;
-        }
-        let mut stalled = false;
-        let slot = match self.journal.held_slot(self.frame.account, key) {
-            Some(slot) => slot,
-            None => {
-                if self.journal.slot_stalls(self.frame.account, key) {
-                    self.ahead(0);
-                    stalled = true;
-                }
-                if self.frame.account >= self.journal.account_count()
-                    || self.journal.slot_count(self.frame.account) >= u32::MAX as usize
-                {
-                    return None;
-                }
-                self.journal.fetch_slot(self.frame.account, key)
-            }
-        };
-        Some((slot, stalled))
-    }
-
-    #[never_panics]
     fn region(&mut self, offset: U256, len: U256) -> Result<(usize, usize), Step>
         ensures in_bounds { (s : _) (l : _) → result ≡ Ok (s, l) → s + l ≤ length self.new.memory.old }
         ensures aligned {
@@ -379,20 +289,16 @@ impl<'a, 'b, D: Database, P: PrecompileSet, N: NativeSet> Scene<'a, 'b, D, P, N>
         }
     }
 
-    #[never_panics]
-    fn look(&mut self, extra: u64) -> Result<(usize, bool), Step>
+    fn look(&mut self, extra: u64) -> Result<usize, Step>
         ensures kept { (self.new.memory.old ≡ self.old.memory.old) × (self.new.memory.new ≡ self.old.memory.new) × (self.new.frame.new ≡ self.old.frame.new) × (self.new.frame.old.memory_base ≡ self.old.frame.old.memory_base) × (self.new.frame.old.input_offset ≡ self.old.frame.old.input_offset) × (self.new.frame.old.input_len ≡ self.old.frame.old.input_len) × (self.new.frame.old.account ≡ self.old.frame.old.account) × (length self.old.journal.old.world.accounts ≤ length self.new.journal.old.world.accounts) × (self.new.journal.new ≡ self.old.journal.new) }
     {
         let address = word_to_address(peek(self.stack, self.frame.sp, 1));
-        let Some((account, cost, stalled)) = self.reach(&address, 0) else {
-            return Err(Step::Astray);
-        };
+        let (account, cost) = self.reach(&address).ok_or(Step::Astray)?;
         self.frame.pay(cost.saturating_add(extra))?;
-        Ok((account, stalled))
+        Ok(account)
     }
 
-    #[never_panics]
-    fn act(&mut self, op: u8) -> Result<bool, Step>
+    fn act(&mut self, op: u8) -> Result<(), Step>
         ensures aligned {
             self.old.frame.old.memory_base ≤ length self.old.memory.old
                 → (length self.old.memory.old - self.old.frame.old.memory_base) % 32 ≡ 0
@@ -411,25 +317,25 @@ impl<'a, 'b, D: Database, P: PrecompileSet, N: NativeSet> Scene<'a, 'b, D, P, N>
         let sp = self.frame.sp;
         match op {
             0x31 => {
-                let (account, stalled) = self.look(0)?;
+                let account = self.look(0)?;
                 if account >= self.journal.account_count() {
                     return Err(Step::Astray);
                 }
                 self.journal.note_account(account);
                 poke(self.stack, sp, 1, self.journal.balance(account));
-                Ok(stalled)
+                Ok(())
             }
             0x3b => {
-                let (account, stalled) = self.look(CODE_COPY)?;
+                let account = self.look(CODE_COPY)?;
                 if account >= self.journal.account_count() {
                     return Err(Step::Astray);
                 }
                 self.journal.note_account(account);
                 poke_low(self.stack, sp, 1, self.journal.code(account).len() as u64);
-                Ok(stalled)
+                Ok(())
             }
             0x3c => {
-                let (account, stalled) = self.look(CODE_COPY)?;
+                let account = self.look(CODE_COPY)?;
                 let (start, len) = self.region(peek(self.stack, sp, 2), peek(self.stack, sp, 4))?;
                 if account >= self.journal.account_count() {
                     return Err(Step::Astray);
@@ -438,14 +344,12 @@ impl<'a, 'b, D: Database, P: PrecompileSet, N: NativeSet> Scene<'a, 'b, D, P, N>
                 self.journal.note_account(account);
                 let code = self.journal.code(account);
                 copy_padded(self.memory, start, len, code.bytes(), peek(self.stack, sp, 3));
-                let Some(next_sp) = sp.checked_sub(4) else {
-                    return Err(Step::Astray);
-                };
+                let next_sp = sp.checked_sub(4).ok_or(Step::Astray)?;
                 self.frame.sp = next_sp;
-                Ok(stalled)
+                Ok(())
             }
             0x3f => {
-                let (account, stalled) = self.look(0)?;
+                let account = self.look(0)?;
                 if account >= self.journal.account_count() {
                     return Err(Step::Astray);
                 }
@@ -455,16 +359,14 @@ impl<'a, 'b, D: Database, P: PrecompileSet, N: NativeSet> Scene<'a, 'b, D, P, N>
                 } else {
                     poke(self.stack, sp, 1, U256::from_be_bytes(&self.journal.code_hash(account)));
                 }
-                Ok(stalled)
+                Ok(())
             }
             0x54 => {
                 let key = peek(self.stack, sp, 1);
-                let Some((place, stalled)) = self.reach_slot(key) else {
-                    return Err(Step::Astray);
-                };
+                let place = access_slot(self.journal, self.frame.account, key).ok_or(Step::Astray)?;
                 let value = self.frame.read_slot(self.journal, place, key)?;
                 poke(self.stack, sp, 1, value);
-                Ok(stalled)
+                Ok(())
             }
             0x55 => self.store(),
             0xf0 | 0xf5 => self.create(op),
@@ -473,8 +375,7 @@ impl<'a, 'b, D: Database, P: PrecompileSet, N: NativeSet> Scene<'a, 'b, D, P, N>
         }
     }
 
-    #[never_panics]
-    fn store(&mut self) -> Result<bool, Step>
+    fn store(&mut self) -> Result<(), Step>
         ensures kept { (self.new.memory.old ≡ self.old.memory.old) × (self.new.memory.new ≡ self.old.memory.new) × (self.new.frame.new ≡ self.old.frame.new) × (self.new.frame.old.memory_base ≡ self.old.frame.old.memory_base) × (self.new.frame.old.input_offset ≡ self.old.frame.old.input_offset) × (self.new.frame.old.input_len ≡ self.old.frame.old.input_len) × (self.new.frame.old.account ≡ self.old.frame.old.account) × (length self.old.journal.old.world.accounts ≤ length self.new.journal.old.world.accounts) × (self.new.journal.new ≡ self.old.journal.new) }
     {
         if self.frame.is_static {
@@ -485,19 +386,14 @@ impl<'a, 'b, D: Database, P: PrecompileSet, N: NativeSet> Scene<'a, 'b, D, P, N>
         }
         let sp = self.frame.sp;
         let (key, value) = (peek(self.stack, sp, 1), peek(self.stack, sp, 2));
-        let Some((place, stalled)) = self.reach_slot(key) else {
-            return Err(Step::Astray);
-        };
+        let place = access_slot(self.journal, self.frame.account, key).ok_or(Step::Astray)?;
         self.frame.write_slot(self.journal, place, key, value)?;
-        let Some(next_sp) = sp.checked_sub(2) else {
-            return Err(Step::Astray);
-        };
+        let next_sp = sp.checked_sub(2).ok_or(Step::Astray)?;
         self.frame.sp = next_sp;
-        Ok(stalled)
+        Ok(())
     }
 
-    #[never_panics]
-    fn create(&mut self, op: u8) -> Result<bool, Step>
+    fn create(&mut self, op: u8) -> Result<(), Step>
         ensures aligned {
             self.old.frame.old.memory_base ≤ length self.old.memory.old
                 → (length self.old.memory.old - self.old.frame.old.memory_base) % 32 ≡ 0
@@ -524,16 +420,13 @@ impl<'a, 'b, D: Database, P: PrecompileSet, N: NativeSet> Scene<'a, 'b, D, P, N>
         let (start, len) = self.region(peek(self.stack, sp, 2), size)?;
         self.frame.pay(CREATE_ACCESS.saturating_add(create_cost(len as u64, true, op == 0xf5)))?;
         let salt = if op == 0xf5 { Some(peek(self.stack, sp, 4)) } else { None };
-        let Some(next_sp) = sp.checked_sub(if op == 0xf5 { 4 } else { 3 }) else {
-            return Err(Step::Astray);
-        };
+        let next_sp = sp.checked_sub(if op == 0xf5 { 4 } else { 3 }).ok_or(Step::Astray)?;
         self.frame.sp = next_sp;
         let value = peek(self.stack, sp, 1);
         Err(Step::Create(CreateRequest { gas_limit: 0, value, initcode_offset: start, initcode_len: len, salt }))
     }
 
-    #[never_panics]
-    fn call(&mut self, op: u8) -> Result<bool, Step>
+    fn call(&mut self, op: u8) -> Result<(), Step>
         ensures aligned {
             self.old.frame.old.memory_base ≤ length self.old.memory.old
                 → (length self.old.memory.old - self.old.frame.old.memory_base) % 32 ≡ 0
@@ -554,18 +447,14 @@ impl<'a, 'b, D: Database, P: PrecompileSet, N: NativeSet> Scene<'a, 'b, D, P, N>
         let target = word_to_address(peek(self.stack, sp, 2));
         let has_value = op == 0xf1 || op == 0xf2;
         let value = if has_value { peek(self.stack, sp, 3) } else { U256::ZERO };
-        let Some(top) = sp.checked_sub(if has_value { 3 } else { 2 }) else {
-            return Err(Step::Astray);
-        };
+        let top = sp.checked_sub(if has_value { 3 } else { 2 }).ok_or(Step::Astray)?;
         let moves = !value.is_zero();
         if op == 0xf1 && self.frame.is_static && moves {
             return Err(Step::Halt(HaltReason::WriteProtection));
         }
         let (input_offset, input_len) = self.region(peek(self.stack, top, 1), peek(self.stack, top, 2))?;
         let (return_offset, return_len) = self.region(peek(self.stack, top, 3), peek(self.stack, top, 4))?;
-        let Some((account, access, _)) = self.reach(&target, 0) else {
-            return Err(Step::Astray);
-        };
+        let (account, access) = self.reach(&target).ok_or(Step::Astray)?;
         if account >= self.journal.account_count() {
             return Err(Step::Astray);
         }
@@ -576,9 +465,7 @@ impl<'a, 'b, D: Database, P: PrecompileSet, N: NativeSet> Scene<'a, 'b, D, P, N>
         self.journal.note_account(account);
         let mut code_address = target;
         if let Some(delegate) = self.journal.code(account).delegation_target() {
-            let Some((place, access, _)) = self.reach(&delegate, cost - WARM_ACCESS) else {
-                return Err(Step::Astray);
-            };
+            let (place, access) = self.reach(&delegate).ok_or(Step::Astray)?;
             if place >= self.journal.account_count() {
                 return Err(Step::Astray);
             }
@@ -598,9 +485,7 @@ impl<'a, 'b, D: Database, P: PrecompileSet, N: NativeSet> Scene<'a, 'b, D, P, N>
             self.frame.pay_state(NEW_ACCOUNT_STATE)?;
         }
         let (debit, gas_limit) = call_gas(self.frame.gas, requested.as_u64_saturating(), moves);
-        let Some(next_sp) = top.checked_sub(4) else {
-            return Err(Step::Astray);
-        };
+        let next_sp = top.checked_sub(4).ok_or(Step::Astray)?;
         self.frame.gas -= debit;
         self.frame.sp = next_sp;
         let kind = match op {
@@ -623,8 +508,7 @@ impl<'a, 'b, D: Database, P: PrecompileSet, N: NativeSet> Scene<'a, 'b, D, P, N>
         }))
     }
 
-    #[never_panics]
-    fn end(&mut self) -> Result<bool, Step>
+    fn end(&mut self) -> Result<(), Step>
         ensures kept { (self.new.memory.old ≡ self.old.memory.old) × (self.new.memory.new ≡ self.old.memory.new) × (self.new.frame.new ≡ self.old.frame.new) × (self.new.frame.old.memory_base ≡ self.old.frame.old.memory_base) × (self.new.frame.old.input_offset ≡ self.old.frame.old.input_offset) × (self.new.frame.old.input_len ≡ self.old.frame.old.input_len) × (self.new.frame.old.account ≡ self.old.frame.old.account) × (length self.old.journal.old.world.accounts ≤ length self.new.journal.old.world.accounts) × (self.new.journal.new ≡ self.old.journal.new) }
     {
         if self.frame.is_static {
@@ -632,9 +516,7 @@ impl<'a, 'b, D: Database, P: PrecompileSet, N: NativeSet> Scene<'a, 'b, D, P, N>
         }
         let sp = self.frame.sp;
         let heir = word_to_address(peek(self.stack, sp, 1));
-        let Some((account, access, _)) = self.reach(&heir, 0) else {
-            return Err(Step::Astray);
-        };
+        let (account, access) = self.reach(&heir).ok_or(Step::Astray)?;
         self.frame.pay(5000u64.saturating_add(if access == COLD_ACCOUNT { COLD_ACCOUNT } else { 0 }))?;
         let own = self.frame.account;
         if account >= self.journal.account_count() || own >= self.journal.account_count() {
@@ -653,17 +535,14 @@ impl<'a, 'b, D: Database, P: PrecompileSet, N: NativeSet> Scene<'a, 'b, D, P, N>
             self.journal.log(transfer_log(&self.frame.address, &heir, balance));
         }
         self.journal.bequeath(own, account);
-        let Some(next_sp) = sp.checked_sub(1) else {
-            return Err(Step::Astray);
-        };
+        let next_sp = sp.checked_sub(1).ok_or(Step::Astray)?;
         self.frame.sp = next_sp;
         Err(Step::Stop)
     }
 }
 
 #[inline(never)]
-#[never_panics]
-pub fn act<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool>(outer: u8, scene: &mut Scene<'_, '_, D, P, N>) -> Option<Step>
+pub fn act<D: Database, P: PrecompileSet, N: NativeSet>(outer: u8, scene: &mut Scene<'_, D, P, N>) -> Option<Step>
     ensures aligned {
         scene.old.frame.old.memory_base ≤ length scene.old.memory.old
             → (length scene.old.memory.old - scene.old.frame.old.memory_base) % 32 ≡ 0
@@ -683,8 +562,5 @@ pub fn act<D: Database, P: PrecompileSet, N: NativeSet, const LEARN: bool>(outer
     if scene.frame.sp < scene.table[op as usize].pops as usize {
         return Some(Step::Halt(HaltReason::StackUnderflow));
     }
-    match scene.act(op) {
-        Ok(stalled) => if stalled && !LEARN { Some(Step::Resume) } else { None },
-        Err(step) => Some(step),
-    }
+    scene.act(op).err()
 }
