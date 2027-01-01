@@ -165,9 +165,14 @@ pub struct State<R: Row> {
     pub cuts: u64,
     pub presses: u64,
     pub doomed: Vec<u64>,
+    pub pressing: bool,
 }
 
 impl<R: Row> State<R> {
+    pub fn unpressed(&self) -> usize {
+        self.parts.iter().filter(|part| part.is_to_press()).count()
+    }
+
     pub fn cut_to(&mut self, from: u64) {
         for part in self.parts.iter_mut() {
             part.cut(from);
@@ -425,6 +430,10 @@ impl<R: Row> Log<R> {
 
     pub fn size(&self) -> u64 {
         self.hold().size()
+    }
+
+    pub fn unpressed(&self) -> usize {
+        self.hold().unpressed()
     }
 
     pub fn waiting(&self) -> usize {

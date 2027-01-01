@@ -102,6 +102,10 @@ impl Annals {
         Presser::new(Arc::clone(&self.log))
     }
 
+    pub fn unpressed(&self) -> usize {
+        self.log.unpressed()
+    }
+
     pub fn waiting(&self) -> usize {
         self.log.waiting()
     }

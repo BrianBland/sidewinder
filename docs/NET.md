@@ -36,7 +36,7 @@ Source of the Sepolia signer, bootnodes and fork times: base/base `crates/common
 
 - gossipsub (`gossipsub::Config::OP_STACK`, equal to base/base `default_config_builder`): D 8, Dlo 6, Dhi 12, Dout 2, Dlazy 6, gossip factor 25 %, heartbeat 500 ms, history 12/3, seen TTL 120 s, prune backoff 60 s, max transmit 10 MiB, penalty threshold 10.
 - clnet dialing: target 30, max 40, 8 concurrent dials, dial timeout 8 s, handshake timeout 15 s, redial backoff 120 s doubling to 1 h, 45 s doubling to 15 min, with jitter, when a peer accepts then sends yamux GoAway(normal) within 30 s, and none of these peers is dialed while 12 are connected, until 8 are left, random lookup every 2 s below target (60 s at target).
-- elnet: target 16 peers, max 25, 16 dials, status wait 1.5 s, ping 15 s, retry 20 s x attempts, but a node that has no peer left dials one that worked before every 20 s, even if it had put it aside; a banned peer stays away. Many peers have pruned old blocks. While blocks are fetched that a peer does not have, it does not count towards the target, and all but 4 such peers give up their place when all places are taken.
+- elnet: target 16 peers, max 25, 64 dials at once until half the target is there and then 16, an address never tried before one that did not answer, status wait 1.5 s, ping 15 s, retry 20 s x attempts, but a node that has no peer left dials one that worked before every 20 s, even if it had put it aside; a banned peer stays away. Many peers have pruned old blocks. While blocks are fetched that a peer does not have, it does not count towards the target, and all but 4 such peers give up their place when all places are taken.
 
 ## Fetching blocks
 

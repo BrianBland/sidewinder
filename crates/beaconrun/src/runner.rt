@@ -891,7 +891,8 @@ impl<D: Disk, C: Clock, O: Outside<D>> Runner<D, C, O> {
         let Some(sent) = self.judge.envelope_of(&bytes) else { return Ok(()) };
         let (root, slot) = (sent.root, sent.slot);
         let blobs = gossiprules::Chain::commitments(self.chain.facts(), &root).map(<[u8]>::len);
-        if blobs.is_some_and(|blobs| !self.columns.here(&root, slot, blobs)) {
+        let first = self.chain.facts().first_slot(self.chain.finalized().epoch);
+        if slot > first && blobs.is_some_and(|blobs| !self.columns.here(&root, slot, blobs)) {
             self.lack(root);
             drop(self.waiting.woken(&Until::Data(root)));
             drop(self.waiting.put(Until::Data(root), bytes.len(), self.clock.now_ms().saturating_add(PATIENCE_MS), bytes));

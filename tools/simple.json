@@ -13,7 +13,7 @@
 "crates/annals": {
 "branches": 229,
 "excessive_nesting": 9,
-"lines": 914,
+"lines": 917,
 "silent_else": 7,
 "silent_none": 3,
 "silent_unwrap_or": 20,
@@ -90,12 +90,12 @@
 "wildcard_enum_match_arm": 3
 },
 "crates/beaconrun": {
-"branches": 290,
+"branches": 291,
 "collapsible_if": 1,
 "excessive_nesting": 5,
 "fn_params_excessive_bools": 2,
 "let_underscore_must_use": 3,
-"lines": 1312,
+"lines": 1313,
 "silent_else": 9,
 "silent_none": 3,
 "silent_unwrap_or": 6,
@@ -238,7 +238,7 @@
 "wildcard_enum_match_arm": 3
 },
 "crates/coil": {
-"branches": 1798,
+"branches": 1799,
 "cognitive_complexity": 2,
 "collapsible_if": 5,
 "disallowed_methods": 7,
@@ -310,14 +310,14 @@
 "type_complexity": 3
 },
 "crates/elnet": {
-"branches": 1021,
+"branches": 1023,
 "cognitive_complexity": 2,
 "collapsible_if": 9,
 "dead_code": 1,
 "excessive_nesting": 36,
-"fn_params_excessive_bools": 18,
+"fn_params_excessive_bools": 19,
 "let_underscore_must_use": 5,
-"lines": 4577,
+"lines": 4587,
 "manual_let_else": 5,
 "silent_else": 51,
 "silent_error": 3,
@@ -327,7 +327,7 @@
 "struct_excessive_bools": 3,
 "too_many_arguments": 10,
 "too_many_lines": 2,
-"type_complexity": 11,
+"type_complexity": 12,
 "wildcard_enum_match_arm": 1
 },
 "crates/enr": {
@@ -672,7 +672,7 @@
 "branches": 412,
 "cognitive_complexity": 1,
 "excessive_nesting": 5,
-"lines": 1425,
+"lines": 1428,
 "silent_else": 7,
 "silent_unwrap_or": 16,
 "too_many_lines": 1,
@@ -840,7 +840,7 @@
 "type_complexity": 1
 },
 "crates/rootd": {
-"branches": 692,
+"branches": 694,
 "collapsible_if": 1,
 "excessive_nesting": 29,
 "fn_params_excessive_bools": 1,
@@ -919,10 +919,10 @@
 "type_complexity": 1
 },
 "crates/seglog": {
-"branches": 282,
+"branches": 283,
 "excessive_nesting": 4,
 "let_underscore_must_use": 2,
-"lines": 1494,
+"lines": 1504,
 "silent_else": 19,
 "silent_none": 2,
 "silent_unwrap_or": 11,
@@ -939,11 +939,12 @@
 "collapsible_match": 4,
 "excessive_nesting": 17,
 "fn_params_excessive_bools": 12,
-"lines": 4378,
+"lines": 4379,
 "manual_let_else": 4,
 "silent_else": 25,
 "silent_error": 4,
 "silent_none": 18,
+"silent_unwrap_or": 1,
 "single_match_else": 1,
 "struct_excessive_bools": 1,
 "too_many_arguments": 10,
@@ -1198,7 +1199,7 @@
 "python": 180
 },
 "tools/node": {
-"branches": 3936,
+"branches": 3950,
 "cognitive_complexity": 2,
 "collapsible_if": 7,
 "dead_code": 3,
@@ -1208,7 +1209,7 @@
 "fn_params_excessive_bools": 26,
 "indexing_slicing": 12,
 "let_underscore_must_use": 57,
-"lines": 19216,
+"lines": 19243,
 "manual_let_else": 2,
 "map_err_ignore": 13,
 "option_option": 3,

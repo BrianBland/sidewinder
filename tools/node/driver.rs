@@ -1138,6 +1138,9 @@ impl SyncNode {
     fn apply_pending(&mut self) {
         let began = now_ns();
         while self.halted.is_none() && !self.guide.weighing() && self.head.number < self.end && now_ns() - began < 30_000_000 {
+            if self.pending.len() >= stride::LEAST_BLOCKS && self.rpc.as_ref().is_some_and(rpc_service::RpcService::lags) {
+                return std::thread::sleep(std::time::Duration::from_millis(1));
+            }
             if !self.apply_stride() && !self.apply_one() {
                 return;
             }

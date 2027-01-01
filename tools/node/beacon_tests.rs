@@ -1355,6 +1355,23 @@ fn a_gloas_payload_without_its_columns_is_not_there_after_a_restart() {
 }
 
 #[test]
+fn a_node_that_starts_from_a_gloas_state_goes_on_from_there_without_the_columns_of_that_block() {
+    let mut bench = Bench::sampling("gloas-anchor", &gloas(), &SAMPLED);
+    let made = bench.with_blobs(&bench.maker.genesis_root(), 1..=12, &[0, 1]);
+    let state = Arc::new(bench.maker.state_bytes(&made[7], 8).expect("a state"));
+    assert!(bench.maker.get(&made[7]).is_some_and(|anchor| !anchor.blobs.is_empty()));
+    bench.node = Node::new("gloas-anchor-later", &bench.maker.network, &state, &SAMPLED, bench.maker.slot_ms(12), None).expect("a node");
+    assert_eq!(bench.head().node.root, made[7]);
+    let serial = bench.range_with_all(&made[8..], &made[8..], &SAMPLED);
+    let words = bench.said();
+    assert!(words.iter().any(|word| matches!(word, Word::AskPayload(root) if *root == made[7])));
+    assert_eq!(judged(&words, serial), None);
+    bench.node.act(&Deed::Envelope(bench.maker.envelope(&made[7]).to_vec()));
+    assert_eq!(judged(&bench.said(), serial), Some(Judgement::Good));
+    assert_eq!((bench.head().node.root, bench.head().node.status), (made[11], forkchoice::Status::Full));
+}
+
+#[test]
 fn a_range_of_gloas_payloads_without_their_columns_is_bad_and_one_with_them_mends_it() {
     let mut bench = Bench::sampling("gloas-range-columns", &gloas(), &SAMPLED);
     let made = bench.with_blobs(&bench.maker.genesis_root(), 1..=5, &[0, 1, 2]);

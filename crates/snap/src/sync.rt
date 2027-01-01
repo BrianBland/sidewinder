@@ -361,6 +361,7 @@ impl Engine {
         let mut engine = Engine::blank(config, resume.plan.first);
         engine.first_usable = 1;
         engine.least_head = resume.reached;
+        engine.stats.accounts = resume.plan.accounts.checked_shr(u32::from(resume.plan.shard_bits)).unwrap_or(0).saturating_mul(resume.sealed.len() as u64);
         for hash in resume.codes.iter() {
             engine.known_codes[hash[0] as usize].insert(*hash);
         }

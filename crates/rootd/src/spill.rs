@@ -67,7 +67,7 @@ impl<'a> Spill<'a> {
         let pad = staging.get_mut(data.len()..padded).ok_or(Error::Corrupt)?;
         pad.fill(0u8);
         let out = staging.get(..padded).ok_or(Error::Corrupt)?;
-        self.lull.wait_unless(self.hurry, &[self.pressed]);
+        self.lull.wait_unless(|| self.hurry.load(Ordering::Acquire) || self.pressed.load(Ordering::Acquire));
         write_all(fd, out, at).map_err(Error::Store)?;
         self.charge(padded);
         Ok(())

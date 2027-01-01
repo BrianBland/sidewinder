@@ -1554,6 +1554,7 @@ fn a_killed_sync_goes_on_from_its_sealed_shards() {
     let reached = *shelf.pivots_used.iter().max().unwrap();
     let resume = Resume { plan: plan, sealed: sealed.clone(), owed: owed, codes: codes, larges: larges, reached: reached };
     let mut engine = Engine::resumed(config, resume);
+    assert_eq!(engine.stats.accounts, (plan.accounts >> plan.shard_bits) * sealed.len() as u64);
     engine.peer_ready(1);
     engine.peer_ready(2);
     net.wire.engine = engine;

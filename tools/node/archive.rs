@@ -14,6 +14,7 @@ use crate::history::Entry;
 pub const MOST_WAITING: usize = 128 << 20;
 pub const CHUNK: usize = 1 << 20;
 const LADEN: usize = MOST_WAITING / 8;
+pub const MOST_PILED: usize = 3;
 const LONGEST_STAGED: Duration = Duration::from_millis(200);
 const LOOK_AGAIN: Duration = Duration::from_millis(2);
 pub const REST_AFTER_TROUBLE: Duration = Duration::from_secs(30);
@@ -47,7 +48,7 @@ pub struct Archive {
     bell: Condvar,
     hurry: AtomicBool,
     urgent: AtomicBool,
-    laden: AtomicBool,
+    troubled: AtomicBool,
     lost: AtomicBool,
     lull: Arc<coil::Lull>,
 }
@@ -58,22 +59,24 @@ pub struct Shelves {
     budget: u64,
 }
 
+pub static NEVER: fn() -> bool = || false;
+
 pub struct Quiet<'a> {
     lull: &'a coil::Lull,
     hurry: &'a AtomicBool,
-    pressed: &'a [&'a AtomicBool],
+    pressed: &'a dyn Fn() -> bool,
     unsent: Cell<u64>,
 }
 
 impl Quiet<'_> {
-    pub fn new<'a>(lull: &'a coil::Lull, hurry: &'a AtomicBool, pressed: &'a [&'a AtomicBool]) -> Quiet<'a> {
+    pub fn new<'a>(lull: &'a coil::Lull, hurry: &'a AtomicBool, pressed: &'a dyn Fn() -> bool) -> Quiet<'a> {
         Quiet { lull, hurry, pressed, unsent: Cell::new(0) }
     }
 }
 
 impl ledger::Gate for Quiet<'_> {
     fn wait(&self) {
-        self.lull.wait_unless(self.hurry, self.pressed);
+        self.lull.wait_unless(|| self.hurry.load(Ordering::Acquire) || (self.pressed)());
     }
 
     fn written(&self, fd: i32, _offset: u64, len: u64) {
@@ -223,7 +226,7 @@ impl Archive {
         }
         let reached = ledger.reach();
         writer.cut(agreed(&ledger, head, hashes));
-        writer.flush(&Quiet::new(&lull, &hurry, &[])).map_err(explain)?;
+        writer.flush(&Quiet::new(&lull, &hurry, &NEVER)).map_err(explain)?;
         let (first, end) = (ledger.oldest(), ledger.reach());
         println!(
             "I\trpc_history\tfirst\t{}\tlast\t{}\tmissing_below_head\t{}\tdropped\t{}\tmb\t{}\tread_again\t{}\ttorn\t{}",
@@ -242,7 +245,7 @@ impl Archive {
             bell: Condvar::new(),
             hurry: AtomicBool::new(false),
             urgent: AtomicBool::new(false),
-            laden: AtomicBool::new(false),
+            troubled: AtomicBool::new(false),
             lost: AtomicBool::new(false),
             lull,
         };
@@ -273,6 +276,15 @@ impl Archive {
         crate::metrics::rpc_history(self.ledger.oldest(), self.ledger.size());
     }
 
+    fn waiting(&self) -> usize {
+        let waiting = self.hold().waiting;
+        waiting + self.ledger.waiting()
+    }
+
+    pub fn lags(&self, queued: usize) -> bool {
+        !self.troubled.load(Ordering::Acquire) && (queued + self.waiting() > MOST_WAITING / 2 || self.ledger.unpressed() > MOST_PILED)
+    }
+
     pub fn keep(&self, ticket: u64, entry: Arc<Entry>) {
         let bytes = entry.bytes_weight();
         let mut desk = self.hold();
@@ -280,9 +292,7 @@ impl Archive {
             return;
         }
         desk.given = (ticket, entry.number());
-        let load = desk.waiting + self.ledger.waiting() + bytes;
-        self.laden.store(load > LADEN, Ordering::Release);
-        desk.shedding = load > if desk.shedding { MOST_WAITING / 2 } else { MOST_WAITING };
+        desk.shedding = desk.waiting + self.ledger.waiting() + bytes > if desk.shedding { MOST_WAITING / 2 } else { MOST_WAITING };
         if desk.shedding || !entry.is_whole() {
             drop(desk);
             return self.miss(ticket, entry.number());
@@ -345,7 +355,8 @@ impl Archive {
     pub fn pressing(self: &Arc<Archive>) -> Pressing {
         let (archive, presser) = (Arc::clone(self), self.ledger.presser());
         let press = move || {
-            let gate = Behind(Quiet::new(&archive.lull, &archive.hurry, &[]));
+            let piled = || archive.ledger.unpressed() > 1;
+            let gate = Behind(Quiet::new(&archive.lull, &archive.hurry, &piled));
             if archive.hurry.load(Ordering::Acquire) { None } else { Some(presser.press(&gate).map_err(explain)) }
         };
         Pressing { kind: "rpc_history", press: Box::new(press), resting: None }
@@ -417,7 +428,7 @@ pub fn fill(directory: &str, chain: u64, budget: u64, blocks: impl Iterator<Item
     std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
     let present = sequences(directory, SUFFIXES)?;
     let (lull, hurry) = (coil::Lull::new(), AtomicBool::new(true));
-    let gate = Quiet::new(&lull, &hurry, &[]);
+    let gate = Quiet::new(&lull, &hurry, &NEVER);
     let settings = Settings { prefix: format!("{}/", directory).into_bytes(), chain, limits: Limits::of(budget) };
     let Opened { ledger, mut writer, .. } = ledger::open(settings, &present);
     let mut kept = 0;
@@ -496,7 +507,9 @@ impl Scribe<'_> {
                 return Err(format!("less than {} GB are free, and the state needs them", LEAST_FREE >> 30));
             }
         }
-        writer.flush(&Quiet::new(&self.archive.lull, &self.archive.hurry, &[&self.archive.urgent, &self.archive.laden])).map_err(explain)
+        let archive = self.archive;
+        let pressed = || archive.urgent.load(Ordering::Acquire) || archive.waiting() > LADEN;
+        writer.flush(&Quiet::new(&archive.lull, &archive.hurry, &pressed)).map_err(explain)
     }
 
     fn flush(&mut self) {
@@ -505,6 +518,7 @@ impl Scribe<'_> {
             if let (Some(reason), None) = (&failed, self.resting) {
                 crate::say::alarm(&format!("E\trpc_history\tnothing is written for now: {}", reason));
             }
+            self.archive.troubled.store(failed.is_some(), Ordering::Release);
             self.resting = failed.map(|_| Instant::now() + REST_AFTER_TROUBLE);
         }
         self.archive.settled.store(self.ticket, Ordering::Release);
@@ -589,22 +603,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
         let lull = coil::Lull::new();
         let (archive, shelves) = Archive::open(&directory, 8453, 1 << 30, Arc::clone(&lull), 0, &HashMap::default()).unwrap();
-        let written = |number: u64| archive.ledger.by_number(number).unwrap().is_some() && archive.ledger.waiting() == 0;
+        for number in 1..=8 {
+            assert!(!archive.lags(0));
+            archive.keep(number, test_entry(number, 1000, MOST_WAITING / 16_000));
+        }
+        assert!(archive.lags(MOST_WAITING / 16));
         std::thread::scope(|scope| {
-            scope.spawn(|| archive.run(shelves));
             let reading = lull.read();
-            archive.keep(1, test_entry(1, 1, 10));
-            std::thread::sleep(LONGEST_STAGED * 2);
-            let early = written(1);
-            archive.keep(2, test_entry(2, 1000, LADEN / 1000));
+            scope.spawn(|| archive.run(shelves));
             let end = Instant::now() + Duration::from_secs(20);
-            while !written(2) && Instant::now() < end {
+            while archive.waiting() > LADEN && Instant::now() < end {
                 std::thread::sleep(LOOK_AGAIN);
             }
-            let late = written(2);
+            std::thread::sleep(LONGEST_STAGED * 2);
+            let (left, lags) = (archive.waiting(), archive.lags(0));
             drop(reading);
             archive.close();
-            assert!(!early && late);
+            assert!((1..=LADEN).contains(&left) && !lags, "{}", left);
         });
         std::fs::remove_dir_all(&directory).unwrap();
     }

@@ -45,6 +45,8 @@ from Rattle.beaconrun.crate.needs use
     runner-impl-Runner-D-C-O-payload-lack-allowed-goal,
     runner-impl-Runner-D-C-O-payload-is_some_and-allowed-goal,
     runner-impl-Runner-D-C-O-payload-facts-allowed-goal,
+    runner-impl-Runner-D-C-O-payload-facts-2-allowed-goal,
+    runner-impl-Runner-D-C-O-payload-finalized-allowed-goal,
     runner-impl-Runner-D-C-O-payload-payload_here-allowed-goal,
     runner-impl-Runner-D-C-O-payload-shelf_mut-allowed-goal,
     runner-impl-Runner-D-C-O-hear-now-slot-allowed-goal,
@@ -324,6 +326,12 @@ runner-impl-Runner-D-C-O-payload-is_some_and-allowed known = λ _ _. unmarked
 
 pub runner-impl-Runner-D-C-O-payload-facts-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-payload-facts-allowed-goal {𝓁}
 runner-impl-Runner-D-C-O-payload-facts-allowed known = λ _ _. unmarked
+
+pub runner-impl-Runner-D-C-O-payload-facts-2-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-payload-facts-2-allowed-goal {𝓁}
+runner-impl-Runner-D-C-O-payload-facts-2-allowed known = λ _ _. unmarked
+
+pub runner-impl-Runner-D-C-O-payload-finalized-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-payload-finalized-allowed-goal {𝓁}
+runner-impl-Runner-D-C-O-payload-finalized-allowed known = λ _ _. unmarked
 
 pub runner-impl-Runner-D-C-O-payload-payload_here-allowed {𝓁} : ⦃the-collections-hash_set-HashSet-read : collections-hash_set-HashSet-read-Hidden {𝓁}⦄ ⦃the-collections-vec_deque-VecDeque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄ ⦃the-collections-hash_map-map-HashMap-read : collections-hash_map-map-HashMap-read-Hidden {𝓁}⦄ → runner-impl-Runner-D-C-O-payload-payload_here-allowed-goal {𝓁}
 runner-impl-Runner-D-C-O-payload-payload_here-allowed known = λ _ _. unmarked

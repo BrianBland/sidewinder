@@ -158,6 +158,21 @@ impl Dials {
         !candidate.active && (now >= candidate.next_try || (sooner && !self.is_banned(&place.key, place.ip, now)))
     }
 
+    pub fn next(&self, crowded: &[[u8; 2]], alone: bool, now: u64) -> Option<(usize, Place)> {
+        let mut again: Option<(usize, Place)> = None;
+        for (index, candidate) in self.candidates.iter().enumerate() {
+            let place = candidate.place;
+            if !self.is_due(index, alone, now) || (candidate.origin == Origin::Found && crowded.contains(&range_of(place.ip))) {
+                continue;
+            }
+            if candidate.attempts == 0 {
+                return Some((index, place));
+            }
+            again = again.or(Some((index, place)));
+        }
+        again
+    }
+
     pub fn begin(&mut self, index: usize, now: u64) {
         let Some(candidate) = self.candidates.get_mut(index) else { return };
         let most = match candidate.origin {

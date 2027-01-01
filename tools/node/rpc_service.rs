@@ -1357,6 +1357,11 @@ impl RpcService {
         BlockRunning(Arc::clone(&self.shared))
     }
 
+    pub fn lags(&self) -> bool {
+        let queued = self.behind.bytes.load(Ordering::Acquire);
+        self.shared.archive.as_ref().is_some_and(|archive| archive.lags(queued)) || self.shared.past.as_ref().is_some_and(|past| past.lags(queued))
+    }
+
     pub fn commit(&self, blocks: Vec<CommittedBlock>, commit: Commit) {
         let bytes = commit.record.len() + olds_bytes(&commit.olds) + blocks.iter().map(CommittedBlock::bytes).sum::<usize>();
         let behind = &self.behind;

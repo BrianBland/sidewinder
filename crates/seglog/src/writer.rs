@@ -77,7 +77,7 @@ pub fn open<R: Row>(settings: Settings, present: &[u64]) -> Opened<R> {
     let mut order = present.to_vec();
     order.sort_unstable();
     order.dedup();
-    let mut state: State<R> = State { parts: Vec::new(), cuts: 0, presses: 0, doomed: Vec::new() };
+    let mut state: State<R> = State { parts: Vec::new(), cuts: 0, presses: 0, doomed: Vec::new(), pressing: false };
     let (mut refused, mut torn_ones, mut scanned) = (Vec::new(), Vec::new(), Vec::new());
     for seq in order.iter() {
         let Some(found) = find::<R>(prefix.as_slice(), chain, *seq) else { continue };
@@ -190,8 +190,9 @@ impl<R: Row> Writer<R> {
         Ok(())
     }
 
-    fn unpressed(&self) -> usize {
-        self.log.hold().parts.iter().filter(|part| part.is_to_press()).count()
+    fn is_left_to_press(&self) -> bool {
+        let state = self.log.hold();
+        !state.pressing && state.unpressed() > MOST_UNPRESSED
     }
 
     pub fn flush<G: Gate>(&mut self, gate: &G) -> Result<(), Error> {
@@ -200,7 +201,7 @@ impl<R: Row> Writer<R> {
             self.write(seq, at, bytes.as_slice(), gate)?;
         }
         self.sweep();
-        while self.unpressed() > MOST_UNPRESSED && self.presser.press(gate)? {}
+        while self.is_left_to_press() && self.presser.press(gate)? {}
         self.trim();
         Ok(())
     }

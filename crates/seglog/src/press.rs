@@ -77,9 +77,11 @@ impl<R: Row> Presser<R> {
     pub fn press<G: Gate>(&self, gate: &G) -> Result<bool, Error> {
         let _one = self.log.pressing.hold();
         let Some((span, slots)) = self.take() else { return Ok(false) };
+        self.log.hold().pressing = true;
         let (prefix, seq) = (self.log.prefix.as_slice(), span.seq);
         let written = self.write(span, slots, gate);
         let swapped = written.map(|dense| self.swap(seq, dense));
+        self.log.hold().pressing = false;
         remove(prefix, seq, if swapped == Ok(true) { R::LOOSE } else { R::DENSE });
         if swapped == Err(Error::Damaged) {
             self.leave(seq);

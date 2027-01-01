@@ -51,6 +51,7 @@ const HANDSHAKE_TIMEOUT_MS: u64 = 10_000;
 const PING_MS: u64 = 15_000;
 const RANGE_UPDATE_MS: u64 = 120_000;
 const MOST_DIALS: usize = 16;
+pub const DIALS_AT_FIRST: usize = 64;
 const MOST_PER_RANGE: usize = 4;
 const LOOKOUTS: usize = 4;
 const POOL_MEGABITS: u64 = 20;
@@ -673,31 +674,26 @@ impl<K: KeyOps> NodeOf<K> {
         });
     }
 
-    fn is_crowded(&self, ip: [u8; 4]) -> bool {
-        let mut same: usize = 0;
-        for peer in self.peers.iter() {
-            if peer.dead.is_none() && range_of(peer.conn.ip) == range_of(ip) {
-                same = same.saturating_add(1);
+    fn crowded(&self) -> Vec<[u8; 2]> {
+        let mut once: Vec<([u8; 2], usize)> = Vec::new();
+        for peer in self.peers.iter().filter(|peer| peer.dead.is_none()) {
+            let range = range_of(peer.conn.ip);
+            match once.iter_mut().find(|(held, _)| *held == range) {
+                Some((_, count)) => *count = count.saturating_add(1),
+                None => once.push((range, 1)),
             }
         }
-        same >= MOST_PER_RANGE
+        once.iter().filter(|(_, count)| *count >= MOST_PER_RANGE).map(|(range, _)| *range).collect()
     }
 
     fn dial(&mut self, now: u64) {
-        if now < self.socket_wait || self.seated_count() >= self.config.target_peers {
+        let (seated, ready) = (self.seated_count(), self.ready_count());
+        if seated >= self.config.target_peers {
             return;
         }
-        let ready = self.ready_count();
-        for index in 0..self.dials.candidates.len() {
-            if self.peers.len() >= self.config.max_peers || self.peers.len().saturating_sub(ready) >= MOST_DIALS {
-                return;
-            }
-            let Some(candidate) = self.dials.candidates.get(index) else { return };
-            let place = candidate.place;
-            let crowded = candidate.origin == Origin::Found && self.is_crowded(place.ip);
-            if crowded || !self.dials.is_due(index, ready == 0, now) {
-                continue;
-            }
+        let most = if seated < self.config.target_peers / 2 { DIALS_AT_FIRST } else { MOST_DIALS };
+        while now >= self.socket_wait && self.peers.len() < self.config.max_peers && self.peers.len().saturating_sub(ready) < most {
+            let Some((index, place)) = self.dials.next(&self.crowded(), ready == 0, now) else { return };
             self.stats.dials = self.stats.dials.saturating_add(1);
             let Ok(fd) = sys::net::socket(SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC) else {
                 self.stats.dial_failures = self.stats.dial_failures.saturating_add(1);

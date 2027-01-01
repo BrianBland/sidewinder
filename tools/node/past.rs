@@ -7,7 +7,7 @@ use annals::{Annals, Chart, Flaw, Limits, Opened, Settings, Step, Writer};
 use evm::{AccountInfo, B256};
 use u256::U256;
 
-use crate::archive::{explain, meaning, names_of, sequences, set_aside, Behind, Pressing, Quiet, CHUNK, KEPT_FREE, LEAST_FREE, MOST_WAITING, NICE, REST_AFTER_TROUBLE};
+use crate::archive::{explain, meaning, names_of, sequences, set_aside, Behind, Pressing, Quiet, CHUNK, KEPT_FREE, LEAST_FREE, MOST_PILED, MOST_WAITING, NEVER, NICE, REST_AFTER_TROUBLE};
 use crate::metrics::STATE_HISTORY_GAPS;
 
 const SUFFIXES: [&str; 2] = [".state", ".olds"];
@@ -26,6 +26,7 @@ pub struct Past {
     rings: Condvar,
     hurry: AtomicBool,
     lost: AtomicBool,
+    troubled: AtomicBool,
     lull: Arc<coil::Lull>,
 }
 
@@ -77,7 +78,7 @@ impl Past {
         }
         println!("I\tstate_history\tfirst\t{}\tlast\t{}\tmb\t{}\tfrom_log\t{}", annals.chart().oldest().map_err(explain)?, head.number, annals.disk_bytes() >> 20, recovered);
         let bell = Bell { rung: true, closed: false };
-        let past = Past { annals, bell: Mutex::new(bell), rings: Condvar::new(), hurry: AtomicBool::new(false), lost: AtomicBool::new(false), lull };
+        let past = Past { annals, bell: Mutex::new(bell), rings: Condvar::new(), hurry: AtomicBool::new(false), lost: AtomicBool::new(false), troubled: AtomicBool::new(false), lull };
         past.count();
         Ok((Arc::new(past), Keeper { writer, written: head.number, path: String::from(path), budget }))
     }
@@ -98,6 +99,10 @@ impl Past {
         bell.closed |= closing;
         drop(bell);
         self.rings.notify_one();
+    }
+
+    pub fn lags(&self, queued: usize) -> bool {
+        !self.troubled.load(Ordering::Acquire) && (queued + self.annals.waiting() > MOST_WAITING / 2 || self.annals.unpressed() > MOST_PILED)
     }
 
     pub fn add(&self, step: Option<Step>, number: u64, hash: &B256) {
@@ -128,7 +133,11 @@ impl Past {
 
     pub fn pressing(self: &Arc<Past>) -> Pressing {
         let (past, presser) = (Arc::clone(self), self.annals.presser());
-        let press = move || if past.is_closed() { None } else { Some(presser.press(&Behind(past.quiet())).map_err(explain)) };
+        let press = move || {
+            let piled = || past.annals.unpressed() > 1;
+            let gate = Behind(Quiet::new(&past.lull, &past.hurry, &piled));
+            if past.is_closed() { None } else { Some(presser.press(&gate).map_err(explain)) }
+        };
         Pressing { kind: "state_history", press: Box::new(press), resting: None }
     }
 
@@ -166,7 +175,7 @@ impl Past {
     }
 
     fn quiet(&self) -> Quiet<'_> {
-        Quiet::new(&self.lull, &self.hurry, &[])
+        Quiet::new(&self.lull, &self.hurry, &NEVER)
     }
 
     fn write(&self, keeper: &mut Keeper) -> Result<(), annals::Error> {
@@ -204,6 +213,7 @@ impl Past {
                     }
                     None => said = false,
                 }
+                self.troubled.store(resting.is_some(), Ordering::Release);
             }
             self.count();
             self.rest(resting.map(|until| until.saturating_duration_since(Instant::now())));

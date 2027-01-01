@@ -21,7 +21,6 @@ const MOST_ON_THE_WAY: usize = 64;
 const POLL_MS: i32 = 20;
 const MOST_KNOWN: usize = 128;
 const KNOWN_EVERY_MS: u64 = 60_000;
-const DIALS_AT_FIRST: usize = 64;
 
 pub enum Order {
     Fetch { target: B256, known: HashSet<B256>, lowest: u64 },
@@ -77,7 +76,7 @@ impl Settings {
         settings.tcp_port = Some(port);
         settings.relay = true;
         settings.target_peers = peers;
-        settings.max_peers = peers + DIALS_AT_FIRST;
+        settings.max_peers = peers + elnet::node::DIALS_AT_FIRST;
         let bootnodes = EthereumNetwork::of_chain(config.chain_id).map_or(Vec::new(), EthereumNetwork::bootnodes);
         Settings { directory: directory.to_string(), config: settings, bootnodes, known: Vec::new(), serving: None, pool: None, serve_mbit: 100, serve_threads: 1 }
     }

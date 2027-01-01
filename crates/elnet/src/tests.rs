@@ -453,6 +453,23 @@ fn a_peer_that_does_not_answer_is_dialed_less_often_and_a_given_one_never_seldom
 }
 
 #[test]
+fn an_address_never_tried_is_dialed_before_one_that_did_not_answer_and_none_in_a_crowded_range() {
+    let mut dials = Dials::new([0; 64]);
+    for number in 1..=3 {
+        dials.add(place(number, [10, number, 0, 1]), Origin::Found, 0);
+    }
+    for index in 0..2 {
+        dials.begin(index, 0);
+    }
+    let next = |dials: &Dials, crowded: &[[u8; 2]], now| dials.next(crowded, false, now).map(|(index, place)| (index, place.ip[1]));
+    assert_eq!(next(&dials, &[], 20_000), Some((2, 3)));
+    assert_eq!(next(&dials, &[[10, 3]], 20_000), Some((0, 1)));
+    dials.begin(2, 20_000);
+    assert_eq!(next(&dials, &[], 20_000), Some((0, 1)));
+    assert_eq!(next(&dials, &[], 19_999), None);
+}
+
+#[test]
 fn a_fault_keeps_the_key_away_and_a_lie_the_address_too() {
     let mut dials = Dials::new([0; 64]);
     dials.ban(&[1; 64], [10, 0, 0, 1], Reach::Key, 0);
@@ -483,12 +500,14 @@ fn a_flood_of_records_leaves_room_for_other_ranges() {
 #[test]
 fn one_turn_starts_no_more_dials_than_the_limit() {
     let server = Node::new(config(0x41)).unwrap();
-    let mut node = Node::new(config(0x52)).unwrap();
-    for tag in 1..30u8 {
-        assert!(node.add_peer(&[tag; 64], [127, 0, 0, 1], server.tcp_port()));
+    for (most, dials) in [(25, 25), (200, 64)] {
+        let mut node = Node::new(Config { max_peers: most, ..config(0x52) }).unwrap();
+        for tag in 1..100u8 {
+            assert!(node.add_peer(&[tag; 64], [127, 0, 0, 1], server.tcp_port()));
+        }
+        node.poll(0).unwrap();
+        assert_eq!((node.stats().dials, node.peers().len()), (dials, dials as usize));
     }
-    node.poll(0).unwrap();
-    assert!(node.stats().dials == 16 && node.peers().len() == 16);
 }
 
 #[test]
