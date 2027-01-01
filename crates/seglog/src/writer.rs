@@ -192,7 +192,7 @@ impl<R: Row> Writer<R> {
 
     fn is_left_to_press(&self) -> bool {
         let state = self.log.hold();
-        !state.pressing && state.unpressed() > MOST_UNPRESSED
+        !state.pressing && state.due(self.log.limits.loose).count() > MOST_UNPRESSED
     }
 
     pub fn flush<G: Gate>(&mut self, gate: &G) -> Result<(), Error> {

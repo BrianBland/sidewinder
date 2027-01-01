@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::dense::{self, Dense, Span};
 use crate::error::Error;
 use crate::file::{remove, sync_directory, File};
-use crate::log::{Body, Log, Part, Row, Slot};
+use crate::log::{Body, Log, Row, Slot};
 use crate::writer::Gate;
 
 pub struct Loose<R: Row> {
@@ -33,9 +33,7 @@ impl<R: Row> Presser<R> {
 
     fn take(&self) -> Option<(Span, Vec<Slot<R>>)> {
         let state = self.log.hold();
-        let newest = state.parts.last()?;
-        let ready = |part: &&Part<R>| part.seq != newest.seq && part.end.saturating_add(self.log.limits.loose) <= newest.end && part.is_to_press() && part.is_flushed();
-        let part = state.parts.iter().find(ready)?;
+        let part = state.due(self.log.limits.loose).next()?;
         match &part.body {
             Body::Open(open) => Some((Span { chain: self.log.chain, seq: part.seq, first: part.first, rows: open.slots.len() as u64, lowest: open.lowest }, open.slots.clone())),
             Body::Dense(_) => None,
@@ -83,7 +81,7 @@ impl<R: Row> Presser<R> {
         let swapped = written.map(|dense| self.swap(seq, dense));
         self.log.hold().pressing = false;
         remove(prefix, seq, if swapped == Ok(true) { R::LOOSE } else { R::DENSE });
-        if swapped == Err(Error::Damaged) {
+        if swapped.is_err() {
             self.leave(seq);
         }
         match swapped {

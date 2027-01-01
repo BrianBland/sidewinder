@@ -919,7 +919,7 @@
 "type_complexity": 1
 },
 "crates/seglog": {
-"branches": 283,
+"branches": 281,
 "excessive_nesting": 4,
 "let_underscore_must_use": 2,
 "lines": 1504,

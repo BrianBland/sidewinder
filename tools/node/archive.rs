@@ -602,7 +602,7 @@ mod tests {
         let directory = format!("{}/sw-archive-laden-{}", std::env::temp_dir().display(), std::process::id());
         let _ = std::fs::remove_dir_all(&directory);
         let lull = coil::Lull::new();
-        let (archive, shelves) = Archive::open(&directory, 8453, 1 << 30, Arc::clone(&lull), 0, &HashMap::default()).unwrap();
+        let (archive, shelves) = Archive::open(&directory, 8453, 1 << 26, Arc::clone(&lull), 0, &HashMap::default()).unwrap();
         for number in 1..=8 {
             assert!(!archive.lags(0));
             archive.keep(number, test_entry(number, 1000, MOST_WAITING / 16_000));

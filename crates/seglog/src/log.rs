@@ -169,8 +169,10 @@ pub struct State<R: Row> {
 }
 
 impl<R: Row> State<R> {
-    pub fn unpressed(&self) -> usize {
-        self.parts.iter().filter(|part| part.is_to_press()).count()
+    pub fn due(&self, loose: u64) -> impl Iterator<Item = &Part<R>> {
+        let newest = self.parts.last();
+        let is_old = move |part: &Part<R>| newest.is_some_and(|newest| part.seq != newest.seq && part.end.saturating_add(loose) <= newest.end);
+        self.parts.iter().filter(move |part| is_old(part) && part.is_to_press() && part.is_flushed())
     }
 
     pub fn cut_to(&mut self, from: u64) {
@@ -433,7 +435,7 @@ impl<R: Row> Log<R> {
     }
 
     pub fn unpressed(&self) -> usize {
-        self.hold().unpressed()
+        self.hold().due(self.limits.loose).count()
     }
 
     pub fn waiting(&self) -> usize {

@@ -236,26 +236,42 @@ fn a_row_undone_below_a_gap_stays_undone() {
 }
 
 #[test]
-fn a_damaged_part_stays_as_it_is_and_holds_up_no_other() {
+fn a_part_that_cannot_be_read_stays_as_it_is_and_holds_up_no_other() {
     let mut play = Play::new("rot");
     let Opened { log, mut writer, .. } = play.open();
-    while log.segments(0, u64::MAX).len() < 3 {
+    while log.segments(0, u64::MAX).len() < 4 {
         play.put(&log, play.end());
         writer.flush(&Calm).unwrap();
     }
-    let (bad, good) = (log.segments(0, u64::MAX)[0].seq, log.segments(0, u64::MAX)[1].seq);
-    File::to_write(&play.prefix, bad, Mark::LOOSE).unwrap().write_all(&[0xff; 9], 300).unwrap();
+    let seqs: Vec<u64> = log.segments(0, u64::MAX).iter().take(3).map(|segment| segment.seq).collect();
+    File::to_write(&play.prefix, seqs[0], Mark::LOOSE).unwrap().write_all(&[0xff; 9], 300).unwrap();
+    remove(&play.prefix, seqs[1], Mark::LOOSE);
     let presser = Presser::new(Arc::clone(&log));
     for _ in 0..60 {
         play.put(&log, play.end());
         writer.flush(&Calm).ok();
     }
-    while !matches!(presser.press(&Calm), Ok(false)) {}
+    assert!((0..100).any(|_| matches!(presser.press(&Calm), Ok(false))));
     let segments = log.segments(0, u64::MAX);
-    assert!(segments[0].seq == bad && segments[0].dense.is_none());
-    assert!(segments[1].seq == good && segments[1].dense.is_some());
-    assert!(File::to_read(&play.prefix, bad, Mark::DENSE).is_err());
+    assert!(segments.iter().zip(&seqs).all(|(segment, seq)| segment.seq == *seq && segment.dense.is_some() == (*seq == seqs[2])));
+    assert!(File::to_read(&play.prefix, seqs[0], Mark::DENSE).is_err());
     assert_eq!(log.waiting(), 0);
+    play.clear();
+}
+
+#[test]
+fn parts_close_to_the_newest_row_are_not_owed_to_the_presser() {
+    let mut play = Play::new("close");
+    let Opened { log, mut writer, .. } = play.open();
+    for _ in 0..12 {
+        let number = play.end();
+        play.rows.insert(number, number);
+        log.reserve(number, 15_000, 0);
+        log.put(number, &[1; 15_000], Mark(number), &[]);
+    }
+    writer.flush(&Calm).unwrap();
+    assert!(log.segments(0, u64::MAX).len() == 12 && log.unpressed() == 0);
+    assert_eq!(Presser::new(Arc::clone(&log)).press(&Calm), Ok(false));
     play.clear();
 }
 
