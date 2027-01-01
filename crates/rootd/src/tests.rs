@@ -2948,7 +2948,9 @@ fn roots_and_early_accounts_survive_page_misses() {
             harness.block(110, 4, 0, 140, 450, 0);
         }
         assert!(harness.state.account_trie().depth >= 2);
-        for _ in 0..18u64 {
+        let mut rounds = 0;
+        while rounds < 18 || (total_accounts == 0 && rounds < 300) {
+            rounds += 1;
             harness.store.checkpoint().unwrap();
             let prefix = harness.prefix.clone();
             harness.store = Store::open(prefix.as_slice(), tight_store_config(256)).unwrap();

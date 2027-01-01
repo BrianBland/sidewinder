@@ -54,6 +54,7 @@ impl Ready {
 
     fn started(self, tell: Option<Tell>) -> Result<Beacon, String> {
         let Ready { asked, trust } = self;
+        is_free(asked.chain_port)?;
         let (network, chain_id) = (asked.network.beacon(), asked.network.config().chain_id);
         let wish = Wish { network: network.clone(), name: asked.network.name(), chain_id, folder: asked.folder, state: asked.state, port: asked.chain_port, peers: asked.chain_peers, statics: Vec::new() };
         let full = Full::start(wish, tell.clone())?;
@@ -68,6 +69,11 @@ impl Ready {
         let light = Consensus::start(settings, crate::run::random(), asked.port, channel().1, trust, Box::new(hear))?;
         Ok(Beacon { light, full })
     }
+}
+
+fn is_free(port: u16) -> Result<(), String> {
+    let place = (std::net::Ipv4Addr::UNSPECIFIED, port);
+    std::net::TcpListener::bind(place).and(std::net::UdpSocket::bind(place)).map(drop).map_err(|error| format!("port {} for the consensus client's peers: {}", port, error))
 }
 
 impl Beacon {
@@ -108,4 +114,14 @@ pub fn main(args: Vec<String>) {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     beacon.stop();
+}
+
+#[cfg(test)]
+#[test]
+fn a_port_that_another_program_uses_is_told_before_anything_is_read() {
+    let other = std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).expect("a port");
+    let port = other.local_addr().expect("an address").port();
+    assert!(is_free(port).is_err_and(|reason| reason.starts_with(&format!("port {} ", port))));
+    drop(other);
+    assert_eq!(is_free(port), Ok(()));
 }

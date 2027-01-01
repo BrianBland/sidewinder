@@ -1,7 +1,9 @@
 use std::collections::VecDeque;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use chainspec::EthereumConfig;
 use elnet::blocks::{Extra, Fate, Floor, Target, Want};
@@ -17,10 +19,10 @@ use snap::work::{Done, Job, Worker};
 use crate::archive;
 use crate::consensus::Sight;
 use crate::ethereum::Event;
-use crate::halt;
+use crate::halt::{self, OrStop};
 use crate::peers::Known;
 use crate::run::*;
-use crate::worker::next;
+use crate::worker::{self, next};
 
 const BEHIND_THE_HEAD: u64 = 2;
 const HEADS_KEPT: usize = 64;
@@ -31,6 +33,7 @@ const STORE_THREADS: usize = 4;
 const HASHES_NEEDED: u64 = 256;
 const WINDOW_PAGES: usize = 64;
 const CHUNK_PAGES: u64 = 256;
+const LOOK_EVERY: Duration = Duration::from_millis(100);
 
 pub struct Settings {
     pub datadir: String,
@@ -52,6 +55,19 @@ fn stop_if_asked() {
         let _ = std::io::stdout().flush();
         std::process::exit(0);
     }
+}
+
+fn attended<T>(look: fn(), work: impl FnOnce() -> T) -> T {
+    let watch = move |stopping: &AtomicBool| {
+        while !stopping.load(Ordering::Acquire) {
+            look();
+            std::thread::sleep(LOOK_EVERY);
+        }
+    };
+    let mut watcher = worker::Worker::start("stop-watch", watch).or_stop("the thread that looks for a wish to stop");
+    let out = work();
+    watcher.stop();
+    out
 }
 
 #[derive(Default)]
@@ -161,7 +177,7 @@ impl Session<'_> {
         stop_if_asked();
         self.heads.hear(self.inbox);
         if self.node.poll(patience).is_err() {
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(20));
         }
         self.known.see(&self.node, now_ns() / 1_000_000);
         self.node.take_events()
@@ -480,10 +496,12 @@ pub fn run(settings: Settings, peers: crate::peers::Settings, inbox: &Receiver<E
     session.last_blocks(&last);
     session.node.shutdown();
     let mut recent = session.recent;
-    prove(&settings, &shared, &last);
-    if settings.history_gb > 0 {
-        keep_history(&settings, &mut recent);
-    }
+    attended(stop_if_asked, || {
+        prove(&settings, &shared, &last);
+        if settings.history_gb > 0 {
+            keep_history(&settings, &mut recent);
+        }
+    });
     settle(&settings, &mut recent, &last);
     let _ = std::fs::remove_file(&recent.path);
     shared.remove_working_files();
@@ -579,6 +597,15 @@ mod tests {
 
     fn chosen(number: u64) -> Event {
         Event::Sight(Sight::Chosen { head: [number as u8; 32], safe: [0; 32], finalized: [0; 32] })
+    }
+
+    #[test]
+    fn a_wish_to_stop_is_looked_for_while_long_work_runs() {
+        static LOOKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        attended(|| drop(LOOKS.fetch_add(1, Ordering::AcqRel)), || while LOOKS.load(Ordering::Acquire) < 3 {});
+        let looks = LOOKS.load(Ordering::Acquire);
+        std::thread::sleep(2 * LOOK_EVERY);
+        assert_eq!(LOOKS.load(Ordering::Acquire), looks);
     }
 
     #[test]

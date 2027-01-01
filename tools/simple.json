@@ -1199,7 +1199,7 @@
 "python": 180
 },
 "tools/node": {
-"branches": 3950,
+"branches": 3957,
 "cognitive_complexity": 2,
 "collapsible_if": 7,
 "dead_code": 3,
@@ -1209,7 +1209,7 @@
 "fn_params_excessive_bools": 26,
 "indexing_slicing": 12,
 "let_underscore_must_use": 57,
-"lines": 19243,
+"lines": 19282,
 "manual_let_else": 2,
 "map_err_ignore": 13,
 "option_option": 3,
@@ -1262,7 +1262,7 @@
 "excessive_nesting": 5,
 "lines": 780,
 "options": 13,
-"python": 997,
+"python": 1004,
 "silent_else": 1,
 "silent_error": 1,
 "silent_unwrap_or": 6,

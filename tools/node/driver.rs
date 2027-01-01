@@ -1148,7 +1148,7 @@ impl SyncNode {
     }
 
     fn apply_stride(&mut self) -> bool {
-        if self.head.number < self.retry_through {
+        if self.head.number < self.retry_through || self.pending.len() < stride::LEAST_BLOCKS {
             return false;
         }
         let inputs = stride::candidates(&self.pending, self.chain, self.head, self.above.as_ref(), self.end);

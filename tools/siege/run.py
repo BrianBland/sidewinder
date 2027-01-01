@@ -491,9 +491,16 @@ def killed_going_back(siege):
 
 def killed_going_back_far(siege):
     dice = random.Random(siege.options.seed)
+    between = next(filter(None, (kills_going_back_far(siege, dice) for _ in range(4))), 0)
+    expect(between, "no kill fell into the way back")
+    siege.note = "%d starts on the way back" % between
+
+
+def kills_going_back_far(siege, dice):
     honest, _ = siege.chain("honest", DEEP)
     longer, digest = siege.chain("longer", DEEP + 30)
     evil, worse = siege.chain("evil", DEEP, fork_at=300)
+    shutil.rmtree(siege.path("data"), ignore_errors=True)
     rivals = ["127.%d.0.1,%s,%d,%d" % (part, evil, DEEP, DEEP) for part in (2, 3)]
     enodes, voices, signer, _ = siege.serve(rivals + ["127.1.0.1,%s,%d,%d" % (honest, DEEP, DEEP)], ["127.1.0.1,%s,%d,50,%s" % (honest, DEEP - 40, siege.path("cue"))])
     child, log = siege.node(enodes, voices, signer)
@@ -512,11 +519,13 @@ def killed_going_back_far(siege):
         between += STRIDE < int(opened.group(1)) < DEEP
     child.kill()
     child.wait()
+    os.remove(siege.path("cue"))
     enodes, voices, signer, _ = siege.serve(rivals + ["127.1.0.1,%s,%d,%d" % (longer, DEEP + 30, DEEP + 30)], ["127.1.0.1,%s,%d,50" % (longer, DEEP - 40)])
     child, log = siege.node(enodes, voices, signer)
     stands_at(siege, child, log, DEEP + 30, digest, 60)
-    expect(between, "no kill fell into the way back")
-    siege.note = "%d starts on the way back" % between
+    child.kill()
+    child.wait()
+    return between
 
 
 def invented_long_before_a_restart(siege):
