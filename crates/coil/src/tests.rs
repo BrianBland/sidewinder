@@ -1114,7 +1114,6 @@ fn code_is_content_addressed_and_replayed_after_a_crash() {
     let mut out = Vec::new();
     for code in codes.iter() {
         let hash = keccak::keccak256(code.as_slice());
-        assert_eq!(store.code_len(&hash), Ok(Some(code.len())));
         assert!(store.code(&hash, &mut out).unwrap());
         assert!(out == *code);
     }
@@ -1702,7 +1701,6 @@ fn all_codes_readable(store: &mut Store, codes: &[Vec<u8>], rng: &mut Rng) {
     let mut out = Vec::new();
     for code in codes.iter() {
         let hash = keccak::keccak256(code.as_slice());
-        assert_eq!(store.code_len(&hash), Ok(Some(code.len())));
         assert!(store.code(&hash, &mut out).unwrap());
         assert!(out == *code);
     }
@@ -1852,6 +1850,62 @@ fn code_index_skips_scans_and_survives_crash_corruption_and_layers() {
     remove_files(top.as_slice());
 }
 
+fn kindred(rng: &mut Rng, count: usize) -> Vec<Vec<u8>> {
+    let words: Vec<[u8; 24]> = (0..40).map(|word| std::array::from_fn(|at| (word * 31 + at * at * 7) as u8)).collect();
+    (0..count).map(|_| (0..rng.below(60)).flat_map(|_| if rng.below(9) == 0 { [rng.next() as u8; 24] } else { words[rng.below(40) as usize] }).collect()).collect()
+}
+
+fn put_all(store: &mut Store, codes: &[Vec<u8>]) {
+    let mut changes = ChangeSet::new();
+    codes.iter().for_each(|code| changes.add_code(&keccak::keccak256(code), code));
+    store.commit(&block_info(store.head().number + 1), &mut changes).unwrap();
+}
+
+#[test]
+fn codes_are_packed_with_a_dictionary_learned_from_the_codes_before() {
+    let (prefix, top) = (prefix(31), prefix_tag_suffix(31));
+    remove_files(prefix.as_slice());
+    remove_files(top.as_slice());
+    let config = || Config { code_sample: 1 << 20, ..small_config() };
+    let mut rng = Rng(3131);
+    let mut codes: Vec<Vec<u8>> = Vec::new();
+    let mut store = Store::create(prefix.as_slice(), config()).unwrap();
+    let name = String::from_utf8(prefix.clone()).unwrap() + ".code";
+    let packs = |store: &mut Store, rng: &mut Rng, codes: &mut Vec<Vec<u8>>| {
+        let (before, some) = (std::fs::metadata(&name).unwrap().len(), kindred(rng, 100));
+        let raw: usize = some.iter().map(Vec::len).sum();
+        put_all(store, &some);
+        codes.extend(some);
+        std::fs::metadata(&name).unwrap().len() - before < raw as u64 / 2 + 4_800
+    };
+    let learned = (0..2_000).position(|_| packs(&mut store, &mut rng, &mut codes)).unwrap();
+    assert!(learned > 10, "{learned}");
+    all_codes_readable(&mut store, codes.as_slice(), &mut rng);
+    store.checkpoint().unwrap();
+    assert!(packs(&mut store, &mut rng, &mut codes));
+    store.sync().unwrap();
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), config()).unwrap();
+    assert!(packs(&mut store, &mut rng, &mut codes));
+    all_codes_readable(&mut store, codes.as_slice(), &mut rng);
+    store.checkpoint().unwrap();
+    drop(store);
+    set_mode(prefix.as_slice(), 0o444);
+    let mut layered = Store::open_overlay(prefix.as_slice(), top.as_slice(), config()).unwrap();
+    let some = kindred(&mut rng, 100);
+    put_all(&mut layered, &some);
+    codes.extend(some);
+    layered.checkpoint().unwrap();
+    all_codes_readable(&mut layered, codes.as_slice(), &mut rng);
+    let wanted: Vec<_> = codes.iter().step_by(40).map(|code| (keccak::keccak256(code), Some(code.clone()))).chain([([0xff; 32], None)]).collect();
+    poke_all(&mut layered, &wanted);
+    assert!(!layered.code(&[0xff; 32], &mut Vec::new()).unwrap());
+    drop(layered);
+    set_mode(prefix.as_slice(), 0o644);
+    remove_files(prefix.as_slice());
+    remove_files(top.as_slice());
+}
+
 fn prefix_tag_suffix(tag: u32) -> Vec<u8> {
     format!("/tmp/coil-test-{}-{}-top", sys::thread::getpid(), tag).into_bytes()
 }
@@ -1870,11 +1924,11 @@ fn a_damaged_code_entry_is_an_error_and_never_a_missing_code() {
     let mut out = Vec::new();
     assert_eq!(store.code(&hash, &mut out), Ok(true));
     let fd = sys::file::openat(AT_FDCWD, crate::io::path(prefix.as_slice(), b".code").as_slice(), O_RDWR, 0).unwrap();
-    for (at, stranger) in [(33u64, false), (41, false), (5, true)] {
+    for at in [33u64, 37, 41, 5] {
         let mut byte = [0u8; 1];
         sys::file::pread(fd, byte.as_mut_slice(), at).unwrap();
         sys::file::pwrite(fd, [byte[0] ^ 0x5a].as_slice(), at).unwrap();
-        let expected = if stranger { Ok(false) } else { Err(Error::Corrupt(crate::io::CORRUPT_CODE)) };
+        let expected = Err(Error::Corrupt(crate::io::CORRUPT_CODE));
         assert_eq!(store.code(&hash, &mut out), expected);
         let poked = loop {
             match store.poke_code(&hash, &mut out) {

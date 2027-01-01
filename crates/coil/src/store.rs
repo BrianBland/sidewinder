@@ -16,6 +16,7 @@ use crate::io::{
     CORRUPT_BASE, CORRUPT_CODE, CORRUPT_META, CORRUPT_RECORD, CORRUPT_SEGMENT, CORRUPT_WAL, Error, File, READ, Stats, WRITE, io, read_full,
     sync_directory, write_all,
 };
+use crate::packer::{self, Code};
 use crate::page;
 use crate::pool::{Pool, lane_token, page_token};
 use crate::record::{self, FLAG_ACCOUNT, FLAG_NEW, FLAG_OLD, KIND_APPLY, KIND_UNWIND, Reader, Section, starts_of};
@@ -50,6 +51,7 @@ pub const STEP_BYTES: u64 = 128;
 pub const POOLED_PAGES: u64 = 1024;
 const SLOT_LEAST_BYTES: u64 = 40;
 const REPLAY_HANDS: usize = 8;
+const CODE_HANDS: usize = 8;
 const HURRY: u64 = 16;
 const AHEAD: u64 = 512;
 const PORTION: u64 = 32;
@@ -89,6 +91,7 @@ pub struct Config {
     pub fold_bytes: u64,
     pub spare_bytes: u64,
     pub older_generation: bool,
+    pub code_sample: usize,
 }
 
 fn most_dirty(frames: usize, threshold: usize) -> usize {
@@ -125,6 +128,7 @@ impl Config {
             fold_bytes: 0,
             spare_bytes: 1 << 20,
             older_generation: false,
+            code_sample: packer::SAMPLE,
         }
     }
 }
@@ -437,7 +441,7 @@ impl Store {
         let opened_files = sys::time::monotonic_nanos();
         let own_index = IndexFile::open(prefix, WRITE)?;
         let code_base = base.as_ref().map(Layer::code_base).transpose()?;
-        let code = CodeStore::open_to_append(code_file.0, code_len, own_index, code_base)?;
+        let code = CodeStore::open_to_append(code_file.0, code_len, own_index, code_base, config.code_sample)?;
         let code_done = sys::time::monotonic_nanos();
         let pool = Pool::new(Arc::new(recovered.shared), config.pool_pages, config.ring_entries, config.backing)?;
         let pool_done = sys::time::monotonic_nanos();
@@ -931,7 +935,7 @@ impl Store {
                 self.awaiting = lane_token(lane);
                 return Ok(None);
             };
-            let whole = self.code.accept(hash, offset, bytes, out) || self.code.get(hash, out)?;
+            let whole = self.code.accept(hash, offset, bytes, out)?;
             self.pool.free_code(lane);
             self.awaited.swap_remove(at);
             return Ok(Some(whole));
@@ -950,11 +954,6 @@ impl Store {
         self.awaiting = lane.map_or(0, lane_token);
         self.awaited.extend(lane.map(|lane| Awaited { hash: *hash, offset, lane }));
         Ok(None)
-    }
-
-    pub fn code_len(&self, hash: &[u8; 32]) -> Result<Option<usize>, Error> {
-        self.check_fault()?;
-        self.code.code_len(hash)
     }
 
     pub fn reader(&self) -> StoreRead<'_> {
@@ -1292,13 +1291,12 @@ impl Store {
     }
 
     fn apply_codes(&mut self, bytes: &[u8]) -> Result<usize, Error> {
-        let (mut reader, codes, _) = need(record::sections(bytes), CORRUPT_RECORD)?;
-        for _ in 0..codes {
-            let (hash, body) = need(record::read_code(&mut reader), CORRUPT_RECORD)?;
-            if self.code.put(&hash, body)? {
-                self.pool.stats.code_writes += 1;
-            }
+        let (mut reader, count, _) = need(record::sections(bytes), CORRUPT_RECORD)?;
+        let mut codes: Vec<Code<'_>> = Vec::new();
+        for _ in 0..count {
+            codes.push(need(record::read_code(&mut reader), CORRUPT_RECORD)?);
         }
+        self.pool.stats.code_writes += self.code.put(CODE_HANDS, &codes)?;
         Ok(reader.at())
     }
 

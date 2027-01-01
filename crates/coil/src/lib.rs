@@ -15,6 +15,7 @@ pub mod loan;
 pub mod lull;
 pub mod map;
 pub mod merger;
+pub mod packer;
 pub mod page;
 pub mod pool;
 pub mod record;

@@ -1,5 +1,6 @@
 use crate::dictionary::DICTIONARY_MAGIC;
-use crate::fse::{literal_lengths, match_lengths, offsets};
+use crate::fse::{literal_lengths, match_lengths, offsets, read_description, Kind, MAX_SYMBOLS};
+use crate::pack::StateTable;
 use crate::sequences::{described, seen_in, Codes, Described, Sequence};
 use crate::squeeze::{counts_of, Huffman, BYTES};
 
@@ -41,7 +42,23 @@ impl Tally {
     }
 }
 
+fn read_described(bytes: &mut &[u8], kind: &Kind) -> Option<Described> {
+    let mut counts = [0i16; MAX_SYMBOLS];
+    let found = read_description(bytes, kind.max_log, kind.codes, &mut counts).ok()?;
+    let table = StateTable::of(counts.get(..found.symbols)?, found.log)?;
+    Some(Described { table, description: bytes.split_off(..found.consumed)?.to_vec() })
+}
+
 impl Usual {
+    pub fn read(bytes: &mut &[u8]) -> Option<Usual> {
+        *bytes = bytes.strip_prefix(DICTIONARY_MAGIC.to_le_bytes().as_slice())?.get(4..)?;
+        let literals = Huffman::read(bytes)?;
+        *bytes = bytes.get(literals.description.len()..)?;
+        let usual = Usual { literals, offsets: read_described(bytes, &offsets())?, match_lengths: read_described(bytes, &match_lengths())?, literal_lengths: read_described(bytes, &literal_lengths())? };
+        *bytes = bytes.get(12..)?;
+        Some(usual)
+    }
+
     pub fn write(&self) -> Vec<u8> {
         let mut out = DICTIONARY_MAGIC.to_le_bytes().to_vec();
         out.extend_from_slice([0u8; 4].as_slice());

@@ -760,7 +760,7 @@ impl Shared {
             (state.account_bytes, state.small_bytes, spare)
         };
         self.settle()?;
-        let code_len = held(&self.codes)?.sink.take().ok_or(Error::State)?.finish()?;
+        let code_len = held(&self.codes)?.sink.take().ok_or(Error::State)?.sync()?;
         let parent = match self.chain_entry(CHAIN_HEADER, plan.first.number) {
             Ok((raw, _)) => match snap::header::decode(raw.as_slice()) {
                 Ok(header) => header.parent_hash,

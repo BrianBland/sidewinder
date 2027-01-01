@@ -241,7 +241,7 @@ fn bulk(prefix: &[u8], model: &Model, plan: &Plan, head: &BlockInfo, zeros: bool
     for (hash, code) in model.codes.iter() {
         sink.put(hash, code.as_slice()).unwrap();
     }
-    let code_len = sink.finish().unwrap();
+    let code_len = sink.sync().unwrap();
     finalize(prefix, &pages, plan, head, 1, totals.account_bytes, totals.small_bytes, code_len, arena.end(), spare.as_slice()).unwrap();
     sys::file::close(pages.fd).unwrap();
     totals

@@ -157,7 +157,7 @@ fn import_codes(source: &Source, prefix: &[u8]) -> Result<(HashSet<[u8; 32]>, u6
     if known.len() as u64 != source.tables.codes.items {
         return Err(format!("{} codes of {}", known.len(), source.tables.codes.items));
     }
-    Ok((known, log.finish().map_err(during("code file"))?))
+    Ok((known, log.sync().map_err(during("code file"))?))
 }
 
 fn first_key(head: usize) -> [u8; 32] {

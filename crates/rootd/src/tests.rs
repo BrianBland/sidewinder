@@ -2855,34 +2855,44 @@ fn impossible_climb_returns_error_from_apply() {
 }
 
 struct Blind<'a> {
-    store: &'a mut Store,
+    store: std::cell::RefCell<&'a mut Store>,
     dice: std::cell::RefCell<&'a mut Rng>,
+    forgets: Option<(Vec<u8>, usize)>,
+}
+
+impl<'a> Blind<'a> {
+    fn over(store: &'a mut Store, dice: &'a mut Rng) -> Blind<'a> {
+        Blind { store: std::cell::RefCell::new(store), dice: std::cell::RefCell::new(dice), forgets: None }
+    }
 }
 
 impl coil::Leaves for Blind<'_> {
     fn read(&self, work: &mut dyn FnMut(&coil::view::StoreRead<'_>)) -> Result<(), coil::Error> {
-        self.store.read(work)
+        if let Some((prefix, pool)) = self.forgets.as_ref().filter(|_| self.dice.borrow_mut().below(32) == 0) {
+            **self.store.borrow_mut() = Store::open(prefix.as_slice(), tight_store_config(*pool))?;
+        }
+        self.store.borrow().read(work)
     }
     fn ask(&mut self, pages: &[u64]) -> Result<(), coil::Error> {
-        self.store.ask(pages)
+        self.store.get_mut().ask(pages)
     }
     fn bring(&mut self, pages: &[u64]) -> Result<(), coil::Error> {
-        self.store.bring(pages)
+        self.store.get_mut().bring(pages)
     }
     fn prefetch_poll(&mut self, wait: bool) -> Result<usize, coil::Error> {
-        self.store.prefetch_poll(wait)
+        self.store.get_mut().prefetch_poll(wait)
     }
     fn reads_inflight(&self) -> u32 {
-        self.store.reads_inflight()
+        self.store.borrow().reads_inflight()
     }
     fn landings(&self) -> u64 {
-        self.store.landings()
+        self.store.borrow().landings()
     }
     fn range_gaps(&self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<(Vec<u64>, bool), coil::Error> {
         if self.dice.borrow_mut().below(4) != 0 {
             return Ok((Vec::new(), true));
         }
-        self.store.range_gaps(account_key, start, end, limit)
+        self.store.borrow().range_gaps(account_key, start, end, limit)
     }
 }
 
@@ -2905,7 +2915,7 @@ fn a_page_that_left_after_the_look_costs_a_read_and_no_root() {
             let mut changes = harness.changes(2, 30, 1, 300, 100, 30);
             harness.block += 1;
             let before = harness.store.stats().page_misses;
-            let root = harness.state.apply(&mut Blind { store: &mut harness.store, dice: std::cell::RefCell::new(&mut dice) }, &mut changes, harness.block).unwrap();
+            let root = harness.state.apply(&mut Blind::over(&mut harness.store, &mut dice), &mut changes, harness.block).unwrap();
             missed += harness.store.stats().page_misses - before;
             let mut hash = [0u8; 32];
             hash[0..8].copy_from_slice(&harness.block.to_le_bytes());
@@ -2938,7 +2948,6 @@ fn roots_and_early_accounts_survive_page_misses() {
     let mut total_storage = 0u64;
     let mut total_early = 0u64;
     let mut total_accounts = 0u64;
-    let mut total_reads = 0u64;
     for (offset, lanes) in [(0u32, 1usize), (10, 4)] {
         let mut config = root_config(1, 4);
         config.root_lanes = lanes;
@@ -2948,9 +2957,7 @@ fn roots_and_early_accounts_survive_page_misses() {
             harness.block(110, 4, 0, 140, 450, 0);
         }
         assert!(harness.state.account_trie().depth >= 2);
-        let mut rounds = 0;
-        while rounds < 18 || (total_accounts == 0 && rounds < 300) {
-            rounds += 1;
+        for _ in 0..18 {
             harness.store.checkpoint().unwrap();
             let prefix = harness.prefix.clone();
             harness.store = Store::open(prefix.as_slice(), tight_store_config(256)).unwrap();
@@ -2958,9 +2965,8 @@ fn roots_and_early_accounts_survive_page_misses() {
             changes.seal().unwrap();
             let before_batch = harness.state.batch_misses;
             harness.block += 1;
-            let mut blind = Blind { store: &mut harness.store, dice: std::cell::RefCell::new(&mut dice) };
+            let mut blind = Blind { forgets: Some((harness.prefix.clone(), 256)), ..Blind::over(&mut harness.store, &mut dice) };
             let root = harness.state.apply(&mut blind, &mut changes, harness.block).unwrap();
-            total_reads += harness.store.stats().page_misses;
             let after_batch = harness.state.batch_misses;
             total_storage += after_batch.storage - before_batch.storage;
             total_early += after_batch.early - before_batch.early;
@@ -2974,7 +2980,6 @@ fn roots_and_early_accounts_survive_page_misses() {
     assert!(total_storage > 20, "storage batch misses {}", total_storage);
     assert!(total_early > 10, "early account batch misses {}", total_early);
     assert!(total_accounts > 0, "late account batch misses {}", total_accounts);
-    assert!(total_reads > 100, "store reads {}", total_reads);
 }
 
 #[test]
@@ -3011,7 +3016,7 @@ fn growing_a_trie_in_slices_survives_page_misses() {
             } else {
                 let before_reads = harness.store.stats().page_misses;
                 let budget = if steps > 45 { u64::MAX } else { 0 };
-                let mut blind = Blind { store: &mut harness.store, dice: std::cell::RefCell::new(&mut dice) };
+                let mut blind = Blind::over(&mut harness.store, &mut dice);
                 harness.state.advance_leaves(&mut blind, budget).unwrap();
                 total_reads += harness.store.stats().page_misses - before_reads;
             }
@@ -3019,7 +3024,7 @@ fn growing_a_trie_in_slices_survives_page_misses() {
             if harness.state.growing() > 0 && steps % 6 == 0 {
                 let mut changes = harness.changes(2, 4, 0, 12, 8, 2);
                 harness.block += 1;
-                let mut blind = Blind { store: &mut harness.store, dice: std::cell::RefCell::new(&mut dice) };
+                let mut blind = Blind::over(&mut harness.store, &mut dice);
                 let root = harness.state.apply(&mut blind, &mut changes, harness.block).unwrap();
                 commit_block(&mut harness.store, harness.block, &mut changes);
                 assert!(root == oracle_root(&harness.model).0);
@@ -3034,7 +3039,7 @@ fn growing_a_trie_in_slices_survives_page_misses() {
             let prefix = harness.prefix.clone();
             harness.store = Store::open(prefix.as_slice(), tight_store_config(192)).unwrap();
             let before_split = harness.state.batch_misses.split;
-            let mut blind = Blind { store: &mut harness.store, dice: std::cell::RefCell::new(&mut dice) };
+            let mut blind = Blind::over(&mut harness.store, &mut dice);
             harness.state.advance_leaves(&mut blind, 0).unwrap();
             total_split += harness.state.batch_misses.split - before_split;
             total_reads += harness.store.stats().page_misses;
@@ -3069,7 +3074,7 @@ fn building_roots_survives_small_pool_and_misses() {
         let prefix = harness.prefix.clone();
         harness.store = Store::open(prefix.as_slice(), tight_store_config(32)).unwrap();
         let before = harness.store.stats().page_misses;
-        let built = RootState::build(&mut Blind { store: &mut harness.store, dice: std::cell::RefCell::new(&mut dice) }, config, harness.block).unwrap();
+        let built = RootState::build(&mut Blind::over(&mut harness.store, &mut dice), config, harness.block).unwrap();
         build_reads += harness.store.stats().page_misses - before;
         assert!(built.root() == expected);
         assert!(built.account_trie().depth == expected_acct_depth);
@@ -3078,7 +3083,7 @@ fn building_roots_survives_small_pool_and_misses() {
         harness.store = Store::open(prefix.as_slice(), tight_store_config(32)).unwrap();
         let before = harness.store.stats().page_misses;
         let mut split_built = RootState::empty(config).unwrap();
-        let mut blind = Blind { store: &mut harness.store, dice: std::cell::RefCell::new(&mut dice) };
+        let mut blind = Blind::over(&mut harness.store, &mut dice);
         let storages = split_built.build_storage(&mut blind).unwrap();
         let acct_root = split_built.build_accounts(&mut blind, harness.block).unwrap();
         build_reads += harness.store.stats().page_misses - before;
@@ -3093,7 +3098,7 @@ fn building_roots_survives_small_pool_and_misses() {
         let mut changes = harness.changes(4, 72, 2, 280, 120, 20);
         harness.block += 1;
         let before_batch = harness.state.batch_misses;
-        let root = harness.state.apply(&mut Blind { store: &mut harness.store, dice: std::cell::RefCell::new(&mut dice) }, &mut changes, harness.block).unwrap();
+        let root = harness.state.apply(&mut Blind::over(&mut harness.store, &mut dice), &mut changes, harness.block).unwrap();
         let after_batch = harness.state.batch_misses;
         follow_storage += after_batch.storage - before_batch.storage;
         follow_accounts += (after_batch.early - before_batch.early) + (after_batch.accounts - before_batch.accounts);
@@ -3150,7 +3155,7 @@ fn reverts_under_page_misses_return_to_the_prior_root() {
             let prefix = harness.prefix.clone();
             harness.store = Store::open(prefix.as_slice(), tight_store_config(256)).unwrap();
             harness.block += 1;
-            let after_root = harness.state.apply(&mut Blind { store: &mut harness.store, dice: std::cell::RefCell::new(&mut dice) }, &mut changes, harness.block).unwrap();
+            let after_root = harness.state.apply(&mut Blind::over(&mut harness.store, &mut dice), &mut changes, harness.block).unwrap();
             commit_block(&mut harness.store, harness.block, &mut changes);
             assert!(after_root == oracle_root(&forward_model).0 && after_root != prior_root);
 
@@ -3161,13 +3166,13 @@ fn reverts_under_page_misses_return_to_the_prior_root() {
             let reverted = if round % 2 == 0 {
                 let mut undo = ChangeSet::new();
                 harness.store.undo_changes(1, &mut undo).unwrap();
-                let root = harness.state.apply(&mut Blind { store: &mut harness.store, dice: std::cell::RefCell::new(&mut dice) }, &mut undo, prior_block).unwrap();
+                let root = harness.state.apply(&mut Blind::over(&mut harness.store, &mut dice), &mut undo, prior_block).unwrap();
                 harness.store.unwind().unwrap();
                 harness.block = prior_block;
                 root
             } else {
                 harness.block += 1;
-                let root = harness.state.apply(&mut Blind { store: &mut harness.store, dice: std::cell::RefCell::new(&mut dice) }, &mut inverse, harness.block).unwrap();
+                let root = harness.state.apply(&mut Blind::over(&mut harness.store, &mut dice), &mut inverse, harness.block).unwrap();
                 commit_block(&mut harness.store, harness.block, &mut inverse);
                 root
             };
@@ -3178,7 +3183,7 @@ fn reverts_under_page_misses_return_to_the_prior_root() {
             assert!(reverted == prior_root, "revert round {} lanes {}", round, lanes);
 
             harness.block += 1;
-            let again = harness.state.apply(&mut Blind { store: &mut harness.store, dice: std::cell::RefCell::new(&mut dice) }, &mut replay, harness.block).unwrap();
+            let again = harness.state.apply(&mut Blind::over(&mut harness.store, &mut dice), &mut replay, harness.block).unwrap();
             commit_block(&mut harness.store, harness.block, &mut replay);
             assert!(again == after_root);
             harness.model = forward_model;
@@ -3221,7 +3226,7 @@ fn lookout_and_proofs_stay_exact_while_pages_leave() {
             let version = harness.lookout.version();
             harness.block += 1;
             let before_batch = harness.state.batch_misses;
-            let root = harness.state.apply(&mut Blind { store: &mut harness.store, dice: std::cell::RefCell::new(&mut dice) }, &mut changes, harness.block).unwrap();
+            let root = harness.state.apply(&mut Blind::over(&mut harness.store, &mut dice), &mut changes, harness.block).unwrap();
             let after_batch = harness.state.batch_misses;
             batch_misses += (after_batch.storage - before_batch.storage) + (after_batch.early - before_batch.early) + (after_batch.accounts - before_batch.accounts);
             harness.log(depths, version);

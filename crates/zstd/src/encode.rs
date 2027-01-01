@@ -142,6 +142,15 @@ impl Past {
         }
     }
 
+    pub fn parse(mut dictionary: &[u8]) -> Option<Past> {
+        let usual = Usual::read(&mut dictionary)?;
+        Some(Past { usual: Some(usual), ..Past::new(dictionary.to_vec()) })
+    }
+
+    pub fn is_trained(&self) -> bool {
+        self.usual.is_some()
+    }
+
     pub fn dictionary(&self) -> Vec<u8> {
         let mut out = self.usual.as_ref().map_or_else(Vec::new, Usual::write);
         out.extend_from_slice(self.content.as_slice());

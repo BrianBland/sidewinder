@@ -238,6 +238,7 @@ fn config(options: &Options, overlay: bool) -> coil::Config {
     config.undo_blocks = 64;
     config.wal_segment_bytes = 4 << 20;
     config.checkpoint_dirty_pages = 512;
+    config.code_sample = 64 << 10;
     config.fold_bytes = [0, 1, 1 << 16][(options.seed % 3) as usize];
     config
 }
@@ -342,6 +343,30 @@ impl ScrubCheck {
     }
 }
 
+type Codes = Vec<([u8; 32], Vec<u8>)>;
+
+fn add_codes(changes: &mut ChangeSet, codes: &mut Codes, rng: &mut Rng) {
+    for _ in 0..rng.below(4) {
+        let (kind, size) = (rng.below(6), rng.below(2_000));
+        let mut code: Vec<u8> = (0..size).map(|at| (at * at / 7 + kind * 41) as u8).collect();
+        for _ in 0..size / 100 {
+            code[rng.below(size) as usize] = rng.next() as u8;
+        }
+        let hash = rng.key();
+        changes.add_code(&hash, &code);
+        codes.push((hash, code));
+    }
+}
+
+fn holds(store: &mut Store, codes: &Codes, tag: &str) -> bool {
+    let mut out = Vec::new();
+    let lost = codes.iter().filter(|(hash, code)| !store.code(hash, &mut out).unwrap() || out != *code).count();
+    if lost > 0 {
+        println!("{tag} {lost} of {} codes are missing or wrong", codes.len());
+    }
+    lost == 0
+}
+
 fn undo(slots: &mut Slots, accounts: &mut Accounts, steps: &[Step]) {
     for step in steps.iter().rev() {
         for (key, value) in step.slots.iter() {
@@ -400,6 +425,7 @@ fn run(options: &Options) -> u64 {
     if !check(&mut store, &accounts, &slots, &keys, "open") {
         failures += 1;
     }
+    let mut codes = Codes::new();
     let mut history: Vec<Step> = Vec::new();
     let mut unwinds = 0u64;
     let mut cuts = 0u64;
@@ -488,6 +514,7 @@ fn run(options: &Options) -> u64 {
         if !reads.agree(&mut store, &names, options.hands > 0 && rng.below(2) == 0, block) {
             failures += 1;
         }
+        add_codes(&mut changes, &mut codes, &mut rng);
         let parent = number - 1;
         if options.hands > 0 && rng.below(3) > 0 {
             number += 1 + rng.below(40);
@@ -529,7 +556,8 @@ fn run(options: &Options) -> u64 {
             for step in history[from..].iter_mut() {
                 commit(&mut store, step.number, step.parent, &mut step.changes);
             }
-            if !check(&mut store, &accounts, &slots, &all, &format!("replay {} at block {}", depth, block)) {
+            let tag = format!("replay {} at block {}", depth, block);
+            if !check(&mut store, &accounts, &slots, &all, &tag) || !holds(&mut store, &codes, &tag) {
                 failures += 1;
             }
             unwinds += 1;
@@ -551,7 +579,8 @@ fn run(options: &Options) -> u64 {
             store = open(options, &base, &top, &mut rng, &mut seen);
             scrub.held = None;
             let all: Vec<[u8; 32]> = accounts.keys().copied().collect();
-            if store.head().number != number - 1 || !check(&mut store, &accounts, &slots, &all, &format!("cut at stage {} of block {}", stage, block)) {
+            let tag = format!("cut at stage {} of block {}", stage, block);
+            if store.head().number != number - 1 || !check(&mut store, &accounts, &slots, &all, &tag) || !holds(&mut store, &codes, &tag) {
                 failures += 1;
             }
             cuts += 1;
@@ -568,7 +597,7 @@ fn run(options: &Options) -> u64 {
         }
         block += 1;
     }
-    if !check(&mut store, &accounts, &slots, &keys, "final") {
+    if !check(&mut store, &accounts, &slots, &keys, "final") || !holds(&mut store, &codes, "final") {
         failures += 1;
     }
     let sizes: Vec<usize> = growers.iter().map(|grower| slots_of(&slots, grower).len()).collect();
@@ -579,7 +608,8 @@ fn run(options: &Options) -> u64 {
     }
     let passes = store.scrub_passes();
     seen.close(store);
-    println!("seed {} blocks {} strides {} unwinds {} cuts {} of them {} with a front moving, growers {:?} scrub_visits {} scrub_aborts {} scrub_passes {} folds {} fallbacks {} copies {} restored {} refused {} failures {}", options.seed, block, strides, unwinds, cuts, cuts_moving, sizes, scrub.visits, scrub.aborts, passes, seen.folds, seen.fallbacks, seen.copies, seen.restored, seen.refused, failures);
+    let code_bytes = std::fs::metadata(format!("{top}.code")).unwrap().len();
+    println!("seed {} blocks {} codes {} in {} of {} bytes strides {} unwinds {} cuts {} of them {} with a front moving, growers {:?} scrub_visits {} scrub_aborts {} scrub_passes {} folds {} fallbacks {} copies {} restored {} refused {} failures {}", options.seed, block, codes.len(), code_bytes, codes.iter().map(|(_, code)| code.len()).sum::<usize>(), strides, unwinds, cuts, cuts_moving, sizes, scrub.visits, scrub.aborts, passes, seen.folds, seen.fallbacks, seen.copies, seen.restored, seen.refused, failures);
     remove(&base);
     remove(&top);
     failures

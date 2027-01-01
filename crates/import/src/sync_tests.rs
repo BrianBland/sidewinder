@@ -553,59 +553,36 @@ fn a_shard_sealed_while_another_thread_syncs_its_pages_waits_for_their_record() 
     remove_files(prefix.as_slice());
 }
 
-fn code_file(prefix: &[u8]) -> Vec<u8> {
-    let name = coil::io::path(prefix, b".code");
-    let fd = sys::file::openat(AT_FDCWD, name.as_slice(), sys::numbers::O_RDONLY, 0).unwrap();
-    let mut out = vec![0u8; 1 << 20];
-    let got = coil::io::read_full(fd, out.as_mut_slice(), 0).unwrap();
-    sys::file::close(fd).unwrap();
-    out.truncate(got);
-    out
-}
-
 #[test]
-fn the_code_log_writes_the_bytes_of_the_code_store_and_goes_on_after_a_torn_end() {
+fn the_code_log_goes_on_with_its_dictionary_after_a_torn_end() {
     let mut dice = Dice::new(0x5eed_0004);
-    let mut codes: Vec<([u8; 32], Vec<u8>)> = Vec::new();
-    for len in [0usize, 1, 7, 8, 9, 15, 16, 100, 4097, 24576] {
-        let mut code = vec![0u8; len];
-        dice.fill(code.as_mut_slice());
-        codes.push((keccak::keccak256(code.as_slice()), code));
-    }
-    let stored = prefix(4);
     let logged = prefix(5);
-    remove_files(stored.as_slice());
     remove_files(logged.as_slice());
-    let fd = opened(stored.as_slice(), b".code");
-    let mut store = CodeStore::open(fd, 0).unwrap();
-    for (hash, code) in codes.iter() {
-        assert!(store.put(hash, code.as_slice()).unwrap());
-    }
-    let whole = store.len();
-    sys::file::close(fd).unwrap();
+    let mut whole = vec![0u8; 24_576];
+    dice.fill(whole.as_mut_slice());
+    let codes: Vec<([u8; 32], Vec<u8>)> = (0..2_600u64).map(|number| {
+        let mut code = whole.clone();
+        code[..8].copy_from_slice(&number.to_le_bytes());
+        code.truncate(if number % 7 == 0 { number as usize % 50 } else { 24_576 });
+        (keccak::keccak256(code.as_slice()), code)
+    }).collect();
     let mut log = CodeLog::create(logged.as_slice()).unwrap();
-    let mut durable = 0u64;
-    for (index, (hash, code)) in codes.iter().enumerate() {
-        log.put(hash, code.as_slice()).unwrap();
-        if index == 5 {
-            durable = log.sync().unwrap();
-        }
+    codes[..2_400].iter().for_each(|(hash, code)| log.put(hash, code).unwrap());
+    let durable = log.sync().unwrap();
+    drop(log);
+    coil::io::write_all(opened(logged.as_slice(), b".code"), &[7; 99], durable).unwrap();
+    let mut log = CodeLog::open(logged.as_slice(), durable).unwrap();
+    codes[2_400..].iter().for_each(|(hash, code)| log.put(hash, code).unwrap());
+    let end = log.sync().unwrap();
+    assert!(end - durable < 200 * 300, "{}", end - durable);
+    assert!(log.put(&[0; 32], &vec![0u8; coil::code::MAX_CODE + 1]).is_err());
+    drop(log);
+    let file = coil::io::File::made(logged.as_slice(), b".code").unwrap();
+    let store = CodeStore::open_to_append(file.0, end, None, None, 1 << 20).unwrap();
+    let mut out = Vec::new();
+    for (hash, code) in &codes {
+        assert!(store.get(hash, &mut out).unwrap() && out == *code);
     }
-    assert!(log.finish().unwrap() == whole);
-    let wanted = code_file(stored.as_slice());
-    assert!(wanted.len() as u64 == whole && code_file(logged.as_slice()) == wanted);
-    let mut again = CodeLog::open(logged.as_slice(), durable).unwrap();
-    assert!(code_file(logged.as_slice()).len() as u64 == durable && durable > 0 && durable < whole);
-    for (hash, code) in codes.iter().skip(6) {
-        again.put(hash, code.as_slice()).unwrap();
-    }
-    assert!(again.sync().unwrap() == whole);
-    assert!(again.finish().unwrap() == whole);
-    assert!(code_file(logged.as_slice()) == wanted);
-    let mut large = CodeLog::create(logged.as_slice()).unwrap();
-    assert!(large.put(&[0u8; 32], vec![0u8; coil::code::MAX_CODE + 1].as_slice()).is_err());
-    assert!(large.finish().unwrap() == 0);
-    remove_files(stored.as_slice());
     remove_files(logged.as_slice());
 }
 

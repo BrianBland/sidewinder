@@ -3,7 +3,7 @@ use crate::codec::{INLINE_MAX, LOCATOR_EXTENT, LOCATOR_INLINE, LOCATOR_NONE, LOC
 use crate::segment::{self, Segment};
 use page::leaf::{KIND_ACCOUNT, KIND_SMALL};
 
-pub const MAGIC: u64 = 0x3341_5445_4d4c_4f43;
+pub const MAGIC: u64 = 0x3441_5445_4d4c_4f43;
 pub const FORMAT: u64 = 1;
 const PIN_MAGIC: u64 = 0x0031_4e49_504c_4f43;
 
@@ -58,7 +58,7 @@ pub fn decode_pin(bytes: &[u8]) -> Option<Pin> {
 pub const SMALL_MAX_SLOTS: usize = 64;
 pub const SMALL_MAX_BYTES: usize = 1536;
 pub const MAX_BITS: u8 = 32;
-const META_BEFORE: [u64; 2] = [0x3141_5445_4d4c_4f43, 0x3241_5445_4d4c_4f43];
+const META_BEFORE: [u64; 3] = [0x3141_5445_4d4c_4f43, 0x3241_5445_4d4c_4f43, 0x3341_5445_4d4c_4f43];
 pub const META_FIXED: usize = 224;
 const META_ACCOUNTS: usize = 96;
 const META_SMALL: usize = 152;

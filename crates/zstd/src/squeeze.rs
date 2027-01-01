@@ -1,5 +1,6 @@
 use crate::highest_bit;
-use crate::huffman::MAX_BITS;
+use crate::fse::FseTable;
+use crate::huffman::{read_table, HuffmanTable, MAX_BITS};
 use crate::pack::{shares, BitWriter, StateTable};
 
 pub const BYTES: usize = 256;
@@ -161,6 +162,17 @@ impl Huffman {
             }
         }
         Some(Huffman { codes, description })
+    }
+
+    pub fn read(bytes: &[u8]) -> Option<Huffman> {
+        let mut table = HuffmanTable::new();
+        let size = read_table(&mut table, bytes, &mut FseTable::new()).ok()?;
+        let mut codes = [Code { value: 0, bits: 0 }; BYTES];
+        for (place, entry) in table.entries.iter().enumerate() {
+            let bits = entry.wrapping_shr(8) as u8;
+            *codes.get_mut((*entry & 255) as usize)? = Code { value: (place as u16).wrapping_shr(table.max_bits.saturating_sub(bits as u32)), bits };
+        }
+        Some(Huffman { codes, description: bytes.get(..size)?.to_vec() })
     }
 
     fn cost(&self, counts: &[u32; BYTES]) -> u64 {

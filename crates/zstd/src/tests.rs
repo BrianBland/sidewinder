@@ -203,6 +203,21 @@ fn encoded_frames_decode_to_the_same_bytes() {
 }
 
 #[test]
+fn a_past_read_back_from_its_dictionary_packs_the_same_bytes() {
+    let samples: Vec<Vec<u8>> = (0..200).map(|seed| prose(300, seed + 50)).collect();
+    let trained = Past::trained(prose(9_000, 5), &samples);
+    let (bytes, packed) = (trained.dictionary(), |past: &Past, seed| {
+        let mut packed = Vec::new();
+        Encoder::new().compress(&prose(2_000, seed), Some(past), &mut packed);
+        packed
+    });
+    let again = Past::parse(&bytes).unwrap();
+    assert!(again.dictionary() == bytes);
+    assert!((500..600).all(|seed| packed(&again, seed) == packed(&trained, seed)));
+    assert!((0..bytes.len() - 9_000).all(|short| Past::parse(&bytes[..short]).is_none()));
+}
+
+#[test]
 fn a_dictionary_has_content_and_tables_or_nothing() {
     let samples: Vec<Vec<u8>> = (0..200).map(|seed| prose(300, seed + 50)).collect();
     let size = |past: Option<&Past>| {

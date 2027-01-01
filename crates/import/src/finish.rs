@@ -1,11 +1,12 @@
 use crate::plan::Plan;
 use crate::{Error, from_coil};
 use coil::alloc::Allocator;
-use coil::code::MAX_CODE;
-use coil::codec::{checksum, push_u64};
+use coil::code::last_dictionary;
+use coil::codec::push_u64;
 use crate::arena::Pages;
-use coil::io::{io, path, sync_directory, write_all};
+use coil::io::{File, io, path, sync_directory, write_all};
 use coil::map;
+use coil::packer::{Pace, Packer, SAMPLE};
 use coil::store::{META_MAGIC, put_segment};
 use coil::wal::{self, Wal};
 use coil::BlockInfo;
@@ -13,7 +14,6 @@ use sys::numbers::{AT_FDCWD, EINVAL, O_CLOEXEC, O_CREAT, O_DIRECT, O_RDWR, O_TRU
 
 const CHECKPOINT_SEQ: u64 = 1;
 const WAL_FIRST: u64 = 1;
-const CODE_HEADER: usize = 48;
 
 pub enum Pagefile {
     Fresh,
@@ -45,57 +45,33 @@ fn truncate_file(prefix: &[u8], suffix: &[u8]) -> Result<i32, Error> {
 }
 
 pub struct CodeLog {
-    fd: i32,
+    file: File,
     len: u64,
-    scratch: Vec<u8>,
+    packer: Packer,
 }
 
 impl CodeLog {
     pub fn create(prefix: &[u8]) -> Result<CodeLog, Error> {
-        let fd = truncate_file(prefix, b".code".as_slice())?;
-        Ok(CodeLog { fd, len: 0, scratch: Vec::new() })
+        CodeLog::open(prefix, 0)
     }
 
     pub fn open(prefix: &[u8], durable_len: u64) -> Result<CodeLog, Error> {
-        let name = path(prefix, b".code".as_slice());
-        let fd = from_coil(io(sys::file::openat(AT_FDCWD, name.as_slice(), O_RDWR | O_CLOEXEC, 0o644)))?;
-        match sys::file::ftruncate(fd, durable_len) {
-            Ok(()) => Ok(CodeLog { fd, len: durable_len, scratch: Vec::new() }),
-            Err(errno) => {
-                let _ = sys::file::close(fd);
-                Err(Error::Coil(coil::Error::Io(errno.0)))
-            }
-        }
+        let file = from_coil(File::made(prefix, b".code"))?;
+        from_coil(io(sys::file::ftruncate(file.0, durable_len)))?;
+        let newest = from_coil(last_dictionary(file.0, durable_len))?;
+        Ok(CodeLog { file, len: durable_len, packer: Packer::new(Pace::Bulk, SAMPLE, newest) })
     }
 
     pub fn put(&mut self, hash: &[u8; 32], code: &[u8]) -> Result<(), Error> {
-        if code.len() > MAX_CODE {
-            return Err(Error::Coil(coil::Error::TooLarge));
-        }
-        let total = (CODE_HEADER + code.len() + 7) & !7;
-        self.scratch.clear();
-        self.scratch.reserve(total);
-        self.scratch.extend_from_slice(hash.as_slice());
-        self.scratch.extend_from_slice((code.len() as u32).to_le_bytes().as_slice());
-        let sum = checksum(self.scratch.as_slice());
-        self.scratch.extend_from_slice(&0u32.to_le_bytes());
-        self.scratch.extend_from_slice(sum.to_le_bytes().as_slice());
-        self.scratch.extend_from_slice(code);
-        self.scratch.resize(total, 0);
-        from_coil(write_all(self.fd, self.scratch.as_slice(), self.len))?;
-        self.len += total as u64;
+        let packed = from_coil(self.packer.pack(1, &[(*hash, code)], self.len))?;
+        from_coil(write_all(self.file.0, packed.bytes.as_slice(), self.len))?;
+        self.len += packed.bytes.len() as u64;
         Ok(())
     }
 
     pub fn sync(&mut self) -> Result<u64, Error> {
-        from_coil(io(sys::file::fsync(self.fd)))?;
+        from_coil(self.file.sync())?;
         Ok(self.len)
-    }
-
-    pub fn finish(mut self) -> Result<u64, Error> {
-        let synced = self.sync();
-        let _ = sys::file::close(self.fd);
-        synced
     }
 }
 

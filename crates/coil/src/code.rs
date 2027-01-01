@@ -1,17 +1,27 @@
-use ::record::code::{self, ENTRY_HEADER};
+use std::sync::{Arc, Mutex};
+
+use ::record::code::{self, Body, DICTIONARY_HASH, ENTRY_HEADER, Entry};
 pub use ::record::code::MAX_CODE;
-use crate::cidx::{IndexFile, tag_of};
-use crate::io::{CORRUPT_CODE, Error, WRITE, io, read_full, write_all};
 use ::record::directory::Directory;
-use keyed::HashMap;
+use keyed::{HashMap, HashSet};
+use zstd::{Dictionary, Past};
+
+use crate::cidx::{IndexFile, tag_of};
+use crate::io::{CORRUPT_CODE, Error, WRITE, io, locked, read_full, write_all};
+use crate::packer::{self, Code, Pace, Packer};
+
+const FIRST_READ: usize = 4096;
+
+type Dictionaries = HashMap<u64, Arc<Dictionary>>;
 
 pub struct CodeStore {
     fd: i32,
     base: i32,
     base_len: u64,
     len: u64,
-    fresh: HashMap<[u8; 32], (u64, u32)>,
-    scratch: Vec<u8>,
+    fresh: HashMap<[u8; 32], u64>,
+    dictionaries: Mutex<Dictionaries>,
+    packer: Packer,
     directory: Directory,
     own: Option<IndexFile>,
     shared: Option<IndexFile>,
@@ -38,10 +48,6 @@ pub struct CodeBase {
 }
 
 impl CodeStore {
-    pub fn open(fd: i32, durable_len: u64) -> Result<CodeStore, Error> {
-        CodeStore::open_to_append(fd, durable_len, None, None)
-    }
-
     pub fn empty() -> CodeStore {
         CodeStore {
             fd: -1,
@@ -49,7 +55,8 @@ impl CodeStore {
             base_len: 0,
             len: 0,
             fresh: HashMap::default(),
-            scratch: Vec::new(),
+            dictionaries: Mutex::default(),
+            packer: Packer::new(Pace::Live, packer::SAMPLE, None),
             directory: Directory::empty(),
             own: None,
             shared: None,
@@ -65,8 +72,10 @@ impl CodeStore {
         Ok(())
     }
 
-    pub fn open_to_append(fd: i32, durable_len: u64, own: Option<IndexFile>, base: Option<CodeBase>) -> Result<CodeStore, Error> {
-        let store = CodeStore::open_over(fd, durable_len, own, base)?;
+    pub fn open_to_append(fd: i32, durable_len: u64, own: Option<IndexFile>, base: Option<CodeBase>, sample: usize) -> Result<CodeStore, Error> {
+        let mut store = CodeStore::open_over(fd, durable_len, own, base)?;
+        store.packer = Packer::new(Pace::Live, sample, store.newest_dictionary()?);
+        store.recall()?;
         io(sys::file::ftruncate(fd, durable_len))?;
         let _ = sysraw::file::expect_random(fd);
         if store.base >= 0 {
@@ -122,16 +131,99 @@ impl CodeStore {
         }
     }
 
+    fn entry(&self, offset: u64, end: u64) -> Result<Entry, Error> {
+        let mut header = [0u8; ENTRY_HEADER];
+        if read_full(self.source(offset), header.as_mut_slice(), offset)? != ENTRY_HEADER {
+            return Err(Error::Corrupt(CORRUPT_CODE));
+        }
+        code::entry(&header, offset, end).ok_or(Error::Corrupt(CORRUPT_CODE))
+    }
+
+    fn read(&self, offset: u64) -> Result<(Entry, Vec<u8>), Error> {
+        let mut bytes = vec![0u8; FIRST_READ];
+        let got = read_full(self.source(offset), &mut bytes, offset)?;
+        bytes.truncate(got);
+        let entry = code::entry(&bytes, offset, self.len).ok_or(Error::Corrupt(CORRUPT_CODE))?;
+        let end = ENTRY_HEADER + entry.len as usize;
+        let mut rest = vec![0u8; end.saturating_sub(got)];
+        if read_full(self.source(offset), &mut rest, offset.saturating_add(got as u64))? != rest.len() {
+            return Err(Error::Corrupt(CORRUPT_CODE));
+        }
+        bytes.append(&mut rest);
+        let body = bytes.get(ENTRY_HEADER..end).ok_or(Error::Corrupt(CORRUPT_CODE))?;
+        Ok((entry, body.to_vec()))
+    }
+
+    fn recall(&mut self) -> Result<(), Error> {
+        let Some(due) = self.packer.missed(self.len) else { return Ok(()) };
+        let mut places: Vec<u64> = self.fresh.values().copied().collect();
+        for index in self.own.iter().filter(|_| self.own_indexed).chain(&self.shared) {
+            index.each(|_, offset| places.push(offset))?;
+        }
+        places.retain(|place| (due..self.len).contains(place));
+        places.sort_unstable();
+        places.dedup();
+        for place in places {
+            if !self.relearn(place)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn relearn(&mut self, place: u64) -> Result<bool, Error> {
+        let (entry, bytes) = self.read(place)?;
+        if entry.body == Body::Dictionary {
+            return Ok(true);
+        }
+        let mut code = Vec::new();
+        self.unpack(entry.body, &bytes, &mut code)?;
+        Ok(self.packer.recall((entry.hash, &code), self.len))
+    }
+
+    fn newest_dictionary(&self) -> Result<Option<(u64, Past)>, Error> {
+        let mut places: Vec<u64> = self.fresh.get(&DICTIONARY_HASH).copied().into_iter().collect();
+        self.directory.candidates(&DICTIONARY_HASH, |offset| {
+            places.push(offset);
+            false
+        });
+        places.sort_unstable();
+        for place in places.into_iter().rev() {
+            if self.entry(place, self.len)?.body == Body::Dictionary {
+                return Ok(Past::parse(&self.read(place)?.1).map(|past| (place, past)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn dictionary(&self, place: u64) -> Result<Arc<Dictionary>, Error> {
+        let mut known = locked(self.dictionaries.lock());
+        if let Some(dictionary) = known.get(&place) {
+            return Ok(Arc::clone(dictionary));
+        }
+        let (entry, bytes) = self.read(place)?;
+        let dictionary = Dictionary::parse(&bytes).ok().filter(|_| entry.body == Body::Dictionary).ok_or(Error::Corrupt(CORRUPT_CODE))?;
+        Ok(Arc::clone(known.entry(place).or_insert(Arc::new(dictionary))))
+    }
+
+    fn unpack(&self, body: Body, bytes: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
+        out.clear();
+        match body {
+            Body::Plain => {
+                out.extend_from_slice(bytes);
+                Ok(())
+            }
+            Body::Packed { dictionary } => zstd::decompress(bytes, Some(&*self.dictionary(dictionary)?), MAX_CODE, out).ok().ok_or(Error::Corrupt(CORRUPT_CODE)),
+            Body::Dictionary => Err(Error::Corrupt(CORRUPT_CODE)),
+        }
+    }
+
     fn scan(&mut self, from: u64, to: u64) -> Result<(), Error> {
         let mut at = from;
-        let mut header = [0u8; ENTRY_HEADER];
         while at < to {
-            if read_full(self.source(at), header.as_mut_slice(), at)? != ENTRY_HEADER {
-                return Err(Error::Corrupt(CORRUPT_CODE));
-            }
-            let (hash, len, next) = code::entry(&header, at, to).ok_or(Error::Corrupt(CORRUPT_CODE))?;
-            self.fresh.entry(hash).or_insert((at, len));
-            at = next;
+            let entry = self.entry(at, to)?;
+            self.fresh.insert(entry.hash, at);
+            at = entry.next;
         }
         if at != to {
             return Err(Error::Corrupt(CORRUPT_CODE));
@@ -139,17 +231,15 @@ impl CodeStore {
         Ok(())
     }
 
-    pub fn accept(&self, hash: &[u8; 32], offset: u64, landed: &[u8], out: &mut Vec<u8>) -> bool {
-        let Some(bytes) = code::accept(hash, offset, self.len, landed) else {
-            return false;
-        };
-        out.clear();
-        out.extend_from_slice(bytes);
-        true
+    pub fn accept(&self, hash: &[u8; 32], offset: u64, landed: &[u8], out: &mut Vec<u8>) -> Result<bool, Error> {
+        match code::accept(hash, offset, self.len, landed) {
+            Some((body, bytes)) => self.unpack(body, bytes, out).map(|()| true),
+            None => self.get(hash, out),
+        }
     }
 
     pub fn locate(&self, hash: &[u8; 32]) -> Option<u64> {
-        let mut found = self.fresh.get(hash).map(|(offset, _)| *offset);
+        let mut found = self.fresh.get(hash).copied();
         if found.is_none() {
             self.directory.candidates(hash, |offset| {
                 found = Some(offset);
@@ -159,38 +249,21 @@ impl CodeStore {
         found
     }
 
-    fn verify(&self, hash: &[u8; 32], offset: u64) -> Result<Option<(u64, u32)>, Error> {
-        if self.len.saturating_sub(offset) < ENTRY_HEADER as u64 {
-            return Ok(None);
+    fn search<T>(&self, hash: &[u8; 32], look: impl Fn(u64) -> Result<Option<T>, Error>) -> Result<Option<T>, Error> {
+        if let Some(offset) = self.fresh.get(hash) {
+            return look(*offset);
         }
-        let mut header = [0u8; ENTRY_HEADER];
-        if read_full(self.source(offset), header.as_mut_slice(), offset)? != ENTRY_HEADER {
-            return Err(Error::Corrupt(CORRUPT_CODE));
-        }
-        if header[0..32] != hash[0..32] {
-            return Ok(None);
-        }
-        match code::entry(&header, offset, self.len) {
-            Some((_, len, _)) => Ok(Some((offset, len))),
-            None => Err(Error::Corrupt(CORRUPT_CODE)),
-        }
-    }
-
-    fn find(&self, hash: &[u8; 32]) -> Result<Option<(u64, u32)>, Error> {
-        if let Some(found) = self.fresh.get(hash) {
-            return Ok(Some(*found));
-        }
-        let mut outcome: Result<Option<(u64, u32)>, Error> = Ok(None);
+        let mut found = Ok(None);
         self.directory.candidates(hash, |offset| {
-            outcome = self.verify(hash, offset);
-            outcome != Ok(None)
+            found = look(offset);
+            !matches!(found, Ok(None))
         });
-        outcome
+        found
     }
 
     pub fn take_index(&mut self) -> Option<IndexUpdate> {
         let file = self.own.take()?;
-        let entries = self.fresh.iter().filter(|(_, (offset, _))| *offset >= self.base_len).map(|(hash, (offset, _))| (tag_of(hash), *offset)).collect();
+        let entries = self.fresh.iter().filter(|(_, offset)| **offset >= self.base_len).map(|(hash, offset)| (tag_of(hash), *offset)).collect();
         Some(IndexUpdate { file, first: self.base_len, covered: self.len, entries })
     }
 
@@ -202,7 +275,7 @@ impl CodeStore {
         if !self.directory.has_room(entries.len()) || !entries.iter().all(|(tag, offset)| self.directory.insert(*tag, *offset)) {
             self.fill_directory()?;
         }
-        self.fresh.retain(|_, (offset, _)| !(first..covered).contains(offset));
+        self.fresh.retain(|_, offset| !(first..covered).contains(offset));
         Ok(())
     }
 
@@ -224,55 +297,63 @@ impl CodeStore {
     }
 
     pub fn contains(&self, hash: &[u8; 32]) -> Result<bool, Error> {
-        Ok(self.find(hash)?.is_some())
+        Ok(self.search(hash, |offset| Ok(self.entry(offset, self.len)?.code_of(hash).map(|_| ())))?.is_some())
     }
 
-    pub fn code_len(&self, hash: &[u8; 32]) -> Result<Option<usize>, Error> {
-        Ok(self.find(hash)?.map(|(_, len)| len as usize))
-    }
-
-    pub fn put(&mut self, hash: &[u8; 32], code: &[u8]) -> Result<bool, Error> {
-        if code.len() > MAX_CODE {
-            return Err(Error::TooLarge);
+    pub fn put(&mut self, hands: usize, codes: &[Code<'_>]) -> Result<u64, Error> {
+        let (mut new, mut seen): (Vec<Code<'_>>, HashSet<[u8; 32]>) = (Vec::new(), HashSet::default());
+        for (hash, code) in codes {
+            if !self.contains(hash)? && seen.insert(*hash) {
+                new.push((*hash, *code));
+            }
         }
-        if self.contains(hash)? {
-            return Ok(false);
+        if new.is_empty() {
+            return Ok(0);
         }
-        code::encode(hash, code, &mut self.scratch).ok_or(Error::TooLarge)?;
-        let end = self.len.checked_add(self.scratch.len() as u64).ok_or(Error::Full)?;
-        write_all(self.fd, self.scratch.as_slice(), self.len)?;
-        let offset = self.len;
-        self.len = end;
-        self.fresh.entry(*hash).or_insert((offset, code.len() as u32));
-        Ok(true)
+        let packed = self.packer.pack(hands, &new, self.len)?;
+        write_all(self.fd, packed.bytes.as_slice(), self.len)?;
+        self.len = self.len.checked_add(packed.bytes.len() as u64).ok_or(Error::Full)?;
+        self.fresh.extend(packed.places);
+        Ok(new.len() as u64)
     }
 
     pub fn get(&self, hash: &[u8; 32], out: &mut Vec<u8>) -> Result<bool, Error> {
         out.clear();
-        let Some((offset, len)) = self.find(hash)? else { return Ok(false) };
-        out.resize(len as usize, 0);
-        if read_full(self.source(offset), out.as_mut_slice(), offset + ENTRY_HEADER as u64)? != len as usize {
-            return Err(Error::Corrupt(CORRUPT_CODE));
+        match self.search(hash, |offset| self.read(offset).map(|(entry, bytes)| entry.code_of(hash).map(|body| (body, bytes))))? {
+            Some((body, bytes)) => self.unpack(body, &bytes, out).map(|()| true),
+            None => Ok(false),
         }
-        Ok(true)
     }
 }
 
-pub fn index_file(fd: i32, code_len: u64, prefix: &[u8]) -> Result<u64, Error> {
-    let mut entries: Vec<(u64, u64)> = Vec::new();
+fn walk(fd: i32, code_len: u64, mut visit: impl FnMut(Entry, u64)) -> Result<(), Error> {
     let mut at = 0u64;
     let mut header = [0u8; ENTRY_HEADER];
     while at < code_len {
         if read_full(fd, header.as_mut_slice(), at)? != ENTRY_HEADER {
             return Err(Error::Corrupt(CORRUPT_CODE));
         }
-        let (hash, _, next) = code::entry(&header, at, code_len).ok_or(Error::Corrupt(CORRUPT_CODE))?;
-        entries.push((tag_of(&hash), at));
-        at = next;
+        let entry = code::entry(&header, at, code_len).ok_or(Error::Corrupt(CORRUPT_CODE))?;
+        visit(entry, at);
+        at = entry.next;
     }
-    if at != code_len {
+    if at == code_len { Ok(()) } else { Err(Error::Corrupt(CORRUPT_CODE)) }
+}
+
+pub fn last_dictionary(fd: i32, code_len: u64) -> Result<Option<(u64, Past)>, Error> {
+    let mut last = None;
+    walk(fd, code_len, |entry, at| last = Some((entry, at)).filter(|(entry, _)| entry.body == Body::Dictionary).or(last))?;
+    let Some((entry, at)) = last else { return Ok(None) };
+    let mut bytes = vec![0u8; entry.len as usize];
+    if read_full(fd, &mut bytes, at + ENTRY_HEADER as u64)? != bytes.len() {
         return Err(Error::Corrupt(CORRUPT_CODE));
     }
+    Ok(Past::parse(&bytes).map(|past| (at, past)))
+}
+
+pub fn index_file(fd: i32, code_len: u64, prefix: &[u8]) -> Result<u64, Error> {
+    let mut entries: Vec<(u64, u64)> = Vec::new();
+    walk(fd, code_len, |entry, at| entries.push((tag_of(&entry.hash), at)))?;
     let mut index = IndexFile::open(prefix, WRITE)?.ok_or(Error::Missing)?;
     index.clear();
     index.persist(0, code_len, entries.as_slice())?;

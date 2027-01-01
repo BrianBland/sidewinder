@@ -3,6 +3,7 @@ use crate::account::{
     account_end, decode_account, encode_account,
 };
 use crate::blob::{SlotIter, blob_entry, blob_push, merge_blob};
+use crate::code::Body;
 use crate::coded::{CODE_PLAIN, code_key, coded_entry, coded_push, coded_search, key_code, pack, unpack};
 use crate::frame::{
     BODY_FIXED, KIND_APPLY, KIND_UNWIND, MAX_BODY, RECORD_HEADER, RECORD_MAGIC, begin, block, body, code_count, finish, hash, header_body_len, kind,
@@ -721,11 +722,28 @@ fn checksummed_index_cannot_wrap_its_file_size() {
 fn code_entry_refuses_wrapping_and_truncated_payloads() {
     let hash = [7; 32];
     let mut bytes = Vec::new();
-    crate::code::encode(&hash, &[1, 2, 3], &mut bytes).unwrap();
+    crate::code::push(&hash, Body::Plain, &[1, 2, 3], &mut bytes).unwrap();
     let end = bytes.len() as u64;
-    assert_eq!(crate::code::accept(&hash, 0, end, &bytes), Some([1, 2, 3].as_slice()));
+    assert_eq!(crate::code::accept(&hash, 0, end, &bytes), Some((Body::Plain, [1, 2, 3].as_slice())));
     assert!(crate::code::accept(&hash, 0, end, &bytes[..50]).is_none());
     assert!(crate::code::entry(&bytes, u64::MAX - 7, u64::MAX).is_none());
+}
+
+#[test]
+fn a_code_entry_names_its_dictionary_wherever_it_can_be_named() {
+    let most = (u32::MAX as u64 - 2) * 8;
+    let packed = |dictionary| Body::Packed { dictionary };
+    let mut bytes = Vec::new();
+    for body in [Body::Plain, Body::Dictionary, packed(0), packed(8), packed(most)] {
+        let at = bytes.len();
+        crate::code::push(&[9; 32], body, &[4; 13], &mut bytes).unwrap();
+        assert_eq!(bytes.len() - at, 64);
+        let entry = crate::code::entry(&bytes[at..], at as u64, bytes.len() as u64).unwrap();
+        assert!(entry.body == body && entry.len == 13 && entry.next == bytes.len() as u64);
+        bytes[at + 36] ^= 1;
+        assert!(crate::code::entry(&bytes[at..], at as u64, bytes.len() as u64).is_none());
+    }
+    assert!(crate::code::push(&[9; 32], packed(most + 8), &[4], &mut Vec::new()).is_none());
 }
 
 #[test]
