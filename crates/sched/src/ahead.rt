@@ -1,0 +1,76 @@
+#![dialect(Rust)]
+
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+
+use evm::NativeSet;
+
+use crate::engine::machine_for;
+use crate::engine::Round;
+use crate::state::Manner;
+use crate::state::StateReader;
+use crate::view::View;
+
+const WAITS_BEFORE: u32 = 6;
+const APART_NANOS: u64 = 200_000;
+const LOOK_SPIN: u32 = 1 << 11;
+
+pub(crate) struct Trail {
+    waits: AtomicU32,
+    looked: AtomicU64,
+    over: AtomicBool,
+}
+
+impl Trail {
+    pub(crate) fn new() -> Trail {
+        Trail { waits: AtomicU32::new(0), looked: AtomicU64::new(0), over: AtomicBool::new(true) }
+    }
+
+    pub(crate) fn begin(&self) {
+        self.waits.store(0, Ordering::Relaxed);
+        self.over.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn end(&self) {
+        self.over.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_over(&self) -> bool {
+        self.over.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn waited(&self) {
+        self.waits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn claim(&self, now: u64) -> bool {
+        let looked = self.looked.load(Ordering::Relaxed);
+        !self.is_over()
+            && self.waits.load(Ordering::Relaxed) >= WAITS_BEFORE
+            && now.saturating_sub(looked) >= APART_NANOS
+            && self.looked.compare_exchange(looked, now, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+    }
+}
+
+impl<N: NativeSet> Round<N> {
+    pub(crate) fn run_ahead<S: StateReader>(&self, base: &S) {
+        let mut view = View::new(&self.memory, base);
+        let mut kept = None;
+        while !self.broke() && self.trails().any(|trail| !trail.is_over()) {
+            let now = sys::time::monotonic_nanos();
+            let Some((tx, trail)) = self.trails().enumerate().find(|(_, trail)| trail.claim(now)) else {
+                (0..LOOK_SPIN).for_each(|_| std::hint::spin_loop());
+                continue;
+            };
+            let machine = machine_for(&mut kept, self.spec_of(tx));
+            machine.forgive();
+            view.wait.manner = Manner::Ahead(trail);
+            view = self.attempt(tx, machine, view).1;
+            if view.missing == 0 {
+                trail.end();
+            }
+        }
+    }
+}

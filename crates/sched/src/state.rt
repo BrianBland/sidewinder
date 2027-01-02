@@ -13,17 +13,26 @@ use evm::B256;
 use evm::KECCAK_EMPTY;
 use u256::U256;
 
+use crate::ahead::Trail;
 use crate::park::Key;
 use crate::park::Value;
 
-pub struct Wait {
-    pub(crate) loan: Option<std::sync::Weak<crate::park::Loan>>,
+#[derive(Clone, Copy)]
+pub(crate) enum Manner<'a> {
+    Patient,
+    Counted(&'a Trail),
+    Ahead(&'a Trail),
 }
 
-impl Wait {
+pub struct Wait<'a> {
+    pub(crate) loan: Option<std::sync::Weak<crate::park::Loan>>,
+    pub(crate) manner: Manner<'a>,
+}
+
+impl Wait<'_> {
     #[never_panics]
-    pub fn patient() -> Wait {
-        Wait { loan: None }
+    pub fn patient() -> Wait<'static> {
+        Wait { loan: None, manner: Manner::Patient }
     }
 }
 
@@ -45,7 +54,7 @@ pub trait StateReader {
         false
     }
     #[never_panics]
-    fn within(&self, key: &Key, _wait: &mut Wait) -> Option<Value> {
+    fn within(&self, key: &Key, _wait: &mut Wait<'_>) -> Option<Value> {
         match key {
             Key::Account(address) => self.account(address).map(Value::Account),
             Key::Slot(address, slot) => self.storage(address, &U256(*slot)).map(Value::Slot),
@@ -95,7 +104,7 @@ pub fn load_code<S: StateReader>(
     cache: &mut HashMap<B256, Rc<Bytecode>>,
     empty: &Rc<Bytecode>,
     code_hash: &B256,
-    wait: &mut Wait,
+    wait: &mut Wait<'_>,
 ) -> Option<Rc<Bytecode>> {
     if *code_hash == KECCAK_EMPTY {
         return Some(Rc::clone(empty));

@@ -25,7 +25,7 @@ pub struct View<'a, S> {
     codes: HashMap<B256, Rc<Bytecode>>,
     empty: Rc<Bytecode>,
     pub missing: u32,
-    pub wait: Wait,
+    pub wait: Wait<'a>,
 }
 
 impl<'a, S: StateReader> View<'a, S> {

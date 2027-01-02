@@ -43,8 +43,10 @@ impl<N> Drop for Shift<'_, N> {
 fn hand<N: NativeSet>(base: &Parked, rounds: Receiver<Arc<Round<N>>>)
 {
     for round in rounds {
-        let _shift = Shift { base, round: &round };
+        let shift = Shift { base, round: &round };
         round.work(base);
+        drop(shift);
+        round.run_ahead(base);
     }
 }
 

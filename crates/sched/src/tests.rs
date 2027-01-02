@@ -1267,6 +1267,93 @@ fn a_pointer_chase_over_late_answers_executes_each_transaction_once() {
     assert_eq!(report.executions + report.led + report.refused, 2);
 }
 
+const FAR_SLOT: u64 = 15;
+
+struct WithheldSource<'a> {
+    inner: LaggingSource<'a>,
+    withheld: Address,
+    far_slot_asked: bool,
+    patience: std::time::Instant,
+}
+
+impl<'a> Source for WithheldSource<'a> {
+    fn account(&mut self, address: &Address) -> Read<Option<AccountInfo>> {
+        self.inner.account(address)
+    }
+
+    fn storage(&mut self, address: &Address, slot: &U256) -> Read<U256> {
+        self.far_slot_asked |= *slot == U256::from_u64(FAR_SLOT);
+        if *address == self.withheld && !self.far_slot_asked && self.patience.elapsed().as_secs() < 20 {
+            return Read::Pending(0);
+        }
+        self.inner.storage(address, slot)
+    }
+
+    fn code(&mut self, code_hash: &B256) -> Read<Vec<u8>> {
+        self.inner.code(code_hash)
+    }
+
+    fn block_hash(&mut self, number: u64) -> Option<B256> {
+        self.inner.block_hash(number)
+    }
+
+    fn progress(&mut self, wait: bool) -> bool {
+        self.inner.progress(wait) || !self.far_slot_asked
+    }
+}
+
+#[test]
+fn a_slot_behind_a_failed_check_is_asked_for_while_the_transaction_still_waits() {
+    let vector = &BLOCKS[0];
+    let deposit = raw_transactions(vector).remove(0);
+    let mut state = shared_state(vector);
+    let (caller, checker, sender): (Address, Address, Address) = ([0xe1; 20], [0xe2; 20], [0x61; 20]);
+    let mut calling: Vec<u8> = (0..8u8).flat_map(|slot| [0x60, slot, 0x54, 0x50]).chain([0x60, 0].repeat(5)).chain([0x73]).collect();
+    calling.extend_from_slice(&checker);
+    calling.extend_from_slice(&[0x5a, 0xf1, 0x60, 73, 0x57, 0x60, 0, 0x60, 0, 0xfd, 0x5b, 0x60, FAR_SLOT as u8, 0x54, 0x60, 100, 0x55, 0x00]);
+    let checking = vec![0x60, 0, 0x54, 0x60, 11, 0x57, 0x60, 0, 0x60, 0, 0xfd, 0x5b, 0x00];
+    for (address, code) in [(caller, calling), (checker, checking)] {
+        let code_hash = keccak::keccak256(code.as_slice());
+        state.codes.insert(code_hash, code);
+        state.accounts.insert(address, Some(AccountInfo { balance: U256::from_u64(0), nonce: 1, code_hash }));
+    }
+    for slot in (0..8).chain([FAR_SLOT, 100]) {
+        state.storage.insert((caller, U256::from_u64(slot).0), U256::from_u64(if slot == FAR_SLOT { 77 } else { 0 }));
+    }
+    state.storage.insert((checker, U256::from_u64(0).0), U256::from_u64(1));
+    let ether = U256::from_u64(1_000_000_000_000_000_000);
+    state.accounts.insert(sender, Some(AccountInfo { balance: ether, nonce: 0, code_hash: KECCAK_EMPTY }));
+    let max_fee = word(vector.base_fee).add(word(vector.base_fee));
+    let first = match types::decode(deposit.as_slice()) {
+        Ok(first) => first.from,
+        Err(_) => panic!("deposit does not decode"),
+    };
+    let raws: Vec<Vec<u8>> = vec![deposit, call_tx(0, max_fee, &caller, U256::from_u64(0), 200000, &[])];
+    let senders: Vec<Address> = vec![first, sender];
+    let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
+    let mut input = block_input(vector, transactions.as_slice());
+    input.senders = Senders::Known(senders.as_slice());
+    let (serial, _) = match execute_block(&chainspec::BASE_MAINNET, &state, &NoNatives, &input, 1) {
+        Ok(done) => done,
+        Err(error) => panic!("serial block failed at {}: {:?}", error.transaction_index, error.error),
+    };
+    let source = RefCell::new(WithheldSource {
+        inner: LaggingSource { state: &state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 },
+        withheld: checker,
+        far_slot_asked: false,
+        patience: std::time::Instant::now(),
+    });
+    let (parallel, _) = match served(&Arc::new(Parked::new()), &source, &NoNatives, &input, 4) {
+        Ok(done) => done,
+        Err(error) => panic!("parallel block failed at {}: {:?}", error.transaction_index, error.error),
+    };
+    let mut db = prestate(vector);
+    db.apply(&parallel.state);
+    assert_eq!(db.storage_value(&caller, U256::from_u64(100)), U256::from_u64(77));
+    assert_eq!(parallel.receipts_root, serial.receipts_root);
+    assert!(source.borrow().patience.elapsed().as_secs() < 20, "no run went ahead of the withheld slot");
+}
+
 struct JitterSource<'a> {
     state: &'a VectorState,
     seed: u64,

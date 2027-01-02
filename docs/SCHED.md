@@ -50,6 +50,13 @@ Each transaction has one state behind one lock: `Waiting`, `InOrder` (left to th
 - A `Report` counts the executions of the workers, the transactions the caller ran because no result was there (`led`), and those it ran because a read was stale (`refused`).
 - `StateReader` answers `None` for state the base does not hold. A run with such a read is `Lost`.
 
+## Running ahead (`ahead.rt`)
+A transaction that reads many cold slots one after the other waits for each of them, and no other worker can help it by running other transactions. So a worker that has nothing left to run looks at the transactions that still run, and runs one of them a second time, only to find out what it will read.
+- It starts once the real run has waited six times for the store, and a new pass over the same transaction starts at most every 200 µs, until a pass finds every value or the real run has ended. Each pass gets further, because what the pass before it asked for has landed.
+- A pass never waits for a slot. It asks for it, takes zero and goes on. For an account or a code it waits a short while, because without them there is nothing to run.
+- A wrong zero often fails a check in the contract. `Machine::forgive` lets a reverted call count as a successful one for its caller, so that the pass goes on to what lies behind it.
+- The outcome of a pass is thrown away. It writes nothing to `Memory` and fills no cell. All that remains of it are reads the store has been asked for, so it can cost a read but cannot change a result. A pass may outlast its round for the same reason: the worker has left the round before it starts.
+
 ## Blocks and strides (`block.rt`, `stride.rt`, `crew.rt`)
 `Walk` carries the cursor over a range of transactions of one or more blocks. Everything that is particular to a kind of block sits in a `Frame`: `open` makes the serial executor and runs what comes before the first transaction, `close` runs what comes after the last. A Base block, an Ethereum block (crate `ethereum`) and a stride differ only in their frames.
 `Crew` keeps the workers' threads from block to block. The thread that calls `execute` owns the serial journal and the store: between IO it moves the cursor, so the commit runs beside the workers and not after them. `execute_block` does the same with scoped threads over a base that needs no IO, and moves the cursor after the workers have ended.

@@ -128,6 +128,7 @@ pub struct Machine {
     frames: Vec<Frame>,
     open: usize,
     astray: bool,
+    on_revert: ExitStatus,
 }
 
 pub fn create_address(sender: &Address, nonce: u64) -> Address {
@@ -311,7 +312,12 @@ impl Machine {
             frames: Vec::new(),
             open: 0,
             astray: false,
+            on_revert: ExitStatus::Revert,
         }
+    }
+
+    pub fn forgive(&mut self) {
+        self.on_revert = ExitStatus::Success;
     }
 
     pub fn spec(&self) -> &Spec {
@@ -600,7 +606,7 @@ impl Machine {
                 self.set_return_data(*offset, *len);
                 self.memory.truncate(memory_base);
                 let Meter { gas, reserve } = meter.undone();
-                return Some(Outcome::of(ExitStatus::Revert, gas, reserve));
+                return Some(Outcome::of(self.on_revert, gas, reserve));
             }
             Step::Halt(reason) => return self.abort(journal, at, *reason),
             Step::Call(_) | Step::Create(_) | Step::Astray => return self.abort(journal, at, HaltReason::InvalidOpcode),

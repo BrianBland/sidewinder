@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use evm::Address;
 use evm::Machine;
 use evm::NativeSet;
+use evm::Spec;
 use evm::B256;
 use executor::AccountWrite;
 use executor::BlockContext;
@@ -16,10 +17,12 @@ use executor::Changes;
 use executor::Speculation;
 use keyed::lawful::HashMap;
 
+use crate::ahead::Trail;
 use crate::key::Key;
 use crate::lock::locked;
 use crate::memory::Memory;
 use crate::memory::Written;
+use crate::state::Manner;
 use crate::state::StateReader;
 use crate::view::View;
 
@@ -58,6 +61,7 @@ struct Entry {
     leg: usize,
     raw: Vec<u8>,
     sender: Option<Address>,
+    trail: Trail,
     state: Mutex<State>,
 }
 
@@ -65,7 +69,7 @@ pub(crate) struct Round<N> {
     legs: Vec<Leg<N>>,
     entries: Vec<Entry>,
     last: HashMap<Address, usize>,
-    memory: Memory,
+    pub memory: Memory,
     next: AtomicU32,
     doubted: AtomicU32,
     executions: AtomicU32,
@@ -96,6 +100,11 @@ fn version_of(tx: usize) -> u32 {
 #[never_panics]
 fn written(speculation: &Speculation) -> Written<'_> {
     Written { writes: &speculation.writes, codes: &speculation.codes, credits: &speculation.credits }
+}
+
+pub(crate) fn machine_for(kept: &mut Option<Machine>, spec: Spec) -> &mut Machine {
+    kept.take_if(|machine| *machine.spec() != spec);
+    kept.get_or_insert_with(|| Machine::new(spec))
 }
 
 impl<N> Round<N> {
@@ -142,7 +151,7 @@ impl<N: NativeSet> Round<N> {
         if let Run::Done(speculation) = &run {
             self.memory.replace(version_of(tx), &mut shown, written(speculation));
         }
-        self.entries.push(Entry { leg, raw: raw.to_vec(), sender, state: Mutex::new(State { run, shown }) });
+        self.entries.push(Entry { leg, raw: raw.to_vec(), sender, trail: Trail::new(), state: Mutex::new(State { run, shown }) });
     }
 
     fn foretell(&self, tx: usize, sender: Address, nonce: u64) {
@@ -231,21 +240,31 @@ impl<N: NativeSet> Round<N> {
         !holds
     }
 
+    pub(crate) fn trails(&self) -> impl Iterator<Item = &Trail> {
+        self.entries.iter().map(|entry| &entry.trail)
+    }
+
+    pub(crate) fn spec_of(&self, tx: usize) -> Spec {
+        self.legs[self.entries[tx].leg].context.spec
+    }
+
+    pub(crate) fn attempt<'a, S: StateReader>(&self, tx: usize, machine: &mut Machine, mut view: View<'a, S>) -> (Speculation, View<'a, S>) {
+        let entry = &self.entries[tx];
+        let Leg { context, natives } = &self.legs[entry.leg];
+        view.begin(version_of(tx));
+        executor::speculate(machine, context, natives, view, entry.raw.as_slice(), entry.sender.as_ref(), executor::Capture::Reads)
+    }
+
     pub(crate) fn work<S: StateReader>(&self, base: &S) {
         let mut view = View::new(&self.memory, base);
-        let mut machine: Option<Machine> = None;
-        let mut spec = None;
+        let mut kept = None;
         while let Some(tx) = self.take(base) {
             let entry = &self.entries[tx];
-            let leg = &self.legs[entry.leg];
-            if spec != Some(leg.context.spec) {
-                spec = Some(leg.context.spec);
-                machine = None;
-            }
-            let machine = machine.get_or_insert_with(|| Machine::new(leg.context.spec));
-            view.begin(version_of(tx));
-            let (speculation, returned) = executor::speculate(machine, &leg.context, &leg.natives, view, entry.raw.as_slice(), entry.sender.as_ref(), executor::Capture::Reads);
+            view.wait.manner = Manner::Counted(&entry.trail);
+            entry.trail.begin();
+            let (speculation, returned) = self.attempt(tx, machine_for(&mut kept, self.spec_of(tx)), view);
             view = returned;
+            entry.trail.end();
             self.executions.fetch_add(1, Ordering::Relaxed);
             let mut state = locked(&entry.state);
             let overtaken = matches!(state.run, Run::Overtaken);
