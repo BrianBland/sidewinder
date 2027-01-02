@@ -85,11 +85,9 @@ impl IndexFile {
         Ok(())
     }
 
-    fn rewrite(&mut self, first: u64, entries: &[(u64, u64)], keep: bool) -> Result<(), Error> {
+    fn rewrite(&mut self, first: u64, kept_below: u64, entries: &[(u64, u64)]) -> Result<(), Error> {
         let mut table: Vec<(u64, u64)> = Vec::new();
-        if keep {
-            self.each(|tag, offset| table.push((tag, offset)))?;
-        }
+        self.each(|tag, offset| table.extend((offset < kept_below).then_some((tag, offset))))?;
         table.extend_from_slice(entries);
         let (slots, bytes) = table_bytes(table.as_slice()).ok_or(Error::TooLarge)?;
         io(sys::file::ftruncate(self.file.0, 0))?;
@@ -104,9 +102,9 @@ impl IndexFile {
 
     pub fn persist(&mut self, first: u64, covered: u64, entries: &[(u64, u64)]) -> Result<(), Error> {
         if !self.valid() || self.first != first {
-            self.rewrite(first, entries, false)?;
+            self.rewrite(first, 0, entries)?;
         } else if self.count.checked_add(entries.len() as u64).ok_or(Error::TooLarge)? >= self.slots / 2 {
-            self.rewrite(first, entries, true)?;
+            self.rewrite(first, u64::MAX, entries)?;
         } else if entries.len() > 0 {
             let mut seen = Window { base: None, bytes: [0u8; WINDOW_SLOTS * ENTRY] };
             for &(tag, offset) in entries.iter() {
@@ -120,10 +118,25 @@ impl IndexFile {
             self.count += entries.len() as u64;
             self.file.sync()?;
         }
-        let head = encode_header(first, covered, self.slots, self.count);
+        self.seal(covered)
+    }
+
+    fn seal(&mut self, covered: u64) -> Result<(), Error> {
+        let head = encode_header(self.first, covered, self.slots, self.count);
         write_all(self.file.0, head.as_slice(), 0)?;
         self.file.sync()?;
         self.covered = covered;
+        Ok(())
+    }
+
+    pub fn cut(&mut self, end: u64) -> Result<(), Error> {
+        let covered = self.covered.min(end);
+        let mut beyond = covered < self.covered;
+        self.each(|_, offset| beyond |= offset >= end)?;
+        if beyond {
+            self.rewrite(self.first, end, &[])?;
+            self.seal(covered)?;
+        }
         Ok(())
     }
 }

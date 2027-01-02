@@ -2018,6 +2018,37 @@ fn pokes_never_block_and_agree_once_their_pages_land() {
 }
 
 #[test]
+fn a_cold_slot_brings_the_slot_after_it() {
+    let prefix = prefix(935);
+    remove_files(prefix.as_slice());
+    let mut config = small_config();
+    config.pool_pages = 600;
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let mut changes = ChangeSet::new();
+    let holder = [7u8; 20];
+    changes.set_account(&holder, &random_account(&mut Rng(3535), false));
+    for slot in 0..2000u64 {
+        changes.set_slot(&holder, &slot_at(slot), U256::from_u64(slot + 1));
+    }
+    store.commit(&block_info(1), &mut changes).unwrap();
+    store.checkpoint().unwrap();
+    drop(store);
+    let mut store = Store::open(prefix.as_slice(), config).unwrap();
+    assert_eq!(landed(&mut store, |store| store.poke_storage(&holder, &[0xff; 32])), U256::ZERO);
+    let mut brought = 0;
+    for slot in 0..1999u64 {
+        if store.poke_storage(&holder, &slot_at(slot)).unwrap().is_none() {
+            while store.prefetch_poll(true).unwrap() > 0 {}
+            assert_eq!(store.poke_storage(&holder, &slot_at(slot + 1)).unwrap(), Some(U256::from_u64(slot + 2)));
+            brought += 1;
+        }
+    }
+    assert!(brought > 10);
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
 fn view_reads_report_missing_pages_and_match_the_store_once_loaded() {
     let prefix = prefix(934);
     remove_files(prefix.as_slice());
@@ -5944,6 +5975,52 @@ fn code_index_entries_written_before_a_crash_are_not_written_twice() {
     assert_eq!((index.covered, index.count), (2560, 40));
     drop(index);
     remove_files(prefix.as_slice());
+}
+
+#[test]
+fn codes_are_found_after_a_crash_that_left_the_index_ahead_of_the_store() {
+    for header_arrived in [false, true] {
+        let prefix = fresh_prefix();
+        remove_files(prefix.as_slice());
+        let file = crate::io::File::made(prefix.as_slice(), b".code").unwrap();
+        let open = |durable: u64| {
+            let index = crate::cidx::IndexFile::open(prefix.as_slice(), crate::io::WRITE).unwrap();
+            crate::code::CodeStore::open_to_append(file.0, durable, index, None, 1 << 20).unwrap()
+        };
+        let save = |store: &mut crate::code::CodeStore| {
+            let mut update = store.take_index().unwrap();
+            let written = update.write();
+            store.return_index(update, written).unwrap();
+            store.len()
+        };
+        let codes: Vec<([u8; 32], Vec<u8>)> = (0..90u8).map(|fill| (keccak::keccak256(&[fill; 40]), vec![fill; 40 + fill as usize % 7 * 100])).collect();
+        let put = |store: &mut crate::code::CodeStore, from: usize, to: usize| {
+            codes[from..to].iter().for_each(|(hash, code)| assert_eq!(store.put(1, &[(*hash, code.as_slice())]).unwrap(), 1));
+        };
+        let mut store = open(0);
+        put(&mut store, 0, 30);
+        let durable = save(&mut store);
+        let header = file_bytes(prefix.as_slice(), b".cidx")[..64].to_vec();
+        put(&mut store, 30, 60);
+        save(&mut store);
+        drop(store);
+        if !header_arrived {
+            overwrite(prefix.as_slice(), b".cidx", 0, header.as_slice());
+        }
+        let mut store = open(durable);
+        put(&mut store, 60, 90);
+        put(&mut store, 30, 60);
+        let durable = save(&mut store);
+        drop(store);
+        let store = open(durable);
+        assert_eq!(store.layers(), (0, 90, 0));
+        let mut out = Vec::new();
+        for (hash, code) in &codes {
+            assert!(store.get(hash, &mut out).unwrap() && out == *code);
+        }
+        drop(store);
+        remove_files(prefix.as_slice());
+    }
 }
 
 #[test]

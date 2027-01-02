@@ -900,25 +900,33 @@ impl Store {
     pub fn poke_account(&mut self, address: &[u8; 20]) -> Result<Option<Option<AccountValue>>, Error> {
         match self.seek_account(address)? {
             Sought::Held(value) => Ok(Some(value)),
-            Sought::Away(page) => self.start(page).map(|()| None),
+            Sought::Away(page) => {
+                self.awaiting = self.start(page)?;
+                Ok(None)
+            }
         }
     }
 
     pub fn poke_storage(&mut self, address: &[u8; 20], slot: &[u8; 32]) -> Result<Option<U256>, Error> {
         match self.seek_slot(address, slot)? {
             Sought::Held(value) => Ok(Some(value)),
-            Sought::Away(page) => self.start(page).map(|()| None),
+            Sought::Away(page) => {
+                self.awaiting = self.start(page)?;
+                let neighbour = U256::from_be_bytes(slot).overflowing_add(U256::ONE).0.to_be_bytes();
+                if let Err(Miss::Need(page)) = self.sight().slot(address, &neighbour) {
+                    self.start(page)?;
+                }
+                Ok(None)
+            }
         }
     }
 
-    fn start(&mut self, page: u64) -> Result<(), Error> {
-        self.awaiting = 0;
+    fn start(&mut self, page: u64) -> Result<u64, Error> {
         match self.pool.prefetch(page) {
-            Ok(()) => self.awaiting = page_token(page),
-            Err(Error::PoolFull) => {}
-            Err(error) => return Err(error),
+            Ok(()) => Ok(page_token(page)),
+            Err(Error::PoolFull) => Ok(0),
+            Err(error) => Err(error),
         }
-        Ok(())
     }
 
     pub fn code(&mut self, hash: &[u8; 32], out: &mut Vec<u8>) -> Result<bool, Error> {

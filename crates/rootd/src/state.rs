@@ -140,7 +140,7 @@ pub struct Config {
 impl Config {
     pub fn new() -> Config {
         Config {
-            account_leaves: 1,
+            account_leaves: 16,
             storage_leaves: 8,
             arena_bytes: 1 << 30,
             backing: PageBacking::Transparent,

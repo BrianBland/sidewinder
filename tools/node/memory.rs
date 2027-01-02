@@ -11,6 +11,7 @@ const MOST_QUEUE: u64 = 512 * MB;
 const MOST_MARGIN: u64 = 4096 * MB;
 
 const MOST_ARENA: usize = 48 << 10;
+const MOST_POOL: usize = 32 << 10;
 const MOST_HALVINGS: u32 = 5;
 const JIT_AT_VISITS: u16 = 16;
 
@@ -71,7 +72,7 @@ pub struct Asked {
 }
 
 impl Asked {
-    fn sizes(&self, kind: Kind, halvings: u32) -> Sizes {
+    fn sizes(&self, kind: Kind, halvings: u32, spare_mb: usize) -> Sizes {
         let memory = self.memory.unwrap_or_else(available);
         let (megabytes, gigabytes, cores) = ((memory >> 20) as usize, memory >> 30, cores());
         let part = |of: usize, least: usize, most: usize| ((megabytes / of).min(most) >> halvings).max(least);
@@ -84,8 +85,8 @@ impl Asked {
             jobs: self.jobs.unwrap_or(jobs),
             root_lanes: (cores / 2).clamp(1, 8),
             arena_mb: MOST_ARENA,
-            pool_mb: part(8, 1024, 16 << 10),
-            value_mb: part(32, 64, 2048),
+            pool_mb: (part(8, 1024, 16 << 10) + spare_mb).min(MOST_POOL),
+            value_mb: part(16, 64, 4096),
             memo_mb: part(64, 64, 768),
             jit: JIT_AT_VISITS,
             jit_mb: part(64, 64, 512),
@@ -104,15 +105,18 @@ impl Asked {
         sizes
     }
 
+    fn tried(&self, kind: Kind, halvings: u32, spare_mb: usize, wants: &impl Fn(&Sizes) -> Wants) -> Result<(Sizes, Plan), String> {
+        let mut sizes = self.sizes(kind, halvings, spare_mb);
+        let plan = check(sizes.memory, &wants(&sizes))?;
+        sizes.arena_mb = (plan.arena / MB) as usize;
+        Ok((sizes, plan))
+    }
+
     pub fn fit(&self, kind: Kind, wants: impl Fn(&Sizes) -> Wants) -> Result<(Sizes, Plan), String> {
         let mut refusal = String::new();
         for halvings in 0..=MOST_HALVINGS {
-            let mut sizes = self.sizes(kind, halvings);
-            match check(sizes.memory, &wants(&sizes)) {
-                Ok(plan) => {
-                    sizes.arena_mb = (plan.arena >> 20) as usize;
-                    return Ok((sizes, plan));
-                }
+            match self.tried(kind, halvings, 0, &wants) {
+                Ok(first) => return self.tried(kind, halvings, (first.1.spare / MB) as usize, &wants).or(Ok(first)),
                 Err(reason) => refusal = reason,
             }
         }
@@ -212,6 +216,7 @@ pub struct Plan {
     have_mb: u64,
     arena: u64,
     idle: u64,
+    spare: u64,
 }
 
 fn check(have: u64, wants: &Wants) -> Result<Plan, String> {
@@ -236,7 +241,8 @@ fn check(have: u64, wants: &Wants) -> Result<Plan, String> {
     if arena < least {
         return Err(format!("the node needs {} MB of memory and this machine gives it {} MB ({})", spent.saturating_add(least) / MB, have / MB, list.join(" ")));
     }
-    Ok(Plan { parts: list, total_mb: (spent + arena) / MB, have_mb: have / MB, arena, idle })
+    let spare = arena.saturating_sub(least.saturating_add(least / 4).max(have / 3));
+    Ok(Plan { parts: list, total_mb: (spent + arena) / MB, have_mb: have / MB, arena, idle, spare })
 }
 
 #[cfg(test)]
@@ -255,6 +261,20 @@ mod tests {
         assert!(fits(Kind::Base, 64, 20_000));
         assert!(!fits(Kind::Ethereum, 8, 6_000));
         assert!(fits(Kind::Ethereum, 32, 6_000));
+    }
+
+    #[test]
+    fn memory_that_the_tops_do_not_need_goes_to_the_pages() {
+        let sizes_with = |gigabytes: u64, tops_mb: u64| {
+            let asked = Asked { memory: Some(gigabytes << 30), ..Asked::default() };
+            let Ok((sizes, plan)) = asked.fit(Kind::Base, |sizes| Wants { roots_on_disk: tops_mb << 20, rpc: 4 << 30, ..Wants::of(sizes, 0) }) else { panic!("{gigabytes} GB are enough") };
+            assert!(plan.total_mb <= plan.have_mb);
+            assert!(sizes.arena_mb as u64 >= tops_mb);
+            sizes.pool_mb
+        };
+        assert!(sizes_with(36, 10_000) > 7_000);
+        assert_eq!(sizes_with(36, 18_000), 36 * 128);
+        assert!(sizes_with(64, 10_000) > 20_000);
     }
 
     #[test]

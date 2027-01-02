@@ -72,7 +72,10 @@ impl CodeStore {
         Ok(())
     }
 
-    pub fn open_to_append(fd: i32, durable_len: u64, own: Option<IndexFile>, base: Option<CodeBase>, sample: usize) -> Result<CodeStore, Error> {
+    pub fn open_to_append(fd: i32, durable_len: u64, mut own: Option<IndexFile>, base: Option<CodeBase>, sample: usize) -> Result<CodeStore, Error> {
+        if let Some(index) = own.as_mut().filter(|index| index.valid()) {
+            index.cut(durable_len)?;
+        }
         let mut store = CodeStore::open_over(fd, durable_len, own, base)?;
         store.packer = Packer::new(Pace::Live, sample, store.newest_dictionary()?);
         store.recall()?;
