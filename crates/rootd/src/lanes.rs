@@ -1,13 +1,18 @@
-use crate::memo::{Leaf, LeafValue, MemoKey, Shelf, cell_key};
+use crate::fans::Fans;
 use crate::state::Error;
 use crate::strip::Strip;
-use crate::subtrie::{prefix_end, prefix_start, MAX_DEPTH, TAG_EMPTY};
+use crate::subtrie::{prefix_end, prefix_of, prefix_start, ref_entry, MAX_DEPTH, TAG_EMPTY};
 use coil::changes::SlotChange;
 use coil::frontier::TrieRead;
 use coil::view::{Cursor, Miss, StoreRead};
+use coil::codec::Home;
+use coil::roster::ACCOUNTS;
 use coil::{AccountValue, Leaves};
-use roots::lanes::{Climb, Desk, FrontierRead, Merge};
+use roots::fan::Fan;
+use roots::lanes::{Climb, Crown, Desk, FrontierRead, Merge};
+use roots::leaf::{CellKey, Leaf, LeafValue, cell_key};
 use std::sync::atomic::{AtomicUsize, Ordering as Memory};
+use trie::NodeRef;
 use u256::U256;
 
 pub use roots::lanes::{AccountEntry, Change, Span, Wanted, Write};
@@ -19,6 +24,14 @@ const LARGE: u64 = 1 << 16;
 pub enum Tops<'a> {
     Blank,
     Arena(TrieRead<'a>),
+}
+
+impl Tops<'_> {
+    fn approach(&self, level: usize, index: usize) {
+        if let Tops::Arena(trie) = self {
+            trie.approach(level, index);
+        }
+    }
 }
 
 impl FrontierRead for Tops<'_> {
@@ -56,7 +69,6 @@ pub enum Reads<'a, 'b> {
 
 pub enum Halt {
     Away,
-    Large,
     Failed(Error),
 }
 
@@ -75,28 +87,12 @@ impl From<coil::Error> for Halt {
     }
 }
 
-pub struct Shelves {
-    accounts: Shelf<AccountValue>,
-    slots: Shelf<U256>,
-}
-
-impl Shelves {
-    pub fn new(budget: usize) -> Shelves {
-        Shelves { accounts: Shelf::new(budget / 3), slots: Shelf::new(budget / 3 * 2) }
-    }
-
-    pub fn trim(&self) {
-        self.accounts.trim();
-        self.slots.trim();
-    }
-}
-
 pub trait Kind: LeafValue + 'static {
     type Change: Change<Self> + 'static;
     fn account(owner: &[u8; 32]) -> Option<&[u8; 32]>;
-    fn scan<F: FnMut(&[u8; 32], Self) -> bool>(reads: &mut Reads, owner: &[u8; 32], start: &[u8; 32], end: Option<&[u8; 32]>, visit: F) -> Result<(), Halt>;
+    fn scan<F: FnMut(&[u8; 32], Self) -> bool>(reads: &mut Reads, owner: &[u8; 32], home: Option<Home>, start: &[u8; 32], end: Option<&[u8; 32]>, visit: F) -> Result<(), Halt>;
+    fn homes(view: &StoreRead, parts: &[Part<Self>]) -> Vec<Option<Home>>;
     fn strip(lane: &mut Lane) -> &mut Strip<Self>;
-    fn shelf(shelves: &Shelves) -> &Shelf<Self>;
 }
 
 impl Kind for AccountValue {
@@ -106,19 +102,19 @@ impl Kind for AccountValue {
         None
     }
 
-    fn scan<F: FnMut(&[u8; 32], Self) -> bool>(reads: &mut Reads, _owner: &[u8; 32], start: &[u8; 32], end: Option<&[u8; 32]>, mut visit: F) -> Result<(), Halt> {
+    fn scan<F: FnMut(&[u8; 32], Self) -> bool>(reads: &mut Reads, _owner: &[u8; 32], _home: Option<Home>, start: &[u8; 32], end: Option<&[u8; 32]>, mut visit: F) -> Result<(), Halt> {
         match reads {
             Reads::View(view) => view.scan_accounts(&mut Cursor::new(start), end, |key, value| visit(key, *value)).map_err(Halt::from),
             Reads::Store(store) => store.scan_accounts(start, end, &mut |key, value| visit(key, *value)).map_err(Halt::from),
         }
     }
 
-    fn strip(lane: &mut Lane) -> &mut Strip<Self> {
-        &mut lane.accounts
+    fn homes(_view: &StoreRead, parts: &[Part<Self>]) -> Vec<Option<Home>> {
+        vec![Some(Home::Stored(ACCOUNTS)); parts.len()]
     }
 
-    fn shelf(shelves: &Shelves) -> &Shelf<Self> {
-        &shelves.accounts
+    fn strip(lane: &mut Lane) -> &mut Strip<Self> {
+        &mut lane.accounts
     }
 }
 
@@ -129,19 +125,22 @@ impl Kind for U256 {
         Some(owner)
     }
 
-    fn scan<F: FnMut(&[u8; 32], Self) -> bool>(reads: &mut Reads, owner: &[u8; 32], start: &[u8; 32], end: Option<&[u8; 32]>, mut visit: F) -> Result<(), Halt> {
+    fn scan<F: FnMut(&[u8; 32], Self) -> bool>(reads: &mut Reads, owner: &[u8; 32], home: Option<Home>, start: &[u8; 32], end: Option<&[u8; 32]>, mut visit: F) -> Result<(), Halt> {
         match reads {
-            Reads::View(view) => view.scan_storage(owner, &mut Cursor::new(start), end, visit).map_err(Halt::from),
+            Reads::View(view) => {
+                let home = home.map_or_else(|| view.home(owner), Ok)?;
+                view.scan_home(home, owner, &mut Cursor::new(start), end, visit).map_err(Halt::from)
+            }
             Reads::Store(store) => store.scan_storage(owner, start, end, &mut visit).map_err(Halt::from),
         }
     }
 
-    fn strip(lane: &mut Lane) -> &mut Strip<Self> {
-        &mut lane.slots
+    fn homes(view: &StoreRead, parts: &[Part<Self>]) -> Vec<Option<Home>> {
+        view.homes(parts.iter().map(|part| part.owner).collect::<Vec<_>>().as_slice())
     }
 
-    fn shelf(shelves: &Shelves) -> &Shelf<Self> {
-        &shelves.slots
+    fn strip(lane: &mut Lane) -> &mut Strip<Self> {
+        &mut lane.slots
     }
 }
 
@@ -172,6 +171,12 @@ pub enum Kept {
     Cells { trie: u32, generation: u32 },
 }
 
+#[derive(Clone, Copy)]
+pub struct Site {
+    pub span: Span,
+    pub depth: usize,
+}
+
 pub struct Part<'a, V: Kind> {
     pub slot: usize,
     pub owner: [u8; 32],
@@ -186,18 +191,49 @@ pub struct Part<'a, V: Kind> {
 }
 
 impl<V: Kind> Part<'_, V> {
-    pub fn memo_key(&self, span: &Span) -> Option<MemoKey> {
+    pub fn fan_key(&self, cell: usize) -> Option<CellKey> {
         match self.kept {
             Kept::Never => None,
             Kept::Whole => Some(self.owner),
-            Kept::Cells { trie, generation } => Some(cell_key(trie, generation, self.depth, span.from)),
+            Kept::Cells { trie, generation } => Some(cell_key(trie, generation, self.depth, cell)),
         }
     }
 
-    pub fn cell(&self, cell: usize) -> Span {
-        let low = self.changes.partition_point(|change| crate::subtrie::prefix_of(change.key(), self.depth) < cell);
-        let high = self.changes.partition_point(|change| crate::subtrie::prefix_of(change.key(), self.depth) <= cell);
-        Span { from: cell, to: cell + 1, low, high }
+    fn sites(&self, held: bool, span: &Span) -> Vec<Site> {
+        if let Kept::Never = self.kept {
+            return vec![Site { span: *span, depth: self.depth }];
+        }
+        let depth = self.depth + 1;
+        if !held {
+            return vec![Site { span: Span { from: span.from * 16, to: span.to * 16, ..*span }, depth }];
+        }
+        let mut sites: Vec<Site> = Vec::new();
+        for (at, change) in self.changes.iter().enumerate().take(span.high).skip(span.low) {
+            let from = prefix_of(change.key(), depth);
+            match sites.last_mut() {
+                Some(site) if site.span.from == from => site.span.high = at + 1,
+                _ => sites.push(Site { span: Span { from, to: from + 1, low: at, high: at + 1 }, depth }),
+            }
+        }
+        sites
+    }
+
+    pub fn reads(&self, fans: &Fans, span: &Span) -> Vec<Site> {
+        self.sites(self.fan_key(span.from).is_some_and(|key| fans.holds(&key)), span)
+    }
+
+    fn approach(&self, fans: &Fans) {
+        self.spans.iter().filter_map(|span| self.fan_key(span.from)).for_each(|key| fans.approach(&key));
+        for level in self.top..self.from {
+            let above = |span: &Span| span.from >> (4 * (self.depth - level));
+            self.spans.iter().enumerate().filter(|(at, span)| at.checked_sub(1).and_then(|before| self.spans.get(before)).is_none_or(|before| above(before) != above(span))).for_each(|(_, span)| self.tops.approach(level, above(span)));
+        }
+    }
+
+    fn site(&self, cell: usize, depth: usize) -> Site {
+        let low = self.changes.partition_point(|change| prefix_of(change.key(), depth) < cell);
+        let high = self.changes.partition_point(|change| prefix_of(change.key(), depth) <= cell);
+        Site { span: Span { from: cell, to: cell + 1, low, high }, depth }
     }
 
     pub fn weight(&self) -> usize {
@@ -232,7 +268,7 @@ impl<V: LeafValue> Folded<V> {
 
 pub enum Outcome<V: LeafValue> {
     Folded(Folded<V>),
-    Away(usize),
+    Away(Site),
     Large,
 }
 
@@ -257,99 +293,170 @@ impl Tally {
     }
 }
 
+enum Goal {
+    Cells,
+    Fan(usize),
+}
+
 struct Laid {
     part: usize,
     range: usize,
-    cells: usize,
-    first: usize,
-    keep: Option<MemoKey>,
+    site: Site,
+    goal: Goal,
 }
 
-struct Rehung {
-    climb: usize,
+struct Plan {
+    part: usize,
+    cell: usize,
+    key: Option<CellKey>,
+    held: Option<Fan>,
+    sites: Vec<Site>,
+}
+
+struct Open {
+    part: usize,
+    cell: usize,
+    key: CellKey,
+    before: u64,
+}
+
+struct Ask {
+    part: usize,
+    to: usize,
     at: usize,
-    range: usize,
+    site: Site,
+    base: usize,
+}
+
+enum Stop {
+    Away(Site),
+    Large,
+    Failed(Error),
+}
+
+impl From<Error> for Stop {
+    fn from(error: Error) -> Stop {
+        Stop::Failed(error)
+    }
 }
 
 struct Work<V: LeafValue> {
     outcome: Outcome<V>,
-    fresh: Vec<(MemoKey, Vec<Leaf<V>>)>,
+    fresh: Vec<(CellKey, Fan)>,
     tally: Tally,
 }
 
 struct Bench<'a, 'b, 'c, 'd, V: Kind> {
     lane: &'a mut Lane,
     reads: Reads<'d, 'b>,
-    shelves: &'a Shelves,
+    fans: &'a Fans,
     parts: &'a [Part<'c, V>],
+    homes: Vec<Option<Home>>,
     works: Vec<Work<V>>,
     laid: Vec<Laid>,
+    opens: Vec<Open>,
+    open_fans: Vec<Fan>,
 }
 
+type Found<V> = Vec<(usize, Option<V>)>;
+
 impl<V: Kind> Bench<'_, '_, '_, '_, V> {
-    fn lay(&mut self, part: usize, span: &Span, base: usize, olds: &mut Vec<(usize, Option<V>)>) -> Result<(Laid, Tally, (u64, u64)), Halt> {
-        let job = self.parts.get(part).ok_or(Halt::Failed(Error::Corrupt))?;
+    fn lay(&mut self, part: usize, site: &Site, base: usize, olds: &mut Found<V>) -> Result<(usize, u64, u64), Stop> {
+        let job = self.parts.get(part).ok_or(Error::Corrupt)?;
         let strip = V::strip(self.lane);
-        let shelf = V::shelf(self.shelves);
         let range = strip.ranges();
-        let key = job.memo_key(span);
-        let held = key.as_ref().and_then(|key| shelf.get(key));
-        let mut merge = Merge::new(strip, job.changes, span, job.depth, base, olds);
+        let Site { span, depth } = site;
+        let mut merge = Merge::new(strip, job.changes, span, *depth, base, olds);
         let mut room = if let Kept::Whole = job.kept { LARGE } else { u64::MAX };
-        match &held {
-            Some(leaves) => leaves.iter().for_each(|leaf| merge.leaf(*leaf)),
-            None => {
-                let end = span.to.checked_sub(1).and_then(|last| prefix_end(last, job.depth));
-                let scanned = V::scan(&mut self.reads, &job.owner, &prefix_start(span.from, job.depth), end.as_ref(), |key, value| {
-                    merge.leaf(Leaf::fresh(*key, value));
-                    room -= 1;
-                    room > 0
-                });
-                if let Err(halt) = scanned.and(if room == 0 { Err(Halt::Large) } else { Ok(()) }) {
-                    merge.abandon();
-                    return Err(halt);
+        let end = span.to.checked_sub(1).and_then(|last| prefix_end(last, *depth));
+        let scanned = V::scan(&mut self.reads, &job.owner, self.homes.get(part).copied().flatten(), &prefix_start(span.from, *depth), end.as_ref(), |key, value| {
+            merge.leaf(Leaf { key: *key, value });
+            room -= 1;
+            room > 0
+        });
+        let stop = match scanned {
+            Ok(()) if room > 0 => {
+                let (before, after) = merge.finish();
+                return Ok((range, before, after));
+            }
+            Ok(()) => Stop::Large,
+            Err(Halt::Away) => Stop::Away(*site),
+            Err(Halt::Failed(error)) => Stop::Failed(error),
+        };
+        merge.abandon();
+        Err(stop)
+    }
+
+    fn plan(&self) -> Vec<Plan> {
+        let mut plans: Vec<Plan> = Vec::new();
+        for (part, job) in self.parts.iter().enumerate() {
+            for span in job.spans.iter() {
+                let key = job.fan_key(span.from);
+                let held = key.as_ref().and_then(|key| self.fans.get(key));
+                plans.push(Plan { part, cell: span.from, key, held, sites: job.sites(held.is_some(), span) });
+            }
+        }
+        if let Reads::View(view) = &self.reads {
+            let stored = plans.iter().filter_map(|plan| match self.homes.get(plan.part).copied().flatten() {
+                Some(Home::Stored(storage)) => Some((storage, plan)),
+                _ => None,
+            });
+            let start = |site: &Site| (site.span.from as u64).checked_shl(64 - 4 * site.depth as u32).unwrap_or(0);
+            view.approach(stored.flat_map(|(storage, plan)| plan.sites.iter().map(move |site| (storage, start(site)))));
+        }
+        plans
+    }
+
+    fn lay_plan(&mut self, plan: Plan) -> Result<(), Error> {
+        let Plan { part, cell, key, held, sites } = plan;
+        let Outcome::Folded(folded) = &mut self.works.get_mut(part).ok_or(Error::Corrupt)?.outcome else { return Ok(()) };
+        let mut olds = std::mem::take(&mut folded.olds);
+        let open = self.opens.len();
+        if let Some(key) = key {
+            self.opens.push(Open { part, cell, key, before: 0 });
+            self.open_fans.push(held.unwrap_or_else(Fan::blank));
+        }
+        let (mut before, mut after) = (0u64, 0u64);
+        for site in sites {
+            match self.lay(part, &site, site.depth, &mut olds) {
+                Ok((range, some_before, some_after)) => {
+                    self.laid.push(Laid { part, range, site, goal: if key.is_some() { Goal::Fan(open) } else { Goal::Cells } });
+                    before += some_before;
+                    after += some_after;
+                }
+                Err(stop) => return self.stop(part, stop),
+            }
+        }
+        let work = self.works.get_mut(part).ok_or(Error::Corrupt)?;
+        work.tally.absorb(&Tally { cells: 1, hits: held.is_some() as u64, scanned: before, ..Tally::default() });
+        if let Outcome::Folded(folded) = &mut work.outcome {
+            folded.olds = olds;
+            match self.opens.get_mut(open) {
+                Some(open) => open.before = held.map_or(before, |fan| fan.leaves()),
+                None => {
+                    folded.before += before;
+                    folded.after += after;
                 }
             }
         }
-        let (before, after) = merge.finish();
-        let hit = held.is_some();
-        let tally = Tally { cells: 1, hits: (hit && before > 0) as u64, scanned: if hit { 0 } else { before }, ..Tally::default() };
-        let keep = key.filter(|key| hit || shelf.worth_keeping(key));
-        Ok((Laid { part, range, cells: span.to - span.from, first: span.from, keep }, tally, (before, after)))
+        Ok(())
+    }
+
+    fn stop(&mut self, part: usize, stop: Stop) -> Result<(), Error> {
+        self.works.get_mut(part).ok_or(Error::Corrupt)?.outcome = match stop {
+            Stop::Away(site) => Outcome::Away(site),
+            Stop::Large => Outcome::Large,
+            Stop::Failed(error) => return Err(error),
+        };
+        Ok(())
     }
 
     fn lay_parts(&mut self) -> Result<(), Error> {
-        let parts = self.parts;
-        for (at, part) in parts.iter().enumerate() {
-            self.works.push(Work { outcome: Outcome::Folded(Folded::new()), fresh: Vec::new(), tally: Tally::default() });
-            let mut olds = Vec::new();
-            for span in part.spans.iter() {
-                let laid = self.lay(at, span, part.depth, &mut olds);
-                let work = self.works.get_mut(at).ok_or(Error::Corrupt)?;
-                match (laid, &mut work.outcome) {
-                    (Ok((laid, tally, (before, after))), Outcome::Folded(folded)) => {
-                        folded.before += before;
-                        folded.after += after;
-                        work.tally.absorb(&tally);
-                        self.laid.push(laid);
-                    }
-                    (Err(Halt::Away), _) => {
-                        work.outcome = Outcome::Away(span.from);
-                        break;
-                    }
-                    (Err(Halt::Large), _) => {
-                        work.outcome = Outcome::Large;
-                        break;
-                    }
-                    (Err(Halt::Failed(error)), _) => return Err(error),
-                    (Ok(_), Outcome::Away(_) | Outcome::Large) => return Err(Error::Corrupt),
-                }
-                if V::strip(self.lane).open() >= WINDOW {
-                    self.hash()?;
-                }
-            }
-            if let Some(Work { outcome: Outcome::Folded(folded), .. }) = self.works.get_mut(at) {
-                folded.olds = olds;
+        self.parts.iter().for_each(|part| part.approach(self.fans));
+        for plan in self.plan() {
+            self.lay_plan(plan)?;
+            if V::strip(self.lane).open() >= WINDOW {
+                self.hash()?;
             }
         }
         self.hash()
@@ -360,20 +467,74 @@ impl<V: Kind> Bench<'_, '_, '_, '_, V> {
         if !strip.hash() {
             return Err(Error::Corrupt);
         }
-        for laid in std::mem::take(&mut self.laid) {
-            let depth = self.parts.get(laid.part).ok_or(Error::Corrupt)?.depth;
-            let work = self.works.get_mut(laid.part).ok_or(Error::Corrupt)?;
-            let Outcome::Folded(folded) = &mut work.outcome else { continue };
-            for at in 0..laid.cells {
-                let cell = strip.root(laid.range + at).ok_or(Error::Corrupt)?;
-                folded.writes.push(Write::of(depth, laid.first + at, &cell));
-            }
-            if let Some(key) = laid.keep {
-                work.fresh.push((key, strip.leaves(laid.range).ok_or(Error::Corrupt)?));
+        for Laid { part, range, site, goal } in std::mem::take(&mut self.laid) {
+            let Outcome::Folded(folded) = &mut self.works.get_mut(part).ok_or(Error::Corrupt)?.outcome else { continue };
+            for (at, index) in (site.span.from..site.span.to).enumerate() {
+                let write = Write::of(site.depth, index, &strip.root(range + at).ok_or(Error::Corrupt)?);
+                match goal {
+                    Goal::Cells => folded.writes.push(write),
+                    Goal::Fan(fan) => {
+                        let count = strip.leaves(range + at).and_then(|count| u32::try_from(count).ok()).ok_or(Error::Corrupt)?;
+                        self.open_fans.get_mut(fan).ok_or(Error::Corrupt)?.set(index & 15, count, write.tag, &write.bytes);
+                    }
+                }
             }
         }
         strip.clear();
+        self.crown()
+    }
+
+    fn crown(&mut self) -> Result<(), Error> {
+        let fans = std::mem::take(&mut self.open_fans);
+        let crowns = self.lane.desk.crown(fans.as_slice()).ok_or(Error::Corrupt)?;
+        let mut asks: Vec<Ask> = Vec::new();
+        for ((Open { part, cell, key, before }, fan), crown) in std::mem::take(&mut self.opens).into_iter().zip(fans).zip(crowns) {
+            let job = self.parts.get(part).ok_or(Error::Corrupt)?;
+            let work = self.works.get_mut(part).ok_or(Error::Corrupt)?;
+            let Outcome::Folded(folded) = &mut work.outcome else { continue };
+            let (tag, bytes) = match crown {
+                Crown::Node(tag, bytes) => (tag, bytes),
+                Crown::Lone(child) => {
+                    asks.push(Ask { part, to: part, at: folded.writes.len(), site: job.site(cell * 16 + child, job.depth + 1), base: job.depth });
+                    (TAG_EMPTY, [0u8; 32])
+                }
+            };
+            folded.before += before;
+            folded.after += fan.leaves();
+            folded.writes.push(Write { level: job.depth, index: cell, tag, bytes });
+            work.fresh.push((key, fan));
+        }
+        for (ask, node) in self.ask(asks)? {
+            if let Outcome::Folded(folded) = &mut self.works.get_mut(ask.to).ok_or(Error::Corrupt)?.outcome {
+                let write = folded.writes.get_mut(ask.at).ok_or(Error::Corrupt)?;
+                (write.tag, write.bytes) = ref_entry(&node, false);
+            }
+        }
         Ok(())
+    }
+
+    fn ask(&mut self, asks: Vec<Ask>) -> Result<Vec<(Ask, NodeRef)>, Error> {
+        let mut laid = Vec::with_capacity(asks.len());
+        for ask in asks {
+            match self.lay(ask.part, &ask.site, ask.base, &mut Vec::new()) {
+                Ok((range, scanned, _)) => {
+                    self.works.get_mut(ask.part).ok_or(Error::Corrupt)?.tally.absorb(&Tally { scanned, rehung: 1, ..Tally::default() });
+                    laid.push((ask, range));
+                }
+                Err(stop) => self.stop(ask.part, stop)?,
+            }
+        }
+        if laid.is_empty() {
+            return Ok(Vec::new());
+        }
+        let strip = V::strip(self.lane);
+        if !strip.hash() {
+            return Err(Error::Corrupt);
+        }
+        let node = |range: usize| strip.root(range).map(|cell| cell.node).filter(|node| !node.is_empty());
+        let nodes = laid.into_iter().map(|(ask, range)| Some((ask, node(range)?))).collect::<Option<Vec<_>>>().ok_or(Error::Corrupt)?;
+        strip.clear();
+        Ok(nodes)
     }
 
     fn climb(&mut self) -> Result<(), Error> {
@@ -408,51 +569,34 @@ impl<V: Kind> Bench<'_, '_, '_, '_, V> {
     }
 
     fn rehang(&mut self, climbs: &mut [Climb<Tops>], owners: &[usize]) -> Result<(), Error> {
-        let mut hung: Vec<Rehung> = Vec::new();
-        for (index, climb) in climbs.iter_mut().enumerate() {
-            for hang in std::mem::take(&mut climb.hangs) {
-                let owner = *owners.get(index).ok_or(Error::Corrupt)?;
-                let span = self.parts.get(owner).ok_or(Error::Corrupt)?.cell(hang.cell);
-                let laid = self.lay(owner, &span, hang.base, &mut Vec::new());
-                let work = self.works.get_mut(owner).ok_or(Error::Corrupt)?;
-                match laid {
-                    Ok((laid, some, _)) => {
-                        hung.push(Rehung { climb: index, at: hang.at, range: laid.range });
-                        work.tally.scanned += some.scanned;
-                        work.tally.rehung += 1;
-                    }
-                    Err(Halt::Away) => {
-                        work.outcome = Outcome::Away(hang.cell);
-                        climb.stop();
-                        break;
-                    }
-                    Err(Halt::Large) => return Err(Error::Corrupt),
-                    Err(Halt::Failed(error)) => return Err(error),
-                }
-            }
+        let mut asks: Vec<Ask> = Vec::new();
+        for (to, (climb, part)) in climbs.iter_mut().zip(owners).enumerate() {
+            let job = self.parts.get(*part).ok_or(Error::Corrupt)?;
+            asks.extend(climb.hangs.drain(..).map(|hang| Ask { part: *part, to, at: hang.at, site: job.site(hang.cell, job.depth), base: hang.base }));
         }
-        if hung.is_empty() {
+        if asks.is_empty() {
             return Ok(());
         }
-        let strip = V::strip(self.lane);
-        if !strip.hash() {
-            return Err(Error::Corrupt);
-        }
-        for one in hung {
-            let cell = strip.root(one.range).filter(|cell| !cell.node.is_empty()).ok_or(Error::Corrupt)?;
-            if !climbs.get_mut(one.climb).is_some_and(|climb| climb.place(one.at, &cell.node)) {
+        for (ask, node) in self.ask(asks)? {
+            if !climbs.get_mut(ask.to).is_some_and(|climb| climb.place(ask.at, &node)) {
                 return Err(Error::Corrupt);
             }
         }
-        strip.clear();
+        for (climb, part) in climbs.iter_mut().zip(owners) {
+            if !matches!(self.works.get(*part), Some(Work { outcome: Outcome::Folded(_), .. })) {
+                climb.stop();
+            }
+        }
         Ok(())
     }
 }
 
-pub fn run_parts<V: Kind>(lane: &mut Lane, reads: Reads, shelves: &Shelves, parts: &[Part<V>], tally: &mut Tally) -> Result<Vec<(usize, Outcome<V>)>, Error> {
+pub fn run_parts<V: Kind>(lane: &mut Lane, reads: Reads, fans: &Fans, parts: &[Part<V>], tally: &mut Tally) -> Result<Vec<(usize, Outcome<V>)>, Error> {
     let (leaves, nodes) = lane.hashed();
     V::strip(lane).clear();
-    let mut bench = Bench { lane, reads, shelves, parts, works: Vec::with_capacity(parts.len()), laid: Vec::new() };
+    let homes = if let Reads::View(view) = &reads { V::homes(view, parts) } else { vec![None; parts.len()] };
+    let works = parts.iter().map(|_| Work { outcome: Outcome::Folded(Folded::new()), fresh: Vec::new(), tally: Tally::default() }).collect();
+    let mut bench = Bench { lane, reads, fans, parts, homes, works, laid: Vec::new(), opens: Vec::new(), open_fans: Vec::new() };
     bench.lay_parts()?;
     bench.climb()?;
     let (all_leaves, all_nodes) = bench.lane.hashed();
@@ -465,9 +609,7 @@ pub fn run_parts<V: Kind>(lane: &mut Lane, reads: Reads, shelves: &Shelves, part
     for (part, work) in parts.iter().zip(bench.works) {
         if let Outcome::Folded(_) = &work.outcome {
             tally.absorb(&work.tally);
-            for (key, leaves) in work.fresh {
-                V::shelf(shelves).put(key, leaves);
-            }
+            work.fresh.into_iter().for_each(|(key, fan)| fans.put(key, fan));
         }
         out.push((part.slot, work.outcome));
     }
@@ -478,7 +620,7 @@ pub struct Batch<'a> {
     pub storage: Vec<Part<'a, U256>>,
     pub packs: Vec<(usize, usize)>,
     pub accounts: Vec<Part<'a, AccountValue>>,
-    pub shelves: &'a Shelves,
+    pub fans: &'a Fans,
 }
 
 impl Batch<'_> {
@@ -489,10 +631,10 @@ impl Batch<'_> {
     fn run(&self, lane: &mut Lane, reads: &StoreRead, at: usize, done: &mut Done) -> Result<(), Error> {
         if let Some(&(low, high)) = self.packs.get(at) {
             let parts = self.storage.get(low..high).ok_or(Error::Corrupt)?;
-            done.storage.extend(run_parts(lane, Reads::View(reads), self.shelves, parts, &mut done.tally)?);
+            done.storage.extend(run_parts(lane, Reads::View(reads), self.fans, parts, &mut done.tally)?);
         } else {
             let part = at.checked_sub(self.packs.len()).and_then(|at| self.accounts.get(at)).ok_or(Error::Corrupt)?;
-            done.accounts.extend(run_parts(lane, Reads::View(reads), self.shelves, std::slice::from_ref(part), &mut done.tally)?);
+            done.accounts.extend(run_parts(lane, Reads::View(reads), self.fans, std::slice::from_ref(part), &mut done.tally)?);
         }
         Ok(())
     }

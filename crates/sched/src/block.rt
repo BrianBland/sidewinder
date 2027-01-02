@@ -33,6 +33,8 @@ use crate::engine::Run;
 use crate::engine::Settler;
 use crate::engine::Workers;
 use crate::park::Key;
+use crate::park::Parked;
+use crate::park::Place;
 use crate::park::Source;
 use crate::state::ReaderDb;
 use crate::state::StateReader;
@@ -187,12 +189,18 @@ fn hands_for(workers: usize, transactions: usize) -> usize {
     if workers <= 1 { 0 } else { workers.min(transactions) }
 }
 
-fn parties<'b>(block: &'b BlockInput<'b>, range: Range<usize>) -> impl Iterator<Item = Key> + 'b {
+fn parties<'b>(block: &'b BlockInput<'b>, range: Range<usize>, asked: fn(&[u8]) -> bool) -> impl Iterator<Item = Address> + 'b {
     let senders = block.senders;
-    block.transactions.iter().enumerate().take(range.end).skip(range.start).flat_map(move |(at, raw)| {
+    block.transactions.iter().enumerate().take(range.end).skip(range.start).filter(move |(_, raw)| asked(raw)).flat_map(move |(at, raw)| {
         let to = types::decode(raw).ok().and_then(|transaction| transaction.to);
-        senders.get(at).into_iter().chain(to).map(Key::Account)
+        senders.get(at).into_iter().chain(to)
     })
+}
+
+fn ask_ahead<S: Source>(base: &Parked, source: &RefCell<S>, accounts: impl Iterator<Item = Address>) {
+    let places: Vec<Place> = accounts.map(|address| (address, None)).collect();
+    source.borrow_mut().written(places.as_slice());
+    base.ask_for(source, places.iter().map(|(address, _)| Key::Account(*address)));
 }
 
 fn conclude<D: Database, N: NativeSet, F: Frame<D, N>>(round: &Round<N>, mut cursor: Cursor, mut walk: Walk<'_, D, N, F>, hands: usize, prefetch: impl Fn(&BlockInput, Range<usize>)) -> Result<(F, D, Report), (F, Fault)> {
@@ -216,9 +224,10 @@ pub fn execute<S: Source, D: Database, N: NativeSet + Send + Sync + 'static, F: 
     let mut walk = Walk::new(frame, blocks, natives, db);
     let mut cursor = Cursor::new();
     if hands > 0 {
+        ask_ahead(crew.base(), source, blocks.iter().flat_map(|block| parties(block, 0..block.transactions.len(), is_transfer)));
         crew.work(&round, source, hands, &mut || cursor.step(&round, &mut walk, Workers::Busy));
     }
-    conclude(&round, cursor, walk, hands, |block, range| crew.base().ask_for(source, parties(block, range)))
+    conclude(&round, cursor, walk, hands, |block, range| ask_ahead(crew.base(), source, parties(block, range, |_| true)))
 }
 
 fn scoped<S: StateReader + Sync, N: NativeSet + Send + Sync>(round: &Round<N>, base: &S, hands: usize) {

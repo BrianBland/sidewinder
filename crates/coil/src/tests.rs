@@ -10,6 +10,7 @@ use crate::io::{CORRUPT_BASE, Error};
 use crate::loan::Leaves;
 use crate::merger::Merger;
 use crate::page;
+use crate::pool::{Frames, Kind};
 use crate::record;
 use crate::roster::ACCOUNTS;
 use crate::store::{BlockInfo, Config, FAULT_COMMITTED, FAULT_NONE, FAULT_PAGES, FAULT_RECORD, FAULT_STALE, FAULT_UNSYNCED, FAULTS, Store};
@@ -3504,10 +3505,10 @@ fn check_frozen_pages(tag: u32, beside: bool) {
     let mut path = name.clone();
     path.push(0);
     let fd = sys::file::openat(AT_FDCWD, path.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o600).unwrap();
-    let mut pool = crate::pool::Pool::new(bare_table(fd), 1024, 8, PageBacking::Base).unwrap();
+    let mut pool = crate::pool::Pool::new(bare_table(fd), Frames { data: 1024, filters: 0, beyond: Kind::Data }, 8, PageBacking::Base).unwrap();
     let pages: Vec<u64> = (0..1000u64).map(|index| (index * 7919) % 5003 + 1).collect();
     for page in pages.iter() {
-        let frame = pool.create(*page).unwrap();
+        let frame = pool.create(*page, Kind::Data).unwrap();
         pool.page_mut(frame).fill(*page as u8);
     }
     let (epoch, frozen) = pool.freeze_dirty();
@@ -3547,9 +3548,9 @@ fn check_frozen_pages(tag: u32, beside: bool) {
     let stamped = pool.fetch(ids[21]).unwrap();
     pool.raw_mut(stamped)[0] = 0xec;
     pool.discard(ids[22]).unwrap();
-    let again = pool.create(ids[22]).unwrap();
+    let again = pool.create(ids[22], Kind::Data).unwrap();
     pool.page_mut(again).fill(0xeb);
-    let _ = pool.create(ids[23]).unwrap();
+    let _ = pool.create(ids[23], Kind::Data).unwrap();
     pool.discard(ids[2]).unwrap();
     for round in 0..3u64 {
         for at in (30 + round as usize..ids.len()).step_by(7) {
@@ -3836,7 +3837,7 @@ fn a_lent_pool_loads_into_spare_pages_and_stops_when_they_run_out() {
     let prefix = fresh_prefix();
     remove_files(prefix.as_slice());
     let mut rng = Rng(0x1e47);
-    let config = small_config();
+    let config = Config { filter_pages: NO_FILTERS, ..small_config() };
     let mut store = Store::create(prefix.as_slice(), roomy(config)).unwrap();
     let mut town = Town::new(&mut rng, &[(1, 27_000)]);
     let mut changes = ChangeSet::new();
@@ -4320,6 +4321,7 @@ fn borders_of(store: &Store, storage: u32) -> Vec<(u32, Vec<u64>)> {
 }
 
 fn build_filters(store: &mut Store) {
+    store.load_filters().unwrap();
     let mut steps = 0;
     while store.filters_owed() {
         store.filter_step().unwrap();
@@ -4362,9 +4364,13 @@ struct Sieved {
 
 impl Sieved {
     fn new(seed: u64, filter_pages: usize, slots: u64) -> (Sieved, Store) {
+        Sieved::in_groups(seed, 64, filter_pages, slots)
+    }
+
+    fn in_groups(seed: u64, group_pages: usize, filter_pages: usize, slots: u64) -> (Sieved, Store) {
         let prefix = fresh_prefix();
         remove_files(prefix.as_slice());
-        let config = Config { group_pages: 64, filter_pages, ..roomy(small_config()) };
+        let config = Config { group_pages, filter_pages, ..roomy(small_config()) };
         let mut store = Store::create(prefix.as_slice(), config).unwrap();
         let writes: Vec<(u64, u64)> = (0..slots).map(|index| (index * 2, index + 1)).collect();
         write_slots(&mut store, 1, &[0x51; 20], &mut Rng(seed), writes.as_slice(), &mut BTreeMap::new());
@@ -4423,7 +4429,7 @@ fn a_filter_in_memory_spares_the_read_of_an_absent_slot() {
                 passed += 1;
             }
             Err(Miss::Need(_)) => {
-                assert!(found.is_none() && asked >= 2 && woken == 2, "{} pages asked for, woken {} times", asked, woken);
+                assert!(found.is_none() && asked >= 2 && woken == 1, "{} pages asked for, woken {} times", asked, woken);
                 assert_eq!(store.poke_storage(&sieved.address, &slot).unwrap(), Some(U256::ZERO));
                 both += 1;
             }
@@ -4431,10 +4437,63 @@ fn a_filter_in_memory_spares_the_read_of_an_absent_slot() {
         }
     }
     assert!(both == filters as u64 && denied > 300 && passed > 0, "{} both, {} denied, {} passed", both, denied, passed);
-    assert_eq!(store.stats().filter_reads, filters as u64);
+    let stats = store.stats();
+    assert_eq!((stats.filter_reads, stats.filter_misses, stats.filter_asks), (filters as u64, both, both + denied + passed));
     for index in 0..1_500u64 {
         assert_eq!(landed(&mut store, |store| store.poke_storage(&sieved.address, &slot_at(index * 2))), word_at(index + 1));
     }
+    drop(store);
+    remove_files(sieved.prefix.as_slice());
+}
+
+fn filters_loaded(store: &mut Store) -> u64 {
+    let before = store.stats();
+    store.load_filters().unwrap();
+    assert!(store.reads_inflight() == 0 && !store.filters_owed());
+    let after = store.stats();
+    assert_eq!(after.page_reads - before.page_reads, after.filter_reads - before.filter_reads);
+    after.filter_reads - before.filter_reads
+}
+
+#[test]
+fn every_filter_is_loaded_at_the_start() {
+    for (group_pages, filter_pages, pool_pages, room) in [(64, 16, 4096, usize::MAX), (4, 2, 2048, usize::MAX), (4, 2, 64, 48)] {
+        let (sieved, store) = Sieved::in_groups(0xf11c, group_pages, filter_pages, 40_000);
+        drop(store);
+        let config = Config { pool_pages, ..sieved.config };
+        let mut store = Store::open(sieved.prefix.as_slice(), config).unwrap();
+        let (_, filters) = sieved.groups(&mut store);
+        assert!(filters * group_pages > 256, "{} filters", filters);
+        assert_eq!(store.poke_storage(&sieved.address, &slot_at(0)).unwrap(), None);
+        wait_for_reads(&mut store);
+        assert_eq!((store.stats().filter_reads, store.stats().filters_held), (1, 1));
+        assert_eq!(1 + filters_loaded(&mut store), filters.min(room) as u64);
+        assert_eq!(store.stats().filters_held, filters.min(room) as u64);
+        assert_eq!(filters_loaded(&mut store), 0);
+        for index in (0..40_000u64).step_by(97) {
+            assert_eq!(store.storage(&sieved.address, &slot_at(index * 2 + 1)).unwrap(), U256::ZERO);
+        }
+        assert_eq!(store.stats().filter_reads > filters as u64, filters > room);
+        assert_eq!(store.stats().filters_held, filters.min(room) as u64);
+        drop(store);
+        remove_files(sieved.prefix.as_slice());
+    }
+}
+
+#[test]
+fn a_page_of_data_never_pushes_a_filter_out() {
+    let (sieved, store) = Sieved::new(0xf11d, 16, 40_000);
+    drop(store);
+    let mut store = Store::open(sieved.prefix.as_slice(), Config { pool_pages: 128, ..sieved.config }).unwrap();
+    let filters = sieved.groups(&mut store).1 as u64;
+    assert_eq!(filters_loaded(&mut store), filters);
+    for index in 0..4_000u64 {
+        assert_eq!(store.storage(&sieved.address, &slot_at(index * 2)).unwrap(), word_at(index + 1));
+        assert_eq!(store.storage(&sieved.address, &slot_at(index * 2 + 1)).unwrap(), U256::ZERO);
+    }
+    let stats = store.stats();
+    assert!(stats.page_evictions > 1_000 && stats.filter_denials > 1_000, "{:?}", stats);
+    assert_eq!((stats.filters_held, stats.filter_reads, stats.filter_misses), (filters, filters, 0));
     drop(store);
     remove_files(sieved.prefix.as_slice());
 }
@@ -4511,6 +4570,7 @@ fn groups_without_a_filter_are_given_one() {
     sieved.config = Config { filter_pages: 16, pool_pages: 400, ..sieved.config };
     let mut store = Store::open(sieved.prefix.as_slice(), sieved.config).unwrap();
     let (groups, filters) = sieved.groups(&mut store);
+    store.load_filters().unwrap();
     assert!(groups >= 4 && filters == 0 && store.filters_owed());
     let pages = store.allocated_pages();
     build_filters(&mut store);
@@ -5693,7 +5753,7 @@ fn a_sealed_page_that_its_entries_do_not_give_is_a_store_error() {
     let mut path = fresh_prefix();
     path.push(0);
     let fd = sys::file::openat(AT_FDCWD, path.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o600).unwrap();
-    let mut pool = crate::pool::Pool::new(bare_table(fd), 8, 8, PageBacking::Base).unwrap();
+    let mut pool = crate::pool::Pool::new(bare_table(fd), Frames { data: 8, filters: 0, beyond: Kind::Data }, 8, PageBacking::Base).unwrap();
     for id in 1..=3 {
         let mut bytes = [0; PAGE_SIZE];
         page::init(&mut bytes, page::KIND_ACCOUNT, 0, id);

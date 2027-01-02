@@ -14,6 +14,7 @@ use uring::{Ring, Sqe};
 const NO_PAGE: u64 = 0xffff_ffff_ffff_ffff;
 const NO_FRAME: u32 = 0xffff_ffff;
 const VALID: u8 = 1;
+const FILTER: u8 = 2;
 const REFERENCED: u8 = 4;
 const LOADING: u8 = 8;
 const FAILED: u8 = 32;
@@ -31,6 +32,7 @@ const READ_RETRIES: u8 = 8;
 const LANDINGS: usize = 1024;
 const TILLED_AT_OPEN: usize = 4096;
 const TILLED_STEP: usize = 512;
+const LEAST_FILTERS: usize = 64;
 const TILLER_WAIT: Duration = Duration::from_micros(20);
 const PAGE_TOKEN: u64 = 1 << 63;
 const LANE_TOKEN: u64 = 1 << 62;
@@ -275,21 +277,99 @@ fn reside(arena: usize, frames: Range<usize>) {
     }
 }
 
-fn till(arena: usize, frames: usize) -> Option<(Arc<AtomicUsize>, Helper)> {
-    let first = frames.min(TILLED_AT_OPEN);
-    reside(arena, 0..first);
-    let ready = Arc::new(AtomicUsize::new(first));
-    let theirs = Arc::clone(&ready);
-    let helper = Helper::start("tiller", move |bell| {
-        let mut at = first;
-        while at < frames && !bell.rest(Duration::ZERO) {
-            let end = (at + TILLED_STEP).min(frames);
-            reside(arena, at..end);
-            at = end;
-            theirs.store(at, Ordering::Release);
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Data,
+    Filter,
+}
+
+impl Kind {
+    fn flag(self) -> u8 {
+        match self {
+            Kind::Data => 0,
+            Kind::Filter => FILTER,
         }
-    })?;
-    Some((ready, helper))
+    }
+
+    fn other(self) -> Kind {
+        match self {
+            Kind::Data => Kind::Filter,
+            Kind::Filter => Kind::Data,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Frames {
+    pub data: usize,
+    pub filters: usize,
+    pub beyond: Kind,
+}
+
+impl Frames {
+    pub fn split(pages: usize, filters: usize) -> Frames {
+        let (wanted, most) = (filters + filters / 10 + pages / LEAST_FILTERS, pages / 4 * 3);
+        let (filters, beyond) = if wanted <= most { (wanted, Kind::Data) } else { (most, Kind::Filter) };
+        Frames { data: pages - filters, filters, beyond }
+    }
+}
+
+struct Clock {
+    frames: Range<usize>,
+    tilled: Arc<AtomicUsize>,
+    used: usize,
+    hand: usize,
+    spare: Vec<u32>,
+}
+
+impl Clock {
+    fn over(arena: usize, frames: Range<usize>) -> Clock {
+        let first = frames.end.min(frames.start + TILLED_AT_OPEN);
+        reside(arena, frames.start..first);
+        Clock { tilled: Arc::new(AtomicUsize::new(first)), used: frames.start, hand: frames.start, spare: Vec::new(), frames }
+    }
+
+    fn has_fresh(&self) -> bool {
+        self.used < self.frames.end
+    }
+
+    fn is_short(&self) -> bool {
+        let tilled = self.tilled.load(Ordering::Acquire);
+        self.used == tilled && tilled < self.frames.end
+    }
+
+    fn fresh(&mut self) -> Option<usize> {
+        let frame = self.used;
+        (frame < self.tilled.load(Ordering::Acquire)).then(|| {
+            self.used += 1;
+            frame
+        })
+    }
+
+    fn turn(&mut self) -> usize {
+        let frame = self.hand;
+        self.hand = if frame + 1 == self.used { self.frames.start } else { frame + 1 };
+        frame
+    }
+}
+
+fn till(arena: usize, clocks: [&Clock; 2]) -> Option<Helper> {
+    let mut rows = clocks.map(|clock| (clock.frames.end, Arc::clone(&clock.tilled))).to_vec();
+    let helper = Helper::start("tiller", move |bell| {
+        while !rows.is_empty() && !bell.rest(Duration::ZERO) {
+            rows.retain(|(end, tilled)| {
+                let at = tilled.load(Ordering::Relaxed);
+                let next = (at + TILLED_STEP).min(*end);
+                reside(arena, at..next);
+                tilled.store(next, Ordering::Release);
+                next < *end
+            });
+        }
+    });
+    if helper.is_none() {
+        clocks.map(|clock| clock.tilled.store(clock.frames.end, Ordering::Release));
+    }
+    helper
 }
 
 impl Drop for Pool {
@@ -301,12 +381,13 @@ impl Drop for Pool {
 
 pub struct Pool {
     index: Arc<Index>,
-    tiller: Option<(Arc<AtomicUsize>, Helper)>,
-    fresh: usize,
+    tiller: Option<Helper>,
     frames: usize,
+    data: Clock,
+    filters: Clock,
+    filters_held: usize,
+    beyond: Kind,
     lent: bool,
-    spare: Vec<u32>,
-    hand: usize,
     dirty: usize,
     written: Vec<(u64, u32)>,
     dropped: usize,
@@ -322,29 +403,32 @@ pub struct Pool {
     lanes: [Lane; CODE_LANES],
     landings: Cells<AtomicU64>,
     landed: u64,
-    pairs: Vec<(u64, u64)>,
     spans: Mapping,
     frozen: Option<Arc<Frozen>>,
     pub stats: Stats,
 }
 
 impl Pool {
-    pub fn new(shared: Arc<Shared>, frames: usize, ring_entries: u32, backing: PageBacking) -> Result<Pool, Error> {
-        if frames < 8 {
+    pub fn new(shared: Arc<Shared>, Frames { data, filters, beyond }: Frames, ring_entries: u32, backing: PageBacking) -> Result<Pool, Error> {
+        if data < 8 {
             return Err(Error::PoolFull);
         }
+        let frames = data + filters;
         let arena = io(HugeArena::starting_at(frames * PAGE_SIZE, backing))?;
         let ring = io(Ring::new(ring_entries))?;
-        let tiller = till(arena.as_ptr() as usize, frames);
+        let at = arena.as_ptr() as usize;
+        let (data, filters) = (Clock::over(at, 0..data), Clock::over(at, data..frames));
+        let tiller = till(at, [&data, &filters]);
         let fault = shared.fault.clone();
         Ok(Pool {
             index: Arc::new(Index::new(Arc::new(arena), frames, fault.clone())),
             tiller,
-            fresh: 0,
             frames,
+            data,
+            filters,
+            filters_held: 0,
+            beyond,
             lent: false,
-            spare: Vec::new(),
-            hand: 0,
             dirty: 0,
             written: Vec::new(),
             dropped: 0,
@@ -360,7 +444,6 @@ impl Pool {
             lanes: [Lane::Free; CODE_LANES],
             landings: Cells::new(LANDINGS, || AtomicU64::new(0), &fault),
             landed: 0,
-            pairs: Vec::new(),
             spans: io(Mapping::anonymous(CODE_LANES * CODE_SPAN, 0))?,
             frozen: None,
             stats: Stats::default(),
@@ -375,8 +458,12 @@ impl Pool {
         &self.shared
     }
 
-    pub fn frames(&self) -> usize {
-        self.frames
+    pub fn data_frames(&self) -> usize {
+        self.data.frames.len()
+    }
+
+    pub fn filters_held(&self) -> usize {
+        self.filters_held
     }
 
     pub fn dirty_pages(&self) -> usize {
@@ -449,20 +536,33 @@ impl Pool {
     }
 
     pub fn spares(&self) -> usize {
-        self.spare.len()
+        self.data.spare.len()
     }
 
     pub fn stock(&mut self, spares: usize) -> usize {
-        while !self.lent && self.spare.len() < spares {
-            match self.evict() {
-                Some(frame) => {
-                    self.mark(frame, SPARE);
-                    self.spare.push(frame as u32);
-                }
-                None => break,
-            }
+        while self.filters.spare.len() < spares.min(self.filters.frames.len() / 8) && self.home(Kind::Filter) == Kind::Filter && self.set_aside(Kind::Filter) {}
+        while self.data.spare.len() < spares && self.set_aside(Kind::Data) {}
+        self.spares()
+    }
+
+    fn set_aside(&mut self, of: Kind) -> bool {
+        let frame = if self.lent { None } else { self.evict(of) };
+        if let Some(frame) = frame {
+            self.mark(frame, SPARE);
+            self.clock(of).spare.push(frame as u32);
         }
-        self.spare.len()
+        frame.is_some()
+    }
+
+    fn home(&self, of: Kind) -> Kind {
+        if of == Kind::Data || self.filters.has_fresh() { of } else { self.beyond }
+    }
+
+    fn clock(&mut self, of: Kind) -> &mut Clock {
+        match of {
+            Kind::Data => &mut self.data,
+            Kind::Filter => &mut self.filters,
+        }
     }
 
     fn frame_ptr(&self, frame: usize) -> *mut u8 {
@@ -607,28 +707,18 @@ impl Pool {
         let page = self.held(frame);
         self.table_remove(page);
         self.assign(frame, NO_PAGE);
-        self.mark(frame, 0);
+        self.turn_into(frame, 0);
+    }
+
+    fn turn_into(&mut self, frame: usize, flags: u8) {
+        self.filters_held += (flags & FILTER != 0) as usize;
+        self.filters_held -= (self.flags(frame) & FILTER != 0) as usize;
+        self.mark(frame, flags);
     }
 
     fn land(&mut self, token: u64) {
         self.landings.at(self.landed as usize % LANDINGS).store(token, Ordering::Relaxed);
         self.landed += 1;
-    }
-
-    pub fn pair(&mut self, filter: u64, page: u64) {
-        let loading = self.index.find(filter).is_some_and(|frame| self.flags(frame) & LOADING != 0);
-        if loading && !self.pairs.contains(&(filter, page)) {
-            self.pairs.push((filter, page));
-        }
-    }
-
-    fn land_paired(&mut self, filter: u64) {
-        let mut woken = Vec::new();
-        self.pairs.retain(|(beside, page)| {
-            woken.extend((*beside == filter).then_some(*page));
-            *beside != filter
-        });
-        woken.into_iter().for_each(|page| self.land(page_token(page)));
     }
 
     pub fn landings(&self) -> u64 {
@@ -677,10 +767,9 @@ impl Pool {
             }
             None => false,
         };
-        let filter = page::kind(bytes) == page::KIND_FILTER;
-        self.mark(at, if good { VALID | REFERENCED } else { FAILED });
-        self.stats.filter_reads += filter as u64;
-        self.land_paired(id);
+        let of = if page::kind(bytes) == page::KIND_FILTER { Kind::Filter } else { Kind::Data };
+        self.stats.filter_reads += (of == Kind::Filter) as u64;
+        self.turn_into(at, if good { VALID | of.flag() | self.flags(at) & REFERENCED } else { FAILED });
     }
 
     fn set_lane(&mut self, lane: usize, to: Lane) {
@@ -741,20 +830,13 @@ impl Pool {
         Ok(())
     }
 
-    fn tilled(&self) -> usize {
-        self.tiller.as_ref().map_or(self.frames, |(ready, _)| ready.load(Ordering::Acquire))
-    }
-
-    fn evict(&mut self) -> Option<usize> {
-        if self.fresh < self.tilled() {
-            self.fresh += 1;
-            return Some(self.fresh - 1);
+    fn evict(&mut self, of: Kind) -> Option<usize> {
+        let clock = self.clock(of);
+        if let Some(frame) = clock.fresh() {
+            return Some(frame);
         }
-        let mut steps = 0usize;
-        while steps < self.fresh * 2 {
-            let frame = self.hand;
-            self.hand = if frame + 1 == self.fresh { 0 } else { frame + 1 };
-            steps += 1;
+        for _ in 0..(clock.used - clock.frames.start) * 2 {
+            let frame = self.clock(of).turn();
             let state = self.flags(frame);
             if state & (LOADING | SPARE) != 0 || self.is_dirty(frame) {
                 continue;
@@ -773,32 +855,34 @@ impl Pool {
         None
     }
 
-    fn acquire(&mut self) -> Result<usize, Error> {
+    fn acquire(&mut self, of: Kind) -> Result<usize, Error> {
+        let of = self.home(of);
         loop {
-            if let Some(frame) = self.spare.pop() {
+            if let Some(frame) = self.clock(of).spare.pop() {
                 return Ok(frame as usize);
             }
             if self.lent {
-                return Err(Error::PoolFull);
+                return self.data.spare.pop().map(|frame| frame as usize).ok_or(Error::PoolFull);
             }
-            if let Some(frame) = self.evict() {
+            if let Some(frame) = self.evict(of) {
                 return Ok(frame);
+            }
+            if self.reads_inflight == 0 && !self.clock(of).is_short() {
+                return self.evict(of.other()).ok_or(Error::PoolFull);
             }
             if self.reads_inflight > 0 {
                 self.drain(1)?;
-            } else if self.fresh < self.frames {
-                std::thread::sleep(TILLER_WAIT);
             } else {
-                return Err(Error::PoolFull);
+                std::thread::sleep(TILLER_WAIT);
             }
         }
     }
 
-    fn start(&mut self, page: u64) -> Result<usize, Error> {
+    fn start(&mut self, page: u64, wanted: u8) -> Result<usize, Error> {
         self.check_fault()?;
-        let frame = self.acquire()?;
+        let frame = self.acquire(if self.shared.live.is_filter(page) { Kind::Filter } else { Kind::Data })?;
         self.assign(frame, page);
-        self.mark(frame, LOADING);
+        self.mark(frame, LOADING | wanted);
         self.table_insert(page, frame);
         self.retries.at(frame).store(0, Ordering::Relaxed);
         match self.submit_read(frame) {
@@ -896,7 +980,7 @@ impl Pool {
             self.drop_frame(frame);
         }
         self.stats.page_misses += 1;
-        let frame = self.start(page)?;
+        let frame = self.start(page, REFERENCED)?;
         self.settle(frame)?;
         if self.flags(frame) & VALID == 0 {
             self.drop_frame(frame);
@@ -914,11 +998,21 @@ impl Pool {
             self.drop_frame(frame);
         }
         self.stats.page_prefetches += 1;
-        self.start(page)?;
+        self.start(page, REFERENCED)?;
         Ok(())
     }
 
-    pub fn create(&mut self, page: u64) -> Result<usize, Error> {
+    pub fn preload_filter(&mut self, page: u64) -> Result<(), Error> {
+        while self.filters.is_short() {
+            std::thread::yield_now();
+        }
+        if self.filters.has_fresh() && self.index.find(page).is_none() {
+            self.start(page, 0)?;
+        }
+        Ok(())
+    }
+
+    pub fn create(&mut self, page: u64, of: Kind) -> Result<usize, Error> {
         self.check_fault()?;
         assert!(!self.lent, "a lent page does not change");
         let frame = match self.index.find(page) {
@@ -927,7 +1021,7 @@ impl Pool {
                 frame
             }
             None => {
-                let frame = self.acquire()?;
+                let frame = self.acquire(of)?;
                 self.assign(frame, page);
                 self.mark(frame, 0);
                 self.table_insert(page, frame);
@@ -936,7 +1030,7 @@ impl Pool {
         };
         self.index.thaw(frame);
         self.count_dirty(frame);
-        self.mark(frame, VALID | REFERENCED);
+        self.turn_into(frame, VALID | REFERENCED | of.flag());
         self.raw_mut(frame).fill(0);
         Ok(frame)
     }

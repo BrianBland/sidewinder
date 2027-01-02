@@ -161,6 +161,9 @@ fn open(options: &Options, base: &str, top: &str, rng: &mut Rng, seen: &mut Seen
     let audit = store.audit();
     assert!(audit.twice == 0, "a slot has two owners after opening: {:?}", audit);
     store.share_strides(options.hands, 1 + rng.below(80) as usize);
+    if rng.below(2) == 0 {
+        store.load_filters().unwrap();
+    }
     store
 }
 
@@ -173,7 +176,7 @@ struct Seen {
     restored: u64,
     refused: u64,
     moves: [u64; 3],
-    filters: [u64; 4],
+    filters: [u64; 6],
     disturbed: bool,
     image: Vec<u8>,
 }
@@ -210,7 +213,7 @@ impl Seen {
         assert!(written.hot_refused == 0 || self.disturbed, "values of a clean stop were refused");
         self.copies += written.frozen_copies;
         self.moves = [self.moves[0] + written.page_evens, self.moves[1] + written.page_splits, self.moves[2] + written.page_joins];
-        let filters = [written.filter_denials, written.filter_wasted, written.filter_reads, written.filter_builds];
+        let filters = [written.filter_asks, written.filter_misses, written.filter_denials, written.filter_wasted, written.filter_reads, written.filter_builds];
         self.filters.iter_mut().zip(filters).for_each(|(sum, count)| *sum += count);
         self.at_oldest &= written.checkpoints == 0;
         self.fallbacks += store.fell_back() as u64;
@@ -675,7 +678,7 @@ fn run(options: &Options) -> u64 {
     }
     seen.close(store);
     let code_bytes = std::fs::metadata(format!("{top}.code")).unwrap().len();
-    println!("seed {} blocks {} codes {} in {} of {} bytes strides {} unwinds {} cuts {} wiped {} evens, splits, joins {:?}, filters denied, wasted, read, built {:?}, growers {:?} scrub_visits {} scrub_aborts {} scrub_passes {} folds {} fallbacks {} copies {} restored {} refused {} failures {}", options.seed, block, codes.len(), code_bytes, codes.iter().map(|(_, code)| code.len()).sum::<usize>(), strides, unwinds, cuts, wiped, seen.moves, seen.filters, sizes, scrub.visits, scrub.aborts, passes, seen.folds, seen.fallbacks, seen.copies, seen.restored, seen.refused, failures);
+    println!("seed {} blocks {} codes {} in {} of {} bytes strides {} unwinds {} cuts {} wiped {} evens, splits, joins {:?}, filters asked, not held, denied, wasted, read, built {:?}, growers {:?} scrub_visits {} scrub_aborts {} scrub_passes {} folds {} fallbacks {} copies {} restored {} refused {} failures {}", options.seed, block, codes.len(), code_bytes, codes.iter().map(|(_, code)| code.len()).sum::<usize>(), strides, unwinds, cuts, wiped, seen.moves, seen.filters, sizes, scrub.visits, scrub.aborts, passes, seen.folds, seen.fallbacks, seen.copies, seen.restored, seen.refused, failures);
     remove(&base);
     remove(&top);
     failures

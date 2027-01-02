@@ -1,5 +1,5 @@
 use crate::lanes::{Climb, Desk, FrontierRead, Write};
-use crate::memo::{Leaf, Memo, Seen, shared_nibbles};
+use crate::leaf::{Leaf, shared_nibbles};
 use crate::sheets::{Sheets, ROWS};
 use crate::spill::{RUN_PAGES, due_nanos, next_run, next_stream, padded_len};
 use crate::strip::Strip;
@@ -77,29 +77,10 @@ fn table_grows_and_replaces_lines() {
 }
 
 #[test]
-fn memo_evicts_and_seen_marks() {
-    let mut memo: Memo<U256> = Memo::new(2048);
-    for i in 0u8..40 {
-        let key = [i; 32];
-        memo.put(key, vec![Leaf::fresh(key, U256::from_u64(i as u64 + 1))]);
-    }
-    assert!(memo.bytes() <= 2048);
-    assert!(!memo.holds(&[0u8; 32]) && memo.get(&[39u8; 32]).unwrap()[0].value == U256::from_u64(40));
-    memo.trim();
-    memo.put([39u8; 32], vec![Leaf::fresh([39u8; 32], U256::ONE); 100]);
-    assert!(!memo.holds(&[39u8; 32]));
-    memo.remove(&[38u8; 32]);
-    assert!(memo.get(&[38u8; 32]).is_none());
-    let seen = Seen::new();
-    assert!(!seen.again(42));
-    assert!(seen.again(42));
-}
-
-#[test]
 fn leaves_with_one_key_break_the_strip() {
     let mut strip: Strip<U256> = Strip::new();
-    strip.push(Leaf::fresh([0x10u8; 32], U256::ONE));
-    strip.push(Leaf::fresh([0x10u8; 32], U256::ONE));
+    strip.push(Leaf { key: [0x10u8; 32], value: U256::ONE });
+    strip.push(Leaf { key: [0x10u8; 32], value: U256::ONE });
     strip.close(0);
     assert!(strip.is_broken() && !strip.hash() && strip.root(0).is_none());
 }
@@ -122,11 +103,11 @@ fn subtrie_and_spill_edge_cases() {
     encode_account_leaf(&mut buf, &AccountValue::empty());
     assert!(!buf.is_empty());
     let mut node = Vec::new();
-    assert_eq!(combine(&[TAG_EMPTY; 16], &[0u8; 512], &mut node), (NODE_EMPTY, 0));
+    assert_eq!(combine(&[TAG_EMPTY; 16], &[0u8; 512], &mut node), Some(NODE_EMPTY));
     let mut tags = [TAG_EMPTY; 16];
     tags[0] = TAG_BRANCH;
     tags[1] = TAG_HASH;
-    assert_eq!(combine(&tags, &[1u8; 512], &mut node).0, NODE_BRANCH);
+    assert_eq!(combine(&tags, &[1u8; 512], &mut node), Some(NODE_BRANCH));
 
     assert_eq!(padded_len(0, 4096), Some(0));
     assert_eq!(padded_len(1, 4096), Some(4096));
@@ -298,7 +279,7 @@ fn reference_subtrie(depth: usize, keys: &[[u8; 32]], encoded: &[Vec<u8>]) -> (t
     (node, branch)
 }
 
-fn encoded_leaves<V: crate::memo::LeafValue>(leaves: &[Leaf<V>], encode_val: &mut impl FnMut(&mut Vec<u8>, &V)) -> (Vec<[u8; 32]>, Vec<Vec<u8>>) {
+fn encoded_leaves<V: crate::leaf::LeafValue>(leaves: &[Leaf<V>], encode_val: &mut impl FnMut(&mut Vec<u8>, &V)) -> (Vec<[u8; 32]>, Vec<Vec<u8>>) {
     let encode = |leaf: &Leaf<V>| {
         let mut out = Vec::new();
         encode_val(&mut out, &leaf.value);
@@ -307,7 +288,7 @@ fn encoded_leaves<V: crate::memo::LeafValue>(leaves: &[Leaf<V>], encode_val: &mu
     (leaves.iter().map(|leaf| leaf.key).collect(), leaves.iter().map(encode).collect())
 }
 
-fn check_hashers_kind<V: crate::memo::LeafValue>(
+fn check_hashers_kind<V: crate::leaf::LeafValue>(
     seeds: u64,
     seed_salt: u64,
     mut make_val: impl FnMut(&mut SeedRng) -> V,
@@ -328,28 +309,20 @@ fn check_hashers_kind<V: crate::memo::LeafValue>(
                     entries.entry(key).or_insert_with(|| make_val(&mut rng));
                     tries += 1;
                 }
-                cells.push(entries.iter().map(|(key, value)| Leaf::fresh(*key, *value)).collect());
+                cells.push(entries.iter().map(|(key, value)| Leaf { key: *key, value: *value }).collect());
             }
-            for round in 0..3 {
-                strip.clear();
-                for cell in cells.iter() {
-                    cell.iter().for_each(|leaf| strip.push(*leaf));
-                    assert_eq!(strip.close(depth), cell.len());
-                }
-                assert!(strip.hash());
-                for (idx, cell) in cells.iter_mut().enumerate() {
-                    let (keys, encoded) = encoded_leaves(cell.as_slice(), &mut encode_val);
-                    let (want_node, want_branch) = reference_subtrie(depth, keys.as_slice(), encoded.as_slice());
-                    let found = strip.root(idx).unwrap();
-                    assert!(same_node(&found.node, &want_node), "seed={} depth={} leaves={} round={}", seed, depth, keys.len(), round);
-                    assert_eq!(found.branch, want_branch);
-                    *cell = strip.leaves(idx).unwrap();
-                    assert!(cell.iter().all(|leaf| leaf.clean) && cell.iter().map(|leaf| leaf.key).eq(keys));
-                    if !cell.is_empty() {
-                        let pick = rng.below(cell.len() as u64) as usize;
-                        cell[pick] = Leaf::fresh(cell[pick].key, make_val(&mut rng));
-                    }
-                }
+            strip.clear();
+            for cell in cells.iter() {
+                cell.iter().for_each(|leaf| strip.push(*leaf));
+                assert_eq!(strip.close(depth), cell.len());
+            }
+            assert!(strip.hash());
+            for (idx, cell) in cells.iter().enumerate() {
+                let (keys, encoded) = encoded_leaves(cell.as_slice(), &mut encode_val);
+                let (want_node, want_branch) = reference_subtrie(depth, keys.as_slice(), encoded.as_slice());
+                let found = strip.root(idx).unwrap();
+                assert!(same_node(&found.node, &want_node), "seed={} depth={} leaves={}", seed, depth, keys.len());
+                assert_eq!(found.branch, want_branch);
             }
         }
     }

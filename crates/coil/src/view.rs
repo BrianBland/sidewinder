@@ -1,4 +1,4 @@
-use crate::approach::{ahead, near};
+use crate::approach::{ahead, near, touch};
 use crate::codec::{AccountValue, Home, PAGE_SIZE, compare, decode_account, decode_word, inline_blob, key32};
 use crate::filter::{self, Mark};
 use crate::page::{self, KIND_ACCOUNT, KIND_SLOT};
@@ -273,6 +273,21 @@ impl<'a, P: Pages> StoreRead<'a, P> {
         self.entry(account_key)?.and_then(inline_blob).ok_or(Miss::Corrupt)
     }
 
+    pub fn homes(&self, owners: &[[u8; 32]]) -> Vec<Option<Home>> {
+        self.approach(owners.iter().map(|owner| (ACCOUNTS, head(owner))));
+        owners.iter().map(|owner| self.home(owner).ok()).collect()
+    }
+
+    pub fn approach(&self, spots: impl Iterator<Item = (u32, u64)>) {
+        let places: Vec<(Place, u64)> = spots.filter_map(|(storage, head)| Some((self.roster.place(storage, head)?, head))).collect();
+        let pages: Vec<(&[u8], u64)> = places.iter().filter_map(|(place, head)| Some((self.pages.page(place.page()).ok()?, fraction(place, *head)))).collect();
+        pages.iter().for_each(|(bytes, _)| {
+            touch(bytes.as_ptr());
+            near(bytes);
+        });
+        pages.iter().for_each(|(bytes, fraction)| ahead(bytes, *fraction));
+    }
+
     fn inline_slot(&self, account_key: &[u8; 32], slot_key: &[u8; 32]) -> Result<U256, Miss> {
         word_or_zero(coded_search(self.packed(account_key)?, slot_key).ok_or(Miss::Corrupt)?.map(|word| decode_word(word).ok_or(Miss::Corrupt)))
     }
@@ -299,8 +314,12 @@ impl<'a, P: Pages> StoreRead<'a, P> {
         self.slot(self.home(account_key)?, account_key, slot_key)
     }
 
-    pub fn scan_storage<F: FnMut(&[u8; 32], U256) -> bool>(&self, account_key: &[u8; 32], cursor: &mut Cursor, end: Option<&[u8; 32]>, mut visit: F) -> Result<(), Miss> {
-        let storage = match self.home(account_key)? {
+    pub fn scan_storage<F: FnMut(&[u8; 32], U256) -> bool>(&self, account_key: &[u8; 32], cursor: &mut Cursor, end: Option<&[u8; 32]>, visit: F) -> Result<(), Miss> {
+        self.scan_home(self.home(account_key)?, account_key, cursor, end, visit)
+    }
+
+    pub fn scan_home<F: FnMut(&[u8; 32], U256) -> bool>(&self, home: Home, account_key: &[u8; 32], cursor: &mut Cursor, end: Option<&[u8; 32]>, mut visit: F) -> Result<(), Miss> {
+        let storage = match home {
             Home::Empty => return Ok(()),
             Home::Stored(storage) => storage,
             Home::Inline => return scan_packed(self.packed(account_key)?, cursor, end, visit),
@@ -317,14 +336,12 @@ impl<'a, P: Pages> StoreRead<'a, P> {
         for place in self.roster.between(storage, head(&start), last_head(end)) {
             cursor.reach(&head_key(place.lower()));
             let bytes = self.leaf(storage, &place)?;
-            let place_of = |key: &[u8; 32]| seek(&place, bytes, key).map(|(_, index)| index).ok_or(Miss::Corrupt);
-            let from = if place.lower() <= head(&start) { place_of(&start)? } else { 0 };
-            let to = match end.filter(|end| place.upper().is_none_or(|upper| head(end) < upper)) {
-                Some(end) => place_of(end)?,
-                None => page::count(bytes),
-            };
-            for index in from..to {
+            let from = if place.lower() <= head(&start) { seek(&place, bytes, &start).ok_or(Miss::Corrupt)?.1 } else { 0 };
+            for index in from..page::count(bytes) {
                 let key = page::whole_key(bytes, index, place.lower()).ok_or(Miss::Corrupt)?;
+                if end.is_some_and(|end| compare(key.as_slice(), end.as_slice()) >= 0) {
+                    return Ok(());
+                }
                 if cursor.passes(&key) && !visit(&key, bytes, index)? {
                     return Ok(());
                 }

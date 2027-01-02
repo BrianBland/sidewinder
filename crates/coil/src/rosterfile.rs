@@ -163,14 +163,16 @@ pub struct Claims {
     pub free: Vec<u32>,
     pub leftover: Vec<u32>,
     pub vacant: Vec<u32>,
+    pub filters: usize,
 }
 
-fn claim(groups: &[&Group], seen: &[AtomicU64], live: &Live) -> bool {
-    groups.iter().flat_map(|group| group.pages()).all(|page| {
+fn claim(groups: &[&Group], seen: &[AtomicU64], live: &Live) -> Option<usize> {
+    let sound = groups.iter().flat_map(|group| group.pages()).all(|page| {
         let bit = 1u64 << (page % 64);
         let fresh = seen.get(page as usize / 64).is_some_and(|word| word.fetch_or(bit, Ordering::Relaxed) & bit == 0);
         fresh && live.load(page as u64) != 0
-    })
+    });
+    sound.then(|| groups.iter().filter(|group| group.filter() != 0).count())
 }
 
 pub fn claims(roster: &Roster, live: &Live) -> Result<Claims, Error> {
@@ -179,11 +181,9 @@ pub fn claims(roster: &Roster, live: &Live) -> Result<Claims, Error> {
     let numbers: Vec<u32> = (0..roster.numbers()).collect();
     let groups: Vec<&Group> = share(HANDS, numbers.chunks(FLOOR).collect(), |numbers| numbers.iter().flat_map(|storage| roster.groups(*storage)).collect::<Vec<&Group>>())?.concat();
     let each = groups.len().div_ceil(HANDS * 4).max(1);
-    let sound = share(HANDS, groups.chunks(each).collect(), |groups| claim(groups, seen.as_slice(), live))?;
-    if !sound.into_iter().all(|sound| sound) || !roster.is_whole() {
-        return Err(TORN);
-    }
-    let mut found = Claims { next: 1, free: Vec::new(), leftover: Vec::new(), vacant: Vec::new() };
+    let filters = share(HANDS, groups.chunks(each).collect(), |groups| claim(groups, seen.as_slice(), live))?.into_iter().sum::<Option<usize>>();
+    let filters = filters.filter(|_| roster.is_whole()).ok_or(TORN)?;
+    let mut found = Claims { next: 1, free: Vec::new(), leftover: Vec::new(), vacant: Vec::new(), filters };
     for (index, word) in seen.iter().enumerate() {
         let (first, named) = (index as u64 * 64, word.load(Ordering::Relaxed));
         for page in (first.max(1)..first + 64).filter(|page| named >> (page % 64) & 1 == 0) {

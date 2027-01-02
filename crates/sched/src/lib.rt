@@ -23,6 +23,6 @@ pub use block::{execute, execute_block, execute_block_crewed, execute_scoped, sp
 pub use crew::Crew;
 pub use engine::Report;
 pub use key::Key;
-pub use park::{Lens, ParkStats, Parked, Read, Settled, Source, Value};
+pub use park::{Lens, ParkStats, Parked, Place, Read, Settled, Source, Value};
 pub use state::{load_code, publish_codes, ReaderDb, StateReader, Wait};
 pub use stride::{execute_stride, plan_stride, Stride, StrideError, STRIDE_TRANSACTIONS};

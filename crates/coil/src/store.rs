@@ -19,7 +19,7 @@ use crate::io::{
 };
 use crate::packer::{self, Code};
 use crate::page;
-use crate::pool::{Pool, lane_token, page_token};
+use crate::pool::{Frames, Pool, lane_token, page_token};
 use crate::record::{self, FLAG_ACCOUNT, FLAG_NEW, FLAG_OLD, KIND_APPLY, KIND_UNWIND, Reader, Section, starts_of};
 use crate::job::{self, Job, Written};
 use crate::map::{self, Layout, Mark, Pin};
@@ -29,7 +29,7 @@ use crate::snapshot::{CheckpointHook, CheckpointState, Layer, Snapshot as ReadSn
 use crate::values;
 use crate::view::{Answer, Away, Cursor, Miss, StoreRead};
 use crate::wal::{self, SEGMENT_HEADER, Wal};
-use keyed::HashSet;
+use keyed::HashMap;
 use sys::numbers::{EIO, O_DIRECT};
 use pagemap::number::BASE_BIT;
 use std::collections::{BTreeSet, VecDeque};
@@ -49,10 +49,11 @@ const RETIRED_PAGES: usize = 512;
 const LEAST_GROUP: usize = 4;
 pub const FILTER_PAGES: usize = 16;
 const LIST_BYTES: u64 = 22;
+const PAGES_A_FILTER: u64 = 36;
 const FILTER_READS: usize = 8;
 const FILTER_STEPS: usize = 4 * MOST_LEAVES / FILTER_READS;
-const MOST_PASSED: usize = 4096;
-const SURVEYED_AT_ONCE: u32 = 1024;
+const MOST_ASKED: usize = 4096;
+const FILTERS_AT_ONCE: u32 = 384;
 const REPLAY_HANDS: usize = 8;
 const CODE_HANDS: usize = 8;
 pub const SCRATCH_PAGES: usize = 257;
@@ -100,6 +101,10 @@ fn most_dirty(frames: usize, threshold: usize) -> usize {
 pub fn checkpoint_bytes(pool_bytes: usize, threshold: usize) -> usize {
     let threshold = if threshold == 0 { DIRTY_PAGES } else { threshold };
     most_dirty(pool_bytes / PAGE_SIZE, threshold) * PAGE_SIZE
+}
+
+pub fn filters_bytes(pages: u64) -> u64 {
+    (pages / PAGES_A_FILTER).saturating_mul(PAGE_SIZE as u64)
 }
 
 pub fn lists_bytes(pages: u64) -> u64 {
@@ -162,10 +167,15 @@ enum Sought<T> {
 
 type SlotName = ([u8; 20], [u8; 32]);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    LetIn,
+    NotHeld,
+}
+
 #[derive(Default)]
 struct Owed {
     groups: BTreeSet<(u32, u64)>,
-    surveyed: u32,
     steps: usize,
 }
 
@@ -214,7 +224,7 @@ pub struct Store {
     lends: bool,
     stripes: Vec<Stripe>,
     late: Vec<Find>,
-    passed: HashSet<SlotName>,
+    asked: HashMap<SlotName, Asked>,
     owed: Owed,
     scrub: crate::scrub::ScrubCursor,
     open_nanos: [u64; 3],
@@ -418,7 +428,7 @@ impl Store {
         let code_base = base.as_ref().map(Layer::code_base).transpose()?;
         let code = CodeStore::open_to_append(code_file.0, code_len, own_index, code_base, config.code_sample)?;
         let code_done = sys::time::monotonic_nanos();
-        let pool = Pool::new(Arc::new(recovered.shared), config.pool_pages, config.ring_entries, config.backing)?;
+        let pool = Pool::new(Arc::new(recovered.shared), Frames::split(config.pool_pages, recovered.claims.filters), config.ring_entries, config.backing)?;
         let pool_done = sys::time::monotonic_nanos();
         let mut store = Store {
             config,
@@ -465,7 +475,7 @@ impl Store {
             lends: false,
             stripes: stripes(),
             late: Vec::new(),
-            passed: HashSet::default(),
+            asked: HashMap::default(),
             owed: Owed::default(),
             scrub: crate::scrub::ScrubCursor::new(),
             open_nanos: [code_done - opened_files, pool_done - code_done, 0],
@@ -532,7 +542,7 @@ impl Store {
     }
 
     pub fn stats(&self) -> Stats {
-        self.pool.stats
+        Stats { filters_held: self.pool.filters_held() as u64, ..self.pool.stats }
     }
 
     pub fn open_nanos(&self) -> [u64; 3] {
@@ -643,7 +653,7 @@ impl Store {
     }
 
     fn spares(&self) -> usize {
-        self.spares_kept.min(self.pool.frames() / 8)
+        self.spares_kept.min(self.pool.data_frames() / 8)
     }
 
     fn stamp(&self) -> values::Stamp {
@@ -755,9 +765,16 @@ impl Store {
         *misses += 1;
         self.pool.stats.page_hits += 1;
         if let Find::Slot { address, slot, answer } = find {
-            let passed = !self.passed.is_empty() && self.passed.remove(&(*address, *slot));
-            self.pool.stats.filter_denials += (*answer == Answer::Denied) as u64;
-            self.pool.stats.filter_wasted += (passed && *answer == Answer::Page(U256::ZERO)) as u64;
+            let asked = if self.asked.is_empty() { None } else { self.asked.remove(&(*address, *slot)) };
+            let stats = &mut self.pool.stats;
+            match (answer, asked) {
+                (Answer::Denied, asked) => {
+                    stats.filter_denials += 1;
+                    stats.filter_asks += asked.is_none() as u64;
+                }
+                (Answer::Page(value), Some(Asked::LetIn)) => stats.filter_wasted += value.is_zero() as u64,
+                (Answer::Page(_) | Answer::Entry(_), _) => {}
+            }
         }
     }
 
@@ -802,12 +819,13 @@ impl Store {
 
     fn seek_slot(&mut self, address: &[u8; 20], slot: &[u8; 32]) -> Result<Sought<U256>, Error> {
         let seen = self.sight().slot(address, slot);
-        if let Err(Miss::Passed { storage, head, .. }) = seen {
-            if self.passed.len() >= MOST_PASSED {
-                self.passed.clear();
+        match seen {
+            Err(Miss::Passed { storage, head, .. }) => {
+                self.count_ask((*address, *slot), Asked::LetIn);
+                self.roster.group(storage, head).filter(|group| self.owes(group)).map(|group| self.owed.groups.insert((storage, group.start())));
             }
-            self.passed.insert((*address, *slot));
-            self.roster.group(storage, head).filter(|group| self.owes(group)).map(|group| self.owed.groups.insert((storage, group.start())));
+            Err(Miss::Either { .. }) => self.count_ask((*address, *slot), Asked::NotHeld),
+            Ok(_) | Err(Miss::Need(_) | Miss::Corrupt) => {}
         }
         self.look(seen, |stats| &mut stats.hot_slot_hits)
     }
@@ -817,34 +835,51 @@ impl Store {
         group.len() >= self.config.filter_pages && (group.filter() == 0 || self.pool.standing(group.filter() as u64).is_some_and(crowded))
     }
 
-    fn survey(&mut self) {
-        let from = self.owed.surveyed;
-        self.owed.surveyed = from.saturating_add(SURVEYED_AT_ONCE).min(self.roster.numbers());
-        for storage in (from..self.owed.surveyed).filter(|storage| *storage != ACCOUNTS) {
-            let bare = self.roster.groups(storage).filter(|group| group.filter() == 0 && group.len() >= self.config.filter_pages);
-            self.owed.groups.extend(bare.map(|group| (storage, group.start())));
+    fn count_ask(&mut self, name: SlotName, asked: Asked) {
+        if self.asked.len() >= MOST_ASKED {
+            self.asked.clear();
+        }
+        if self.asked.insert(name, asked).is_none() {
+            self.pool.stats.filter_asks += 1;
+            self.pool.stats.filter_misses += (asked == Asked::NotHeld) as u64;
         }
     }
 
+    pub fn load_filters(&mut self) -> Result<(), Error> {
+        self.check_fault()?;
+        for storage in ACCOUNTS + 1..self.roster.numbers() {
+            for group in self.roster.groups(storage) {
+                if self.pool.reads_inflight() >= FILTERS_AT_ONCE {
+                    self.pool.drain(FILTERS_AT_ONCE / 4)?;
+                }
+                match group.filter() {
+                    0 => self.owed.groups.extend((group.len() >= self.config.filter_pages).then_some((storage, group.start()))),
+                    filter => self.pool.preload_filter(filter as u64)?,
+                }
+            }
+        }
+        while self.pool.reads_inflight() > 0 {
+            self.pool.drain(1)?;
+        }
+        Ok(())
+    }
+
     pub fn filters_owed(&self) -> bool {
-        !self.owed.groups.is_empty() || self.owed.surveyed < self.roster.numbers()
+        !self.owed.groups.is_empty()
     }
 
     pub fn filter_step(&mut self) -> Result<(), Error> {
         self.check_fault()?;
         self.pool.drain(0)?;
-        if self.lent.is_some() || self.pool.reads_inflight() > 0 {
-            return Ok(());
+        let may_mend = self.lent.is_none() && self.pool.reads_inflight() == 0;
+        match self.owed.groups.first().copied().filter(|_| may_mend) {
+            Some((storage, start)) => self.mend_filter(storage, start),
+            None => Ok(()),
         }
-        self.survey();
-        if let Some((storage, start)) = self.owed.groups.first().copied() {
-            self.mend_filter(storage, start)?;
-        }
-        Ok(())
     }
 
     fn mend_filter(&mut self, storage: u32, start: u64) -> Result<(), Error> {
-        let group = self.roster.group(storage, start).filter(|group| self.owes(group) && group.len() * 4 <= self.pool.frames()).cloned();
+        let group = self.roster.group(storage, start).filter(|group| self.owes(group) && group.len() * 4 <= self.pool.data_frames()).cloned();
         let away: Vec<u64> = group.iter().flat_map(Group::pages).map(u64::from).filter(|page| self.pool.standing(*page).is_none()).take(FILTER_READS).collect();
         self.owed.steps += 1;
         if !away.is_empty() && self.owed.steps < FILTER_STEPS {
@@ -930,7 +965,6 @@ impl Store {
                 self.awaiting = self.start(away.page)?;
                 if let Some(filter) = away.filter {
                     self.start(filter)?;
-                    self.pool.pair(filter, away.page);
                 }
                 let neighbour = U256::from_be_bytes(slot).overflowing_add(U256::ONE).0.to_be_bytes();
                 if let Some(away) = self.sight().slot(address, &neighbour).err().and_then(Miss::pages) {
@@ -1674,7 +1708,7 @@ impl Store {
     }
 
     fn dirty_ceiling(&self) -> usize {
-        most_dirty(self.pool.frames(), self.config.checkpoint_dirty_pages)
+        most_dirty(self.pool.data_frames(), self.config.checkpoint_dirty_pages)
     }
 
     pub fn lull(&self) -> std::sync::Arc<Lull> {

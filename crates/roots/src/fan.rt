@@ -1,0 +1,34 @@
+use crate::subtrie::TAG_EMPTY;
+
+#[derive(Clone, Copy)]
+pub struct Fan {
+    pub counts: [u32; 16],
+    pub tags: [u8; 16],
+    pub refs: [u8; 512],
+}
+
+impl Fan {
+    #[inline]
+    pub fn blank() -> Fan {
+        Fan { counts: [0u32; 16], tags: [TAG_EMPTY; 16], refs: [0u8; 512] }
+    }
+
+    #[inline]
+    pub fn leaves(&self) -> u64 {
+        let mut all = 0u64;
+        let mut child = 0usize;
+        while child < 16 {
+            all = all.wrapping_add(self.counts[child] as u64);
+            child += 1;
+        }
+        all
+    }
+
+    #[inline]
+    pub fn set(&mut self, child: usize, count: u32, tag: u8, bytes: &[u8; 32]) {
+        let child = child & 15;
+        self.counts[child] = count;
+        self.tags[child] = tag;
+        self.refs[child * 32..child * 32 + 32].copy_from_slice(bytes);
+    }
+}

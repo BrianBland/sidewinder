@@ -266,6 +266,9 @@ impl<N: NativeSet> Round<N> {
             view = returned;
             entry.trail.end();
             self.executions.fetch_add(1, Ordering::Relaxed);
+            if view.missing == 0 {
+                base.wrote(&speculation);
+            }
             let mut state = locked(&entry.state);
             let overtaken = matches!(state.run, Run::Overtaken);
             state.run = if view.missing == 0 {

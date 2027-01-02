@@ -176,7 +176,7 @@ impl Lookout {
                 level += 1;
             }
             let mut branch: Vec<u8> = Vec::new();
-            combine(&tags, &refs, &mut branch);
+            combine(&tags, &refs, &mut branch)?;
             if level == from {
                 if !hangs(branch.as_slice(), from, &expected) {
                     return None;

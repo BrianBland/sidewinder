@@ -1,7 +1,7 @@
+pub mod fans;
 mod workers;
 pub mod lanes;
 pub mod lookout;
-pub mod memo;
 pub mod pool;
 mod sheets;
 mod spill;

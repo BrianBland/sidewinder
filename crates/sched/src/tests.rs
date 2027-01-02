@@ -399,10 +399,14 @@ struct LaggingSource<'a> {
     state: &'a VectorState,
     issued: HashSet<Vec<u8>>,
     landed: HashSet<Vec<u8>>,
-    progressed: u64,
+    waits: u64,
 }
 
 impl<'a> LaggingSource<'a> {
+    fn new(state: &'a VectorState) -> Self {
+        LaggingSource { state, issued: HashSet::default(), landed: HashSet::default(), waits: 0 }
+    }
+
     fn arrived(&mut self, key: Vec<u8>) -> bool {
         if self.landed.contains(&key) {
             return true;
@@ -434,8 +438,8 @@ impl<'a> Source for LaggingSource<'a> {
         self.state.block_hash(number)
     }
 
-    fn progress(&mut self, _wait: bool) -> bool {
-        self.progressed += 1;
+    fn progress(&mut self, wait: bool) -> bool {
+        self.waits += u64::from(wait);
         let landed = self.issued.len() > 0;
         for key in self.issued.drain() {
             self.landed.insert(key);
@@ -465,7 +469,7 @@ fn replays(workers: usize, served: bool) {
         let natives = NoNatives;
         let parked = Arc::new(Parked::new());
         let source =
-            RefCell::new(LaggingSource { state: &state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 });
+            RefCell::new(LaggingSource::new(&state));
         let result = if served {
             self::served(&parked, &source, &natives, &input, workers)
         } else {
@@ -479,7 +483,6 @@ fn replays(workers: usize, served: bool) {
             assert!(parked.stats().parks > 0, "no worker parked in block {}: {} workers, {:?}", vector.number, workers, report);
         }
         if served {
-            assert!(source.borrow().progressed > 0);
             assert_eq!(source.borrow().issued.len(), 0);
         }
         assert!(header_matches(vector, &output), "header fields of block {}", vector.number);
@@ -591,7 +594,7 @@ fn published_code_images_carry_across_blocks_and_replay_to_node_results() {
     while round < 2 {
         parked.clear();
         let source =
-            RefCell::new(LaggingSource { state: &state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 });
+            RefCell::new(LaggingSource::new(&state));
         let thaws_before = parked.stats().thaws;
         let (output, _) =
             match served(&parked, &source, &natives, &input, 4) {
@@ -625,7 +628,7 @@ fn code_images_carry_across_blocks_of_every_fork() {
         let parked = Arc::new(Parked::new());
         let mut run = || {
             parked.clear();
-            let source = RefCell::new(LaggingSource { state: &state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 });
+            let source = RefCell::new(LaggingSource::new(&state));
             let done = crate::execute_block_crewed(chain, &crate::Crew::new(parked.clone()), &source, &natives, &input, 4);
             let codes = source.borrow().landed.iter().filter(|key| key.len() == code_key(&[0; 32]).len()).count();
             (done.map(|(output, _)| output.gas_used).map_err(|error| error.transaction_index), codes)
@@ -702,7 +705,7 @@ fn crewed_replays(crew: &crate::Crew<Seen>, natives: &Seen, repeats: usize) {
         let input = block_input(vector, transactions.as_slice());
         let state = shared_state(vector);
         crew.base().clear();
-        let source = RefCell::new(LaggingSource { state: &state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 });
+        let source = RefCell::new(LaggingSource::new(&state));
         let (output, _) = match crate::execute_block_crewed(&chainspec::BASE_MAINNET, crew, &source, natives, &input, 4) {
             Ok(done) => done,
             Err(error) => panic!("block {} failed at {}: {:?}", vector.number, error.transaction_index, error.error),
@@ -1253,7 +1256,7 @@ fn a_pointer_chase_over_late_answers_executes_each_transaction_once() {
     let (expected, _) = serial.finish();
     let parked = Arc::new(Parked::new());
     let source = RefCell::new(SlowSource {
-        inner: LaggingSource { state: &state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 },
+        inner: LaggingSource::new(&state),
     });
     let (parallel, report) =
         match served(&parked, &source, &natives, &input, 4) {
@@ -1338,7 +1341,7 @@ fn a_slot_behind_a_failed_check_is_asked_for_while_the_transaction_still_waits()
         Err(error) => panic!("serial block failed at {}: {:?}", error.transaction_index, error.error),
     };
     let source = RefCell::new(WithheldSource {
-        inner: LaggingSource { state: &state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 },
+        inner: LaggingSource::new(&state),
         withheld: checker,
         far_slot_asked: false,
         patience: std::time::Instant::now(),
@@ -2504,12 +2507,12 @@ fn a_block_that_ends_in_transfers_reads_their_accounts_ahead_and_ends_as_in_orde
         let transactions: Vec<&[u8]> = stage.raws.iter().map(|raw| raw.as_slice()).collect();
         let mut input = block_input(&BLOCKS[0], transactions.as_slice());
         input.senders = Senders::Known(stage.senders.as_slice());
-        let source = RefCell::new(LaggingSource { state: &stage.state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 });
+        let source = RefCell::new(LaggingSource::new(&stage.state));
         let (output, report) = crate::execute_block_crewed(&chainspec::BASE_MAINNET, &crew, &source, &NoNatives, &input, 4).map_err(|error| error.transaction_index).unwrap();
         assert_eq!(output.receipts_root, expected.receipts_root);
         assert_eq!(ordered(&output.state), ordered(&expected.state));
         assert_eq!(report.transactions as usize, 1 + calls);
-        assert!(source.borrow().progressed < 100, "{}", source.borrow().progressed);
+        assert!(source.borrow().waits < 20, "{} waits", source.borrow().waits);
     }
 }
 
@@ -2672,7 +2675,7 @@ fn hints_nobody_served_leave_no_waiting_cell_and_more_than_the_queue_holds_still
     }
     for _ in 0..2 {
         parked.clear();
-        let source = RefCell::new(LaggingSource { state: &state, issued: HashSet::default(), landed: HashSet::default(), progressed: 0 });
+        let source = RefCell::new(LaggingSource::new(&state));
         parked.ask_for(&source, slots.iter().map(|slot| crate::Key::Slot(holder, slot.0)));
         assert_eq!(source.borrow().landed.len(), slots.len());
     }

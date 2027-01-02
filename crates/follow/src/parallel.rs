@@ -1,11 +1,13 @@
 use std::cell::RefCell;
 use std::sync::Arc;
+use keccak::keccak256_many;
 use keyed::HashMap;
 
 use chainspec::ChainConfig;
 use coil::Error;
 use coil::Leaves;
 use coil::Store;
+use coil::view::Reach;
 use evm::AccountInfo;
 use evm::Address;
 use evm::NativeSet;
@@ -18,6 +20,8 @@ use node::Failure;
 use sched::Read;
 use sched::Lens;
 use sched::Crew;
+use sched::Key;
+use sched::Place;
 use sched::Source;
 use u256::U256;
 
@@ -28,17 +32,25 @@ pub struct CoilSource<'a> {
     pub wait_nanos: u64,
     beside: Option<Arc<crate::Beside>>,
     watch: Option<&'a dyn Fn()>,
+    roots: Option<&'a rootd::RootState>,
     landings: u64,
+    shut: Vec<([u8; 32], [u8; 32])>,
+    shut_at: u64,
 }
 
 impl<'a> CoilSource<'a> {
     pub fn new(store: &'a mut Store, hashes: &'a HashMap<u64, B256>) -> CoilSource<'a> {
         let landings = store.landings();
-        CoilSource { store, hashes, failure: None, wait_nanos: 0, beside: None, watch: None, landings }
+        CoilSource { store, hashes, failure: None, wait_nanos: 0, beside: None, watch: None, roots: None, landings, shut: Vec::new(), shut_at: landings }
     }
 
     pub fn with_beside(mut self, beside: Arc<crate::Beside>) -> CoilSource<'a> {
         self.beside = Some(beside);
+        self
+    }
+
+    pub fn with_roots(mut self, roots: &'a rootd::RootState) -> CoilSource<'a> {
+        self.roots = Some(roots);
         self
     }
 
@@ -49,6 +61,26 @@ impl<'a> CoilSource<'a> {
 
     pub fn warm_roots(&mut self, roots: &rootd::RootState, warmth: &mut crate::Warmth, touches: &[crate::Touch]) -> bool {
         warmth.warm(self.store, roots, touches)
+    }
+
+    fn foresee(&mut self, account: [u8; 32], slot: Option<[u8; 32]>) {
+        let Some(roots) = self.roots else { return };
+        match (roots.foresee(self.store, &account, slot.as_ref()), slot) {
+            (Ok(Reach::Shut(_)), Some(slot)) => self.shut.push((account, slot)),
+            (Err(rootd::Error::Store(error)), _) => self.fail(error),
+            _ => {}
+        }
+    }
+
+    fn follow_up(&mut self) {
+        let landings = self.store.landings();
+        if self.shut.is_empty() || landings == self.shut_at {
+            return;
+        }
+        self.shut_at = landings;
+        for (account, slot) in std::mem::take(&mut self.shut) {
+            self.foresee(account, Some(slot));
+        }
     }
 
     fn fail(&mut self, error: Error) {
@@ -131,14 +163,30 @@ impl<'a> Source for CoilSource<'a> {
         if let Err(error) = served.and_then(|()| self.store.prefetch_poll(wait).map(|_| ())) {
             self.fail(error);
         }
+        self.follow_up();
         if wait {
             self.wait_nanos += sys::time::monotonic_nanos() - began;
         }
         self.store.landings() != self.landings || self.store.reads_inflight() == 0
     }
 
+    fn written(&mut self, places: &[Place]) {
+        if self.roots.is_none() {
+            return;
+        }
+        let slots: Vec<[u8; 32]> = places.iter().filter_map(|(_, slot)| *slot).map(|slot| U256(slot).to_be_bytes()).collect();
+        let plain: Vec<&[u8]> = places.iter().map(|(address, _)| address.as_slice()).chain(slots.iter().map(|slot| slot.as_slice())).collect();
+        let mut keys = vec![[0u8; 32]; plain.len()];
+        keccak256_many(plain.as_slice(), keys.as_mut_slice());
+        let (accounts, slots) = keys.split_at(places.len());
+        let mut slots = slots.iter();
+        for (account, (_, slot)) in accounts.iter().zip(places) {
+            self.foresee(*account, slot.and_then(|_| slots.next().copied()));
+        }
+    }
+
     fn chores(&mut self) -> bool {
-        self.beside.as_ref().is_some_and(|beside| !beside.done() && self.store.reads_inflight() > 0)
+        !self.shut.is_empty() || self.beside.as_ref().is_some_and(|beside| !beside.done() && self.store.reads_inflight() > 0)
     }
 
     fn landed(&mut self, out: &mut Vec<u64>) -> bool {

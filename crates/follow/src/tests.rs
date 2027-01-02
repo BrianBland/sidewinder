@@ -926,42 +926,74 @@ fn reseals_and_retreats_keep_rootd_on_the_roots_of_a_full_recompute() {
     remove_files(prefix.as_slice());
 }
 
-#[test]
-fn warmth_reports_cold_ranges_until_rootd_can_apply_without_a_read() {
-    let prefix = prefix(10);
-    remove_files(prefix.as_slice());
-    let mut store = Store::create(prefix.as_slice(), store_config()).unwrap();
+fn cold_store(prefix: &[u8], built: bool) -> (Store, RootState, Address) {
+    remove_files(prefix);
+    let mut store = Store::create(prefix, store_config()).unwrap();
     let mut changes = ChangeSet::new();
     let mut funded = coil::AccountValue::empty();
-    let mut at = 0u64;
-    while at < 4000 {
+    for at in 0..4000u64 {
         let mut address: Address = [0u8; 20];
         address[0..8].copy_from_slice(&mixed(at).to_be_bytes());
         funded.balance = U256::from_u64(at + 1);
         changes.set_account(&address, &funded);
-        at += 1;
     }
     let contract: Address = [0xc3; 20];
     funded.nonce = 1;
     changes.set_account(&contract, &funded);
-    at = 0;
-    while at < 8000 {
+    for at in 0..8000u64 {
         changes.set_slot(&contract, &U256::from_u64(at).to_be_bytes(), U256::from_u64(at + 7));
-        at += 1;
     }
     store.commit(&block(1), &mut changes).unwrap();
     let mut config = root_config();
     config.memo_bytes = 4096;
     config.eager_storage = false;
     let mut roots = RootState::build(&mut store, config, 1).unwrap();
+    if built {
+        roots.warm_storage(&mut store, &keccak::keccak256(&contract)).unwrap();
+    }
     assert!(roots.account_trie().depth > 0);
-    assert!(roots.storage_trie(&keccak::keccak256(&contract)).is_none());
     store.checkpoint().unwrap();
     drop(store);
-    let mut store = Store::open(prefix.as_slice(), store_config()).unwrap();
+    (Store::open(prefix, store_config()).unwrap(), roots, contract)
+}
+
+#[test]
+fn written_places_bring_every_page_of_their_trie_cells() {
+    let prefix = prefix(11);
+    let (mut store, mut roots, contract) = cold_store(prefix.as_slice(), true);
+    assert!(roots.storage_trie(&keccak::keccak256(&contract)).is_some());
+    let mut changes = ChangeSet::new();
+    let mut places = vec![(contract, None)];
+    changes.set_account(&contract, &coil::AccountValue { nonce: 2, ..coil::AccountValue::empty() });
+    for at in 0..6u64 {
+        let slot = U256::from_u64(at * 300);
+        changes.set_slot(&contract, &slot.to_be_bytes(), U256::from_u64(at + 5000));
+        places.push((contract, Some(slot.0)));
+    }
+    let hashes: HashMap<u64, B256> = HashMap::default();
+    let mut source = crate::CoilSource::new(&mut store, &hashes).with_roots(&roots);
+    sched::Source::written(&mut source, places.as_slice());
+    while sched::Source::chores(&mut source) || source.store.reads_inflight() > 0 {
+        sched::Source::progress(&mut source, true);
+    }
+    assert!(source.failure.is_none());
+    let before = store.reads_completed();
+    assert!(before > 6);
+    roots.apply(&mut store, &mut changes, 2).unwrap();
+    assert!(store.reads_completed() == before);
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
+fn warmth_reports_cold_ranges_until_rootd_can_apply_without_a_read() {
+    let prefix = prefix(10);
+    let (mut store, mut roots, contract) = cold_store(prefix.as_slice(), false);
+    assert!(roots.storage_trie(&keccak::keccak256(&contract)).is_none());
+    let mut funded = coil::AccountValue { nonce: 1, balance: U256::from_u64(4000), ..coil::AccountValue::empty() };
 
     let mut touched: Vec<Address> = Vec::new();
-    at = 0;
+    let mut at = 0u64;
     while at < 5 {
         let mut address: Address = [0u8; 20];
         address[0..8].copy_from_slice(&mixed(at * 700).to_be_bytes());

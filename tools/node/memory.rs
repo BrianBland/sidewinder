@@ -13,6 +13,7 @@ const MOST_MARGIN: u64 = 4096 * MB;
 const MOST_ARENA: usize = 48 << 10;
 const MOST_POOL: usize = 32 << 10;
 const MOST_HALVINGS: u32 = 5;
+const HALVINGS_FOR_FILTERS: u32 = 2;
 const JIT_AT_VISITS: u16 = 16;
 
 #[derive(Clone, Copy)]
@@ -27,6 +28,7 @@ pub struct Sizes {
     pub jobs: usize,
     pub root_lanes: usize,
     pub arena_mb: usize,
+    pub filters_mb: usize,
     pub pool_mb: usize,
     pub value_mb: usize,
     pub memo_mb: usize,
@@ -61,6 +63,12 @@ pub fn exact(name: &str) -> Option<Exact> {
     })
 }
 
+#[derive(Clone, Copy, Default)]
+struct Room {
+    filters_mb: usize,
+    pool_mb: usize,
+}
+
 #[derive(Default)]
 pub struct Asked {
     pub memory: Option<u64>,
@@ -72,7 +80,7 @@ pub struct Asked {
 }
 
 impl Asked {
-    fn sizes(&self, kind: Kind, halvings: u32, spare_mb: usize) -> Sizes {
+    fn sizes(&self, kind: Kind, halvings: u32, room: Room) -> Sizes {
         let memory = self.memory.unwrap_or_else(available);
         let (megabytes, gigabytes, cores) = ((memory >> 20) as usize, memory >> 30, cores());
         let part = |of: usize, least: usize, most: usize| ((megabytes / of).min(most) >> halvings).max(least);
@@ -85,7 +93,8 @@ impl Asked {
             jobs: self.jobs.unwrap_or(jobs),
             root_lanes: (cores / 2).clamp(1, 8),
             arena_mb: MOST_ARENA,
-            pool_mb: (part(8, 1024, 16 << 10) + spare_mb).min(MOST_POOL),
+            filters_mb: room.filters_mb,
+            pool_mb: (part(16, 1024, 16 << 10) + room.pool_mb).min(MOST_POOL),
             value_mb: part(16, 64, 4096),
             memo_mb: part(64, 64, 768),
             jit: JIT_AT_VISITS,
@@ -105,8 +114,8 @@ impl Asked {
         sizes
     }
 
-    fn tried(&self, kind: Kind, halvings: u32, spare_mb: usize, wants: &impl Fn(&Sizes) -> Wants) -> Result<(Sizes, Plan), String> {
-        let mut sizes = self.sizes(kind, halvings, spare_mb);
+    fn tried(&self, kind: Kind, halvings: u32, room: Room, wants: &impl Fn(&Sizes) -> Wants) -> Result<(Sizes, Plan), String> {
+        let mut sizes = self.sizes(kind, halvings, room);
         let plan = check(sizes.memory, &wants(&sizes))?;
         sizes.arena_mb = (plan.arena / MB) as usize;
         Ok((sizes, plan))
@@ -114,9 +123,15 @@ impl Asked {
 
     pub fn fit(&self, kind: Kind, wants: impl Fn(&Sizes) -> Wants) -> Result<(Sizes, Plan), String> {
         let mut refusal = String::new();
-        for halvings in 0..=MOST_HALVINGS {
-            match self.tried(kind, halvings, 0, &wants) {
-                Ok(first) => return self.tried(kind, halvings, (first.1.spare / MB) as usize, &wants).or(Ok(first)),
+        let all = coil::filters_bytes(wants(&self.sizes(kind, 0, Room::default())).state_pages).div_ceil(MB) as usize;
+        let whole = (0..=HALVINGS_FOR_FILTERS).map(|halvings| (halvings, all));
+        for (halvings, filters_mb) in whole.chain((0..=MOST_HALVINGS).map(|halvings| (halvings, 0))) {
+            match self.tried(kind, halvings, Room { filters_mb, pool_mb: 0 }, &wants) {
+                Ok(first) => {
+                    let spare = (first.1.spare / MB) as usize;
+                    let more = spare.min(all - filters_mb);
+                    return self.tried(kind, halvings, Room { filters_mb: filters_mb + more, pool_mb: spare - more }, &wants).or(Ok(first));
+                }
                 Err(reason) => refusal = reason,
             }
         }
@@ -144,6 +159,7 @@ impl Wants {
     pub fn of(sizes: &Sizes, checkpoint_pages: usize) -> Wants {
         let bytes = |megabytes: usize| (megabytes as u64) << 20;
         let parts = vec![
+            ("filters", bytes(sizes.filters_mb)),
             ("pool", bytes(sizes.pool_mb)),
             ("checkpoint", coil::checkpoint_bytes(sizes.pool_mb << 20, checkpoint_pages) as u64),
             ("values", bytes(sizes.value_mb)),
@@ -279,8 +295,24 @@ mod tests {
             sizes.pool_mb
         };
         assert!(sizes_with(36, 10_000) > 7_000);
-        assert_eq!(sizes_with(36, 18_000), 36 * 128);
+        assert_eq!(sizes_with(36, 18_000), 36 * 64);
         assert!(sizes_with(64, 10_000) > 20_000);
+    }
+
+    #[test]
+    fn filters_come_before_the_caches_and_after_the_tops() {
+        let sizes_with = |gigabytes: u64| {
+            let asked = Asked { memory: Some(gigabytes << 30), ..Asked::default() };
+            let Ok((sizes, plan)) = asked.fit(Kind::Base, |sizes| Wants { roots_on_disk: 11_000 << 20, state_pages: 104_000_000, rpc: 2 << 30, ..Wants::of(sizes, 0) }) else { panic!("{gigabytes} GB are enough") };
+            assert!(plan.total_mb <= plan.have_mb && sizes.arena_mb >= 11_000);
+            (sizes.filters_mb, sizes.pool_mb, sizes.value_mb)
+        };
+        assert_eq!(sizes_with(36), (11_285, 36 * 32, 36 * 32));
+        let (filters, pool, values) = sizes_with(64);
+        assert!(filters == 11_285 && pool > 10_000 && values == 4096);
+        let (filters, pool, values) = sizes_with(32);
+        assert!(filters > 1_000 && filters < 11_285 && pool == 32 * 64 && values == 32 * 64);
+        assert_eq!(sizes_with(24).0, 0);
     }
 
     #[test]

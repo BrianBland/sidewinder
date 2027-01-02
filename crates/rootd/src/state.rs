@@ -694,10 +694,6 @@ impl RootState {
         self.workers.ready();
     }
 
-    pub fn rest(&mut self) {
-        self.workers.shelves.trim();
-    }
-
     fn note_shapes(&mut self) {
         while self.shapes.rows() < self.arena.frontier.tries() {
             let trie = self.shapes.rows();

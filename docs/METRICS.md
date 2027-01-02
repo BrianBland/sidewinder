@@ -56,6 +56,9 @@ scrape_configs:
 | `sidewinder_store_page_misses_total` | counter | lookups | page lookups that had to read the disk |
 | `sidewinder_store_values_restored_total` | counter | values | hot values taken over from the last clean stop, 0 after a kill |
 | `sidewinder_store_values_refused_total` | counter | files | files of hot values that were damaged or of another state |
+| `sidewinder_store_filters_in_memory` | gauge | pages | filter pages in memory |
+| `sidewinder_store_filter_asks_total` | counter | slots | reads of slots whose data page was not in memory and whose group has a filter |
+| `sidewinder_store_filter_misses_total` | counter | slots | those of them whose filter was not in memory either: both pages are read |
 | `sidewinder_store_filter_denials_total` | counter | slots | reads of absent slots answered by a filter page, without their data page |
 | `sidewinder_store_filter_wasted_total` | counter | pages | data pages read for a slot that a filter page let through and that was absent |
 | `sidewinder_store_filter_reads_total` | counter | pages | filter pages read from disk |

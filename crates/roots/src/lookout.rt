@@ -1,7 +1,7 @@
 use keccak::keccak256;
 use trie::{encode_branch, encode_extension, encode_leaf, NodeRef, EMPTY_ROOT};
 
-use crate::memo::shared_nibbles;
+use crate::leaf::shared_nibbles;
 use crate::subtrie::{combine, nibble_at, ref_entry, root_of_ref, MAX_DEPTH, NODE_BRANCH, NODE_EMPTY, TAG_EMPTY, TAG_HASH};
 
 pub const FANOUT: usize = 16;
@@ -183,7 +183,7 @@ impl Rung {
             rung.refs[j] = refs[j];
             j += 1;
         }
-        rung.kind = combine(&rung.tags, &rung.refs, &mut rung.encoded).0;
+        rung.kind = combine(&rung.tags, &rung.refs, &mut rung.encoded)?;
         Some(rung)
     }
 

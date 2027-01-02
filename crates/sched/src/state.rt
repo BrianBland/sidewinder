@@ -11,6 +11,7 @@ use evm::Database;
 use evm::FrozenCode;
 use evm::B256;
 use evm::KECCAK_EMPTY;
+use executor::Speculation;
 use u256::U256;
 
 use crate::ahead::Trail;
@@ -49,6 +50,8 @@ pub trait StateReader {
     fn leave(&self) {}
     #[never_panics]
     fn executed(&self) {}
+    #[never_panics]
+    fn wrote(&self, _speculation: &Speculation) {}
     #[never_panics]
     fn expired(&self) -> bool {
         false

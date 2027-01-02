@@ -292,7 +292,7 @@ pub fn plant(datadir: &str, accounts: &[genesis::Account], hash: &B256, timestam
 fn store_config(shared: &Shared) -> coil::Config {
     let (sizes, knobs, mut config) = (&shared.sizes, &shared.knobs, coil::Config::new());
     config.undo_blocks = knobs.undo_blocks.unwrap_or(config.undo_blocks);
-    config.pool_pages = sizes.pool_mb << 8;
+    config.pool_pages = (sizes.filters_mb + sizes.pool_mb) << 8;
     (config.hot_account_sets, config.hot_slot_sets) = coil::hot::HotCache::sets_within(sizes.value_mb << 20);
     if knobs.checkpoint_pages > 0 {
         config.checkpoint_dirty_pages = knobs.checkpoint_pages;
@@ -350,7 +350,14 @@ pub fn coil_open(files: &Planted, persist: &str, anchor: Anchor, shared: &Shared
 }
 
 fn load_roots(store: &mut coil::Store, path: &str, config: rootd::Config) -> rootd::RootState {
-    let mut roots = rootd::RootState::resume(path.as_bytes(), config).or_stop("rootd persisted state");
+    let mut roots = std::thread::scope(|scope| {
+        let roots = scope.spawn(|| rootd::RootState::resume(path.as_bytes(), config));
+        let started = now_ns();
+        store.load_filters().or_stop("the filters");
+        news!("I\tfilters\t{}\tread_ms\t{}", store.stats().filters_held, (now_ns() - started) / 1_000_000);
+        roots.join().or_stop("the thread of the state root")
+    })
+    .or_stop("rootd persisted state");
     roots.merge_pages(MERGE_BREATH);
     store.hold_extents(EXTENTS_ROUND);
     roots
@@ -584,9 +591,10 @@ pub fn finish_reads(source: follow::CoilSource) -> u64 {
 pub fn with_source<'a, R>(run: &'a mut CoilRun, execute: impl FnOnce(&sched::Crew<Natives>, follow::CoilSource<'a>) -> (R, follow::CoilSource<'a>)) -> R {
     let next = run.store.head().number + 1;
     let mut source = follow::CoilSource::new(&mut run.store, run.recent.hashes());
-    if let Some(beside) = &run.beside {
-        source = source.with_beside(beside.clone());
-    }
+    source = match &run.beside {
+        Some(beside) => source.with_beside(beside.clone()),
+        None => source.with_roots(&run.roots),
+    };
     let (result, source) = execute(&run.crew, source);
     run.phase.reads = finish_reads(source);
     let repeated = run.parked.stats().repeats;
@@ -653,5 +661,4 @@ pub fn coil_store(run: &mut CoilRun, header: &ExecHeader, hash: &B256, matched: 
         run.save(Pace::Calm);
     }
     run.parked.clear();
-    run.roots.rest();
 }

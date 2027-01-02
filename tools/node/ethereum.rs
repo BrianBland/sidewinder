@@ -299,7 +299,7 @@ fn snap_sync_first(options: &Options, inbox: &Receiver<Event>) {
         datadir: options.shared.home.clone(),
         config,
         workers: sizes.jobs,
-        pool_mb: sizes.pool_mb,
+        pool_mb: sizes.filters_mb + sizes.pool_mb,
         arena_mb: sizes.arena_mb,
         blocks: SNAP_BLOCKS,
         history_gb: sizes.rpc_history_gb,

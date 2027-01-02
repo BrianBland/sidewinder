@@ -14,6 +14,11 @@ pub fn touch<T>(at: *const T) {
 pub fn touch<T>(_at: *const T) {}
 
 #[inline(always)]
+pub fn every_line(bytes: &[u8]) {
+    bytes.iter().step_by(LINE).for_each(|at| touch(at));
+}
+
+#[inline(always)]
 pub fn near(bytes: &[u8]) {
     if let Some(at) = bytes.get(LINE) {
         touch(at);

@@ -11,7 +11,7 @@ use crate::hands::{Edit, Placed, edit, is_thin};
 use crate::io::{CORRUPT_SEGMENT, Error, copy_bytes};
 use crate::map::FILL_UNIT;
 use crate::page::{self, Coded, KIND_ACCOUNT, KIND_SLOT, size_width};
-use crate::pool::Pool;
+use crate::pool::{Kind, Pool};
 use crate::roster::{ACCOUNTS, FLOOR, Group, MOST_LEAVES, Node, Roster, end_of, wrapped_end};
 use crate::store::{blob_entry, unpack};
 use crate::view::{head, kind_of};
@@ -358,7 +358,7 @@ impl Shaper<'_> {
     }
 
     fn write(&mut self, storage: u32, leaf: Leaf, upper: Option<u64>, part: Part<'_>) -> Result<(), Error> {
-        let frame = self.pool.create(leaf.page as u64)?;
+        let frame = self.pool.create(leaf.page as u64, Kind::Data)?;
         part.fill(self.pool.raw_mut(frame), &Site { storage, leaf, upper, lsn: self.lsn })
     }
 
@@ -427,7 +427,7 @@ impl Shaper<'_> {
         let (whole, mut number) = (self.pool.page(frame).to_vec(), Some(old));
         for (side, spot) in [low, high].into_iter().enumerate().filter(|(_, spot)| spot.leaves.len() >= self.filtered) {
             spot.filter = number.take().or_else(|| self.alloc.take()).ok_or(Error::Full)?;
-            let frame = self.pool.create(spot.filter as u64)?;
+            let frame = self.pool.create(spot.filter as u64, Kind::Filter)?;
             let bytes = self.pool.raw_mut(frame);
             filter::half(bytes, whole.as_slice(), side, spot.filter as u64);
             page::set_lsn(bytes, self.lsn);
@@ -440,7 +440,7 @@ impl Shaper<'_> {
 
     fn sift(&mut self, depth: u32, part: Part<'_>) -> Result<u32, Error> {
         let page = self.alloc.take().ok_or(Error::Full)?;
-        let frame = self.pool.create(page as u64)?;
+        let frame = self.pool.create(page as u64, Kind::Filter)?;
         part.sift(self.pool.raw_mut(frame), depth, page, self.lsn);
         Ok(page)
     }
@@ -462,7 +462,7 @@ impl Shaper<'_> {
         };
         page::set_id(built.as_mut_slice(), page as u64);
         filter::done(built.as_mut_slice(), self.lsn);
-        let frame = self.pool.create(page as u64)?;
+        let frame = self.pool.create(page as u64, Kind::Filter)?;
         copy_bytes(self.pool.raw_mut(frame), built.as_slice()).ok_or(DAMAGED)?;
         self.pool.stats.filter_builds += 1;
         self.roster.put(storage, &Group::new(depth, page, leaves.as_slice()).ok_or(DAMAGED)?).ok_or(DAMAGED)

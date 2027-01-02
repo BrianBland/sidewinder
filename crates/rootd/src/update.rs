@@ -1,11 +1,13 @@
+use crate::fans::Fans;
 use crate::workers::{Fit, Workers, Found, Need, settle};
-use crate::lanes::{AccountEntry, Change, Folded, Kept, Kind, Part, Reads, Span, Tally, Tops, Wanted, Write};
+use crate::lanes::{AccountEntry, Change, Folded, Kept, Kind, Part, Reads, Site, Span, Tally, Tops, Wanted, Write};
 use crate::state::{Config, Error, RootState, StorageBuild};
 use crate::strip::CellRef;
 use crate::subtrie::{depth_for, next_depth, prefix_of, root_of_ref, MAX_DEPTH, TAG_EMPTY};
 use crate::table::TrieState;
 use crate::tops::Arena;
 use coil::changes::{AccountChange, SlotChange};
+use coil::view::Reach;
 use coil::{AccountValue, ChangeSet, Leaves, Store, EMPTY_STORAGE_ROOT};
 use roots::state::{successor, Growth};
 use trie::{NodeRef, EMPTY_ROOT};
@@ -45,7 +47,7 @@ impl Tracked for AccountValue {
     }
 
     fn run(workers: &mut Workers, store: &mut dyn Leaves, parts: Vec<Part<Self>>) -> Result<(Vec<Fit<Self>>, Found), Error> {
-        let mut found = workers.run(store, Vec::new(), parts, &[])?;
+        let mut found = workers.run(store, Vec::new(), parts, &|_| Vec::new())?;
         Ok((std::mem::take(&mut found.accounts), found))
     }
 }
@@ -69,7 +71,7 @@ impl Tracked for U256 {
     }
 
     fn run(workers: &mut Workers, store: &mut dyn Leaves, parts: Vec<Part<Self>>) -> Result<(Vec<Fit<Self>>, Found), Error> {
-        let mut found = workers.run(store, parts, Vec::new(), &[])?;
+        let mut found = workers.run(store, parts, Vec::new(), &|_| Vec::new())?;
         Ok((std::mem::take(&mut found.storage), found))
     }
 }
@@ -108,7 +110,7 @@ fn split(spans: Vec<Span>, depth: usize, lanes: usize) -> Vec<Vec<Span>> {
 fn estimate<V: Kind>(store: &mut dyn Leaves, owner: &[u8; 32]) -> Result<u64, Error> {
     let mut seen = 0u64;
     let mut last = ZERO_KEY;
-    let scanned = V::scan(&mut Reads::Store(store), owner, &ZERO_KEY, None, |key, _| {
+    let scanned = V::scan(&mut Reads::Store(store), owner, None, &ZERO_KEY, None, |key, _| {
         seen += 1;
         last = *key;
         seen < SAMPLE
@@ -246,7 +248,7 @@ impl RootState {
                 parts.push(part);
             }
             if chunks > 1 {
-                settle(store, parts.iter().flat_map(|part| part.spans.iter()).map(|span| Need::of::<V>(&trie.owner, span, trie.depth)).collect())?;
+                settle(store, parts.iter().flat_map(|part| part.spans.iter()).map(|span| Need::of::<V>(&trie.owner, Site { span: *span, depth: trie.depth })).collect())?;
             }
             let (fits, found) = V::run(&mut self.workers, store, parts)?;
             self.stats.count(&found.tally);
@@ -337,7 +339,7 @@ impl RootState {
         }
         let mut fresh = TrieState { depth: target, id: 0, count: trie.count };
         if target > state.depth {
-            V::shelf(&self.workers.shelves).remove(&trie.owner);
+            self.workers.fans.remove(&trie.owner);
             fresh.id = self.arena.alloc(target)?;
             let filled = self.fill(store, &Trie::<V>::of(trie.owner, fresh, trie.changes), Source::Leaves)?;
             if filled.after != trie.count {
@@ -448,7 +450,7 @@ impl RootState {
         let state = TrieState { depth: planting.depth, id: planting.id, count: planting.leaves };
         let filled = self.fill(store, &Trie::<V>::of(*owner, state, &[]), Source::Planted)?;
         self.arena.release(V::state_of(self, owner));
-        V::shelf(&self.workers.shelves).remove(owner);
+        self.workers.fans.remove(owner);
         V::track(self, owner, state)?;
         self.check_fault()?;
         self.poisoned = false;
@@ -467,6 +469,21 @@ impl RootState {
 
     pub fn plant_drop(&mut self, planting: Planting) {
         self.arena.release(TrieState { depth: planting.depth, id: planting.id, count: 0 });
+    }
+
+    fn foresee_cell<V: Tracked>(&self, store: &mut dyn Leaves, owner: &[u8; 32], key: &[u8; 32]) -> Result<Reach, Error> {
+        let trie = Trie::<V>::of(*owner, V::state_of(self, owner), &[]);
+        let held = trie.part(&self.arena, Vec::new()).fan_key(prefix_of(key, trie.depth)).is_some_and(|key| self.workers.fans.holds(&key));
+        let depth = trie.depth + held as usize;
+        let from = prefix_of(key, depth);
+        Need::of::<V>(owner, Site { span: Span { from, to: from + 1, low: 0, high: 0 }, depth }).reach(store)
+    }
+
+    pub fn foresee(&self, store: &mut dyn Leaves, account_key: &[u8; 32], slot_key: Option<&[u8; 32]>) -> Result<Reach, Error> {
+        match slot_key {
+            Some(slot_key) => self.foresee_cell::<U256>(store, account_key, slot_key),
+            None => self.foresee_cell::<AccountValue>(store, &ZERO_KEY, account_key),
+        }
     }
 
     pub(crate) fn apply_sealed(&mut self, store: &mut dyn Leaves, changes: &mut ChangeSet) -> Result<[u8; 32], Error> {
@@ -504,14 +521,13 @@ impl RootState {
             if let Some(state) = self.storage.remove(&entry.key) {
                 self.arena.release(state);
             }
-            U256::shelf(&self.workers.shelves).remove(&entry.key);
+            self.workers.fans.remove(&entry.key);
         }
         Ok(())
     }
 
     fn fold(&mut self, store: &mut dyn Leaves, slots: &[SlotChange], entries: &mut [AccountEntry]) -> Result<([u8; 32], Olds<AccountValue>), Error> {
         let began = sys::time::monotonic_nanos();
-        self.rest();
         self.ready();
         self.forget_deleted(slots, entries)?;
         let lanes = self.workers.lanes();
@@ -532,8 +548,9 @@ impl RootState {
         let (late, early): (Vec<Vec<Span>>, Vec<Vec<Span>>) = groups.into_iter().map(|group| group.into_iter().partition(|span| waits(span))).unzip();
         let accounts = Trie::<AccountValue>::of(ZERO_KEY, self.accounts, entries);
         let first: Vec<Part<AccountValue>> = early.into_iter().map(|spans| Part { top: depth, ..accounts.part(&self.arena, spans) }).collect();
-        let ahead: Vec<Need> = late.iter().flatten().map(|span| Need::of::<AccountValue>(&ZERO_KEY, span, depth)).collect();
-        let found = self.workers.run(store, storage, first, ahead.as_slice())?;
+        let whole = accounts.part(&self.arena, Vec::new());
+        let ahead = |fans: &Fans| late.iter().flatten().flat_map(|span| whole.reads(fans, span)).map(|site| Need::of::<AccountValue>(&ZERO_KEY, site)).collect();
+        let found = self.workers.run(store, storage, first, &ahead)?;
         self.stats.count(&found.tally);
         #[cfg(test)]
         {
@@ -575,7 +592,7 @@ impl RootState {
         let each = (state.count / growth.cells().max(1) as u64).max(1);
         let per = (self.config.grow_leaves / each).clamp(1, GROW_CELLS) as usize;
         let trie = Trie::<V>::of(*owner, state, &[]);
-        let need = |(low, high): (usize, usize)| Need::of::<V>(owner, &Span { from: low, to: high, low: 0, high: 0 }, depth);
+        let need = |(low, high): (usize, usize)| Need::of::<V>(owner, Site { span: Span { from: low, to: high, low: 0, high: 0 }, depth });
         loop {
             self.arena.copy_slice(growth, COPY_SLICE);
             let mut chunks: Vec<(usize, usize)> = Vec::new();

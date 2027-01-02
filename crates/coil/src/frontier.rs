@@ -1,3 +1,4 @@
+use crate::approach::every_line;
 use crate::codec::{get_u64, wide_sum};
 use crate::hands::share;
 use crate::io::{CORRUPT_FRONTIER, Error, Fault, bits, copy_bytes, io, locked, read_full};
@@ -63,6 +64,13 @@ impl<'a> TrieRead<'a> {
                 self.fault.trip();
                 (0, EMPTY_REF.as_slice())
             }
+        }
+    }
+
+    pub fn approach(&self, depth: usize, index: usize) {
+        let (tags, refs) = self.shape.children_offsets(depth, index).unzip();
+        for lines in [self.part(tags, FANOUT), self.part(refs, FANOUT_BYTES)].into_iter().flatten() {
+            every_line(lines);
         }
     }
 

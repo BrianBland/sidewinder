@@ -1,0 +1,121 @@
+use record::account::AccountValue;
+use u256::U256;
+
+pub trait LeafValue: Copy + PartialEq {
+    fn place(&self, row: &mut [u8], at: usize) -> usize
+        requires { at + 140 ≤ length row.old }
+        ensures { 1 ≤ result }
+        ensures { result ≤ 140 };
+}
+
+#[inline]
+fn place_number(row: &mut [u8], at: usize, value: &U256) -> usize
+    requires { at + 33 ≤ length row.old }
+    ensures { 1 ≤ result }
+    ensures { result ≤ 33 }
+{
+    let bits = value.bit_len() as usize;
+    let count = if bits == 0 { 0 } else { (bits - 1) / 8 + 1 };
+    if count == 0 {
+        row[at] = 0x80;
+        return 1;
+    }
+    if count == 1 && value.0[0] < 0x80 {
+        row[at] = value.0[0] as u8;
+        return 1;
+    }
+    let bytes = value.to_be_bytes();
+    row[at] = 0x80 + count as u8;
+    let mut i = 0usize;
+    while i < count {
+        row[at + 1 + i] = bytes[32 - count + i];
+        i += 1;
+    }
+    1 + count
+}
+
+impl LeafValue for AccountValue {
+    #[inline]
+    fn place(&self, row: &mut [u8], at: usize) -> usize {
+        let nonce = at + 4;
+        let nonce_len = place_number(row, nonce, &U256::from_u64(self.nonce));
+        let balance = nonce + nonce_len;
+        let balance_len = place_number(row, balance, &self.balance);
+        let root = balance + balance_len;
+        let payload = nonce_len + balance_len + 66;
+        row[at] = 0xb8;
+        row[at + 1] = (payload + 2) as u8;
+        row[at + 2] = 0xf8;
+        row[at + 3] = payload as u8;
+        row[root] = 0xa0;
+        let mut i = 0usize;
+        while i < 32 {
+            row[root + 1 + i] = self.storage_root[i];
+            i += 1;
+        }
+        row[root + 33] = 0xa0;
+        i = 0;
+        while i < 32 {
+            row[root + 34 + i] = self.code_hash[i];
+            i += 1;
+        }
+        4 + payload
+    }
+}
+
+impl LeafValue for U256 {
+    #[inline]
+    fn place(&self, row: &mut [u8], at: usize) -> usize {
+        let count = place_number(row, at + 1, self);
+        if count == 1 && row[at + 1] < 0x80 {
+            row[at] = row[at + 1];
+            return 1;
+        }
+        row[at] = 0x80 + count as u8;
+        1 + count
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Leaf<V: LeafValue> {
+    pub key: [u8; 32],
+    pub value: V,
+}
+
+pub type CellKey = [u8; 32];
+
+#[inline]
+pub fn cell_key(trie: u32, generation: u32, depth: usize, prefix: usize) -> CellKey {
+    let mut key = [0u8; 32];
+    key[0..4].copy_from_slice(&trie.to_le_bytes());
+    key[4..8].copy_from_slice(&generation.to_le_bytes());
+    key[8..16].copy_from_slice(&(prefix as u64).to_le_bytes());
+    key[16] = depth as u8;
+    key
+}
+
+#[inline]
+pub fn cell_id(key: &CellKey) -> u64 {
+    let trie = u64::from_le_bytes([key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7]]);
+    let prefix = u64::from_le_bytes([key[8], key[9], key[10], key[11], key[12], key[13], key[14], key[15]]);
+    trie.wrapping_mul(0xd6e8_feb8_6659_fd93) ^ prefix ^ (key[16] as u64) << 56
+}
+
+#[inline]
+pub fn shared_nibbles(a: &[u8; 32], b: &[u8; 32]) -> usize
+    ensures { result ≤ 64 }
+{
+    let mut i = 0usize;
+    while i < 4 {
+        let base = i * 8;
+        let left = u64::from_be_bytes([a[base], a[base + 1], a[base + 2], a[base + 3], a[base + 4], a[base + 5], a[base + 6], a[base + 7]]);
+        let right = u64::from_be_bytes([b[base], b[base + 1], b[base + 2], b[base + 3], b[base + 4], b[base + 5], b[base + 6], b[base + 7]]);
+        let differ = left ^ right;
+        if differ != 0 {
+            let leading = (differ.leading_zeros() as usize) / 4;
+            return i * 16 + leading;
+        }
+        i += 1;
+    }
+    64
+}

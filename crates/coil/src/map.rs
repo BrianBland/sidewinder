@@ -78,6 +78,10 @@ impl Live {
         self.fill_of(page).map_or(0, |fill| fill.load(Ordering::Relaxed) as usize * FILL_UNIT)
     }
 
+    pub fn is_filter(&self, page: u64) -> bool {
+        self.fill(page) == 0
+    }
+
     pub fn units(&self, page: u64) -> u8 {
         (self.fill(page) / FILL_UNIT) as u8
     }

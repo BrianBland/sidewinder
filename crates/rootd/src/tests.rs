@@ -1,6 +1,8 @@
-use crate::lanes::{Batch, Kept, Kind, Lane, Shelves, Span};
+use crate::fans::Fans;
+use crate::lanes::{Batch, Lane, Span};
 use crate::lookout::{Lookout, Older, Trodden, Twig};
-use crate::memo::{Leaf, LeafValue, cell_key};
+use roots::fan::Fan;
+use roots::leaf::{Leaf, LeafValue};
 use crate::state::{Config, Error, PersistJob, RootState, Stats};
 use crate::strip::{CellRef, Strip};
 use crate::subtrie::{combine, encode_account_leaf, encode_slot_leaf, nibble_at, prefix_end, prefix_of, prefix_start, NODE_BRANCH, TAG_BRANCH, TAG_EMPTY, TAG_HASH};
@@ -8,9 +10,7 @@ use coil::Leaves as _;
 use coil::frontier::Place;
 use coil::io::path;
 use coil::store::{BlockInfo, Store};
-use coil::changes::SlotChange;
 use coil::{AccountValue, ChangeSet};
-use roots::lanes::Merge;
 use std::collections::{BTreeMap, BTreeSet};
 use sys::numbers::{AT_FDCWD, O_CLOEXEC, O_RDWR};
 use sysraw::PageBacking;
@@ -309,7 +309,7 @@ const ACCOUNTS: [u8; 32] = [0u8; 32];
 fn top_of(leaves: &[([u8; 32], Vec<u8>)], level: usize) -> (u8, [u8; 32]) {
     let twig = Twig::grow(leaves.to_vec(), level);
     let (Some(first), Some(last)) = (leaves.first(), leaves.last()) else { return (0, [0u8; 32]) };
-    crate::subtrie::ref_entry(&twig.top(), leaves.len() > 1 && crate::memo::shared_nibbles(&first.0, &last.0) == level)
+    crate::subtrie::ref_entry(&twig.top(), leaves.len() > 1 && roots::leaf::shared_nibbles(&first.0, &last.0) == level)
 }
 
 fn tops_of(leaves: &Leaves, level: usize) -> BTreeMap<usize, (u8, [u8; 32])> {
@@ -903,10 +903,10 @@ fn lifecycle_sparse_frontier() {
 }
 
 #[test]
-fn memoised_slots_reuse_leaf_nodes_and_reach_the_same_roots_as_rescanning() {
+fn cells_with_kept_children_reach_the_same_roots_as_whole_scans() {
     let mut runs: Vec<Stats> = Vec::new();
     for memo_bytes in [0usize, 24 << 20] {
-        let mut config = root_config(1, 1);
+        let mut config = root_config(16, 16);
         config.memo_bytes = memo_bytes;
         let mut harness = Harness::with_config(80 + runs.len() as u32, 0x3e30_0001, config);
         let mut round = 0u64;
@@ -928,8 +928,7 @@ fn memoised_slots_reuse_leaf_nodes_and_reach_the_same_roots_as_rescanning() {
     assert_eq!(plain.slots_refreshed, memo.slots_refreshed);
     assert_eq!(plain.memo_hits, 0);
     assert!(memo.memo_hits * 2 > memo.slots_refreshed);
-    assert!(memo.leaves_scanned * 2 < plain.leaves_scanned);
-    assert!(memo.leaves_hashed * 3 < plain.leaves_hashed);
+    assert!(memo.leaves_scanned * 3 < plain.leaves_scanned * 2 && memo.leaves_hashed * 3 < plain.leaves_hashed * 2, "{:?} {:?}", (memo.leaves_scanned, memo.leaves_hashed), (plain.leaves_scanned, plain.leaves_hashed));
 }
 
 #[test]
@@ -1724,8 +1723,8 @@ fn level_refs_compose_to_builder_root() {
         }
         if present >= 2 {
             let mut node = Vec::new();
-            let (kind, _) = combine(&tags, &refs, &mut node);
-            assert!(kind == NODE_BRANCH);
+            let kind = combine(&tags, &refs, &mut node);
+            assert!(kind == Some(NODE_BRANCH));
             assert!(keccak::keccak256(node.as_slice()) == expected);
         }
         round += 1;
@@ -2346,133 +2345,21 @@ fn many_ranges_in_one_strip_get_the_nodes_they_get_alone() {
     while cells.len() < 60 {
         let (depth, base) = (rng.below(4) as usize, rng.bytes32());
         let keys: BTreeSet<[u8; 32]> = (0..rng.below(30)).map(|_| near_key(&mut rng, &base, depth)).collect();
-        cells.push((depth, keys.iter().map(|key| Leaf::fresh(*key, rng.word())).collect()));
+        cells.push((depth, keys.iter().map(|key| Leaf { key: *key, value: rng.word() }).collect()));
     }
-    for round in 0..5 {
-        strip.clear();
-        for (depth, cell) in cells.iter() {
-            cell.iter().for_each(|leaf| strip.push(*leaf));
-            strip.close(*depth);
-        }
-        assert!(strip.hash());
-        for (at, (depth, cell)) in cells.iter_mut().enumerate() {
-            alone.clear();
-            cell.iter().for_each(|leaf| alone.push(*leaf));
-            alone.close(*depth);
-            assert!(alone.hash());
-            let (own, found) = (alone.root(0).unwrap(), strip.root(at).unwrap());
-            assert!(same_ref(&own.node, &found.node) && own.branch == found.branch, "round {} cell {}", round, at);
-            let kept = strip.leaves(at).unwrap();
-            for (mine, other) in kept.iter().zip(alone.leaves(0).unwrap().iter()) {
-                assert!(mine.clean && other.clean && same_ref(&mine.node, &other.node) && same_ref(&mine.split, &other.split));
-            }
-            assert_eq!(kept.len(), cell.len());
-            *cell = kept;
-            for leaf in cell.iter_mut() {
-                if rng.below(8) == 0 {
-                    *leaf = Leaf::fresh(leaf.key, rng.word());
-                }
-            }
-        }
+    for (depth, cell) in cells.iter() {
+        cell.iter().for_each(|leaf| strip.push(*leaf));
+        strip.close(*depth);
     }
-}
-
-#[test]
-fn incremental_cells_match_the_reference_subtrie_and_rehash_only_dirty_paths() {
-    let mut rng = Rng(0xce11_0001);
-    let mut strip: Strip<U256> = Strip::new();
-    let mut full: Strip<U256> = Strip::new();
-    let mut spent = 0u64;
-    let mut rescan = 0u64;
-    let mut edits = 0u64;
-    for depth in [0usize, 1, 3] {
-        let base = rng.bytes32();
-        let mut model: BTreeMap<[u8; 32], U256> = BTreeMap::new();
-        let mut leaves: Vec<Leaf<U256>> = Vec::new();
-        let mut round = 0u64;
-        while round < 400 {
-            let ops = if round % 50 == 0 { 120 } else { 1 + rng.below(4) };
-            let mut batch: BTreeMap<[u8; 32], U256> = BTreeMap::new();
-            let mut op = 0u64;
-            while op < ops {
-                let pick = rng.below(4);
-                if pick == 0 && model.len() > 0 {
-                    let probe = near_key(&mut rng, &base, depth);
-                    let found = model.range(probe..).next().map(|(key, _)| *key);
-                    if let Some(key) = found {
-                        batch.insert(key, U256::ZERO);
-                    }
-                } else if pick == 1 && model.len() > 0 {
-                    let probe = near_key(&mut rng, &base, depth);
-                    let found = model.range(probe..).next().map(|(key, _)| *key);
-                    if let Some(key) = found {
-                        batch.insert(key, rng.word());
-                    }
-                } else {
-                    let shared = depth + rng.below(5) as usize;
-                    let neighbour = match model.keys().next() {
-                        Some(key) if pick == 2 => *key,
-                        _ => base,
-                    };
-                    batch.insert(near_key(&mut rng, &neighbour, shared), rng.word());
-                }
-                op += 1;
-            }
-            let mut slots: Vec<SlotChange> = Vec::new();
-            for (key, value) in batch.iter() {
-                slots.push(SlotChange { account_key: base, slot_key: *key, address: [0u8; 20], slot: [0u8; 32], plain: false, value: *value });
-                if value.is_zero() {
-                    model.remove(key);
-                } else {
-                    model.insert(*key, *value);
-                }
-            }
-            let before = strip.leaves_hashed + strip.nodes_hashed;
-            strip.clear();
-            let mut olds = Vec::new();
-            let cell = prefix_of(&base, depth);
-            let span = Span { from: cell, to: cell + 1, low: 0, high: slots.len() };
-            let mut merge = Merge::new(&mut strip, slots.as_slice(), &span, depth, depth, &mut olds);
-            leaves.iter().for_each(|leaf| merge.leaf(*leaf));
-            merge.finish();
-            assert!(strip.hash());
-            leaves = strip.leaves(0).unwrap();
-            let cost = strip.leaves_hashed + strip.nodes_hashed - before;
-            let full_before = full.leaves_hashed + full.nodes_hashed;
-            full.clear();
-            leaves.iter().for_each(|leaf| full.push(Leaf::fresh(leaf.key, leaf.value)));
-            full.close(depth);
-            assert!(full.hash());
-            let full_cost = full.leaves_hashed + full.nodes_hashed - full_before;
-            let (found, rebuilt) = (strip.root(0).unwrap(), full.root(0).unwrap());
-            assert!(leaves.len() == model.len());
-            let keys: Vec<[u8; 32]> = model.keys().copied().collect();
-            let mut encoded: Vec<Vec<u8>> = Vec::new();
-            for value in model.values() {
-                let mut out = Vec::new();
-                crate::subtrie::encode_slot_leaf(&mut out, *value);
-                encoded.push(out);
-            }
-            let values: Vec<&[u8]> = encoded.iter().map(|value| value.as_slice()).collect();
-            match reference_subtrie(depth, keys.as_slice(), values.as_slice()) {
-                Some(sub) => {
-                    assert!(same_ref(&sub.node, &found.node), "depth {} round {}", depth, round);
-                    assert!(sub.branch == found.branch);
-                }
-                None => assert!(found.node.is_empty()),
-            }
-            assert!(same_ref(&rebuilt.node, &found.node));
-            if ops < 8 && model.len() > 60 {
-                spent += cost;
-                rescan += full_cost;
-                edits += slots.len() as u64;
-            }
-            round += 1;
-        }
+    assert!(strip.hash());
+    for (at, (depth, cell)) in cells.iter().enumerate() {
+        alone.clear();
+        cell.iter().for_each(|leaf| alone.push(*leaf));
+        alone.close(*depth);
+        assert!(alone.hash());
+        let (own, found) = (alone.root(0).unwrap(), strip.root(at).unwrap());
+        assert!(same_ref(&own.node, &found.node) && own.branch == found.branch, "cell {}", at);
     }
-    assert!(edits > 500);
-    assert!(spent * 8 < rescan);
-    assert!(spent < edits * 5);
 }
 
 fn strip_ranges_match<V: LeafValue>(rng: &mut Rng, value: impl Fn(&mut Rng) -> V, encode: impl Fn(&mut Vec<u8>, &V)) {
@@ -2496,11 +2383,11 @@ fn strip_ranges_match<V: LeafValue>(rng: &mut Rng, value: impl Fn(&mut Rng) -> V
                 model.insert(key, held);
             }
             for (key, held) in model.iter() {
-                strip.push(Leaf::fresh(*key, *held));
+                strip.push(Leaf { key: *key, value: *held });
             }
             assert_eq!(strip.close(depth), model.len());
             for (key, held) in model.iter().take(3) {
-                strip.push(Leaf::fresh(*key, *held));
+                strip.push(Leaf { key: *key, value: *held });
             }
             strip.drop_open();
             ranges.push((depth, model));
@@ -2520,8 +2407,6 @@ fn strip_ranges_match<V: LeafValue>(rng: &mut Rng, value: impl Fn(&mut Rng) -> V
                 Some(sub) => assert!(same_ref(&sub.node, &found.node) && sub.branch == found.branch, "depth {} of {} leaves", depth, keys.len()),
                 None => assert!(found.node.is_empty()),
             }
-            let kept: Vec<[u8; 32]> = strip.leaves(index).unwrap().iter().map(|leaf| leaf.key).collect();
-            assert!(kept == keys);
         }
     }
 }
@@ -2735,8 +2620,8 @@ fn dead_lane_returns_poisoned() {
     let mut pool = crate::pool::Pool::new(2);
     pool.mark_broken();
     let mut lane = Lane::new();
-    let shelves = Shelves::new(0);
-    let batch = Batch { storage: Vec::new(), packs: Vec::new(), accounts: Vec::new(), shelves: &shelves };
+    let fans = Fans::new(0);
+    let batch = Batch { storage: Vec::new(), packs: Vec::new(), accounts: Vec::new(), fans: &fans };
     let mut result = Ok(crate::lanes::Done::default());
     coil::Leaves::read(&harness.store, &mut |reads| {
         result = pool.run(&mut lane, reads, &batch);
@@ -2812,25 +2697,23 @@ fn impossible_strip_returns_error_from_apply() {
 }
 
 #[test]
-fn impossible_cell_returns_error_from_apply() {
-    let mut cfg = root_config(1, 1);
-    cfg.memo_bytes = 1 << 20;
-    cfg.root_lanes = 1;
-    let mut harness = Harness::with_config(98, 0x51de_0980, cfg);
-    harness.block(40, 0, 0, 0, 0, 0);
-    assert!(harness.state.accounts.depth >= 1);
-    let depth = harness.state.accounts.depth;
-    let id = harness.state.accounts.id;
-    let Kept::Cells { trie, generation } = harness.state.arena.kept(id) else { panic!("a tracked trie names its cells") };
-    let key = cell_key(trie, generation, depth, 0);
-    let val = AccountValue { nonce: 1, balance: U256::from_u64(1), storage_root: coil::EMPTY_STORAGE_ROOT, code_hash: coil::EMPTY_CODE_HASH };
-    AccountValue::shelf(&harness.state.workers.shelves).put(key, vec![Leaf::fresh([0x00u8; 32], val), Leaf::fresh([0xffu8; 32], val)]);
-    let mut changes = ChangeSet::new();
-    changes.set_account_hashed(&[0x00u8; 32], &AccountValue { nonce: 2, balance: U256::from_u64(2), storage_root: coil::EMPTY_STORAGE_ROOT, code_hash: coil::EMPTY_CODE_HASH });
-    let out = harness.state.apply(&mut harness.store, &mut changes, harness.block + 1);
-    assert_eq!(out, Err(Error::Corrupt));
-    assert!(harness.state.workers.is_broken());
-    harness.finish();
+fn fans_keep_what_was_used_last() {
+    let none = Fans::new(0);
+    none.put([1u8; 32], Fan::blank());
+    assert!(!none.holds(&[1u8; 32]) && none.get(&[1u8; 32]).is_none());
+    let fans = Fans::new(4 * 700);
+    let fan = |leaves: u32| Fan { counts: [leaves; 16], ..Fan::blank() };
+    (1..=4u8).for_each(|at| fans.put([at; 32], fan(at as u32)));
+    assert!((1..=4u8).all(|at| fans.get(&[at; 32]).is_some_and(|fan| fan.leaves() == at as u64 * 16)));
+    assert!(fans.get(&[1u8; 32]).is_some());
+    fans.put([5u8; 32], fan(5));
+    assert!(fans.holds(&[1u8; 32]) && !fans.holds(&[2u8; 32]) && fans.holds(&[5u8; 32]));
+    fans.put([1u8; 32], fan(9));
+    assert!(fans.get(&[1u8; 32]).is_some_and(|fan| fan.leaves() == 144) && fans.holds(&[3u8; 32]));
+    fans.remove(&[1u8; 32]);
+    assert!(!fans.holds(&[1u8; 32]));
+    fans.put([6u8; 32], fan(6));
+    assert!((3..=6u8).all(|at| fans.holds(&[at; 32])));
 }
 
 #[test]

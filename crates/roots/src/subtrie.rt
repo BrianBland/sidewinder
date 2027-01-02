@@ -52,6 +52,13 @@ pub fn nibble_at(key: &[u8; 32], position: usize) -> u8
 pub fn prefix_of(key: &[u8; 32], depth: usize) -> usize
     requires { depth ≤ 64 }
 {
+    if depth == 0 {
+        return 0;
+    }
+    if depth <= 16 {
+        let head = u64::from_be_bytes([key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7]]);
+        return (head >> (64 - 4 * depth) as u32) as usize;
+    }
     let mut prefix = 0usize;
     let mut position = 0usize;
     while position < depth {
@@ -134,64 +141,84 @@ pub fn root_of_ref(tag: u8, reference: &[u8; 32]) -> [u8; 32] {
     keccak256(&reference[0..tag as usize])
 }
 
+pub const NODE_ROW: usize = 576;
+const LAST_START: usize = NODE_ROW - 33;
+
 #[inline]
-pub fn combine(tags: &[u8; 16], refs: &[u8; 512], out: &mut Vec<u8>) -> (u8, usize)
-    ensures { result.1 < 16 }
-{
+pub fn branch_row(tags: &[u8; 16], refs: &[u8; 512], row: &mut [u8; NODE_ROW]) -> Option<(u8, usize)> {
     let mut present = 0usize;
     let mut last = 0usize;
     let mut payload = 1usize;
     let mut index = 0usize;
     while index < 16 {
         let tag = tags[index];
-        if tag == TAG_EMPTY {
-            payload = payload.saturating_add(1);
-        } else {
-            present = present.saturating_add(1);
-            last = index & 15;
-            payload = payload.saturating_add(if tag >= TAG_HASH { 33 } else { tag as usize });
-        }
+        let held = (tag != TAG_EMPTY) as usize;
+        present = present.wrapping_add(held);
+        last = if held == 1 { index & 15 } else { last };
+        payload = payload.wrapping_add(if tag >= TAG_HASH { 33 } else if held == 1 { tag as usize } else { 1 });
         index += 1;
     }
     if present == 0 {
-        return (NODE_EMPTY, 0);
+        return Some((NODE_EMPTY, 0));
     }
+    let last = last & 15;
     if present == 1 {
-        let last = last & 15;
         if tags[last] != TAG_BRANCH {
-            return (NODE_CHAIN, last);
+            return Some((NODE_CHAIN, last));
         }
-        out.push(0xc0 + 34);
-        out.push(0x10 | last as u8);
-        out.push(0xa0);
-        out.extend_from_slice(&refs[last * 32..last * 32 + 32]);
-        return (NODE_EXTENSION, last);
+        row[0] = 0xc0 + 34;
+        row[1] = 0x10 | last as u8;
+        row[2] = 0xa0;
+        row[3..35].copy_from_slice(&refs[last * 32..last * 32 + 32]);
+        return Some((NODE_EXTENSION, 35));
     }
-    if payload < 56 {
-        out.push(0xc0 + payload as u8);
+    let mut at = if payload < 56 {
+        row[0] = 0xc0 + payload as u8;
+        1usize
     } else if payload < 256 {
-        out.push(0xf8);
-        out.push(payload as u8);
+        row[0] = 0xf8;
+        row[1] = payload as u8;
+        2
     } else {
-        out.push(0xf9);
-        out.push((payload >> 8) as u8);
-        out.push(payload as u8);
-    }
+        row[0] = 0xf9;
+        row[1] = (payload >> 8) as u8;
+        row[2] = payload as u8;
+        3
+    };
     index = 0;
     while index < 16 {
+        if at > LAST_START {
+            return None;
+        }
         let tag = tags[index];
-        if tag == TAG_EMPTY {
-            out.push(0x80);
-        } else if tag >= TAG_HASH {
-            out.push(0xa0);
-            out.extend_from_slice(&refs[index * 32..index * 32 + 32]);
+        let base = index * 32;
+        if tag >= TAG_HASH {
+            row[at] = 0xa0;
+            row[at + 1..at + 33].copy_from_slice(&refs[base..base + 32]);
+            at += 33;
+        } else if tag == TAG_EMPTY {
+            row[at] = 0x80;
+            at += 1;
         } else {
-            out.extend_from_slice(&refs[index * 32..index * 32 + tag as usize]);
+            row[at..at + 32].copy_from_slice(&refs[base..base + 32]);
+            at += tag as usize;
         }
         index += 1;
     }
-    out.push(0x80);
-    (NODE_BRANCH, 0)
+    if at >= NODE_ROW {
+        return None;
+    }
+    row[at] = 0x80;
+    Some((NODE_BRANCH, at + 1))
+}
+
+pub fn combine(tags: &[u8; 16], refs: &[u8; 512], out: &mut Vec<u8>) -> Option<u8> {
+    let mut row = [0u8; NODE_ROW];
+    let (kind, len) = branch_row(tags, refs, &mut row)?;
+    if kind == NODE_BRANCH || kind == NODE_EXTENSION {
+        out.extend_from_slice(row.get(..len)?);
+    }
+    Some(kind)
 }
 
 #[inline]
