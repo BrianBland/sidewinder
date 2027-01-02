@@ -58,22 +58,6 @@ impl Answer {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Reach {
-    Whole,
-    Waits(u64),
-    Shut(u64),
-}
-
-impl Reach {
-    pub fn waits_for(self) -> Option<u64> {
-        match self {
-            Reach::Whole => None,
-            Reach::Waits(page) | Reach::Shut(page) => Some(page),
-        }
-    }
-}
-
 pub trait Pages {
     fn page(&self, id: u64) -> Result<&[u8], Miss>;
     fn filter(&self, id: u64) -> Result<Sieve<'_>, Miss>;
@@ -252,7 +236,7 @@ impl<'a, P: Pages> StoreRead<'a, P> {
         self.storage_gaps(storage, start, end, limit, gaps)
     }
 
-    pub(crate) fn storage_gaps(&self, storage: u32, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64, gaps: &mut Vec<u64>) -> Result<(), Miss> {
+    pub fn storage_gaps(&self, storage: u32, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64, gaps: &mut Vec<u64>) -> Result<(), Miss> {
         for place in self.roster.between(storage, head(start), last_head(end)).take(limit as usize) {
             if let Err(miss) = self.leaf(storage, &place) {
                 gaps.push(miss.pages().ok_or(Miss::Corrupt)?.page);

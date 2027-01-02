@@ -2654,8 +2654,8 @@ impl coil::Leaves for BadScan<'_> {
     fn landings(&self) -> u64 {
         self.store.landings()
     }
-    fn range_gaps(&self, _account_key: Option<&[u8; 32]>, _start: &[u8; 32], _end: Option<&[u8; 32]>, _limit: u64) -> Result<(Vec<u64>, bool), coil::Error> {
-        Ok((Vec::new(), true))
+    fn range_gaps(&self, _account_key: Option<&[u8; 32]>, _start: &[u8; 32], _end: Option<&[u8; 32]>, _limit: u64) -> Result<Vec<u64>, coil::Error> {
+        Ok(Vec::new())
     }
     fn scan_accounts(&mut self, _start: &[u8; 32], _end: Option<&[u8; 32]>, visit: &mut dyn FnMut(&[u8; 32], &AccountValue) -> bool) -> Result<(), coil::Error> {
         let value = AccountValue { nonce: 1, balance: U256::from_u64(1), storage_root: coil::EMPTY_STORAGE_ROOT, code_hash: coil::EMPTY_CODE_HASH };
@@ -2770,9 +2770,9 @@ impl coil::Leaves for Blind<'_> {
     fn landings(&self) -> u64 {
         self.store.borrow().landings()
     }
-    fn range_gaps(&self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<(Vec<u64>, bool), coil::Error> {
+    fn range_gaps(&self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<Vec<u64>, coil::Error> {
         if self.dice.borrow_mut().below(4) != 0 {
-            return Ok((Vec::new(), true));
+            return Ok(Vec::new());
         }
         self.store.borrow().range_gaps(account_key, start, end, limit)
     }
@@ -2796,9 +2796,9 @@ fn a_page_that_left_after_the_look_costs_a_read_and_no_root() {
             harness.store = Store::open(prefix.as_slice(), store_config()).unwrap();
             let mut changes = harness.changes(2, 30, 1, 300, 100, 30);
             harness.block += 1;
-            let before = harness.store.stats().page_misses;
+            let before = harness.store.stats().page_reads;
             let root = harness.state.apply(&mut Blind::over(&mut harness.store, &mut dice), &mut changes, harness.block).unwrap();
-            missed += harness.store.stats().page_misses - before;
+            missed += harness.store.stats().page_reads - before;
             let mut hash = [0u8; 32];
             hash[0..8].copy_from_slice(&harness.block.to_le_bytes());
             let info = BlockInfo { number: harness.block, hash, parent_hash: [0u8; 32] };
@@ -2893,14 +2893,14 @@ fn growing_a_trie_in_slices_survives_page_misses() {
                 let prefix = harness.prefix.clone();
                 harness.store = Store::open(prefix.as_slice(), tight_store_config(32)).unwrap();
                 harness.state.advance(&mut harness.store, 0).unwrap();
-                total_reads += harness.store.stats().page_misses;
+                total_reads += harness.store.stats().page_reads;
                 harness.store = Store::open(prefix.as_slice(), tight_store_config(192)).unwrap();
             } else {
-                let before_reads = harness.store.stats().page_misses;
+                let before_reads = harness.store.stats().page_reads;
                 let budget = if steps > 45 { u64::MAX } else { 0 };
                 let mut blind = Blind::over(&mut harness.store, &mut dice);
                 harness.state.advance_leaves(&mut blind, budget).unwrap();
-                total_reads += harness.store.stats().page_misses - before_reads;
+                total_reads += harness.store.stats().page_reads - before_reads;
             }
             total_split += harness.state.batch_misses.split - before_split;
             if harness.state.growing() > 0 && steps % 6 == 0 {
@@ -2924,7 +2924,7 @@ fn growing_a_trie_in_slices_survives_page_misses() {
             let mut blind = Blind::over(&mut harness.store, &mut dice);
             harness.state.advance_leaves(&mut blind, 0).unwrap();
             total_split += harness.state.batch_misses.split - before_split;
-            total_reads += harness.store.stats().page_misses;
+            total_reads += harness.store.stats().page_reads;
         }
         assert!(harness.state.account_trie().depth >= 2);
         assert!(harness.state.root() == oracle_root(&harness.model).0);
@@ -2955,20 +2955,20 @@ fn building_roots_survives_small_pool_and_misses() {
         harness.store.checkpoint().unwrap();
         let prefix = harness.prefix.clone();
         harness.store = Store::open(prefix.as_slice(), tight_store_config(32)).unwrap();
-        let before = harness.store.stats().page_misses;
+        let before = harness.store.stats().page_reads;
         let built = RootState::build(&mut Blind::over(&mut harness.store, &mut dice), config, harness.block).unwrap();
-        build_reads += harness.store.stats().page_misses - before;
+        build_reads += harness.store.stats().page_reads - before;
         assert!(built.root() == expected);
         assert!(built.account_trie().depth == expected_acct_depth);
         assert!(built.account_trie().count == harness.model.accounts.len() as u64);
 
         harness.store = Store::open(prefix.as_slice(), tight_store_config(32)).unwrap();
-        let before = harness.store.stats().page_misses;
+        let before = harness.store.stats().page_reads;
         let mut split_built = RootState::empty(config).unwrap();
         let mut blind = Blind::over(&mut harness.store, &mut dice);
         let storages = split_built.build_storage(&mut blind).unwrap();
         let acct_root = split_built.build_accounts(&mut blind, harness.block).unwrap();
-        build_reads += harness.store.stats().page_misses - before;
+        build_reads += harness.store.stats().page_reads - before;
         assert!(acct_root == expected && storages.tries > 0 && storages.tracked > 0);
         assert!(split_built.entries(split_built.account_trie()) == built.entries(built.account_trie()));
 
@@ -2988,7 +2988,7 @@ fn building_roots_survives_small_pool_and_misses() {
         assert!(root == oracle_root(&harness.model).0);
         harness.finish();
     }
-    assert!(build_reads > 100, "build store misses {}", build_reads);
+    assert!(build_reads > 100, "the build read {} pages", build_reads);
     assert!(follow_storage > 5, "post-build storage batch misses {}", follow_storage);
     assert!(follow_accounts > 5, "post-build account batch misses {}", follow_accounts);
 }
@@ -3076,7 +3076,7 @@ fn reverts_under_page_misses_return_to_the_prior_root() {
 
             harness.store.checkpoint().unwrap();
             harness.store = Store::open(prefix.as_slice(), tight_store_config(256)).unwrap();
-            let before_reads = harness.store.stats().page_misses;
+            let before_reads = harness.store.stats().page_reads;
             let before_batch = harness.state.batch_misses;
             let reverted = if round % 2 == 0 {
                 let mut undo = ChangeSet::new();
@@ -3094,7 +3094,7 @@ fn reverts_under_page_misses_return_to_the_prior_root() {
             let after_batch = harness.state.batch_misses;
             revert_storage += after_batch.storage - before_batch.storage;
             revert_accounts += (after_batch.early - before_batch.early) + (after_batch.accounts - before_batch.accounts);
-            total_reads += harness.store.stats().page_misses - before_reads;
+            total_reads += harness.store.stats().page_reads - before_reads;
             assert!(reverted == prior_root, "revert round {} lanes {}", round, lanes);
 
             harness.block += 1;
@@ -3152,7 +3152,7 @@ fn lookout_and_proofs_stay_exact_while_pages_leave() {
 
             harness.store.checkpoint().unwrap();
             harness.store = Store::open(prefix.as_slice(), tight_store_config(32)).unwrap();
-            let before_reads = harness.store.stats().page_misses;
+            let before_reads = harness.store.stats().page_reads;
             let mut trodden = Trodden::new();
             let account_place = harness.lookout.accounts();
             for key in harness.model.accounts.keys().take(12) {
@@ -3202,7 +3202,7 @@ fn lookout_and_proofs_stay_exact_while_pages_leave() {
                     assert!(verified.is_some());
                 }
             }
-            proof_reads += harness.store.stats().page_misses - before_reads;
+            proof_reads += harness.store.stats().page_reads - before_reads;
             harness.check_proofs(&root, &roots);
         }
         harness.check_older(&past[0..1]);

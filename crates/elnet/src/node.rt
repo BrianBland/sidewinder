@@ -1013,8 +1013,8 @@ impl<K: KeyOps> NodeOf<K> {
         (total, largest)
     }
 
-    fn wait(&mut self, timeout_ms: i32) -> Result<Vec<i64>, sys::Errno> {
-        let mut entries: Vec<[u8; sys::net::POLLFD_SIZE]> = Vec::with_capacity(self.peers.len() + 3);
+    fn wait(&mut self, timeout_ms: i32, others: &[[u8; sys::net::POLLFD_SIZE]]) -> Result<Vec<i64>, sys::Errno> {
+        let mut entries: Vec<[u8; sys::net::POLLFD_SIZE]> = Vec::new();
         let now = now_ms();
         for peer in self.peers.iter() {
             let events = if peer.conn.is_connecting() || self.is_stalled(peer, now) {
@@ -1035,6 +1035,7 @@ impl<K: KeyOps> NodeOf<K> {
                 entries.push(sys::net::pollfd(fd, POLLIN));
             }
         }
+        entries.extend_from_slice(others);
         if let Err(errno) = sys::net::poll(entries.as_mut_slice(), timeout_ms) {
             if errno.0 != EINTR {
                 return Err(errno);
@@ -1054,7 +1055,11 @@ impl<K: KeyOps> NodeOf<K> {
     }
 
     pub fn poll(&mut self, timeout_ms: i32) -> Result<(), sys::Errno> {
-        let seen = self.wait(timeout_ms)?;
+        self.poll_beside(timeout_ms, &[])
+    }
+
+    pub fn poll_beside(&mut self, timeout_ms: i32, others: &[[u8; sys::net::POLLFD_SIZE]]) -> Result<(), sys::Errno> {
+        let seen = self.wait(timeout_ms, others)?;
         let now = now_ms();
         self.discover(now);
         let mut index: usize = 0;

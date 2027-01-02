@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use chainspec::EthereumConfig;
 use ::ethereum::{BlockError, EthBlock, Rules};
@@ -444,7 +445,7 @@ impl Chain {
         let run = &mut self.run;
         let _reading = run.store.read_undisturbed();
         let (natives, workers, number) = (&self.natives, self.workers, header.number);
-        let roll = Roll::new(types::Bundle::gather(block.transactions.iter().copied()), header.gas_used);
+        let roll = Arc::new(Roll::new(types::Bundle::gather(block.transactions.iter().copied()), header.gas_used));
         let work = |helper: &follow::Beside, roots: &mut rootd::RootState, ring: &dyn Fn()| (helper.work_out_list(roots, list, number, ring), now_ns());
         let began = now_ns();
         let ((executed, spent), prior, (rooted, rooted_at)) = root_beside(run, work, |run| {

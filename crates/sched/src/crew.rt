@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::sync::mpsc::channel;
 use std::sync::mpsc::Receiver;
 use std::sync::mpsc::Sender;
+use std::sync::mpsc::TryRecvError;
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -11,6 +12,7 @@ use evm::NativeSet;
 use evm::B256;
 use executor::AccountWrite;
 use executor::BlockContext;
+use executor::Roll;
 use executor::Speculation;
 use evm::Address;
 
@@ -22,9 +24,16 @@ use crate::park::Parked;
 use crate::park::Source;
 use crate::state::StateReader;
 
+const AWAKE_NS: u64 = 1_000_000;
+
+enum Call<N> {
+    Sign(Arc<Roll>),
+    Round(Arc<Round<N>>),
+}
+
 pub struct Crew<N> {
     base: Arc<Parked>,
-    hands: Mutex<Vec<Sender<Arc<Round<N>>>>>,
+    hands: Mutex<Vec<Sender<Call<N>>>>,
 }
 
 struct Shift<'a, N> {
@@ -40,13 +49,35 @@ impl<N> Drop for Shift<'_, N> {
     }
 }
 
-fn hand<N: NativeSet>(base: &Parked, rounds: Receiver<Arc<Round<N>>>)
+fn next_call<N>(calls: &Receiver<Call<N>>, awake_until: u64) -> Option<Call<N>>
 {
-    for round in rounds {
-        let shift = Shift { base, round: &round };
-        round.work(base);
-        drop(shift);
-        round.run_ahead(base);
+    while sys::time::monotonic_nanos() < awake_until {
+        match calls.try_recv() {
+            Ok(call) => return Some(call),
+            Err(TryRecvError::Empty) => std::hint::spin_loop(),
+            Err(TryRecvError::Disconnected) => return None,
+        }
+    }
+    calls.recv().ok()
+}
+
+fn hand<N: NativeSet>(base: &Parked, calls: Receiver<Call<N>>)
+{
+    let mut awake_until = 0;
+    while let Some(call) = next_call(&calls, awake_until) {
+        match call {
+            Call::Sign(roll) => {
+                roll.work_until_hastened();
+                awake_until = sys::time::monotonic_nanos().saturating_add(AWAKE_NS);
+            }
+            Call::Round(round) => {
+                let shift = Shift { base, round: &round };
+                round.work(base);
+                drop(shift);
+                round.sign_the_rest();
+                round.run_ahead(base);
+            }
+        }
     }
 }
 
@@ -60,27 +91,42 @@ impl<N: NativeSet + Send + Sync + 'static> Crew<N> {
         &self.base
     }
 
-    fn hire(&self, index: usize) -> Sender<Arc<Round<N>>>
+    fn hire(&self, index: usize) -> Sender<Call<N>>
     {
-        let (sender, rounds) = channel();
+        let (sender, calls) = channel();
         let base = self.base.clone();
-        let hired = std::thread::Builder::new().name(format!("crew{}", index)).spawn(move || hand(&base, rounds));
+        let hired = std::thread::Builder::new().name(format!("crew{}", index)).spawn(move || hand(&base, calls));
         hired.map(|_| sender).unwrap_or_else(|error| panic!("crew spawn failed: {}", error))
     }
 
-    pub(crate) fn work<S: Source>(&self, round: &Arc<Round<N>>, source: &RefCell<S>, workers: usize, idle: &mut dyn FnMut() -> bool)
+    pub(crate) fn send<S: Source>(&self, round: &Arc<Round<N>>, source: &RefCell<S>, workers: usize)
+    {
+        round.hasten();
+        self.base.lend(&mut *source.borrow_mut());
+        self.call(workers, || Call::Round(round.clone()));
+    }
+
+    pub fn sign(&self, workers: usize, roll: &Arc<Roll>)
+    {
+        self.call(workers, || Call::Sign(roll.clone()));
+    }
+
+    fn call(&self, workers: usize, call: impl Fn() -> Call<N>)
     {
         let mut hands = locked(&self.hands);
         for index in 0..workers {
             if index == hands.len() {
                 hands.push(self.hire(index));
             }
-            if hands[index].send(round.clone()).is_err() {
+            if hands[index].send(call()).is_err() {
                 hands[index] = self.hire(index);
-                let _ = hands[index].send(round.clone());
+                let _ = hands[index].send(call());
             }
         }
-        drop(hands);
+    }
+
+    pub(crate) fn serve<S: Source>(&self, round: &Round<N>, source: &RefCell<S>, workers: usize, idle: &mut dyn FnMut() -> bool)
+    {
         self.base.serve(source, workers as u32, idle);
         assert!(!round.broke(), "crew worker panicked");
     }
@@ -96,9 +142,10 @@ impl<N: NativeSet + Send + Sync + 'static> Crew<N> {
         workers: usize,
     ) -> (Vec<Option<Speculation>>, Report)
     {
-        let round = Arc::new(Round::single(Leg { context, natives }, beneath, transactions, senders));
+        let round = Arc::new(Round::single(Leg { context, natives, roll: None }, beneath, transactions, senders));
         let hands = workers.clamp(1, transactions.len().max(1));
-        self.work(&round, source, hands, &mut || false);
+        self.send(&round, source, hands);
+        self.serve(&round, source, hands, &mut || false);
         (round.harvest(), round.report(hands))
     }
 }

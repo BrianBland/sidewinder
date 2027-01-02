@@ -102,4 +102,10 @@ impl<'a, S: StateReader> Database for View<'a, S> {
     fn has_storage(&mut self, address: &Address) -> bool {
         self.base.has_storage(address)
     }
+
+    fn will_write(&self, address: &Address, slot: &U256) {
+        if self.missing == 0 {
+            self.base.will_write(address, slot);
+        }
+    }
 }

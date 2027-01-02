@@ -3,13 +3,12 @@ use crate::lanes::{Batch, Done, Folded, Kind, Lane, Outcome, Part, Reads, Site, 
 use crate::pool::Pool;
 use crate::state::Error;
 use crate::subtrie::{prefix_end, prefix_start};
-use coil::view::Reach;
 use coil::{AccountValue, Leaves};
 use std::sync::atomic::AtomicUsize;
 use u256::U256;
 
 const TRIES: usize = 3;
-const REACH_PAGES: u64 = 4096;
+pub const REACH_PAGES: u64 = 4096;
 const SETTLE_WIDTH: usize = 512;
 const FRUITLESS: u32 = 3;
 const PACKS_PER_LANE: usize = 4;
@@ -29,7 +28,7 @@ impl Need {
         Need { account: V::account(owner).copied(), start: prefix_start(span.from, depth), end }
     }
 
-    pub fn reach(&self, store: &mut dyn Leaves) -> Result<Reach, Error> {
+    pub fn reach(&self, store: &mut dyn Leaves) -> Result<Option<u64>, Error> {
         store.reach_range(self.account.as_ref(), &self.start, self.end.as_ref(), REACH_PAGES).map_err(Error::Store)
     }
 
@@ -52,7 +51,7 @@ pub fn settle(store: &mut dyn Leaves, needs: Vec<Need>) -> Result<(), Error> {
     while fruitless < FRUITLESS {
         while open.len() < SETTLE_WIDTH {
             let Some(need) = rest.next() else { break };
-            if let Some(page) = need.reach(store)?.waits_for() {
+            if let Some(page) = need.reach(store)? {
                 open.push(Awaited { need, page, landed: false, had: Vec::new() });
             }
         }
@@ -69,7 +68,7 @@ pub fn settle(store: &mut dyn Leaves, needs: Vec<Need>) -> Result<(), Error> {
                 one.had.push(one.page);
             }
             if one.landed || (fruitless > 0 && left == 0) {
-                match one.need.reach(store)?.waits_for() {
+                match one.need.reach(store)? {
                     Some(page) if !one.had.contains(&page) => one.page = page,
                     Some(_) | None => continue,
                 }

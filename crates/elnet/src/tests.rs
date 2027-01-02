@@ -723,3 +723,15 @@ fn both_sides_share_the_best_version_of_eth_and_snap_after_it() {
     assert_eq!(shared(&[69, 70, 71], offered, &[(b"eth", 68), (b"et", 69), (b"ethh", 69), (b"snap", 1)]), (None, None));
     assert_eq!(shared(&[69], offered, &[]), (None, None));
 }
+
+#[test]
+fn a_message_for_another_network_ends_the_wait() {
+    let mut node = Node::new(config(77)).unwrap();
+    let (near, far) = std::os::unix::net::UnixStream::pair().unwrap();
+    let beside = [sys::net::pollfd(std::os::fd::AsRawFd::as_raw_fd(&near), sys::numbers::POLLIN)];
+    node.poll_beside(0, &beside).unwrap();
+    std::io::Write::write_all(&mut &far, b"block").unwrap();
+    let began = now();
+    node.poll_beside(DEADLINE_MS as i32, &beside).unwrap();
+    assert!(now() - began < DEADLINE_MS / 2);
+}

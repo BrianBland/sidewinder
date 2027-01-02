@@ -81,6 +81,8 @@ Measured on 20,480 mainnet blocks from April 2024, workers executing in strides:
 
 **Stopping.** SIGINT and SIGTERM are blocked and polled once per turn of the loop; the node leaves the loop, saves its state and ends with 0. A second signal kills it. It ends with 1 when it could not start or go on, for instance for lack of disk, and with 3 when it stopped at a block it cannot reproduce: starting it again would end at the same block.
 
+The gossip network has a thread of its own (`tools/node/gossip.rs`). It hands a block to the main thread as soon as the message is unpacked, and checks the signature while the main thread decodes the block and computes its transaction root and hash. Execution starts once the signature holds. Meanwhile the workers recover the senders of the transactions in batches and hash the leaves of the transaction tree, and the kernel thread that sends the page requests is woken. The message goes on to other peers only after the signature, the block hash and the version rules have been checked, and that runs beside the execution.
+
 While the head is 4,096 blocks or more behind (`FAR_GOSSIP`), gossip blocks are not kept; the highest number seen stands in as the proven tip. L1 derivation starts only within that distance of the tip.
 
 ### As a service

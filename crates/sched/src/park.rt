@@ -25,6 +25,7 @@ pub use crate::key::Key;
 
 pub type Place = (Address, Option<[u64; 4]>);
 use crate::lock::locked;
+use crate::lock::try_locked;
 use crate::memory::shard_of;
 use crate::state::StateReader;
 use crate::state::Manner;
@@ -34,16 +35,17 @@ const PARK_SHARDS: usize = 64;
 const LOAN_STRIPES: usize = 8;
 const IMAGE_SHARDS: usize = 16;
 const IMAGE_BYTES: usize = 512 << 20;
-const WORKER_SPIN: u32 = 1 << 12;
+const WORKER_SPIN: u32 = 1 << 16;
 const AHEAD_SPIN: u32 = 1 << 15;
 const ASK_AGAIN_NANOS: u64 = 1_000_000_000;
 const NO_CUTOFF: u64 = u64::MAX;
-const SERVE_SPIN: u32 = 1 << 12;
+const SERVE_SPIN: u32 = 1 << 16;
 const SETTLE_SPIN: u32 = 1 << 5;
 const SETTLE_SLICE: usize = 8;
 const MOST_HINTS: usize = 2048;
 const FOLLOW_LIMIT: u32 = 4;
 const HINT_SLICE: usize = 4;
+const WRITTEN_SLICE: usize = 16;
 
 pub enum Read<T> {
     Ready(T),
@@ -606,8 +608,10 @@ impl Parked {
     {
         let mut queue = locked(&self.queue);
         let told = change(&mut queue);
+        let asleep = queue.asleep;
         self.posted.fetch_add(1, Ordering::Release);
-        if queue.asleep {
+        drop(queue);
+        if asleep {
             self.ring.notify_one();
         }
         told
@@ -693,7 +697,7 @@ impl Parked {
         let moved = calm && idle();
         if calm && !moved {
             let mut queue = locked(&self.queue);
-            while !queue.nudged && queue.keys.is_empty() && queue.hints.is_empty() && queue.left < workers {
+            while !queue.nudged && queue.keys.is_empty() && queue.hints.is_empty() && queue.written.is_empty() && queue.left < workers {
                 queue.asleep = true;
                 queue = match self.ring.wait(queue) {
                     Ok(guard) => guard,
@@ -711,7 +715,7 @@ impl Parked {
         let mut waiting: Vec<(Key, u64)> = Vec::new();
         let mut fresh: Vec<Key> = Vec::new();
         let mut hints: VecDeque<Key> = VecDeque::new();
-        let mut written: Vec<Place> = Vec::new();
+        let (mut told, mut written): (Vec<Place>, Vec<Place>) = (Vec::new(), Vec::new());
         let mut reported: HashSet<Place> = HashSet::default();
         let mut arrived: Vec<u64> = Vec::new();
         let mut landed = false;
@@ -722,15 +726,15 @@ impl Parked {
             if waiting.is_empty() && hints.is_empty() && !chores && self.rest(seen, workers, idle) {
                 continue;
             }
-            let gone = {
-                let mut queue = locked(&self.queue);
+            let gone = try_locked(&self.queue).is_some_and(|mut queue| {
                 queue.nudged = false;
                 seen = self.posted.load(Ordering::Acquire);
                 fresh.append(&mut queue.keys);
                 hints.extend(queue.hints.drain(..));
-                written.extend(queue.written.drain(..).filter(|place| reported.insert(*place)));
+                told.append(&mut queue.written);
                 queue.left >= workers
-            };
+            });
+            written.extend(told.drain(..).filter(|place| reported.insert(*place)));
             if gone {
                 let mut source = source.borrow_mut();
                 source.written(written.as_slice());
@@ -769,7 +773,9 @@ impl Parked {
                 }
             }
             if !urgent {
-                source.written(written.split_off(written.len().saturating_sub(HINT_SLICE)).as_slice());
+                let later = written.split_off(written.len().min(WRITTEN_SLICE));
+                source.written(written.as_slice());
+                written = later;
                 chores = source.chores() || !written.is_empty();
             }
         }
@@ -782,8 +788,11 @@ impl Parked {
         queue.left = 0;
     }
 
-    fn lend<S: Source>(&self, source: &mut S)
+    pub(crate) fn lend<S: Source>(&self, source: &mut S)
     {
+        if self.lending.load(Ordering::Acquire) {
+            return;
+        }
         if let Some(lens) = source.lend() {
             let mut loans = locked(&self.loans);
             while loans.len() < LOAN_STRIPES {
@@ -862,10 +871,20 @@ impl StateReader for Parked {
         self.tell(|queue| {
             for write in speculation.writes.iter() {
                 queue.written.push((write.address, None));
-                queue.written.extend(write.storage.iter().map(|slot| (write.address, Some(slot.key.0))));
             }
             queue.written.extend(speculation.credits.iter().map(|(address, _)| (*address, None)));
         });
+    }
+
+    fn will_write(&self, address: &Address, slot: &U256)
+    {
+        self.tell(|queue| queue.written.extend([(*address, None), (*address, Some(slot.0))]));
+    }
+
+    fn will_pay(&self, address: &Address)
+    {
+        self.tell(|queue| queue.written.push((*address, None)));
+        self.hint(&Key::Account(*address));
     }
 
     fn leave(&self)

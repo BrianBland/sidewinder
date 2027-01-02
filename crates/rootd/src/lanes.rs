@@ -171,6 +171,16 @@ pub enum Kept {
     Cells { trie: u32, generation: u32 },
 }
 
+impl Kept {
+    pub fn fan_key(&self, owner: &[u8; 32], depth: usize, cell: usize) -> Option<CellKey> {
+        match self {
+            Kept::Never => None,
+            Kept::Whole => Some(*owner),
+            Kept::Cells { trie, generation } => Some(cell_key(*trie, *generation, depth, cell)),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Site {
     pub span: Span,
@@ -192,11 +202,7 @@ pub struct Part<'a, V: Kind> {
 
 impl<V: Kind> Part<'_, V> {
     pub fn fan_key(&self, cell: usize) -> Option<CellKey> {
-        match self.kept {
-            Kept::Never => None,
-            Kept::Whole => Some(self.owner),
-            Kept::Cells { trie, generation } => Some(cell_key(trie, generation, self.depth, cell)),
-        }
+        self.kept.fan_key(&self.owner, self.depth, cell)
     }
 
     fn sites(&self, held: bool, span: &Span) -> Vec<Site> {
@@ -572,7 +578,7 @@ impl<V: Kind> Bench<'_, '_, '_, '_, V> {
         let mut asks: Vec<Ask> = Vec::new();
         for (to, (climb, part)) in climbs.iter_mut().zip(owners).enumerate() {
             let job = self.parts.get(*part).ok_or(Error::Corrupt)?;
-            asks.extend(climb.hangs.drain(..).map(|hang| Ask { part: *part, to, at: hang.at, site: job.site(hang.cell, job.depth), base: hang.base }));
+            asks.extend(std::mem::take(&mut climb.hangs).into_iter().map(|hang| Ask { part: *part, to, at: hang.at, site: job.site(hang.cell, job.depth), base: hang.base }));
         }
         if asks.is_empty() {
             return Ok(());

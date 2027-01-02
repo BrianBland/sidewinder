@@ -1145,7 +1145,9 @@ impl<D: Database> Journal<D> {
         }
     {
         let slot = self.slot_position(account, key);
-        self.sstore_at(account, slot, value)
+        let state = self.sstore_at(account, slot, value);
+        self.announce(account, slot, &state, value);
+        state
     }
 
     #[inline(always)]
@@ -1163,6 +1165,19 @@ impl<D: Database> Journal<D> {
         ensures kept { specs.Kept self.old.reads self.old.world self.new.reads self.new.world }
     {
         self.world.sstore(account, slot, value)
+    }
+
+    #[inline(always)]
+    pub fn announce(&self, account: usize, slot: usize, state: &SstoreState, value: U256)
+        spec { λ run. partial (λ call _ _ _ _ _. panics_only_if (bounds-panic call)) requires run ensures }
+    {
+        if gas::same_word(state.present, state.original) && !gas::same_word(state.present, value) {
+            if let Some(owner) = self.world.accounts().get(account) {
+                if let Some(slot) = owner.slots.get(slot) {
+                    self.db.will_write(&owner.address, &slot.key);
+                }
+            }
+        }
     }
 
     pub fn tload(&self, address: &Address, key: U256) -> U256

@@ -45,12 +45,14 @@ mod engine;
 #[cfg(engine_fixtures)]
 mod engine_fixtures;
 mod ethereum;
+mod gossip;
 mod ground;
 mod guide;
 mod halt;
 mod archive;
 mod past;
 mod peers;
+mod place;
 mod pool;
 mod history;
 mod keeper;
@@ -105,6 +107,7 @@ use node::BlockReport;
 use node::ExecHeader;
 use u256::U256;
 
+use gossip::{Gossip, Word};
 use guide::{Guide, Shelf, View};
 use halt::OrStop;
 use run::*;
@@ -132,41 +135,13 @@ const MESSAGE_PASSER: Address = [0x42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 const STRIDE_SPARES: usize = 1 << 16;
 const STRIDE_GRAIN: usize = 1024;
 
-type Book = keyed::HashMap<([u8; 4], u16), (clnet::PeerId, u64)>;
-
-fn book_load(path: &str) -> Book {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
-    text.lines().filter_map(known_peer).map(|(place, peer, score)| (place, (peer, score / 2))).collect()
-}
-
-fn book_ranked(book: &Book) -> Vec<(([u8; 4], u16), clnet::PeerId, u64)> {
-    let mut ranked: Vec<(([u8; 4], u16), clnet::PeerId, u64)> = book.iter().map(|(key, value)| (*key, value.0, value.1)).collect();
-    ranked.sort_by(|left, right| right.2.cmp(&left.2).then(left.0.cmp(&right.0)));
-    ranked.truncate(32);
-    ranked
-}
-
-fn book_save(path: &str, book: &Book) {
-    let mut text = String::new();
-    for ((ip, port), peer, score) in book_ranked(book) {
-        if score > 0 {
-            text.push_str(&format!("{}.{}.{}.{} {} {} {}\n", ip[0], ip[1], ip[2], ip[3], port, hex(&peer.0), score));
-        }
-    }
-    let _ = write_atomic(path, text.as_bytes());
-}
-
-fn known_peer(line: &str) -> Option<(([u8; 4], u16), clnet::PeerId, u64)> {
-    let mut fields = line.split(' ');
-    let (address, port, raw, score) = (fields.next()?, fields.next()?, fields.next()?, fields.next()?);
-    if fields.next().is_some() {
-        return None;
-    }
-    let peer = clnet::PeerId(bytes_of(raw)?.try_into().ok()?);
-    Some(((address.parse::<std::net::Ipv4Addr>().ok()?.octets(), port.parse().ok()?), peer, score.parse().ok()?))
-}
-
 #[derive(Clone)]
+enum Signers {
+    Unasked,
+    Asked(std::sync::Arc<node::Signers>),
+    Rolled(std::sync::Arc<executor::Roll>),
+}
+
 struct Item {
     number: u64,
     hash: B256,
@@ -178,12 +153,16 @@ struct Item {
     slot_ms: u64,
     vouched: bool,
     supplier: u64,
-    signers: Option<std::sync::Arc<node::Signers>>,
+    signers: Signers,
 }
 
 impl Item {
     fn senders(&self) -> Option<Vec<Address>> {
-        self.signers.as_ref()?.ready()
+        match &self.signers {
+            Signers::Unasked => None,
+            Signers::Asked(signers) => signers.ready(),
+            Signers::Rolled(roll) => (0..roll.len()).map(|index| roll.sender(index)).collect(),
+        }
     }
 }
 
@@ -275,7 +254,7 @@ fn derived_block(run: &mut CoilRun, chain: &chainspec::ChainConfig, parent: &der
         slot_ms: 0,
         vouched: true,
         supplier: 0,
-        signers: None,
+        signers: Signers::Unasked,
     }))
 }
 
@@ -486,7 +465,7 @@ fn base_main(mut base: options::Base) {
         options::Goal::Follow => {
             base.shared.knobs.undo_blocks.get_or_insert(FOLLOWER_UNDO_BLOCKS);
             let access = open_l1(&base, origin.chain);
-            let gossip = Gossip::open(&base, origin.chain);
+            let gossip = Gossip::start(&base, origin.chain);
             sync_base(&base, origin, Some(gossip), access, u64::MAX);
         }
     }
@@ -707,108 +686,13 @@ struct Totals {
     strided: u64,
 }
 
-struct Gossip {
-    reactor: clnet::reactor::Reactor,
-    book: Book,
-    path: String,
-    connections: HashMap<u64, (([u8; 4], u16), clnet::PeerId)>,
-    agents: HashMap<u64, String>,
-    clock_doubted_at: Option<u64>,
-    saved_at: u64,
-    received: u64,
-    unusable: u64,
-}
-
-impl Gossip {
-    fn open(base: &options::Base, chain: &chainspec::ChainConfig) -> Self {
-        let mut config = if chain.chain_id == elnet::networks::BASE_SEPOLIA_CHAIN_ID {
-            clnet::Config::base_sepolia()
-        } else {
-            clnet::Config::base_mainnet()
-        };
-        if chain.chain_id != config.chain_id {
-            config = clnet::Config::new(chain.chain_id, chain.unsafe_block_signer.unwrap_or_default(), Vec::new());
-        }
-        if let Some(signer) = base.tuning.unsafe_signer {
-            config.unsafe_signer = signer;
-        }
-        let mut cl = clnet::Node::new(config, &random()).or_stop("consensus peers");
-        for peer in &base.tuning.cl_peers {
-            cl.swarm.add_static_peer(None, peer.ip().octets(), peer.port());
-        }
-        let path = beside(&base.shared.home, "clbook");
-        let book = book_load(&path);
-        let ranked = book_ranked(&book);
-        for ((ip, port), peer, _) in &ranked {
-            cl.swarm.add_static_peer(Some(*peer), *ip, *port);
-        }
-        println!("I	cl_book	loaded={}", ranked.len());
-        let reactor = clnet::reactor::Reactor::new(cl, ([0, 0, 0, 0], 0), None).or_stop("consensus sockets");
-        Self { reactor, book, path, connections: HashMap::default(), agents: HashMap::default(), clock_doubted_at: None, saved_at: 0, received: 0, unusable: 0 }
-    }
-
-    fn event(&mut self, event: clnet::Event) -> Option<clnet::Block> {
-        match event {
-            clnet::Event::Peer(clnet::swarm::Event::PeerClosed { conn, reason, established, received_bytes }) => {
-                let agent = self.agents.remove(&conn).unwrap_or_default();
-                if established {
-                    println!("I	cl_closed	{}	{:?}	received={}	agent={}", conn, reason, received_bytes, agent);
-                }
-                self.connections.remove(&conn);
-            }
-            clnet::Event::Peer(clnet::swarm::Event::PeerConnected { conn, peer, ip, port, outbound: true }) => {
-                self.connections.insert(conn, ((ip, port), peer));
-            }
-            clnet::Event::Peer(clnet::swarm::Event::PeerIdentified { conn, agent, gossip }) => {
-                self.agents.insert(conn, format!("{}{}", String::from_utf8_lossy(&agent), if gossip { "" } else { " nogossip" }));
-            }
-            clnet::Event::Block(block) => {
-                self.received += 1;
-                self.note_clock(&block);
-                if let Some((key, peer)) = self.connections.get(&block.conn) {
-                    let entry = self.book.entry(*key).or_insert((*peer, 0));
-                    entry.0 = *peer;
-                    entry.1 += 1;
-                }
-                return Some(block);
-            }
-            clnet::Event::Peer(clnet::swarm::Event::PeerConnected { outbound: false, .. }) | clnet::Event::Rejected { .. } | clnet::Event::Ignored { .. } => {}
-        }
-        None
-    }
-
-    fn note_clock(&mut self, block: &clnet::Block) {
-        let now = now_ns();
-        if block.timely || self.clock_doubted_at.is_some_and(|at| now - at <= 60_000_000_000) {
-            return;
-        }
-        self.clock_doubted_at = Some(now);
-        let apart = block.timestamp as i128 - block.received_wall_ms as i128 / 1000;
-        news!("E	clock	signed block {} is {} s {} this machine's clock: the clock is wrong, or a peer replays old blocks", block.number, apart.unsigned_abs(), if apart < 0 { "behind" } else { "ahead of" });
-    }
-
-    fn report(&mut self, now: u64) {
-        let node = &self.reactor.node().swarm;
-        let stats = node.stats();
-        metrics::gossip(node.established_count(), self.received);
-        if !self.path.is_empty() && now.saturating_sub(self.saved_at) >= 60_000_000_000 {
-            self.saved_at = now;
-            self.save();
-        }
-        println!("C	gossip={}	cl_established={}	cl_conns={}	messages={}	fresh={}	accepted={}	closed={}	dials={}	dial_fail={}", self.received, node.established_count(), node.connection_count(), stats.messages, stats.fresh_messages, stats.accepted, stats.closed_established, stats.dials, stats.dial_failures);
-    }
-
-    fn save(&self) {
-        book_save(&self.path, &self.book);
-    }
-}
-
 struct SyncNode {
     halted: Option<String>,
     chain: &'static chainspec::ChainConfig,
     run: CoilRun,
     net: Node,
     gossip: Option<Gossip>,
+    doubtful: Vec<(clnet::Block, Option<follow::GossipBlock>)>,
     rpc: Option<rpc_service::RpcService>,
     keeper: keeper::Keeper,
     guide: Guide,
@@ -835,6 +719,7 @@ struct SyncNode {
 
 fn sync_base(base: &options::Base, mut origin: BaseOrigin, gossip: Option<Gossip>, access: Option<std::sync::Arc<l1_net::Net>>, end: u64) {
     let tuning = &base.tuning;
+    place::take();
     let mut run = open_base(base, &origin);
     let config = base_service(base, &base.shared.sizes);
     let shelves = origin.restore_history(&mut run, config.as_ref());
@@ -851,7 +736,7 @@ fn sync_base(base: &options::Base, mut origin: BaseOrigin, gossip: Option<Gossip
     run.store.keep_spares(STRIDE_SPARES);
     run.store.share_strides(run.parallel, STRIDE_GRAIN);
     let node = SyncNode {
-        halted: None, chain, run, net, gossip, rpc, keeper, guide, queue,
+        halted: None, chain, run, net, gossip, doubtful: Vec::new(), rpc, keeper, guide, queue,
         pending: Shelf::new(node::Recovery::new(RECOVERY_THREADS)),
         duration_ms: tuning.duration_ms, first_word_s: tuning.first_word_s,
         start: head.number, head, above: None, first: None, end, last: 0,
@@ -911,18 +796,12 @@ impl SyncNode {
     fn receive(&mut self) {
         let timeout = self.wait_time();
         self.run.save_step();
-        if let Err(error) = self.net.poll(timeout) {
+        let beside = self.gossip.as_ref().map_or(Vec::new(), Gossip::watched);
+        if let Err(error) = self.net.poll_beside(timeout, &beside) {
             poll_failed(&mut self.poll_failed_at, error);
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        if let Some(gossip) = self.gossip.as_mut() {
-            gossip.reactor.run_once(0);
-            let events = gossip.reactor.take_events();
-            let blocks: Vec<clnet::Block> = events.into_iter().filter_map(|event| gossip.event(event)).collect();
-            for block in blocks {
-                self.receive_gossip(block);
-            }
-        }
+        self.hear();
         for event in self.net.take_events() {
             match event {
                 Event::Status { verdict: Ok(()), .. } => self.statuses += 1,
@@ -940,14 +819,36 @@ impl SyncNode {
         }
     }
 
+    fn hear(&mut self) {
+        while let Some(word) = self.gossip.as_mut().and_then(|gossip| gossip.next(if self.doubtful.is_empty() { 0 } else { gossip::VERDICT_NS })) {
+            match word {
+                Word::Heard(block) => {
+                    let wanted = block.number > self.head.number && block.number < self.next().saturating_add(FAR_GOSSIP);
+                    let read = wanted.then(|| follow::block_from_envelope(payload::Version::V4, &block.envelope, |roll| self.run.sign(roll))).flatten();
+                    self.doubtful.push((block, read));
+                }
+                Word::Signed(hash) => {
+                    if let Some(at) = self.doubtful.iter().position(|(block, _)| block.hash == hash) {
+                        let (block, read) = self.doubtful.remove(at);
+                        self.receive_gossip(block, read);
+                    }
+                }
+                Word::Refused(hash) => {
+                    for (_, read) in self.doubtful.extract_if(.., |(block, _)| block.hash == hash) {
+                        if let Some(read) = read {
+                            read.roll.dismiss();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn wait_time(&mut self) -> i32 {
         if !self.pending.is_empty() || self.run.idle() {
             return 0;
         }
-        if self.keeper.building() {
-            return 1;
-        }
-        if self.gossip.is_some() { 5 } else { 20 }
+        if self.keeper.building() { 1 } else { 20 }
     }
 
     fn receive_block(&mut self, block: elnet::Block) {
@@ -955,14 +856,14 @@ impl SyncNode {
         let item = Item {
             number: block.number, hash: block.hash, parent_hash: block.parent, header: block.header,
             body: std::sync::Arc::new(block.body), transaction_count: block.transaction_count,
-            received_ms: 0, slot_ms: 0, vouched: self.guide.vouched(), supplier: block.supplier, signers: None,
+            received_ms: 0, slot_ms: 0, vouched: self.guide.vouched(), supplier: block.supplier, signers: Signers::Unasked,
         };
         if let Some(item) = self.guide.keep(item) {
             self.pending.put(item);
         }
     }
 
-    fn receive_gossip(&mut self, gossip: clnet::Block) {
+    fn receive_gossip(&mut self, gossip: clnet::Block, read: Option<follow::GossipBlock>) {
         if gossip.number <= self.head.number {
             if gossip.number > self.guide.signed() {
                 match self.keeper.ours(&self.run, gossip.number) {
@@ -975,23 +876,20 @@ impl SyncNode {
             }
             return;
         }
-        let Some(block) = follow::block_from_envelope(payload::Version::V4, &gossip.envelope) else {
-            if let Some(gossip) = self.gossip.as_mut() {
-                gossip.unusable += 1;
-            }
+        if gossip.number >= self.next().saturating_add(FAR_GOSSIP) {
+            self.far = Some((gossip.number, gossip.hash));
+            return;
+        }
+        let Some(block) = read else {
             println!("I	gossip_unusable	{}", gossip.number);
             return;
         };
-        if block.number >= self.next().saturating_add(FAR_GOSSIP) {
-            self.far = Some((block.number, block.hash));
-            return;
-        }
         self.pending.put(Item {
             number: block.number, hash: block.hash, parent_hash: block.parent_hash, header: block.header,
             body: std::sync::Arc::new(block.body), transaction_count: gossip.transaction_count,
             received_ms: gossip.received_wall_ms,
             slot_ms: gossip.timestamp.saturating_mul(1000) + gossip.millis_part.unwrap_or(0) as u64,
-            vouched: true, supplier: 0, signers: None,
+            vouched: true, supplier: 0, signers: Signers::Rolled(block.roll),
         });
     }
 
@@ -1270,10 +1168,14 @@ impl SyncNode {
     }
 
     fn execute_one(&mut self, block: Item, header: ExecHeader) -> bool {
-        let senders = block.senders();
         let began = now_ns();
+        let recovered = if let Signers::Rolled(_) = block.signers { None } else { block.senders() };
+        let senders = match &block.signers {
+            Signers::Rolled(roll) => Senders::Arriving(roll),
+            Signers::Asked(_) | Signers::Unasked => Senders::of(recovered.as_deref()),
+        };
         let running = self.rpc.as_ref().map(rpc_service::RpcService::block_running);
-        let checked = coil_block(&mut self.run, self.chain, &header, &block, Senders::of(senders.as_deref()));
+        let checked = coil_block(&mut self.run, self.chain, &header, &block, senders);
         drop(running);
         let (report, diff) = match checked {
             Ok(done) => done,
@@ -1286,6 +1188,7 @@ impl SyncNode {
         self.totals.exec_nanos += spent;
         self.accept(&block, &header, report.transactions, spent);
         let receipts = chain::receipts_of(report.receipts);
+        let senders = recovered.or_else(|| block.senders());
         self.commit_rpc(vec![committed_block(block, header, receipts, senders, follow::tail::BlockChanges::new(diff))]);
         true
     }
@@ -1336,16 +1239,13 @@ impl SyncNode {
         say::status(|| format!("block {} of {}, {:.1} blocks/s, {:.0} Mgas/s, {} peers{}, {} s behind the clock, {} MB",
             say::grouped(self.head.number), say::grouped(tip.max(self.head.number)),
             (totals.blocks - blocks) as f64 / seconds, (totals.gas - gas) as f64 / 1e6 / seconds, stats.ready,
-            self.gossip.as_ref().map_or(String::new(), |gossip| format!(" and {} for new blocks", gossip.reactor.node().swarm.established_count())),
+            self.gossip.as_ref().map_or(String::new(), |gossip| format!(" and {} for new blocks", gossip.peers())),
             unix_seconds().saturating_sub(self.head.time), metrics::resident_bytes().unwrap_or(0) >> 20));
         println!("P	t_ms={}	peers={}	peer_latest={}	fetched={}	queued={}	verified={}	head={}	hash=0x{}	exec_s={:.1}	mgas={:.1}	resident_mb={}",
             (now - self.started) / 1_000_000, stats.ready, tip, totals.fetched,
             self.pending.len(), totals.blocks, self.head.number, hex(&self.head.hash),
             totals.exec_nanos as f64 / 1e9, totals.gas as f64 / 1e6, metrics::resident_bytes().unwrap_or(0) >> 20);
         report_engine();
-        if let Some(gossip) = self.gossip.as_mut() {
-            gossip.report(now);
-        }
     }
 
     fn shutdown(mut self) {
@@ -1358,7 +1258,7 @@ impl SyncNode {
         self.run.close();
         report_engine();
         if let Some(gossip) = self.gossip {
-            gossip.save();
+            gossip.stop();
         }
         if let Some(svc) = self.rpc {
             svc.shutdown();

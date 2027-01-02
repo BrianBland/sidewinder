@@ -7,8 +7,10 @@ use crate::swarm::Pace;
 use crate::swarm::Machine;
 use crate::swarm::SwarmOf;
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use discv5::Enr;
+use gossipsub::MessageId;
 use gossipsub::PublishError;
 use gossipsub::Validation;
 use keyops::KeyOps;
@@ -92,7 +94,16 @@ pub struct Block {
     pub gas_used: u64,
     pub received_wall_ms: u64,
     pub timely: bool,
-    pub envelope: Vec<u8>,
+    pub envelope: Arc<Vec<u8>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Doubtful {
+    pub block: Block,
+    id: MessageId,
+    topic: Vec<u8>,
+    data: Vec<u8>,
+    now: Now,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,6 +135,7 @@ pub struct NodeOf<K: KeyOps> {
     pub topic: Vec<u8>,
     heights: VecDeque<Height>,
     newest_signed: u64,
+    doubtful: VecDeque<Doubtful>,
     events: Vec<Event>,
 }
 
@@ -141,7 +153,7 @@ impl<K: KeyOps> NodeOf<K> {
         let mut topic: Vec<u8> = Vec::new();
         payload::topic(Version::V4, config.chain_id, &mut topic);
         swarm.subscribe(topic.as_slice(), 0);
-        Some(NodeOf { chain_id: config.chain_id, unsafe_signer: config.unsafe_signer, swarm, topic, heights: VecDeque::new(), newest_signed: 0, events: Vec::new() })
+        Some(NodeOf { chain_id: config.chain_id, unsafe_signer: config.unsafe_signer, swarm, topic, heights: VecDeque::new(), newest_signed: 0, doubtful: VecDeque::new(), events: Vec::new() })
     }
 
     fn collect(&mut self) {
@@ -149,25 +161,61 @@ impl<K: KeyOps> NodeOf<K> {
     }
 
     pub fn take_events(&mut self) -> Vec<Event> {
+        self.settle();
         self.collect();
         core::mem::take(&mut self.events)
     }
 
     fn on_rpc(&mut self, conn: u64, body: &[u8], now: Now) {
         for heard in self.swarm.read_rpc(conn, body, now) {
-            let verdict = self.validate(conn, heard.topic, heard.plain, now);
-            self.collect();
-            let (event, outcome) = match verdict {
-                Verdict::Take(block) => {
-                    let outcome = if block.timely { Validation::Accept } else { Validation::Ignore };
-                    (Event::Block(block), outcome)
-                }
-                Verdict::Reject(error) => (Event::Rejected { conn, error }, Validation::Reject),
-                Verdict::Ignore(reason) => (Event::Ignored { conn, reason }, Validation::Ignore),
-            };
-            self.swarm.stats.accepted = self.swarm.stats.accepted.wrapping_add((outcome == Validation::Accept) as u64);
-            self.events.push(event);
-            self.swarm.report(&heard.id, heard.topic, heard.data, outcome, now);
+            match self.read(conn, heard.topic, heard.plain, now) {
+                Ok(block) => self.doubtful.push_back(Doubtful { block, id: heard.id, topic: heard.topic.to_vec(), data: heard.data.to_vec(), now }),
+                Err(verdict) => self.rule(conn, verdict, &heard.id, heard.topic, heard.data, now),
+            }
+        }
+    }
+
+    fn rule(&mut self, conn: u64, verdict: Verdict, id: &MessageId, topic: &[u8], data: &[u8], now: Now) {
+        self.collect();
+        let (event, outcome) = match verdict {
+            Verdict::Take(block) => {
+                let outcome = if block.timely { Validation::Accept } else { Validation::Ignore };
+                (Event::Block(block), outcome)
+            }
+            Verdict::Reject(error) => (Event::Rejected { conn, error }, Validation::Reject),
+            Verdict::Ignore(reason) => (Event::Ignored { conn, reason }, Validation::Ignore),
+        };
+        self.swarm.stats.accepted = self.swarm.stats.accepted.wrapping_add((outcome == Validation::Accept) as u64);
+        self.events.push(event);
+        self.swarm.report(id, topic, data, outcome, now);
+    }
+
+    pub fn next_heard(&mut self) -> Option<Doubtful> {
+        while let Some(doubtful) = self.doubtful.pop_front() {
+            let Some(reason) = self.heard(doubtful.block.number, &doubtful.block.hash) else { return Some(doubtful) };
+            self.finish(&doubtful, Verdict::Ignore(reason));
+        }
+        None
+    }
+
+    pub fn check_signer(&self, block: &Block) -> Result<(), payload::Error> {
+        Envelope::decode(Version::V4, &block.envelope)?.check_signer_by::<K>(self.chain_id, &self.unsafe_signer)
+    }
+
+    pub fn judge(&mut self, doubtful: &Doubtful, signed: Result<(), payload::Error>) {
+        let verdict = self.weigh(&doubtful.block, signed);
+        self.finish(doubtful, verdict);
+    }
+
+    fn finish(&mut self, doubtful: &Doubtful, verdict: Verdict) {
+        self.rule(doubtful.block.conn, verdict, &doubtful.id, &doubtful.topic, &doubtful.data, doubtful.now);
+        self.swarm.route_gossip();
+    }
+
+    fn settle(&mut self) {
+        while let Some(doubtful) = self.next_heard() {
+            let signed = self.check_signer(&doubtful.block);
+            self.judge(&doubtful, signed);
         }
     }
 
@@ -190,46 +238,45 @@ impl<K: KeyOps> NodeOf<K> {
         self.heights.push_back(Height { number, hashes: vec![hash] });
     }
 
-    pub(crate) fn validate(&mut self, conn: u64, topic: &[u8], plain: Option<Vec<u8>>, now: Now) -> Verdict {
+    pub(crate) fn read(&self, conn: u64, topic: &[u8], plain: Option<Vec<u8>>, now: Now) -> Result<Block, Verdict> {
         if self.topic.as_slice() != topic {
-            return Verdict::Reject(payload::Error::EnvelopeTooShort);
+            return Err(Verdict::Reject(payload::Error::EnvelopeTooShort));
         }
-        let Some(plain) = plain else { return Verdict::Reject(payload::Error::DecompressedTooLarge) };
-        let envelope = match Envelope::decode(Version::V4, &plain) {
-            Ok(envelope) => envelope,
-            Err(error) => return Verdict::Reject(error),
-        };
+        let Some(plain) = plain else { return Err(Verdict::Reject(payload::Error::DecompressedTooLarge)) };
+        let envelope = Envelope::decode(Version::V4, &plain).map_err(Verdict::Reject)?;
         let timestamp = envelope.payload.timestamp();
         let wall_seconds = now.wall_ms / 1000;
         let number = envelope.payload.block_number();
         let hash = envelope.payload.block_hash();
         if let Some(reason) = self.heard(number, &hash) {
-            return Verdict::Ignore(reason);
+            return Err(Verdict::Ignore(reason));
         }
         let too_old = timestamp.saturating_add(MAX_BLOCK_AGE_SECONDS) < wall_seconds;
         let too_new = timestamp > wall_seconds.saturating_add(MAX_BLOCK_FUTURE_SECONDS);
         if (too_old || too_new) && timestamp <= self.newest_signed {
-            return Verdict::Ignore(if too_old { IgnoreReason::TooOld } else { IgnoreReason::TooNew });
+            return Err(Verdict::Ignore(if too_old { IgnoreReason::TooOld } else { IgnoreReason::TooNew }));
         }
-        let da_footprint_active = chainspec::chain_config_by_id(self.chain_id).is_none_or(|chain| chain.is_feature_active(chainspec::Feature::DaFootprint, timestamp));
-        if let Err(error) = envelope.validate_by::<K>(self.chain_id, &self.unsafe_signer, da_footprint_active) {
+        let parent_hash = envelope.payload.parent_hash();
+        let millis_part = base_time_millis_part(&envelope);
+        let transaction_count = envelope.payload.transaction_count();
+        let gas_used = envelope.payload.gas_used();
+        Ok(Block { conn, number, hash, parent_hash, timestamp, millis_part, transaction_count, gas_used, received_wall_ms: now.wall_ms, timely: !too_old && !too_new, envelope: Arc::new(plain) })
+    }
+
+    fn check_contents(&self, block: &Block) -> Result<(), payload::Error> {
+        let envelope = Envelope::decode(Version::V4, &block.envelope)?;
+        envelope.check_block_hash()?;
+        let chain = chainspec::chain_config_by_id(self.chain_id);
+        envelope.payload.check_version_rules(chain.is_none_or(|chain| chain.is_feature_active(chainspec::Feature::DaFootprint, block.timestamp)))
+    }
+
+    pub(crate) fn weigh(&mut self, block: &Block, signed: Result<(), payload::Error>) -> Verdict {
+        if let Err(error) = signed.and_then(|()| self.check_contents(block)) {
             return Verdict::Reject(error);
         }
-        self.remember(number, hash);
-        self.newest_signed = self.newest_signed.max(timestamp);
-        Verdict::Take(Block {
-            conn,
-            number,
-            hash,
-            parent_hash: envelope.payload.parent_hash(),
-            timestamp,
-            millis_part: base_time_millis_part(&envelope),
-            transaction_count: envelope.payload.transaction_count(),
-            gas_used: envelope.payload.gas_used(),
-            received_wall_ms: now.wall_ms,
-            timely: !too_old && !too_new,
-            envelope: plain,
-        })
+        self.remember(block.number, block.hash);
+        self.newest_signed = self.newest_signed.max(block.timestamp);
+        Verdict::Take(block.clone())
     }
 
     pub fn publish(&mut self, topic: &[u8], compressed: &[u8], now: Now) -> Result<usize, PublishError> {
@@ -246,6 +293,7 @@ impl<K: KeyOps> Machine for NodeOf<K> {
     }
 
     fn step(&mut self, now: Now) {
+        self.settle();
         self.swarm.tick(now);
     }
 

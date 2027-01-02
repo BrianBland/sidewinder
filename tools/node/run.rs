@@ -298,6 +298,7 @@ fn store_config(shared: &Shared) -> coil::Config {
         config.checkpoint_dirty_pages = knobs.checkpoint_pages;
     }
     config.backing = sysraw::PageBacking::Transparent;
+    config.aside = crate::place::aside;
     config
 }
 
@@ -383,7 +384,7 @@ impl CoilRun {
             recent,
             saver,
             changes: coil::ChangeSet::new(),
-            behind: false,
+            behind: true,
             phase: BlockTime::default(),
             codes: node::CodeCache::new(CODE_CACHE),
             parallel,
@@ -415,6 +416,11 @@ impl CoilRun {
         self.scrubber = Some(follow::Scrubber::new().expect("the scrub needs a thread"));
     }
 
+    pub fn sign(&mut self, roll: &Arc<executor::Roll>) {
+        self.crew.sign(self.parallel, roll);
+        self.store.wake().or_stop("waking the store's ring");
+    }
+
     pub fn idle(&mut self) -> bool {
         self.save_step();
         self.store.filter_step().or_stop("building a filter");
@@ -437,10 +443,11 @@ impl CoilRun {
 }
 
 const SCRUB_WINDOW_NS: u64 = 120_000_000;
+const SCRUB_PASS_NS: u64 = 86_400_000_000_000;
 
 fn scrub_step(run: &mut CoilRun) -> bool {
     let Some(scrubber) = run.scrubber.as_mut() else { return false };
-    let stepped = now_ns().saturating_sub(run.committed_at) < SCRUB_WINDOW_NS && !scrubber.busy(4);
+    let stepped = now_ns().saturating_sub(run.committed_at) < SCRUB_WINDOW_NS && !scrubber.busy(4) && scrubber.is_due(run.store.allocated_pages(), SCRUB_PASS_NS);
     if stepped {
         scrubber.step(&mut run.store, 32, 64).or_stop("scrub step");
     }
@@ -458,7 +465,10 @@ pub const GROW_NANOS: u64 = 2_000_000;
 pub const GROW_AT_ONCE_SECONDS: u64 = 60;
 
 pub fn coil_grow(run: &mut CoilRun, timestamp: u64) {
-    run.behind = unix_seconds() > timestamp.saturating_add(GROW_AT_ONCE_SECONDS);
+    let behind = unix_seconds() > timestamp.saturating_add(GROW_AT_ONCE_SECONDS);
+    if std::mem::replace(&mut run.behind, behind) != behind {
+        crate::place::gather(!behind);
+    }
     if run.roots.growing() > 0 {
         let budget = if run.behind { u64::MAX } else { GROW_NANOS };
         let _ = run.roots.advance(&mut run.store, budget).or_stop("growing a trie");

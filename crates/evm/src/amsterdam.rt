@@ -225,7 +225,7 @@ impl Frame {
     }
 
     pub fn write_slot<D: Database>(&mut self, journal: &mut Journal<D>, place: usize, key: U256, value: U256) -> Result<(), Step>
-        panics_only_if { specs.HasSlot self.old.account place journal.old.world → ⊥ }
+        spec { λ run. partial (λ call self journal place _ _. panics_only_if (bounds-panic call ⊎ (specs.HasSlot self.old.account place journal.old.world → ⊥))) requires run ensures }
         ensures accounts_len { length journal.new.world.accounts ≡ length journal.old.world.accounts }
         ensures base { (self.new.memory_base ≡ self.old.memory_base) × (self.new.input_offset ≡ self.old.input_offset) × (self.new.input_len ≡ self.old.input_len) × (self.new.account ≡ self.old.account) }
     {
@@ -233,6 +233,7 @@ impl Frame {
         if self.account < journal.account_count() {
             journal.note_slot(self.account, key, state.cold);
         }
+        journal.announce(self.account, place, &state, value);
         let toll = amsterdam_sstore(&state, value);
         self.refund = self.refund.saturating_add(toll.refund);
         if toll.credit != 0 {

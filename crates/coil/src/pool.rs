@@ -28,6 +28,7 @@ const INDEX_MASK: u64 = (1 << TAG_SHIFT) - 1;
 const EINTR: i32 = 4;
 const EAGAIN: i32 = 11;
 const READ_RETRIES: u8 = 8;
+const RING_IDLE_MS: u32 = 2;
 
 const LANDINGS: usize = 1024;
 const TILLED_AT_OPEN: usize = 4096;
@@ -415,7 +416,7 @@ impl Pool {
         }
         let frames = data + filters;
         let arena = io(HugeArena::starting_at(frames * PAGE_SIZE, backing))?;
-        let ring = io(Ring::new(ring_entries))?;
+        let ring = io(Ring::polled(ring_entries, RING_IDLE_MS).or_else(|_| Ring::new(ring_entries)))?;
         let at = arena.as_ptr() as usize;
         let (data, filters) = (Clock::over(at, 0..data), Clock::over(at, data..frames));
         let tiller = till(at, [&data, &filters]);
@@ -817,6 +818,14 @@ impl Pool {
             submitted?;
         }
         Ok(())
+    }
+
+    pub fn wake(&self) -> Result<(), Error> {
+        io(self.ring.wake())
+    }
+
+    pub fn submit(&mut self) -> Result<(), Error> {
+        io(self.ring.submit_and_wait(0)).map(|_| ())
     }
 
     fn read(&mut self, sqe: &Sqe) -> Result<(), Error> {

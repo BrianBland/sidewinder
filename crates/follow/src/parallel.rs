@@ -1,13 +1,11 @@
 use std::cell::RefCell;
 use std::sync::Arc;
-use keccak::keccak256_many;
 use keyed::HashMap;
 
 use chainspec::ChainConfig;
 use coil::Error;
 use coil::Leaves;
 use coil::Store;
-use coil::view::Reach;
 use evm::AccountInfo;
 use evm::Address;
 use evm::NativeSet;
@@ -20,7 +18,6 @@ use node::Failure;
 use sched::Read;
 use sched::Lens;
 use sched::Crew;
-use sched::Key;
 use sched::Place;
 use sched::Source;
 use u256::U256;
@@ -34,14 +31,14 @@ pub struct CoilSource<'a> {
     watch: Option<&'a dyn Fn()>,
     roots: Option<&'a rootd::RootState>,
     landings: u64,
-    shut: Vec<([u8; 32], [u8; 32])>,
-    shut_at: u64,
+    foresight: rootd::Foresight,
+    looked_at: u64,
 }
 
 impl<'a> CoilSource<'a> {
     pub fn new(store: &'a mut Store, hashes: &'a HashMap<u64, B256>) -> CoilSource<'a> {
         let landings = store.landings();
-        CoilSource { store, hashes, failure: None, wait_nanos: 0, beside: None, watch: None, roots: None, landings, shut: Vec::new(), shut_at: landings }
+        CoilSource { store, hashes, failure: None, wait_nanos: 0, beside: None, watch: None, roots: None, landings, foresight: rootd::Foresight::default(), looked_at: landings }
     }
 
     pub fn with_beside(mut self, beside: Arc<crate::Beside>) -> CoilSource<'a> {
@@ -63,23 +60,14 @@ impl<'a> CoilSource<'a> {
         warmth.warm(self.store, roots, touches)
     }
 
-    fn foresee(&mut self, account: [u8; 32], slot: Option<[u8; 32]>) {
-        let Some(roots) = self.roots else { return };
-        match (roots.foresee(self.store, &account, slot.as_ref()), slot) {
-            (Ok(Reach::Shut(_)), Some(slot)) => self.shut.push((account, slot)),
-            (Err(rootd::Error::Store(error)), _) => self.fail(error),
-            _ => {}
-        }
-    }
-
-    fn follow_up(&mut self) {
+    fn go_on(&mut self) -> Result<(), Error> {
         let landings = self.store.landings();
-        if self.shut.is_empty() || landings == self.shut_at {
-            return;
-        }
-        self.shut_at = landings;
-        for (account, slot) in std::mem::take(&mut self.shut) {
-            self.foresee(account, Some(slot));
+        match self.roots {
+            Some(roots) if self.foresight.is_shut() && landings != self.looked_at => {
+                self.looked_at = landings;
+                self.foresight.go_on(roots, self.store)
+            }
+            Some(_) | None => Ok(()),
         }
     }
 
@@ -160,10 +148,10 @@ impl<'a> Source for CoilSource<'a> {
             Some(beside) => beside.serve(self.store),
             None => Ok(()),
         };
-        if let Err(error) = served.and_then(|()| self.store.prefetch_poll(wait).map(|_| ())) {
+        let polled = served.and_then(|()| self.store.prefetch_poll(wait));
+        if let Err(error) = polled.and_then(|_| self.go_on()) {
             self.fail(error);
         }
-        self.follow_up();
         if wait {
             self.wait_nanos += sys::time::monotonic_nanos() - began;
         }
@@ -171,22 +159,14 @@ impl<'a> Source for CoilSource<'a> {
     }
 
     fn written(&mut self, places: &[Place]) {
-        if self.roots.is_none() {
-            return;
-        }
-        let slots: Vec<[u8; 32]> = places.iter().filter_map(|(_, slot)| *slot).map(|slot| U256(slot).to_be_bytes()).collect();
-        let plain: Vec<&[u8]> = places.iter().map(|(address, _)| address.as_slice()).chain(slots.iter().map(|slot| slot.as_slice())).collect();
-        let mut keys = vec![[0u8; 32]; plain.len()];
-        keccak256_many(plain.as_slice(), keys.as_mut_slice());
-        let (accounts, slots) = keys.split_at(places.len());
-        let mut slots = slots.iter();
-        for (account, (_, slot)) in accounts.iter().zip(places) {
-            self.foresee(*account, slot.and_then(|_| slots.next().copied()));
+        let Some(roots) = self.roots else { return };
+        if let Err(error) = self.foresight.written(roots, self.store, places) {
+            self.fail(error);
         }
     }
 
     fn chores(&mut self) -> bool {
-        !self.shut.is_empty() || self.beside.as_ref().is_some_and(|beside| !beside.done() && self.store.reads_inflight() > 0)
+        self.foresight.is_shut() || self.beside.as_ref().is_some_and(|beside| !beside.done() && self.store.reads_inflight() > 0)
     }
 
     fn landed(&mut self, out: &mut Vec<u64>) -> bool {

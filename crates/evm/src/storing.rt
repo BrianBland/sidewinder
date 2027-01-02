@@ -89,6 +89,7 @@ pub fn store<D: Database>(
     if gas < cost {
         return (Reached::Halt(HaltReason::OutOfGas), 0, 0);
     }
+    journal.announce(account, slot, &state, value);
     *refund += sstore_refund(&state, value);
     (Reached::On, sp.wrapping_sub(2), gas - cost)
 }

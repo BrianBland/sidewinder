@@ -1,4 +1,5 @@
 use crate::fans::Fans;
+use crate::foresight::Cells;
 use crate::workers::{Fit, Workers, Found, Need, settle};
 use crate::lanes::{AccountEntry, Change, Folded, Kept, Kind, Part, Reads, Site, Span, Tally, Tops, Wanted, Write};
 use crate::state::{Config, Error, RootState, StorageBuild};
@@ -7,7 +8,6 @@ use crate::subtrie::{depth_for, next_depth, prefix_of, root_of_ref, MAX_DEPTH, T
 use crate::table::TrieState;
 use crate::tops::Arena;
 use coil::changes::{AccountChange, SlotChange};
-use coil::view::Reach;
 use coil::{AccountValue, ChangeSet, Leaves, Store, EMPTY_STORAGE_ROOT};
 use roots::state::{successor, Growth};
 use trie::{NodeRef, EMPTY_ROOT};
@@ -177,15 +177,22 @@ impl<'a, V: Kind> Trie<'a, V> {
         }
     }
 
+    fn kept(&self, arena: &Arena) -> Kept {
+        match self.place {
+            Place::Nowhere => Kept::Whole,
+            Place::Arena(id) => arena.kept(id),
+        }
+    }
+
     fn part<'b>(&self, arena: &'b Arena, spans: Vec<Span>) -> Part<'b, V>
     where
         'a: 'b,
     {
-        let (kept, tops) = match self.place {
-            Place::Nowhere => (Kept::Whole, Tops::Blank),
-            Place::Arena(id) => (arena.kept(id), arena.tops(id)),
+        let tops = match self.place {
+            Place::Nowhere => Tops::Blank,
+            Place::Arena(id) => arena.tops(id),
         };
-        Part { slot: 0, owner: self.owner, kept, tops, depth: self.depth, from: self.depth, top: 0, changes: self.changes, spans, ready: Vec::new() }
+        Part { slot: 0, owner: self.owner, kept: self.kept(arena), tops, depth: self.depth, from: self.depth, top: 0, changes: self.changes, spans, ready: Vec::new() }
     }
 
     fn parts<'b>(&self, arena: &'b Arena, groups: Vec<Vec<Span>>) -> Vec<Part<'b, V>>
@@ -471,19 +478,9 @@ impl RootState {
         self.arena.release(TrieState { depth: planting.depth, id: planting.id, count: 0 });
     }
 
-    fn foresee_cell<V: Tracked>(&self, store: &mut dyn Leaves, owner: &[u8; 32], key: &[u8; 32]) -> Result<Reach, Error> {
+    pub(crate) fn cells<V: Tracked>(&self, owner: &[u8; 32]) -> Cells {
         let trie = Trie::<V>::of(*owner, V::state_of(self, owner), &[]);
-        let held = trie.part(&self.arena, Vec::new()).fan_key(prefix_of(key, trie.depth)).is_some_and(|key| self.workers.fans.holds(&key));
-        let depth = trie.depth + held as usize;
-        let from = prefix_of(key, depth);
-        Need::of::<V>(owner, Site { span: Span { from, to: from + 1, low: 0, high: 0 }, depth }).reach(store)
-    }
-
-    pub fn foresee(&self, store: &mut dyn Leaves, account_key: &[u8; 32], slot_key: Option<&[u8; 32]>) -> Result<Reach, Error> {
-        match slot_key {
-            Some(slot_key) => self.foresee_cell::<U256>(store, account_key, slot_key),
-            None => self.foresee_cell::<AccountValue>(store, &ZERO_KEY, account_key),
-        }
+        Cells { kept: trie.kept(&self.arena), depth: trie.depth }
     }
 
     pub(crate) fn apply_sealed(&mut self, store: &mut dyn Leaves, changes: &mut ChangeSet) -> Result<[u8; 32], Error> {

@@ -705,3 +705,45 @@ fn traced_spent_handles_high_gas_without_overflow() {
     let low = crate::gas::Meter { gas: 1, reserve: crate::gas::Reserve::of(0) };
     assert_eq!(crate::traced::spent(&before, &low, 0), ((1u64 << 63) - 1, 0));
 }
+
+struct Listener {
+    db: InMemoryDb,
+    heard: std::cell::RefCell<Vec<U256>>,
+}
+
+impl Database for Listener {
+    fn basic(&mut self, address: &Address) -> Option<crate::AccountInfo> {
+        self.db.basic(address)
+    }
+
+    fn code_by_hash(&mut self, code_hash: &B256) -> std::rc::Rc<crate::Bytecode> {
+        self.db.code_by_hash(code_hash)
+    }
+
+    fn storage(&mut self, address: &Address, slot: &U256) -> U256 {
+        self.db.storage(address, slot)
+    }
+
+    fn block_hash(&mut self, number: u64) -> B256 {
+        self.db.block_hash(number)
+    }
+
+    fn has_storage(&mut self, address: &Address) -> bool {
+        self.db.has_storage(address)
+    }
+
+    fn will_write(&self, _address: &Address, slot: &U256) {
+        self.heard.borrow_mut().push(*slot);
+    }
+}
+
+#[test]
+fn a_slot_is_announced_when_it_first_leaves_its_original_value() {
+    let mut journal = Journal::new(Listener { db: InMemoryDb::new(), heard: Default::default() });
+    let account = journal.load_account(&[7; 20]);
+    let [one, two] = [1, 2].map(U256::from_u64);
+    for (key, value) in [(one, 0), (one, 3), (one, 4), (two, 9), (one, 0), (one, 8)] {
+        journal.sstore(account, key, U256::from_u64(value));
+    }
+    assert_eq!(journal.db.heard.into_inner(), [one, two, one]);
+}

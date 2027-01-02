@@ -403,47 +403,74 @@ pub fn test_config(signer: &[u8; 32]) -> Config {
     config
 }
 
-#[test]
-fn relay_verifies_forwards_accepted_blocks_and_withholds_rejected_ones() {
-    let sequencer = secret(21);
-    let impostor = secret(22);
-    let mut relay_config = test_config(&sequencer);
+fn publisher_relay_and_reader(sequencer: &[u8; 32], believed: &[u8; 32]) -> Cluster {
+    let mut relay_config = test_config(sequencer);
     relay_config.limits.pace.max_dials = 0;
     let relay = reactor(1, relay_config);
     let relay_record = relay.node().swarm.local_record().clone();
     assert!(record::dialable::<keyops::Native>(&relay_record, &Chain::OpStack(CHAIN_ID)).unwrap().port == relay.tcp_port().unwrap());
 
-    let mut publisher_config = test_config(&sequencer);
+    let mut publisher_config = test_config(sequencer);
     publisher_config.limits.bootnodes.push(relay_record.clone());
     publisher_config.limits.discovery = false;
     let publisher = reactor(2, publisher_config);
 
-    let mut skeptic_config = test_config(&impostor);
-    skeptic_config.limits.bootnodes.push(relay_record);
-    skeptic_config.limits.gossip.penalty_threshold = 1000;
-    let skeptic = reactor(3, skeptic_config);
+    let mut reader_config = test_config(believed);
+    reader_config.limits.bootnodes.push(relay_record);
+    reader_config.limits.gossip.penalty_threshold = 1000;
+    let reader = reactor(3, reader_config);
 
-    let relay_peer = relay.node().swarm.local_peer();
     let mut cluster = Cluster {
-        reactors: vec![publisher, relay, skeptic],
+        reactors: vec![publisher, relay, reader],
         events: vec![Vec::new(), Vec::new(), Vec::new()],
         now: Now { mono_ms: 1_000_000, wall_ms: BLOCK_TIMESTAMP * 1000 + 250 },
     };
     let topic = cluster.reactors[1].node().topic.clone();
-    assert!(topic == b"/optimism/8453/3/blocks".to_vec());
-
     let mut waited = 0;
-    loop {
+    while (0..3).any(|index| cluster.reactors[index].node().swarm.mesh_size(topic.as_slice()) != [1, 2, 1][index]) {
         cluster.round();
-        let meshed = cluster.reactors[0].node().swarm.mesh_size(topic.as_slice()) == 1
-            && cluster.reactors[1].node().swarm.mesh_size(topic.as_slice()) == 2
-            && cluster.reactors[2].node().swarm.mesh_size(topic.as_slice()) == 1;
-        if meshed {
-            break;
-        }
         waited += 1;
         assert!(waited < 2000);
     }
+    cluster
+}
+
+#[test]
+fn a_block_is_told_before_its_signature_is_checked_and_passed_on_only_after_it() {
+    let sequencer = secret(23);
+    let mut cluster = publisher_relay_and_reader(&sequencer, &sequencer);
+    let topic = cluster.reactors[1].node().topic.clone();
+    let (good, good_hash) = signed_block(&sequencer, 500);
+    let publish_time = cluster.now;
+    assert!(cluster.reactors[0].node_mut().publish(topic.as_slice(), good.as_slice(), publish_time) == Ok(1));
+    let doubtful = (0..2000).find_map(|_| {
+        cluster.now = Now { mono_ms: cluster.now.mono_ms + 10, wall_ms: cluster.now.wall_ms + 10 };
+        cluster.reactors[0].step(cluster.now, 0);
+        cluster.reactors[1].step(cluster.now, 0);
+        cluster.reactors[1].node_mut().next_heard()
+    });
+    let doubtful = doubtful.unwrap();
+    assert!(doubtful.block.hash == good_hash && doubtful.block.number == 500);
+    cluster.rounds(50);
+    assert!(cluster.blocks(1).is_empty() && cluster.blocks(2).is_empty());
+    let signed = cluster.reactors[1].node().check_signer(&doubtful.block);
+    assert!(signed == Ok(()));
+    cluster.reactors[1].node_mut().judge(&doubtful, signed);
+    cluster.rounds(50);
+    assert!(cluster.blocks(1) == vec![good_hash] && cluster.blocks(2) == vec![good_hash]);
+    for reactor in cluster.reactors.iter_mut() {
+        reactor.shutdown();
+    }
+}
+
+#[test]
+fn relay_verifies_forwards_accepted_blocks_and_withholds_rejected_ones() {
+    let sequencer = secret(21);
+    let impostor = secret(22);
+    let mut cluster = publisher_relay_and_reader(&sequencer, &impostor);
+    let relay_peer = cluster.reactors[1].node().swarm.local_peer();
+    let topic = cluster.reactors[1].node().topic.clone();
+    assert!(topic == b"/optimism/8453/3/blocks".to_vec());
     for index in [0usize, 2] {
         let mut connected = 0;
         for event in cluster.events[index].iter() {
@@ -601,7 +628,12 @@ fn full_peer_redial_schedule_backs_off_under_budget() {
 fn judged(node: &mut Node, signer: &[u8; 32], number: u64, timestamp: u64, wall_seconds: u64) -> Verdict {
     let topic = node.topic.clone();
     let (_, plain) = gossipsub::op_stack::message_id(topic.as_slice(), signed_block_at(signer, number, timestamp).0.as_slice(), gossipsub::op_stack::MAX_GOSSIP_BYTES);
-    node.validate(7, topic.as_slice(), plain, Now { mono_ms: 1_000_000, wall_ms: wall_seconds * 1000 })
+    let block = match node.read(7, topic.as_slice(), plain, Now { mono_ms: 1_000_000, wall_ms: wall_seconds * 1000 }) {
+        Ok(block) => block,
+        Err(verdict) => return verdict,
+    };
+    let signed = node.check_signer(&block);
+    node.weigh(&block, signed)
 }
 
 fn taken(verdict: &Verdict) -> Option<bool> {
@@ -716,4 +748,20 @@ fn few_peers_make_the_search_hurry() {
     limits.pace = swarm::Pace::ETHEREUM;
     let pauses: Vec<u64> = [0, 7, 8, 15, 16, 40].iter().map(|peers| limits.lookup_pause_ms(*peers)).collect();
     assert_eq!(pauses, [100, 100, 500, 500, 60_000, 60_000]);
+}
+
+#[test]
+fn whoever_waits_beside_the_reactor_sees_a_datagram_and_a_caller() {
+    let reactor = reactor(31, test_config(&secret(21)));
+    let ready = |waiting: i32| {
+        let mut watched = reactor.watched();
+        sys::net::poll(watched.as_mut_slice(), waiting).unwrap();
+        watched.iter().filter(|entry| sys::net::pollfd_revents(entry) != 0).count()
+    };
+    assert_eq!(ready(0), 0);
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.send_to(b"ping", ("127.0.0.1", reactor.udp_port().unwrap())).unwrap();
+    assert_eq!(ready(30_000), 1);
+    let _caller = std::net::TcpStream::connect(("127.0.0.1", reactor.tcp_port().unwrap())).unwrap();
+    assert_eq!(ready(30_000), 2);
 }

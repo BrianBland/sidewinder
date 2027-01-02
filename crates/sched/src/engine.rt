@@ -3,6 +3,7 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::sync::Mutex;
 
 use evm::Address;
@@ -14,6 +15,7 @@ use executor::AccountWrite;
 use executor::BlockContext;
 use executor::BlockInput;
 use executor::Changes;
+use executor::Roll;
 use executor::Speculation;
 use keyed::lawful::HashMap;
 
@@ -40,6 +42,7 @@ pub struct Report {
 pub(crate) struct Leg<N> {
     pub context: BlockContext,
     pub natives: N,
+    pub roll: Option<Arc<Roll>>,
 }
 
 pub(crate) enum Run {
@@ -59,16 +62,22 @@ struct State {
 
 struct Entry {
     leg: usize,
+    at: usize,
     raw: Vec<u8>,
     sender: Option<Address>,
     trail: Trail,
     state: Mutex<State>,
 }
 
+struct Roster {
+    last: HashMap<Address, usize>,
+    enrolled: usize,
+}
+
 pub(crate) struct Round<N> {
     legs: Vec<Leg<N>>,
     entries: Vec<Entry>,
-    last: HashMap<Address, usize>,
+    roster: Mutex<Roster>,
     pub memory: Memory,
     next: AtomicU32,
     doubted: AtomicU32,
@@ -122,7 +131,7 @@ impl<N: NativeSet> Round<N> {
         Round {
             legs,
             entries: Vec::new(),
-            last: HashMap::default(),
+            roster: Mutex::new(Roster { last: HashMap::default(), enrolled: 0 }),
             memory: Memory::new(),
             next: AtomicU32::new(0),
             doubted: AtomicU32::new(0),
@@ -135,28 +144,72 @@ impl<N: NativeSet> Round<N> {
         let mut round = Round::new(vec![leg]);
         round.memory.replace(0, &mut Vec::new(), Written { writes: beneath.0, codes: beneath.1, credits: &[] });
         for (tx, raw) in transactions.iter().enumerate() {
-            round.push(0, raw, senders.get(tx).copied(), Run::Waiting);
+            round.push((0, tx), raw, senders.get(tx).copied(), Run::Waiting);
         }
+        round.enroll_known();
         round
     }
 
-    pub(crate) fn push(&mut self, leg: usize, raw: &[u8], sender: Option<Address>, run: Run) {
+    pub(crate) fn push(&mut self, (leg, at): (usize, usize), raw: &[u8], sender: Option<Address>, run: Run) {
         let tx = self.entries.len();
-        if let (Some(sender), Some(nonce)) = (sender, types::nonce_of(raw)) {
-            if let Some(earlier) = self.last.insert(sender, tx) {
-                self.foretell(earlier, sender, nonce);
-            }
-        }
         let mut shown = Vec::new();
         if let Run::Done(speculation) = &run {
             self.memory.replace(version_of(tx), &mut shown, written(speculation));
         }
-        self.entries.push(Entry { leg, raw: raw.to_vec(), sender, trail: Trail::new(), state: Mutex::new(State { run, shown }) });
+        self.entries.push(Entry { leg, at, raw: raw.to_vec(), sender, trail: Trail::new(), state: Mutex::new(State { run, shown }) });
+    }
+
+    fn sender_of(&self, tx: usize) -> Option<Address> {
+        let entry = &self.entries[tx];
+        match &self.legs[entry.leg].roll {
+            Some(roll) => roll.sender(entry.at),
+            None => entry.sender,
+        }
+    }
+
+    pub(crate) fn enroll_known(&self) {
+        let known = self.entries.iter().take_while(|entry| self.legs[entry.leg].roll.is_none()).count();
+        self.enroll_until(known, |_| {});
+    }
+
+    fn enroll<S: StateReader>(&self, tx: usize, base: &S) {
+        let enrolled = locked(&self.roster).enrolled;
+        if enrolled <= tx {
+            (enrolled..=tx).for_each(|earlier| drop(self.sender_of(earlier)));
+            self.enroll_until(tx + 1, |payer| base.will_pay(payer));
+        }
+    }
+
+    fn enroll_until(&self, end: usize, mut pays_in_order: impl FnMut(&Address)) {
+        let mut roster = locked(&self.roster);
+        for tx in roster.enrolled..end {
+            roster.enrolled = tx + 1;
+            let Some(sender) = self.sender_of(tx) else { continue };
+            if matches!(locked(&self.entries[tx].state).run, Run::InOrder) {
+                pays_in_order(&sender);
+            }
+            let Some(nonce) = types::nonce_of(&self.entries[tx].raw) else { continue };
+            if let Some(earlier) = roster.last.insert(sender, tx) {
+                self.foretell(earlier, sender, nonce);
+            }
+        }
+    }
+
+    pub(crate) fn hasten(&self) {
+        self.rolls().for_each(|roll| roll.hasten());
+    }
+
+    pub(crate) fn sign_the_rest(&self) {
+        self.rolls().for_each(|roll| roll.work());
+    }
+
+    fn rolls(&self) -> impl Iterator<Item = &Arc<Roll>> {
+        self.legs.iter().filter_map(|leg| leg.roll.as_ref())
     }
 
     fn foretell(&self, tx: usize, sender: Address, nonce: u64) {
         let mut state = locked(&self.entries[tx].state);
-        if matches!(state.run, Run::Waiting | Run::InOrder) {
+        if state.shown.is_empty() && matches!(state.run, Run::Waiting | Run::InOrder | Run::Running | Run::Overtaken) {
             let after = AccountWrite { address: sender, balance: None, nonce: Some(nonce), code: None, cleared: false, storage: Vec::new() };
             self.memory.replace(version_of(tx), &mut state.shown, Written { writes: &[after], codes: &[], credits: &[] });
         }
@@ -250,9 +303,9 @@ impl<N: NativeSet> Round<N> {
 
     pub(crate) fn attempt<'a, S: StateReader>(&self, tx: usize, machine: &mut Machine, mut view: View<'a, S>) -> (Speculation, View<'a, S>) {
         let entry = &self.entries[tx];
-        let Leg { context, natives } = &self.legs[entry.leg];
+        let Leg { context, natives, .. } = &self.legs[entry.leg];
         view.begin(version_of(tx));
-        executor::speculate(machine, context, natives, view, entry.raw.as_slice(), entry.sender.as_ref(), executor::Capture::Reads)
+        executor::speculate(machine, context, natives, view, entry.raw.as_slice(), self.sender_of(tx).as_ref(), executor::Capture::Reads)
     }
 
     pub(crate) fn work<S: StateReader>(&self, base: &S) {
@@ -260,6 +313,7 @@ impl<N: NativeSet> Round<N> {
         let mut kept = None;
         while let Some(tx) = self.take(base) {
             let entry = &self.entries[tx];
+            self.enroll(tx, base);
             view.wait.manner = Manner::Counted(&entry.trail);
             entry.trail.begin();
             let (speculation, returned) = self.attempt(tx, machine_for(&mut kept, self.spec_of(tx)), view);
@@ -286,7 +340,7 @@ impl<N: NativeSet> Round<N> {
 
     fn lead<T: Settler>(&self, tx: usize, settler: &mut T) -> bool {
         let entry = &self.entries[tx];
-        let Some(changes) = settler.perform(entry.sender.as_ref()) else { return false };
+        let Some(changes) = settler.perform(self.sender_of(tx).as_ref()) else { return false };
         let Changes { writes, codes, credits } = &changes;
         self.memory.replace(version_of(tx), &mut locked(&entry.state).shown, Written { writes, codes, credits });
         true

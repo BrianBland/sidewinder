@@ -518,6 +518,27 @@ fn workers_parked_on_lagging_reads_replay_mainnet_blocks_to_node_receipts_and_st
 }
 
 #[test]
+fn a_block_is_planned_before_its_senders_are_known_and_ends_as_the_node_says() {
+    for vector in BLOCKS.iter() {
+        let raws = raw_transactions(vector);
+        let transactions: Vec<&[u8]> = raws.iter().map(|raw| raw.as_slice()).collect();
+        let roll = Arc::new(executor::Roll::new(types::Bundle::gather(transactions.iter().copied()), vector.gas_used));
+        let mut input = block_input(vector, transactions.as_slice());
+        input.senders = Senders::Arriving(&roll);
+        let context = executor::block_context(&chainspec::BASE_MAINNET, &input, executor::l1_info_from_first_transaction(input.transactions)).unwrap();
+        let _ = crate::Plan::new(vec![context], std::slice::from_ref(&input), &[NoNatives]);
+        assert!((0..raws.len()).all(|at| input.senders.known(at).is_none()));
+        let state = shared_state(vector);
+        let source = RefCell::new(LaggingSource::new(&state));
+        let (output, _) = served(&Arc::new(Parked::new()), &source, &NoNatives, &input, 4).unwrap_or_else(|error| panic!("block {} failed at {}: {:?}", vector.number, error.transaction_index, error.error));
+        assert!(header_matches(vector, &output) && receipts_match(vector, &output), "block {}", vector.number);
+        let mut db = prestate(vector);
+        db.apply(&output.state);
+        assert_eq!(post_state_mismatches(vector, &db), 0, "post-state of block {}", vector.number);
+    }
+}
+
+#[test]
 fn stale_speculation_is_refused_at_commit_and_serial_result_stands() {
     let vector = &BLOCKS[0];
     let raws = raw_transactions(vector);
@@ -722,6 +743,8 @@ fn crewed_replays(crew: &crate::Crew<Seen>, natives: &Seen, repeats: usize) {
 fn crew_threads_persist_across_blocks_and_replay_to_node_results() {
     let threads = Threads::default();
     let crew = crate::Crew::new(Arc::new(Parked::new()));
+    let empty = Arc::new(executor::Roll::new(types::Bundle::gather([]), 0));
+    crew.sign(4, &empty);
     crewed_replays(&crew, &seen(&threads, false), 2);
     assert!((1..=4).contains(&threads.lock().unwrap().len()));
 }
@@ -1272,10 +1295,17 @@ fn a_pointer_chase_over_late_answers_executes_each_transaction_once() {
 
 const FAR_SLOT: u64 = 15;
 
+#[derive(Clone, Copy, PartialEq)]
+enum Sign {
+    Asked(U256),
+    Written(U256),
+}
+
 struct WithheldSource<'a> {
     inner: LaggingSource<'a>,
-    withheld: Address,
-    far_slot_asked: bool,
+    withheld: (Address, U256),
+    until: Sign,
+    released: bool,
     patience: std::time::Instant,
 }
 
@@ -1285,8 +1315,8 @@ impl<'a> Source for WithheldSource<'a> {
     }
 
     fn storage(&mut self, address: &Address, slot: &U256) -> Read<U256> {
-        self.far_slot_asked |= *slot == U256::from_u64(FAR_SLOT);
-        if *address == self.withheld && !self.far_slot_asked && self.patience.elapsed().as_secs() < 20 {
+        self.released |= self.until == Sign::Asked(*slot);
+        if (*address, *slot) == self.withheld && !self.released && self.patience.elapsed().as_secs() < 20 {
             return Read::Pending(0);
         }
         self.inner.storage(address, slot)
@@ -1301,29 +1331,28 @@ impl<'a> Source for WithheldSource<'a> {
     }
 
     fn progress(&mut self, wait: bool) -> bool {
-        self.inner.progress(wait) || !self.far_slot_asked
+        self.inner.progress(wait) || !self.released
+    }
+
+    fn written(&mut self, places: &[crate::park::Place]) {
+        self.released |= places.iter().any(|(_, slot)| slot.is_some_and(|slot| self.until == Sign::Written(U256(slot))));
     }
 }
 
-#[test]
-fn a_slot_behind_a_failed_check_is_asked_for_while_the_transaction_still_waits() {
+fn stored_while_withheld(contracts: [(Address, Vec<u8>); 2], slots: &[(Address, u64, u64)], withheld: (Address, u64), until: Sign) -> U256 {
     let vector = &BLOCKS[0];
     let deposit = raw_transactions(vector).remove(0);
     let mut state = shared_state(vector);
-    let (caller, checker, sender): (Address, Address, Address) = ([0xe1; 20], [0xe2; 20], [0x61; 20]);
-    let mut calling: Vec<u8> = (0..8u8).flat_map(|slot| [0x60, slot, 0x54, 0x50]).chain([0x60, 0].repeat(5)).chain([0x73]).collect();
-    calling.extend_from_slice(&checker);
-    calling.extend_from_slice(&[0x5a, 0xf1, 0x60, 73, 0x57, 0x60, 0, 0x60, 0, 0xfd, 0x5b, 0x60, FAR_SLOT as u8, 0x54, 0x60, 100, 0x55, 0x00]);
-    let checking = vec![0x60, 0, 0x54, 0x60, 11, 0x57, 0x60, 0, 0x60, 0, 0xfd, 0x5b, 0x00];
-    for (address, code) in [(caller, calling), (checker, checking)] {
+    let caller = contracts[0].0;
+    let sender: Address = [0x61; 20];
+    for (address, code) in contracts {
         let code_hash = keccak::keccak256(code.as_slice());
         state.codes.insert(code_hash, code);
         state.accounts.insert(address, Some(AccountInfo { balance: U256::from_u64(0), nonce: 1, code_hash }));
     }
-    for slot in (0..8).chain([FAR_SLOT, 100]) {
-        state.storage.insert((caller, U256::from_u64(slot).0), U256::from_u64(if slot == FAR_SLOT { 77 } else { 0 }));
+    for (address, slot, value) in slots {
+        state.storage.insert((*address, U256::from_u64(*slot).0), U256::from_u64(*value));
     }
-    state.storage.insert((checker, U256::from_u64(0).0), U256::from_u64(1));
     let ether = U256::from_u64(1_000_000_000_000_000_000);
     state.accounts.insert(sender, Some(AccountInfo { balance: ether, nonce: 0, code_hash: KECCAK_EMPTY }));
     let max_fee = word(vector.base_fee).add(word(vector.base_fee));
@@ -1342,19 +1371,41 @@ fn a_slot_behind_a_failed_check_is_asked_for_while_the_transaction_still_waits()
     };
     let source = RefCell::new(WithheldSource {
         inner: LaggingSource::new(&state),
-        withheld: checker,
-        far_slot_asked: false,
+        withheld: (withheld.0, U256::from_u64(withheld.1)),
+        until,
+        released: false,
         patience: std::time::Instant::now(),
     });
     let (parallel, _) = match served(&Arc::new(Parked::new()), &source, &NoNatives, &input, 4) {
         Ok(done) => done,
         Err(error) => panic!("parallel block failed at {}: {:?}", error.transaction_index, error.error),
     };
+    assert_eq!(parallel.receipts_root, serial.receipts_root);
+    assert!(source.borrow().patience.elapsed().as_secs() < 20, "the sign never came while the slot was withheld");
     let mut db = prestate(vector);
     db.apply(&parallel.state);
-    assert_eq!(db.storage_value(&caller, U256::from_u64(100)), U256::from_u64(77));
-    assert_eq!(parallel.receipts_root, serial.receipts_root);
-    assert!(source.borrow().patience.elapsed().as_secs() < 20, "no run went ahead of the withheld slot");
+    db.storage_value(&caller, U256::from_u64(100))
+}
+
+#[test]
+fn a_slot_behind_a_failed_check_is_asked_for_while_the_transaction_still_waits() {
+    let (caller, checker): (Address, Address) = ([0xe1; 20], [0xe2; 20]);
+    let mut calling: Vec<u8> = (0..8u8).flat_map(|slot| [0x60, slot, 0x54, 0x50]).chain([0x60, 0].repeat(5)).chain([0x73]).collect();
+    calling.extend_from_slice(&checker);
+    calling.extend_from_slice(&[0x5a, 0xf1, 0x60, 73, 0x57, 0x60, 0, 0x60, 0, 0xfd, 0x5b, 0x60, FAR_SLOT as u8, 0x54, 0x60, 100, 0x55, 0x00]);
+    let checking = vec![0x60, 0, 0x54, 0x60, 11, 0x57, 0x60, 0, 0x60, 0, 0xfd, 0x5b, 0x00];
+    let slots: Vec<(Address, u64, u64)> = (0..8).map(|slot| (caller, slot, 0)).chain([(caller, FAR_SLOT, 77), (caller, 100, 0), (checker, 0, 1)]).collect();
+    let stored = stored_while_withheld([(caller, calling), (checker, checking)], &slots, (checker, 0), Sign::Asked(U256::from_u64(FAR_SLOT)));
+    assert_eq!(stored, U256::from_u64(77));
+}
+
+#[test]
+fn a_changed_slot_is_reported_while_its_transaction_still_waits() {
+    let (writer, idle): (Address, Address) = ([0xe1; 20], [0xe2; 20]);
+    let writing = vec![0x60, 5, 0x60, 1, 0x55, 0x60, FAR_SLOT as u8, 0x54, 0x60, 100, 0x55, 0x00];
+    let slots = [(writer, 1, 4), (writer, FAR_SLOT, 77), (writer, 100, 0)];
+    let stored = stored_while_withheld([(writer, writing), (idle, vec![0x00])], &slots, (writer, FAR_SLOT), Sign::Written(U256::from_u64(1)));
+    assert_eq!(stored, U256::from_u64(77));
 }
 
 struct JitterSource<'a> {
@@ -2118,8 +2169,10 @@ fn a_reader_that_expires_during_the_batch_stops_new_executions() {
     assert_eq!(speculations.iter().filter(|speculation| speculation.is_some()).count() as u32, report.executions);
 }
 
+#[derive(Default)]
 struct Beat {
     progressed: Arc<AtomicU64>,
+    written: Arc<AtomicU64>,
 }
 
 impl Source for Beat {
@@ -2139,33 +2192,47 @@ impl Source for Beat {
         None
     }
 
+    fn written(&mut self, places: &[crate::park::Place]) {
+        let _ = self.written.fetch_add(places.len() as u64, Ordering::AcqRel);
+    }
+
     fn progress(&mut self, _wait: bool) -> bool {
         let _ = self.progressed.fetch_add(1, Ordering::AcqRel);
         false
     }
 }
 
-#[test]
-fn a_nudge_makes_a_sleeping_server_look_again() {
+fn woken(heard: &Arc<AtomicU64>, source: Beat, wake: impl Fn(&Parked) + Send) {
     let parked = Arc::new(Parked::new());
-    let progressed = Arc::new(AtomicU64::new(0));
-    let source = RefCell::new(Beat { progressed: progressed.clone() });
+    let source = RefCell::new(source);
     std::thread::scope(|scope| {
         let parked = &parked;
         scope.spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(50));
-            let before = progressed.load(Ordering::Acquire);
-            parked.nudge();
+            let before = heard.load(Ordering::Acquire);
+            wake(parked);
             let began = sys::time::monotonic_nanos();
-            while progressed.load(Ordering::Acquire) == before && sys::time::monotonic_nanos() - began < 5_000_000_000 {
+            while heard.load(Ordering::Acquire) == before && sys::time::monotonic_nanos() - began < 5_000_000_000 {
                 std::thread::yield_now();
             }
-            let after = progressed.load(Ordering::Acquire);
+            let after = heard.load(Ordering::Acquire);
             parked.leave();
             assert!(after > before);
         });
         parked.serve(&source, 1, &mut || false);
     });
+}
+
+#[test]
+fn a_nudge_makes_a_sleeping_server_look_again() {
+    let beat = Beat::default();
+    woken(&beat.progressed.clone(), beat, |parked| parked.nudge());
+}
+
+#[test]
+fn an_announced_write_wakes_a_sleeping_server() {
+    let beat = Beat::default();
+    woken(&beat.written.clone(), beat, |parked| parked.will_write(&[0x5d; 20], &U256::from_u64(3)));
 }
 
 #[test]

@@ -55,7 +55,9 @@ flowchart TD
 | JSON-RPC | with `--rpc-listen`: connections, a state view fed by the main thread through a channel, workers, all at low priority (docs/RPC.md) |
 | `l1` | with `--checkpoint`: takes L1 blocks and blobs, checks them, derives payload attributes |
 | `l1-net`, `light-client` | with `--checkpoint`: fetch L1 blocks from execution peers; confirm L1 heads and fetch blobs from beacon peers |
-| `scrub` | re-reads stored pages and checks them against the trie |
+| `scrub` | re-reads stored pages and checks them against the trie, the whole store once a day |
+
+On a processor with several last-level caches the threads that a block passes through (`main`, `gossip`, `crew*`, `rootd*`, the kernel's polling thread of the disk ring) keep to one of them while a Base node is at the tip (`tools/node/place.rs`). It is the first cache shared by at least eight cores. Behind the tip they run anywhere, and so do all other threads. Nothing is moved on a processor with one cache or when the process was given only some of the processors.
 
 ## Crates by layer
 | layer | crates |

@@ -14,7 +14,7 @@ use crate::pool::{Frames, Kind};
 use crate::record;
 use crate::roster::ACCOUNTS;
 use crate::store::{BlockInfo, Config, FAULT_COMMITTED, FAULT_NONE, FAULT_PAGES, FAULT_RECORD, FAULT_STALE, FAULT_UNSYNCED, FAULTS, Store};
-use crate::view::{Answer, Cursor, Miss, Reach};
+use crate::view::{Answer, Cursor, Miss};
 use crate::wal;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::FileExt;
@@ -249,7 +249,7 @@ fn block_info(number: u64) -> BlockInfo {
 }
 
 fn ask_range(store: &mut Store, owner: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> usize {
-    let gaps = store.range_gaps(owner, start, end, limit).unwrap().0;
+    let gaps = store.range_gaps(owner, start, end, limit).unwrap();
     store.ask(gaps.as_slice()).unwrap();
     gaps.len()
 }
@@ -3197,14 +3197,12 @@ fn asking_for_a_range_behind_a_cold_account_does_not_wait_for_the_account() {
     let before = store.stats();
     assert!(!store.range_resident(Some(&key), &ZERO, None, 1_000).unwrap());
     assert_eq!(store.reads_inflight(), 0);
-    let mut asked = 0u32;
-    while let Reach::Shut(_) = store.reach_range(Some(&key), &ZERO, None, 1_000).unwrap() {
-        assert_eq!(store.reads_inflight(), 1);
-        assert_eq!(store.stats().settle_nanos, before.settle_nanos);
-        while store.prefetch_poll(true).unwrap() > 0 {}
-        asked += 1;
-    }
-    assert!(asked > 0);
+    assert!(store.reach_range(Some(&key), &ZERO, None, 1_000).unwrap().is_some());
+    assert_eq!(store.reads_inflight(), 1);
+    assert_eq!(store.stats().settle_nanos, before.settle_nanos);
+    while store.prefetch_poll(true).unwrap() > 0 {}
+    assert!(store.reach_range(Some(&key), &ZERO, None, 1_000).unwrap().is_some());
+    assert!(store.reads_inflight() > 1);
     while store.prefetch_poll(true).unwrap() > 0 {}
     assert!(store.range_resident(Some(&key), &ZERO, None, 1_000).unwrap());
     assert_eq!(store.stats().settle_nanos, before.settle_nanos);

@@ -91,6 +91,7 @@ pub struct Config {
     pub spare_bytes: u64,
     pub older_generation: bool,
     pub code_sample: usize,
+    pub aside: fn(),
 }
 
 fn most_dirty(frames: usize, threshold: usize) -> usize {
@@ -136,6 +137,7 @@ impl Config {
             spare_bytes: 1 << 20,
             older_generation: false,
             code_sample: packer::SAMPLE,
+            aside: || {},
         }
     }
 }
@@ -581,6 +583,10 @@ impl Store {
 
     pub fn reset_stats(&mut self) {
         self.pool.stats = Stats::default();
+    }
+
+    pub fn wake(&self) -> Result<(), Error> {
+        self.pool.wake()
     }
 
     pub fn lsn(&self) -> u64 {
@@ -1654,7 +1660,11 @@ impl Store {
             hook,
             state,
         };
-        let started = std::thread::Builder::new().name("checkpoint".to_string()).spawn(move || job::write(job));
+        let aside = self.config.aside;
+        let started = std::thread::Builder::new().name("checkpoint".to_string()).spawn(move || {
+            aside();
+            job::write(job)
+        });
         let Ok(handle) = started else {
             self.alloc.unfreeze();
             self.pool.thawed();
@@ -1768,11 +1778,11 @@ impl Leaves for Store {
         for page in pages {
             match self.pool.prefetch(*page) {
                 Ok(()) => {}
-                Err(Error::PoolFull) => return Ok(()),
+                Err(Error::PoolFull) => break,
                 Err(error) => return Err(error),
             }
         }
-        Ok(())
+        self.pool.submit()
     }
 
     fn bring(&mut self, pages: &[u64]) -> Result<(), Error> {

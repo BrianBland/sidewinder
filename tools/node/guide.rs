@@ -1,4 +1,4 @@
-use crate::{hex, Item};
+use crate::{hex, Item, Signers};
 use elnet::blocks::{Fate, Floor, Target};
 use evm::B256;
 use keyed::lawful::HashSet;
@@ -73,7 +73,9 @@ impl Shelf {
         if let Some(old) = displaced {
             self.count(&old, false);
         }
-        item.signers = self.recovery.submit(&item.body);
+        if let Signers::Unasked = item.signers {
+            item.signers = self.recovery.submit(&item.body).map_or(Signers::Unasked, Signers::Asked);
+        }
         self.count(&item, true);
         self.items.entry(item.number).or_default().push(item);
     }

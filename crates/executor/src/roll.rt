@@ -1,9 +1,11 @@
 #![dialect(Rust)]
 
 use std::marker::PhantomData;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::sync::OnceLock;
 
 use evm::Address;
@@ -47,6 +49,7 @@ pub struct RollOf<K> {
     width: usize,
     slices: Vec<OnceLock<Vec<Signed>>>,
     claimed: AtomicUsize,
+    hurried: AtomicBool,
     pages: Vec<OnceLock<Page>>,
     pages_claimed: AtomicUsize,
     waited: AtomicU64,
@@ -107,6 +110,7 @@ impl<K> RollOf<K> {
             width,
             slices,
             claimed: AtomicUsize::new(0),
+            hurried: AtomicBool::new(false),
             pages,
             pages_claimed: AtomicUsize::new(0),
             waited: AtomicU64::new(0),
@@ -193,6 +197,11 @@ impl<K> RollOf<K> {
     }
 
     #[never_panics]
+    pub fn hasten(&self) {
+        self.hurried.store(true, Ordering::Relaxed);
+    }
+
+    #[never_panics]
     pub fn waited(&self) -> u64 {
         self.waited.load(Ordering::Relaxed)
     }
@@ -240,11 +249,30 @@ impl<K: KeyOps> RollOf<K> {
     }
 
     #[never_panics]
+    fn is_claimed(&self) -> bool {
+        self.claimed.load(Ordering::Relaxed) >= self.slices.len()
+    }
+
+    #[never_panics]
     pub fn work(&self) {
-        if self.claimed.load(Ordering::Relaxed) < self.slices.len() {
+        if !self.is_claimed() {
             let busy_end = self.busy_end();
-            while self.claimed.load(Ordering::Relaxed) < self.slices.len() && self.help(busy_end) {}
+            while !self.is_claimed() && self.help(busy_end) {}
         }
+    }
+
+    #[never_panics]
+    pub fn work_until_hastened(&self) {
+        if !self.is_claimed() {
+            let busy_end = self.busy_end();
+            while !self.hurried.load(Ordering::Relaxed) && !self.is_claimed() && self.help(busy_end) {}
+        }
+    }
+
+    #[never_panics]
+    pub fn sender_if_known(&self, index: usize) -> Option<Address> {
+        let slice = self.slices.get(index.checked_div(self.width)?)?;
+        slice.get()?.get(index.checked_rem(self.width)?)?.sender
     }
 
     #[never_panics]
@@ -299,7 +327,7 @@ impl<K: KeyOps> RollOf<K> {
 pub enum Senders<'a> {
     Unknown,
     Known(&'a [Address]),
-    Arriving(&'a Roll),
+    Arriving(&'a Arc<Roll>),
 }
 
 impl<'a> Senders<'a> {
@@ -327,6 +355,24 @@ impl<'a> Senders<'a> {
             Senders::Unknown => None,
             Senders::Known(senders) => senders.get(index).copied(),
             Senders::Arriving(roll) => roll.sender(index),
+        }
+    }
+
+    #[never_panics]
+    pub fn roll(&self) -> Option<&'a Arc<Roll>> {
+        match self {
+            Senders::Unknown | Senders::Known(_) => None,
+            Senders::Arriving(roll) => Some(roll),
+        }
+    }
+
+    pub fn known(&self, index: usize) -> Option<Address>
+        panics_only_if { specs.Unmarked }
+    {
+        match self {
+            Senders::Unknown => None,
+            Senders::Known(senders) => senders.get(index).copied(),
+            Senders::Arriving(roll) => roll.sender_if_known(index),
         }
     }
 

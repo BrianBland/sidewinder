@@ -22,6 +22,7 @@ pub struct Scrubber {
     findings: Receiver<ScrubFinding>,
     inflight: Arc<AtomicUsize>,
     worker: Option<std::thread::JoinHandle<()>>,
+    began: u64,
     pub steps: u64,
     pub totals: coil::scrub::ScrubStep,
 }
@@ -77,11 +78,16 @@ impl Scrubber {
                 }
             })
             .map_err(|_| coil::Error::Poisoned)?;
-        Ok(Scrubber { jobs: Some(jobs), findings, inflight, worker: Some(worker), steps: 0, totals: coil::scrub::ScrubStep::default() })
+        Ok(Scrubber { jobs: Some(jobs), findings, inflight, worker: Some(worker), began: sys::time::monotonic_nanos(), steps: 0, totals: coil::scrub::ScrubStep::default() })
     }
 
     pub fn busy(&self, limit: usize) -> bool {
         self.inflight.load(Ordering::Acquire) >= limit
+    }
+
+    pub fn is_due(&self, pages: u64, pass_nanos: u64) -> bool {
+        let elapsed = sys::time::monotonic_nanos() - self.began;
+        u128::from(self.totals.pages) * u128::from(pass_nanos) <= u128::from(pages) * u128::from(elapsed)
     }
 
     pub fn step(&mut self, store: &mut Store, max_pages: u64, extent_cap: u64) -> Result<coil::scrub::ScrubStep, coil::Error> {

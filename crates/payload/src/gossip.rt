@@ -137,6 +137,11 @@ impl<'a> Envelope<'a> {
         })
     }
 
+    pub fn transaction_ranges(&self) -> Vec<(usize, usize)> {
+        let payload_at = SIGNATURE_BYTES + if self.parent_beacon_block_root.is_some() { 32 } else { 0 };
+        self.payload.transaction_ranges().into_iter().map(|(start, end)| (payload_at.saturating_add(start), payload_at.saturating_add(end))).collect()
+    }
+
     pub fn payload_hash(&self) -> [u8; 32] {
         keccak::keccak256(self.signed_bytes)
     }

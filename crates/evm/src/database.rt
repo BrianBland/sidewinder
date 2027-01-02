@@ -65,4 +65,5 @@ pub trait Database {
     {
         self.storage(address, slot)
     }
+    fn will_write(&self, _address: &Address, _slot: &U256) {}
 }

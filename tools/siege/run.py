@@ -984,7 +984,7 @@ def history_of(port, numbers):
     return found
 
 
-FEW_IN_MEMORY = RPC + ["--rpc-history", "16"]
+FOLLOWS, FEW_IN_MEMORY = ["--unsafe-signer", "0x" + "51" * 20], RPC + ["--rpc-history", "16"]
 ACCOUNTS = ["0x" + "11" * 19 + "%02x" % index for index in range(8)]
 STATE = [("eth_getBalance", [account]) for account in ACCOUNTS] + [("eth_getStorageAt", [COUNTER, "0x0"]), ("eth_getStorageAt", [COUNTER, "0x5"]), ("eth_getCode", [COUNTER]), ("eth_call", [{"data": TELLS_THE_BLOCK}]), ("eth_estimateGas", [{"from": ACCOUNTS[0], "to": COUNTER}])]
 RUNS = 2
@@ -1030,7 +1030,7 @@ def history_through_kills(siege):
     stood, recalled = {}, 0
     until = time.time() + 150
     while time.time() < until and (lives < 6 or compared < 200):
-        child, log = siege.node(enodes, goal=(), extra=FEW_IN_MEMORY)
+        child, log = siege.node(enodes, goal=FOLLOWS, extra=FEW_IN_MEMORY)
         port = serving_port(siege, log)
         head = int(siege.wait_for(log, r"^I\tcoil\thead\t(\d+)", 40).group(1))
         kept = history_of(port, dice.sample(sorted(seen), min(60, len(seen))))
@@ -1058,7 +1058,7 @@ def history_through_kills(siege):
         lives += 1
         if head >= blocks - 200 and lives >= 6:
             break
-    child, log = siege.node(enodes, goal=(), extra=FEW_IN_MEMORY + ["--duration-ms", "600000"])
+    child, log = siege.node(enodes, goal=FOLLOWS, extra=FEW_IN_MEMORY + ["--duration-ms", "600000"])
     port = serving_port(siege, log)
     for number, answer in history_of(port, sorted(seen)).items():
         expect(answer == seen[number], "block %d changed over a restart" % number)
@@ -1076,7 +1076,7 @@ def history_through_kills(siege):
 def power_cut_with_history(siege):
     dice = random.Random(siege.options.seed)
     enodes, digest = crash_chain(siege, BLOCKS)
-    child, log = siege.node(enodes, goal=(), extra=FEW_IN_MEMORY)
+    child, log = siege.node(enodes, goal=FOLLOWS, extra=FEW_IN_MEMORY)
     port = serving_port(siege, log)
     stands_at(siege, child, log, BLOCKS, digest, 60)
     blocks, states = history_of(port, range(1, BLOCKS + 1)), {}
@@ -1091,7 +1091,7 @@ def power_cut_with_history(siege):
         cuts += siege.exit_of(child, log, 60) == 137
         text = open(log, errors="replace").read()
         lost += "\nLOST" in text
-        child, log = siege.node(enodes, goal=(), extra=FEW_IN_MEMORY)
+        child, log = siege.node(enodes, goal=FOLLOWS, extra=FEW_IN_MEMORY)
         port = serving_port(siege, log)
         for tip in (None, BLOCKS):
             if tip:

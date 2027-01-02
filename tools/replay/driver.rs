@@ -452,7 +452,7 @@ fn run_parallel(text: &str, workers: usize, repeat: usize, tracing: bool) {
     for round in 0..repeat {
         let crew = sched::Crew::new(std::sync::Arc::new(sched::Parked::new()));
         let source = RefCell::new(ReadySource { state: &state });
-        let roll = executor::Roll::new(types::Bundle::gather(transactions.iter().copied()), gas_used);
+        let roll = std::sync::Arc::new(executor::Roll::new(types::Bundle::gather(transactions.iter().copied()), gas_used));
         let input = BlockInput { senders: Senders::Arriving(&roll), ..input };
         let started = std::time::Instant::now();
         let done = std::thread::scope(|scope| {

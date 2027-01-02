@@ -53,6 +53,10 @@ pub trait StateReader {
     #[never_panics]
     fn wrote(&self, _speculation: &Speculation) {}
     #[never_panics]
+    fn will_write(&self, _address: &Address, _slot: &U256) {}
+    #[never_panics]
+    fn will_pay(&self, _address: &Address) {}
+    #[never_panics]
     fn expired(&self) -> bool {
         false
     }

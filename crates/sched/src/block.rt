@@ -169,14 +169,15 @@ pub struct Plan<N> {
 
 impl<N: NativeSet + Clone> Plan<N> {
     pub fn new(contexts: Vec<BlockContext>, blocks: &[BlockInput], natives: &[N]) -> Plan<N> {
-        let legs = contexts.into_iter().zip(natives).map(|(context, natives)| Leg { context, natives: natives.clone() }).collect();
+        let legs = contexts.into_iter().zip(natives).zip(blocks).map(|((context, natives), block)| Leg { context, natives: natives.clone(), roll: block.senders.roll().cloned() }).collect();
         let mut round = Round::new(legs);
         for (leg, block) in blocks.iter().enumerate() {
             let end = if leg + 1 == blocks.len() { busy_end(block) } else { block.transactions.len() };
             for (at, raw) in block.transactions[..end].iter().enumerate() {
-                round.push(leg, raw, block.senders.get(at), if is_transfer(raw) { Run::InOrder } else { Run::Waiting });
+                round.push((leg, at), raw, block.senders.known(at), if is_transfer(raw) { Run::InOrder } else { Run::Waiting });
             }
         }
+        round.enroll_known();
         Plan { round }
     }
 
@@ -189,11 +190,11 @@ fn hands_for(workers: usize, transactions: usize) -> usize {
     if workers <= 1 { 0 } else { workers.min(transactions) }
 }
 
-fn parties<'b>(block: &'b BlockInput<'b>, range: Range<usize>, asked: fn(&[u8]) -> bool) -> impl Iterator<Item = Address> + 'b {
+fn parties<'b>(block: &'b BlockInput<'b>, range: Range<usize>, asked: fn(&[u8]) -> bool, sender_of: fn(&Senders<'b>, usize) -> Option<Address>) -> impl Iterator<Item = Address> + 'b {
     let senders = block.senders;
     block.transactions.iter().enumerate().take(range.end).skip(range.start).filter(move |(_, raw)| asked(raw)).flat_map(move |(at, raw)| {
         let to = types::decode(raw).ok().and_then(|transaction| transaction.to);
-        senders.get(at).into_iter().chain(to)
+        sender_of(&senders, at).into_iter().chain(to)
     })
 }
 
@@ -221,13 +222,16 @@ pub fn execute<S: Source, D: Database, N: NativeSet + Send + Sync + 'static, F: 
 ) -> Result<(F, D, Report), (F, Fault)> {
     let round = Arc::new(plan.round);
     let hands = hands_for(workers, round.count());
+    if hands > 0 {
+        crew.send(&round, source, hands);
+    }
     let mut walk = Walk::new(frame, blocks, natives, db);
     let mut cursor = Cursor::new();
     if hands > 0 {
-        ask_ahead(crew.base(), source, blocks.iter().flat_map(|block| parties(block, 0..block.transactions.len(), is_transfer)));
-        crew.work(&round, source, hands, &mut || cursor.step(&round, &mut walk, Workers::Busy));
+        ask_ahead(crew.base(), source, blocks.iter().flat_map(|block| parties(block, 0..block.transactions.len(), is_transfer, Senders::known)));
+        crew.serve(&round, source, hands, &mut || cursor.step(&round, &mut walk, Workers::Busy));
     }
-    conclude(&round, cursor, walk, hands, |block, range| ask_ahead(crew.base(), source, parties(block, range, |_| true)))
+    conclude(&round, cursor, walk, hands, |block, range| ask_ahead(crew.base(), source, parties(block, range, |_| true, Senders::get)))
 }
 
 fn scoped<S: StateReader + Sync, N: NativeSet + Send + Sync>(round: &Round<N>, base: &S, hands: usize) {
@@ -313,7 +317,7 @@ pub fn speculate_all<S: StateReader + Sync, N: NativeSet + Send + Sync>(
     senders: &[Address],
     workers: usize,
 ) -> (Vec<Option<Speculation>>, Report) {
-    let round = Round::single(Leg { context, natives }, beneath, transactions, senders);
+    let round = Round::single(Leg { context, natives, roll: None }, beneath, transactions, senders);
     let hands = workers.clamp(1, transactions.len().max(1));
     scoped(&round, base, hands);
     (round.harvest(), round.report(hands))

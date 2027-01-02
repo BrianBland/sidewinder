@@ -371,7 +371,7 @@ fn gossip_envelope_becomes_hash_checked_header_and_body() {
     let decoded = payload::Envelope::decode(payload::Version::V4, draft.as_slice()).unwrap();
     let hash = decoded.payload.compute_block_hash(decoded.parent_beacon_block_root).unwrap();
     let plain = envelope_of(transactions.as_slice(), &hash);
-    let block = crate::block_from_envelope(payload::Version::V4, plain.as_slice()).unwrap();
+    let block = crate::block_from_envelope(payload::Version::V4, &std::sync::Arc::new(plain), |_| {}).unwrap();
     assert!(block.hash == hash && block.number == 72_500_000 && block.parent_hash == [3u8; 32]);
     assert!(keccak::keccak256(block.header.as_slice()) == hash);
     let header = node::parse_header(block.header.as_slice()).unwrap();
@@ -379,10 +379,11 @@ fn gossip_envelope_becomes_hash_checked_header_and_body() {
     assert!(header.parent_beacon_block_root == Some([7u8; 32]) && header.coinbase == [0x42u8; 20]);
     let body = node::transactions_of(block.body.as_slice()).unwrap();
     assert!(body.len() == 2 && body[0] == legacy.as_slice() && body[1] == typed.as_slice());
+    assert!(block.roll.transactions().iter().eq(transactions));
     let mut wrong = hash;
     wrong[0] ^= 1;
     let forged = envelope_of(transactions.as_slice(), &wrong);
-    assert!(crate::block_from_envelope(payload::Version::V4, forged.as_slice()).is_none());
+    assert!(crate::block_from_envelope(payload::Version::V4, &std::sync::Arc::new(forged), |_| {}).is_none());
 }
 
 fn mixed(seed: u64) -> u64 {
@@ -972,7 +973,9 @@ fn written_places_bring_every_page_of_their_trie_cells() {
     }
     let hashes: HashMap<u64, B256> = HashMap::default();
     let mut source = crate::CoilSource::new(&mut store, &hashes).with_roots(&roots);
-    sched::Source::written(&mut source, places.as_slice());
+    for some in places.chunks(3) {
+        sched::Source::written(&mut source, some);
+    }
     while sched::Source::chores(&mut source) || source.store.reads_inflight() > 0 {
         sched::Source::progress(&mut source, true);
     }

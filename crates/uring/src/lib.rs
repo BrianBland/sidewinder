@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering, fence};
 
 use sys::errno::Errno;
 use sysraw::ioring::{io_uring_enter, io_uring_register, io_uring_setup};
@@ -10,6 +10,8 @@ mod tests;
 
 type Params = [u32; 30];
 
+const SETUP_FLAGS: usize = 2;
+const SQ_THREAD_IDLE: usize = 4;
 const FEATURES: usize = 5;
 const SQ_ENTRIES: usize = 0;
 const SQ_HEAD: usize = 10;
@@ -24,8 +26,11 @@ const CQ_CQES: usize = 25;
 const FEAT_SINGLE_MMAP: u32 = 1;
 const OFF_RINGS: u64 = 0;
 const OFF_SQES: u64 = 0x1000_0000;
+const SETUP_SQPOLL: u32 = 2;
+const SQ_NEED_WAKEUP: u32 = 1;
 const SQ_CQ_OVERFLOW: u32 = 2;
 const ENTER_GETEVENTS: u32 = 1;
+const ENTER_SQ_WAKEUP: u32 = 2;
 const REGISTER_IOWQ_MAX_WORKERS: u32 = 19;
 
 const OP_READ: u8 = 22;
@@ -90,7 +95,17 @@ pub struct Ring {
 
 impl Ring {
     pub fn new(entries: u32) -> Result<Ring, Errno> {
+        Ring::with(entries, [0; 30])
+    }
+
+    pub fn polled(entries: u32, idle_ms: u32) -> Result<Ring, Errno> {
         let mut params: Params = [0; 30];
+        params[SETUP_FLAGS] = SETUP_SQPOLL;
+        params[SQ_THREAD_IDLE] = idle_ms;
+        Ring::with(entries, params)
+    }
+
+    fn with(entries: u32, mut params: Params) -> Result<Ring, Errno> {
         let fd = Descriptor(unsafe { io_uring_setup(entries, params.as_mut_ptr() as usize) }?);
         if params[FEATURES] & FEAT_SINGLE_MMAP == 0 {
             return Err(Errno(ENOSYS));
@@ -139,16 +154,29 @@ impl Ring {
         true
     }
 
+    pub fn wake(&self) -> Result<(), Errno> {
+        if self.params[SETUP_FLAGS] & SETUP_SQPOLL == 0 || self.word(SQ_FLAGS).load(Ordering::SeqCst) & SQ_NEED_WAKEUP == 0 {
+            return Ok(());
+        }
+        unsafe { io_uring_enter(self.fd.0, 0, 0, ENTER_SQ_WAKEUP) }.map(|_| ())
+    }
+
     pub fn submit_and_wait(&mut self, wait_for: u32) -> Result<u32, Errno> {
         self.word(SQ_TAIL).store(self.tail, Ordering::Release);
+        let polled = self.params[SETUP_FLAGS] & SETUP_SQPOLL != 0;
+        if polled {
+            fence(Ordering::SeqCst);
+        }
         loop {
-            let to_submit = self.unsent();
-            let overflowed = self.word(SQ_FLAGS).load(Ordering::SeqCst) & SQ_CQ_OVERFLOW != 0;
-            let collect = wait_for > 0 || overflowed;
-            if to_submit == 0 && !collect {
+            let unsent = self.unsent();
+            let state = self.word(SQ_FLAGS).load(Ordering::SeqCst);
+            let collect = if wait_for > 0 || state & SQ_CQ_OVERFLOW != 0 { ENTER_GETEVENTS } else { 0 };
+            let wake = if polled && unsent > 0 && state & SQ_NEED_WAKEUP != 0 { ENTER_SQ_WAKEUP } else { 0 };
+            let to_submit = if polled { 0 } else { unsent };
+            let flags = collect | wake;
+            if to_submit == 0 && flags == 0 {
                 return Ok(0);
             }
-            let flags = if collect { ENTER_GETEVENTS } else { 0 };
             match unsafe { io_uring_enter(self.fd.0, to_submit, wait_for, flags) } {
                 Err(Errno(EINTR)) => {}
                 entered => return entered,

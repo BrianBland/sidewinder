@@ -2,7 +2,9 @@ use sys::file;
 use sysraw::memory::PAGE_4K;
 use sysraw::numbers::{EBADF, MFD_CLOEXEC};
 
-use crate::{Cqe, Ring, Sqe};
+use std::sync::atomic::Ordering;
+
+use crate::{Cqe, Ring, SQ_FLAGS, SQ_NEED_WAKEUP, Sqe};
 
 fn pattern(i: usize) -> u8 {
     ((i * 37 + 14) % 253) as u8
@@ -63,6 +65,43 @@ fn completions_past_the_queue_are_kept_until_they_are_popped() {
         }
         ring.submit_and_wait(0).unwrap();
     }
+}
+
+#[test]
+fn a_polled_ring_takes_its_entries_by_itself_and_again_after_a_sleep() {
+    let mut ring = Ring::polled(4, 1).unwrap();
+    for round in 0..3u64 {
+        for entry in 0..4 {
+            assert!(unsafe { ring.push(&failing(round * 4 + entry)) });
+        }
+        assert_eq!(ring.submit_and_wait(4), Ok(0));
+        for entry in 0..4 {
+            assert_eq!(ring.pop().map(|cqe| (cqe.user_data, cqe.result)), Some((round * 4 + entry, -EBADF)));
+        }
+        assert_eq!((ring.sq_space(), ring.pop()), (4, None));
+        while ring.word(SQ_FLAGS).load(Ordering::SeqCst) & SQ_NEED_WAKEUP == 0 {
+            std::thread::yield_now();
+        }
+    }
+    assert!(unsafe { ring.push(&failing(12)) });
+    ring.submit_and_wait(0).unwrap();
+    while ring.pop().is_none() {
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn a_sleeping_ring_is_woken_without_anything_to_do() {
+    let asleep = |ring: &Ring| ring.word(SQ_FLAGS).load(Ordering::SeqCst) & SQ_NEED_WAKEUP != 0;
+    let ring = Ring::polled(4, 50).unwrap();
+    while !asleep(&ring) {
+        std::thread::yield_now();
+    }
+    while asleep(&ring) {
+        ring.wake().unwrap();
+        std::thread::yield_now();
+    }
+    Ring::new(4).unwrap().wake().unwrap();
 }
 
 #[test]

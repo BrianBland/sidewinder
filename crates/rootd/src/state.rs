@@ -680,10 +680,8 @@ impl RootState {
     }
 
     pub(crate) fn arrive(&mut self, root: [u8; 32], block: u64) {
-        if block < self.block {
-            if let Some(olds) = self.arena.olds.as_mut() {
-                olds.clear();
-            }
+        if let Some(olds) = self.arena.olds.as_mut().filter(|_| block < self.block) {
+            olds.clear();
         }
         self.root = root;
         self.block = block;

@@ -5,7 +5,7 @@ use crate::changes::ChangeSet;
 use crate::codec::{AccountValue, Home, compare};
 use crate::io::{CORRUPT_PAGE, CORRUPT_SEGMENT, Error, locked};
 use crate::lens::Lens;
-use crate::view::{Answer, Cursor, Miss, READAHEAD, Reach, StoreRead};
+use crate::view::{Answer, Cursor, Miss, READAHEAD, StoreRead};
 use u256::U256;
 
 const ZERO_KEY: [u8; 32] = [0u8; 32];
@@ -38,30 +38,26 @@ pub trait Leaves {
         scan(self, Some(account_key), start, end, |reader, cursor| reader.scan_storage(account_key, cursor, end, &mut *visit))
     }
 
-    fn range_gaps(&self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<(Vec<u64>, bool), Error> {
+    fn range_gaps(&self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<Vec<u64>, Error> {
         let (mut gaps, mut found) = (Vec::new(), Ok(()));
         self.read(&mut |reader| {
             gaps.clear();
             found = reader.range_gaps(account_key, start, end, limit, &mut gaps);
         })?;
         match found {
-            Ok(()) => Ok((gaps, true)),
-            Err(miss) => Ok((vec![miss.pages().ok_or(Error::Corrupt(CORRUPT_SEGMENT))?.page], false)),
+            Ok(()) => Ok(gaps),
+            Err(miss) => Ok(vec![miss.pages().ok_or(Error::Corrupt(CORRUPT_SEGMENT))?.page]),
         }
     }
 
     fn range_resident(&mut self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<bool, Error> {
-        Ok(self.range_gaps(account_key, start, end, limit)?.0.is_empty())
+        Ok(self.range_gaps(account_key, start, end, limit)?.is_empty())
     }
 
-    fn reach_range(&mut self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<Reach, Error> {
-        let (gaps, open) = self.range_gaps(account_key, start, end, limit)?;
+    fn reach_range(&mut self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64) -> Result<Option<u64>, Error> {
+        let gaps = self.range_gaps(account_key, start, end, limit)?;
         self.ask(gaps.as_slice())?;
-        Ok(match gaps.first() {
-            None => Reach::Whole,
-            Some(page) if open => Reach::Waits(*page),
-            Some(page) => Reach::Shut(*page),
-        })
+        Ok(gaps.first().copied())
     }
 
     fn bring_each(&mut self, count: usize, look: &mut dyn FnMut(&StoreRead<'_>, usize) -> Result<(), Miss>) -> Result<(), Error> {
@@ -162,7 +158,7 @@ fn scan<L: Leaves + ?Sized>(leaves: &mut L, account_key: Option<&[u8; 32]>, star
             Ok(()) => return Ok(()),
             Err(miss) => {
                 let page = miss.pages().ok_or(Error::Corrupt(CORRUPT_SEGMENT))?.page;
-                let (mut ahead, _) = leaves.range_gaps(account_key, &cursor.from, end, READAHEAD)?;
+                let mut ahead = leaves.range_gaps(account_key, &cursor.from, end, READAHEAD)?;
                 ahead.retain(|gap| *gap != page);
                 leaves.ask(&ahead)?;
                 leaves.bring(&[page])?;

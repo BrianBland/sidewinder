@@ -167,6 +167,7 @@ impl<'a, D: Database> Desk<'a, D> {
         let value = whole(value);
         let state = self.journal.sstore_at(account, slot, value);
         charge!(self, sstore_cost(&state, value));
+        self.journal.announce(account, slot, &state, value);
         self.frame.refund = self.frame.refund.saturating_add(sstore_refund(&state, value));
         Served::Done
     }

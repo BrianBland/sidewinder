@@ -747,7 +747,7 @@ fn senders_that_arrive_during_the_block_leave_the_same_block() {
                 ranges.push((bytes.len(), bytes.len() + raw.len()));
                 bytes.extend_from_slice(raw);
             }
-            let roll = crate::Roll::new(types::Bundle::new(std::sync::Arc::new(bytes), ranges), vector.gas_used);
+            let roll = std::sync::Arc::new(crate::Roll::new(types::Bundle::new(std::sync::Arc::new(bytes), ranges), vector.gas_used));
             let whole = crate::execute_block(&chainspec::BASE_MAINNET, prestate(vector), &NoNatives, &block_input(vector, &transactions));
             let arriving = std::thread::scope(|scope| {
                 for _ in 0..helpers {
@@ -1097,7 +1097,7 @@ fn a_settled_transaction_leaves_what_its_writes_say_in_a_plain_ledger() {
 fn absent_sender_data_falls_back_to_recovery() {
     let senders = Senders::Known(&[]);
     assert!(senders.get(0).is_none());
-    let roll = crate::Roll::new(types::Bundle::default(), 0);
+    let roll = std::sync::Arc::new(crate::Roll::new(types::Bundle::default(), 0));
     let arriving = Senders::Arriving(&roll);
     assert!(arriving.get(usize::MAX).is_none());
     assert!(arriving.prepared(0).is_none());

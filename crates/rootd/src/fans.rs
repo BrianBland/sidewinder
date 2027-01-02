@@ -90,10 +90,9 @@ impl Fans {
 
     pub fn remove(&self, key: &CellKey) {
         let Some((mut shelf, set)) = self.shelf(key) else { return };
-        if let Some(way) = shelf.find(set, key) {
-            if let Some(mark) = shelf.marks.get_mut(set).and_then(|marks| marks.get_mut(way)) {
-                mark.used = 0;
-            }
+        let way = shelf.find(set, key);
+        if let Some(mark) = way.and_then(|way| shelf.marks.get_mut(set)?.get_mut(way)) {
+            mark.used = 0;
         }
     }
 }

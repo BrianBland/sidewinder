@@ -986,9 +986,9 @@ pub journal-impl-Journal-D-sstore-returns {𝓁} : ⦃the-collections-hash_map-m
 journal-impl-Journal-D-sstore-returns generics known it from =
     let got = known.slot_position-slot.ensures.fetched it from in
     let s = shown it.now known.args.account known.args.key _ _ _ got.0 in
-    let seen = known.sstore_at.ensures.seen s.slot s.there in
+    let seen = known.sstore_at-state.ensures.seen s.slot s.there in
     ((seen.0 ∙ s.present, grind only (seen.1, s.accessed, s.tx), grind only (seen.2, s.accessed, s.tx, s.present, s.original)),
-      grind only (known.sstore_at.ensures.db, got.1))
+      grind only (known.end-self, known.sstore_at-state.ensures.db, got.1))
 
 pub journal-impl-Journal-D-selfdestruct-returns-clause-gone {𝓁} : ⦃the-collections-hash_map-map-HashMap-read : Maps {𝓁}⦄ → journal-impl-Journal-D-selfdestruct-returns-clause-gone-goal {𝓁}
 journal-impl-Journal-D-selfdestruct-returns-clause-gone generics known =

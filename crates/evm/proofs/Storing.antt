@@ -71,7 +71,7 @@ storing-store-returns-clause-told generics known it held self at base extra pc m
     let p = placed it.now self key a.account slot a.journal.old.world mid.world at fetched in
     let top_ = seen a.stack.now 1 a.sp key omega (omega deep) low known.ranges.stack-length (known.peek-key.ensures.value (omega deep) (omega low)) in
     let next_ = seen a.stack.now 2 a.sp word omega (omega deep) low known.ranges.stack-length (known.peek-value.ensures.value (omega deep) (omega low)) in
-    let is = known.sstore_at-state.ensures.step in
+    let is = ap (λ j. j.world) known.end-journal ∙ known.sstore_at-state.ensures.step in
     let (one, two, three) = known.sstore_at-state.ensures.seen p.slot p.there in
     (((store_goes it.now self a.is_static key word state.present state.original a.account slot a.journal.old.world mid.world a.journal.new.world a.refund.old a.refund.new
           base a.gas extra pc a.sp known.sstore_cost-cost.result known.wrapping_sub.result state.cold memory a.stack.now p is
@@ -88,7 +88,7 @@ storing-store-returns-then-gas-cost-clause-told generics known it held self at b
     let p = placed it.now self key a.account slot a.journal.old.world mid.world at fetched in
     let top_ = seen a.stack.now 1 a.sp key omega (omega deep) low known.ranges.stack-length (known.peek-key.ensures.value (omega deep) (omega low)) in
     let next_ = seen a.stack.now 2 a.sp word omega (omega deep) low known.ranges.stack-length (known.peek-value.ensures.value (omega deep) (omega low)) in
-    let is = known.sstore_at-state.ensures.step in
+    let is = ap (λ j. j.world) known.end-journal ∙ known.sstore_at-state.ensures.step in
     let (one, two, three) = known.sstore_at-state.ensures.seen p.slot p.there in
     (inl (store_poor it.now self a.is_static key word state.present state.original a.account slot a.journal.old.world mid.world a.journal.new.world a.refund.old
           base a.gas extra pc a.sp known.sstore_cost-cost.result state.cold memory a.stack.now p is

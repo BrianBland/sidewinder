@@ -103,6 +103,7 @@ impl Saver {
             Pace::Calm => CALM_BYTES_A_SECOND,
         };
         let work = move || {
+            crate::place::aside();
             let started = now_ns();
             wal.sync().map_err(|error| format!("coil wal sync {:?}", error))?;
             image.write(&prefix)?;

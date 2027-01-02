@@ -230,13 +230,16 @@ impl<M: Machine> Wires<M> {
         self.advance(Some(now), timeout_ms);
     }
 
+    pub fn watched(&self) -> Vec<[u8; net::POLLFD_SIZE]> {
+        let fixed = [self.udp, self.listener, self.waker].map(|fd| net::pollfd(fd.unwrap_or(NO_FD), POLLIN));
+        fixed.into_iter().chain(self.sockets.iter().map(|socket| socket.pollfd())).collect()
+    }
+
     fn advance(&mut self, given: Option<Now>, timeout_ms: i32) {
         let now = given.unwrap_or_else(clock);
         self.node.step(now);
         self.pump(now);
-        let fixed = [self.udp, self.listener, self.waker].map(|fd| net::pollfd(fd.unwrap_or(NO_FD), POLLIN));
-        let mut entries = fixed.to_vec();
-        entries.extend(self.sockets.iter().map(|socket| socket.pollfd()));
+        let mut entries = self.watched();
         if net::poll(entries.as_mut_slice(), timeout_ms).is_err() {
             return;
         }
