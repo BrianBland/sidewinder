@@ -1097,59 +1097,6 @@ fn code_is_content_addressed_and_replayed_after_a_crash() {
     remove_files(prefix.as_slice());
 }
 
-fn image(frontier: &mut Frontier, pages: &[u32]) -> Vec<u8> {
-    let basket = crate::frontier::Basket::new(pages.len() + 1, 1);
-    frontier.keep_image(pages, Arc::clone(&basket), false);
-    assert_eq!(frontier.keep_some(0, 0, true), 0);
-    let mut bytes = Vec::new();
-    while let Some(kept) = basket.take() {
-        assert_eq!(kept.pages, [pages[bytes.len() / PAGE_SIZE]]);
-        bytes.extend_from_slice(kept.bytes.as_slice());
-    }
-    assert_eq!(bytes.len(), pages.len() * PAGE_SIZE);
-    bytes
-}
-
-fn whole(frontier: &mut Frontier) -> Vec<u8> {
-    let pages: Vec<u32> = (0..frontier.pages_in_use() as u32).collect();
-    image(frontier, pages.as_slice())
-}
-
-fn arena_meta(frontier: &Frontier) -> Vec<u8> {
-    let mut meta = [frontier.used().to_le_bytes(), frontier.tries().to_le_bytes()].concat();
-    (0..frontier.tries()).for_each(|trie| meta.extend_from_slice(&frontier.shape_line(trie)));
-    meta
-}
-
-fn save_arena(frontier: &mut Frontier, fd: i32) -> (Vec<u8>, u64) {
-    let touched = frontier.take_touched();
-    let bytes = image(frontier, touched.as_slice());
-    let mut fresh = Vec::new();
-    for (page, bytes) in touched.iter().zip(bytes.chunks_exact(PAGE_SIZE)) {
-        fresh.push(crate::frontier::page_hash(*page as usize, bytes));
-        sys::file::pwrite(fd, bytes, *page as u64 * PAGE_SIZE as u64).unwrap();
-    }
-    let sum = fresh.iter().fold(frontier.sum_without(touched.as_slice()), |sum, one| sum ^ one);
-    frontier.resealed(touched.as_slice(), fresh.as_slice());
-    frontier.written_up_to(frontier.pages_in_use());
-    assert_eq!(frontier.sum_without(&[]), sum);
-    (arena_meta(frontier), sum)
-}
-
-fn open_arena(meta: &[u8], fd: i32, sum: u64) -> Result<Frontier, Error> {
-    let used = u64::from_le_bytes(meta[..8].try_into().unwrap()) as usize;
-    let mut frontier = Frontier::from_base(meta, [fd, fd], &[], used + (1 << 20), PageBacking::Base, used.div_ceil(PAGE_SIZE))?;
-    frontier.verify_patches(sum)?;
-    Ok(frontier)
-}
-
-fn flip(fd: i32, at: usize) {
-    let mut byte = [0u8; 1];
-    sys::file::pread(fd, byte.as_mut_slice(), at as u64).unwrap();
-    byte[0] ^= 8;
-    sys::file::pwrite(fd, byte.as_slice(), at as u64).unwrap();
-}
-
 #[test]
 fn every_level_of_every_top_reads_back_what_was_put() {
     let mut rng = Rng(77);
@@ -1164,7 +1111,7 @@ fn every_level_of_every_top_reads_back_what_was_put() {
         let index = rng.below(1u64 << (4 * depth)) as usize;
         let tag = if rng.below(3) == 0 { 1 + rng.below(31) as u8 } else { TAG_HASH };
         let mut bytes = rng.bytes32();
-        frontier.put(trie, depth, index, tag, bytes.as_slice());
+        frontier.cells(trie).put(depth, index, tag, bytes.as_slice());
         bytes[tag as usize..32].fill(0);
         refs.insert((trie, depth, index), (tag, bytes));
     }
@@ -1174,14 +1121,14 @@ fn every_level_of_every_top_reads_back_what_was_put() {
         assert_eq!((frontier.depth(trie), window.top(&place)), (limit, refs.get(&(trie, 0, 0)).copied().unwrap_or((0, [0u8; 32]))));
         for (depth, index) in (0..=limit).flat_map(|depth| (0..1usize << (4 * depth)).map(move |index| (depth, index))) {
             let (tag, bytes) = refs.get(&(trie, depth, index)).copied().unwrap_or((0, [0u8; 32]));
-            assert_eq!(frontier.get(trie, depth, index), (tag, bytes.as_slice()));
+            assert_eq!(frontier.cells(trie).get(depth, index), (tag, bytes.as_slice()));
             if depth < limit {
-                let (tags, span) = frontier.reader(trie).children(depth, index);
+                let (tags, span) = frontier.cells(trie).children(depth, index);
                 let (mut own_tags, mut own_span) = ([0u8; 16], [0u8; 512]);
                 window.children(&place, depth, index, &mut own_tags, &mut own_span);
                 assert!(tags == own_tags && span == own_span);
                 for child in 0..16 {
-                    assert_eq!(frontier.get(trie, depth + 1, index * 16 + child), (tags[child], &span[child * 32..child * 32 + 32]));
+                    assert_eq!(frontier.cells(trie).get(depth + 1, index * 16 + child), (tags[child], &span[child * 32..child * 32 + 32]));
                 }
             }
         }
@@ -1190,174 +1137,60 @@ fn every_level_of_every_top_reads_back_what_was_put() {
 }
 
 #[test]
-fn a_top_made_after_a_save_costs_no_page_until_it_is_written_and_writes_to_a_watched_top_are_noted() {
-    let mut frontier = Frontier::new(1usize << 20, PageBacking::Base).unwrap();
-    let first = frontier.create(2).unwrap();
-    assert!(frontier.touched_pages() == frontier.pages_in_use());
-    frontier.put(first, 2, 5, TAG_HASH, &[7u8; 32]);
-    let name = crate::io::path(prefix(4711).as_slice(), b".fpages");
-    let fd = sys::file::openat(AT_FDCWD, name.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o644).unwrap();
-    sys::file::ftruncate(fd, 0).unwrap();
-    save_arena(&mut frontier, fd);
-    let pages = frontier.pages_in_use();
-    let second = frontier.create(3).unwrap();
-    assert!(frontier.touched_pages() == 0 && frontier.pages_in_use() >= pages + 35);
-    let (meta, sum) = save_arena(&mut frontier, fd);
-    let again = open_arena(meta.as_slice(), fd, sum).unwrap();
-    assert!(again.used() == frontier.used() && again.get(first, 2, 5) == (TAG_HASH, [7u8; 32].as_slice()));
-    assert!(again.get(second, 3, 4000).0 == 0);
-    let mut notes = Vec::new();
-    frontier.put(second, 3, 4000, TAG_HASH, &[9u8; 32]);
-    frontier.take_notes(&mut notes);
-    assert!(notes.len() == 0);
-    frontier.watch(second, true);
-    frontier.put(second, 3, 4000, TAG_HASH, &[9u8; 32]);
-    frontier.put(second, 1, 3, TAG_HASH, &[5u8; 32]);
-    frontier.put(first, 2, 6, TAG_HASH, &[4u8; 32]);
-    frontier.take_notes(&mut notes);
-    assert!(notes == vec![(second, 3u8, 4000usize), (second, 1u8, 3usize)]);
-    frontier.watch(second, false);
-    frontier.put(second, 3, 4001, TAG_HASH, &[9u8; 32]);
-    frontier.take_notes(&mut notes);
-    assert!(notes.len() == 0);
-    assert!((3..=8).contains(&frontier.touched_pages()), "{}", frontier.touched_pages());
-    assert!(open_arena(meta.as_slice(), fd, sum).unwrap().get(second, 3, 4000).0 == 0);
-    let (_, fresh) = save_arena(&mut frontier, fd);
-    assert!(fresh != sum && open_arena(meta.as_slice(), fd, sum).is_err());
-    let mut again = open_arena(meta.as_slice(), fd, fresh).unwrap();
-    assert!(again.get(second, 3, 4000) == (TAG_HASH, [9u8; 32].as_slice()) && again.get(second, 1, 3) == (TAG_HASH, [5u8; 32].as_slice()));
-    let in_use = again.pages_in_use();
-    again.create(2).unwrap();
-    assert!(again.touched_pages() == 0 && again.pages_in_use() >= in_use + 2);
-    let (longer, sum) = save_arena(&mut again, fd);
-    assert!(open_arena(longer.as_slice(), fd, sum).is_ok());
-    sys::file::pwrite(fd, &[3u8; 8], ((in_use + 1) * PAGE_SIZE) as u64).unwrap();
-    assert!(open_arena(longer.as_slice(), fd, sum).is_err());
-    let mut left = open_arena(meta.as_slice(), fd, fresh).unwrap();
-    let first_page = left.used() / PAGE_SIZE;
-    assert!(left.pages_in_use() == in_use);
-    left.create(2).unwrap();
-    assert!(left.touched_pages() == left.pages_in_use() - first_page && left.touched_pages() >= 2);
-    sys::file::close(fd).unwrap();
-    sys::file::unlinkat(AT_FDCWD, name.as_slice(), 0).unwrap();
+fn missing_chunks_are_known_to_readers_until_they_arrive() {
+    let mut frontier = Frontier::new(1usize << 23, PageBacking::Base).unwrap();
+    let (small, large) = (frontier.create(1).unwrap(), frontier.create(4).unwrap());
+    frontier.know(small, 1);
+    frontier.know(large, 2);
+    assert!((frontier.known(small), frontier.missing(small)) == (1, 0) && (frontier.known(large), frontier.missing(large)) == (2, 256));
+    let (window, place) = (frontier.window(), frontier.place(large));
+    let seen = |frontier: &Frontier, level: usize, index: usize| {
+        let reader = frontier.cells(large);
+        let chunk = reader.chunk_missing(level, index);
+        assert!(window.is_missing(&place, level, index) == chunk.is_some());
+        chunk
+    };
+    assert!((0..2).all(|level| seen(&frontier, level, 0).is_none()));
+    assert!(seen(&frontier, 2, 0xa7) == Some(0xa7) && seen(&frontier, 3, 0xa75) == Some(0xa7) && seen(&frontier, 4, 0xa75f) == Some(0xa7));
+    frontier.arrived(large, 0xa7);
+    frontier.arrived(large, 0xa7);
+    assert!(frontier.missing(large) == 255 && seen(&frontier, 4, 0xa75f).is_none() && seen(&frontier, 4, 0xa800) == Some(0xa8) && seen(&frontier, 2, 0xa6) == Some(0xa6));
+    assert!(frontier.lacking(large).eq((0..256).filter(|chunk| *chunk != 0xa7)) && frontier.lacking(small).next().is_none());
+    (0..256).for_each(|chunk| frontier.arrived(large, chunk));
+    assert!((frontier.known(large), frontier.missing(large)) == (4, 0) && window.known(&place) == 4 && seen(&frontier, 4, 0).is_none());
+    frontier.know(large, 1);
+    assert!(frontier.lacking(large).eq(0..16));
+    frontier.know(large, 2);
+    assert!(frontier.missing(large) == 256 && seen(&frontier, 4, 0xa75f) == Some(0xa7));
+    assert!(!frontier.is_faulted());
+    frontier.know(large, 5);
+    frontier.arrived(large, 1 << 20);
+    assert!(frontier.is_faulted());
 }
 
 #[test]
-fn a_large_arena_resumes_from_its_pages_with_the_same_sum_and_refuses_damage() {
+fn the_upper_levels_of_a_top_are_saved_and_loaded_into_another_arena() {
     let mut rng = Rng(5151);
-    let capacity = Frontier::bytes_for(5) + Frontier::bytes_for(3) + 777;
-    let mut frontier = Frontier::new(capacity, PageBacking::Base).unwrap();
-    let tops = [(frontier.create(5).unwrap(), 5usize), (frontier.create(3).unwrap(), 3)];
-    for _ in 0..15000 {
-        let (trie, limit) = tops[(rng.below(4) == 0) as usize];
-        let depth = rng.below(limit as u64 + 1) as usize;
-        frontier.put(trie, depth, rng.below(1u64 << (4 * depth)) as usize, TAG_HASH, rng.bytes32().as_slice());
+    let capacity = 2 * Frontier::bytes_for(4) + Frontier::bytes_for(1) + 4096;
+    let (mut old, mut new) = (Frontier::new(capacity, PageBacking::Base).unwrap(), Frontier::new(capacity, PageBacking::Base).unwrap());
+    new.create(1).unwrap();
+    let (from, to) = (old.create(4).unwrap(), new.create(4).unwrap());
+    let places = || (0..=4usize).flat_map(|level| (0..1usize << (4 * level)).map(move |index| (level, index)));
+    for (level, index) in places() {
+        old.cells(from).put(level, index, rng.below(34) as u8, &rng.bytes32());
+        new.cells(to).put(level, index, TAG_HASH, &[1; 32]);
     }
-    let path = crate::io::path(prefix(981).as_slice(), b".fpages");
-    let fd = sys::file::openat(AT_FDCWD, path.as_slice(), O_RDWR | O_CREAT | O_CLOEXEC, 0o644).unwrap();
-    let bytes = whole(&mut frontier);
-    let (meta, sum) = save_arena(&mut frontier, fd);
-    let pages = frontier.pages_in_use();
-    assert!(pages * PAGE_SIZE > 20 << 20);
-    assert!(whole(&mut open_arena(meta.as_slice(), fd, sum).unwrap()) == bytes);
-    assert!(open_arena(meta.as_slice(), fd, sum ^ 1).is_err());
-    for page in [1usize, pages / 2, pages - 1] {
-        flip(fd, page * PAGE_SIZE + 100);
-        assert!(open_arena(meta.as_slice(), fd, sum).is_err());
-        flip(fd, page * PAGE_SIZE + 100);
+    let mut saved = Vec::new();
+    old.cells(from).saved(3).for_each(|bytes| saved.extend_from_slice(bytes.unwrap()));
+    assert_eq!(saved.len(), crate::frontier::saved_bytes(3));
+    assert!(new.cells(to).load(3, &saved[..saved.len() - 1]).is_err() && new.cells(to).load(2, &saved).is_err());
+    new.cells(to).load(3, &saved).unwrap();
+    for (level, index) in places() {
+        let expected = if level < 3 { old.cells(from).get(level, index) } else { (TAG_HASH, [1u8; 32].as_slice()) };
+        assert_eq!(new.cells(to).get(level, index), expected);
     }
-    let last = bytes.iter().rposition(|byte| *byte != 0).unwrap() + 1;
-    assert!(last < bytes.len());
-    sys::file::ftruncate(fd, last as u64).unwrap();
-    assert!(whole(&mut open_arena(meta.as_slice(), fd, sum).unwrap()) == bytes);
-    sys::file::ftruncate(fd, (last - 1) as u64).unwrap();
-    assert!(open_arena(meta.as_slice(), fd, sum).is_err());
-    sys::file::close(fd).unwrap();
-    sys::file::unlinkat(AT_FDCWD, path.as_slice(), 0).unwrap();
-}
-
-#[test]
-fn an_arena_asked_to_keep_a_page_twice_or_one_it_does_not_have_stops() {
-    for pages in [[0u32, 0], [0, u32::MAX]] {
-        let mut frontier = Frontier::new(Frontier::bytes_for(2), PageBacking::Base).unwrap();
-        frontier.create(2).unwrap();
-        let basket = crate::frontier::Basket::new(4, 1);
-        frontier.keep_image(&pages, Arc::clone(&basket), false);
-        assert!(frontier.is_faulted() && !frontier.keeping() && basket.take().is_none());
-        assert_eq!(frontier.create(0), Err(Error::Corrupt(crate::io::CORRUPT_FRONTIER)));
-    }
-}
-
-#[test]
-fn pages_a_save_still_needs_are_handed_over_as_they_were_and_the_basket_keeps_to_its_limit() {
-    use crate::frontier::{Basket, PAGE};
-    let mut frontier = Frontier::new(1usize << 20, PageBacking::Base).unwrap();
-    let tries: Vec<u32> = (0..24).map(|_| frontier.create(2).unwrap()).collect();
-    let mut rng = 0x6a5e_0001u64;
-    let mut next = |below: u64| {
-        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        (rng >> 33) % below
-    };
-    let stir = |frontier: &mut Frontier, writes: u64, next: &mut dyn FnMut(u64) -> u64| {
-        for _ in 0..writes {
-            let trie = tries[next(24) as usize];
-            frontier.put(trie, 2, next(256) as usize, TAG_HASH, &[next(250) as u8 + 1; 32]);
-        }
-    };
-    stir(&mut frontier, 4000, &mut next);
-    for (limit, chunk) in [(2usize, 1usize), (3, 4), (64, 256), (2, 7)] {
-        let in_use = frontier.pages_in_use();
-        let before = whole(&mut frontier);
-        let wanted: Vec<u32> = (0..in_use as u32).filter(|page| page % 5 != 3).collect();
-        let basket = Basket::new(limit, chunk);
-        frontier.keep_image(wanted.as_slice(), Arc::clone(&basket), false);
-        assert!(frontier.keeping());
-        let taker = std::sync::Arc::clone(&basket);
-        let reader = std::thread::spawn(move || {
-            let mut got: Vec<(u32, Vec<u8>)> = Vec::new();
-            while let Some(kept) = taker.take() {
-                assert!(kept.pages.len() <= chunk && kept.bytes.len() == kept.pages.len() * PAGE);
-                for (at, page) in kept.pages.iter().enumerate() {
-                    got.push((*page, kept.bytes[at * PAGE..at * PAGE + PAGE].to_vec()));
-                }
-                if got.len() % 3 == 0 {
-                    std::thread::sleep(std::time::Duration::from_micros(200));
-                }
-                taker.give_back(kept);
-            }
-            got
-        });
-        let mut round = 0u64;
-        while round < 30 && frontier.keeping() {
-            stir(&mut frontier, 1 + next(40), &mut next);
-            if next(3) == 0 {
-                frontier.create(1).unwrap();
-            }
-            frontier.keep_some(next(6) as usize, limit / 2, false);
-            round += 1;
-        }
-        assert!(frontier.keep_some(0, 0, true) == 0 && !frontier.keeping());
-        let mut got = reader.join().unwrap();
-        got.sort();
-        assert!(got.len() == wanted.len() && basket.most() <= limit && basket.most() > 0 && basket.kept_early() > 0);
-        assert!(limit > 3 || basket.waited_nanos() > 0);
-        let after = whole(&mut frontier);
-        let mut changed = 0usize;
-        for (at, (page, bytes)) in got.iter().enumerate() {
-            let from = *page as usize * PAGE;
-            assert!(*page == wanted[at] && bytes.as_slice() == &before[from..from + PAGE]);
-            changed += (bytes.as_slice() != &after[from..from + PAGE]) as usize;
-        }
-        assert!(changed > 5, "{}", changed);
-        frontier.take_touched();
-    }
-    let basket = Basket::new(2, 1);
-    let all: Vec<u32> = (0..frontier.pages_in_use() as u32).collect();
-    frontier.keep_image(all.as_slice(), Arc::clone(&basket), false);
-    assert!(frontier.keep_some(100, 0, false) == all.len() - 2 && basket.most() == 2);
-    basket.drop_all();
-    stir(&mut frontier, 500, &mut next);
-    assert!(frontier.keep_some(0, 0, true) == 0 && basket.take().is_none());
+    assert!(old.cells(from).saved(6).any(|bytes| bytes.is_none()));
+    assert!(!old.is_faulted() && !new.is_faulted());
 }
 
 #[test]
@@ -2528,7 +2361,7 @@ fn a_frontier_is_written_while_its_pages_are_merged() {
         for _ in 0..count {
             let index = rng.below(1 << 20) as usize;
             let bytes = rng.bytes32();
-            frontier.put(trie, 5, index, TAG_HASH, bytes.as_slice());
+            frontier.cells(trie).put(5, index, TAG_HASH, bytes.as_slice());
             refs.insert(index, bytes);
         }
     };
@@ -2539,7 +2372,7 @@ fn a_frontier_is_written_while_its_pages_are_merged() {
     let (merged, small) = frontier.merged_pages();
     assert_eq!(merged + small, frontier.used() / sysraw::memory::PAGE_2M);
     for (index, bytes) in refs.iter() {
-        assert_eq!(frontier.get(trie, 5, *index), (TAG_HASH, bytes.as_slice()));
+        assert_eq!(frontier.cells(trie).get(5, *index), (TAG_HASH, bytes.as_slice()));
     }
 }
 
@@ -4337,7 +4170,7 @@ fn groups_hold(store: &mut Store, config: &Config) {
     for (storage, _) in roster.each_storage() {
         for group in roster.groups(storage) {
             assert!(group.len() <= config.group_pages && group.pages().all(|page| pages.insert(page as u64)));
-            assert!(group.filter() != 0 || group.len() < config.filter_pages || storage == ACCOUNTS, "storage {} has no filter for a group of {}", storage, group.len());
+            assert!(group.filter() != 0 || group.len() < config.filter_pages, "storage {} has no filter for a group of {}", storage, group.len());
         }
         for place in roster.between(storage, 0, u64::MAX) {
             let both: Vec<u64> = [Some(place.page()), place.filter()].into_iter().flatten().collect();
@@ -4442,6 +4275,46 @@ fn a_filter_in_memory_spares_the_read_of_an_absent_slot() {
     }
     drop(store);
     remove_files(sieved.prefix.as_slice());
+}
+
+fn person(index: u64) -> [u8; 20] {
+    let mut address = [0xacu8; 20];
+    address[12..20].copy_from_slice(&index.to_be_bytes());
+    address
+}
+
+#[test]
+fn an_account_that_does_not_exist_is_denied_without_a_read() {
+    let prefix = fresh_prefix();
+    remove_files(prefix.as_slice());
+    let config = Config { filter_pages: 1, ..roomy(small_config()) };
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    let (mut rng, mut model) = (Rng(0xacc7), BTreeMap::new());
+    for (number, people) in [(1, 0..30_000u64), (2, 30_000..31_000)] {
+        let mut changes = ChangeSet::new();
+        for index in people {
+            let value = random_account(&mut rng, true);
+            changes.set_account(&person(index * 2), &value);
+            model.insert(index, value);
+        }
+        store.commit(&block_info(number), &mut changes).unwrap();
+        build_filters(&mut store);
+    }
+    let mut store = cold(store, prefix.as_slice(), config);
+    store.load_filters().unwrap();
+    let before = store.stats();
+    assert_eq!(before.filters_held as usize, store.roster().groups(ACCOUNTS).count());
+    let strangers = 2_000u64;
+    for index in 0..strangers {
+        assert_eq!(landed(&mut store, |store| store.poke_account(&person(index * 2 + 1))), None);
+    }
+    assert!(store.stats().page_reads - before.page_reads < strangers / 20);
+    for (index, value) in model.iter() {
+        assert_eq!(landed(&mut store, |store| store.poke_account(&person(index * 2))).as_ref(), Some(value));
+    }
+    groups_hold(&mut store, &config);
+    drop(store);
+    remove_files(prefix.as_slice());
 }
 
 fn filters_loaded(store: &mut Store) -> u64 {
@@ -6651,4 +6524,196 @@ fn fault_on_out_of_range_frame_stops_store_reads_commits_checkpoints_and_writes(
     assert_eq!(reopened.storage(&address, &slot).unwrap(), U256::from_u64(55));
     drop(reopened);
     remove_files(dir.as_slice());
+}
+
+#[test]
+fn a_top_written_by_many_threads_is_the_one_its_owner_puts_together() {
+    let mut rng = Rng(0xb1a2);
+    let places = || (1..=3usize).flat_map(|level| (0..1usize << (4 * level)).map(move |index| (level, index)));
+    let refs: Vec<_> = places().map(|place| (place, rng.below(34) as u8, rng.bytes32())).collect();
+    let mut frontier = Frontier::new(1usize << 20, PageBacking::Base).unwrap();
+    let (alone, together) = (frontier.create(3).unwrap(), frontier.create(3).unwrap());
+    refs.iter().for_each(|((level, index), tag, bytes)| frontier.cells(alone).put(*level, *index, *tag, bytes));
+    let fresh = frontier.fresh(together);
+    std::thread::scope(|scope| {
+        for lane in 0..4 {
+            let (cells, refs) = (fresh.cells(), &refs);
+            scope.spawn(move || refs.iter().filter(|((_, index), ..)| index / 16 % 4 == lane).for_each(|((level, index), tag, bytes)| cells.put(*level, *index, *tag, bytes)));
+        }
+    });
+    assert!(places().all(|(level, index)| frontier.cells(alone).get(level, index) == frontier.cells(together).get(level, index)));
+    assert!(!frontier.is_faulted());
+    fresh.cells().put(3, 4096, TAG_HASH, &ZERO);
+    assert!(frontier.is_faulted());
+}
+
+type Rows = Vec<([u8; 32], Vec<u8>)>;
+
+fn stored_rows(store: &Store, model: &Model) -> Vec<(u32, Rows)> {
+    let accounts = model.accounts.iter().map(|(key, value)| (*key, value.balance.to_be_bytes().to_vec())).collect();
+    let mut rows = vec![(ACCOUNTS, accounts)];
+    let mut bulk = crate::Bulk::new(1).unwrap();
+    let homes = bulk.stream(&store.reader()).scan(ACCOUNTS, &ZERO, None, |key, entry| {
+        if let Home::Stored(storage) = decode_account(entry.stored().unwrap()).unwrap().1 {
+            rows.push((storage, model_storage(model, key).1.into_iter().map(|(slot, word)| (slot, word.to_be_bytes().to_vec())).collect()));
+        }
+        Ok::<(), Error>(())
+    });
+    homes.unwrap();
+    rows
+}
+
+fn streamed(stream: &mut crate::Stream<'_, '_>, storage: u32, start: &[u8; 32], end: Option<&[u8; 32]>) -> Result<Rows, Error> {
+    let mut rows = Rows::new();
+    stream.scan(storage, start, end, |key, entry| {
+        let value = match storage {
+            ACCOUNTS => decode_account(entry.stored().unwrap()).unwrap().0.balance.to_be_bytes(),
+            _ => entry.bytes().unwrap(),
+        };
+        rows.push((*key, value.to_vec()));
+        Ok::<(), Error>(())
+    })?;
+    Ok(rows)
+}
+
+fn cut(rng: &mut Rng, rows: &Rows) -> [u8; 32] {
+    match rng.below(4) {
+        0 => rng.bytes32(),
+        _ => rows[rng.below(rows.len() as u64) as usize].0,
+    }
+}
+
+fn check_streams(store: &Store, model: &Model, rng: &mut Rng, passes: usize) -> usize {
+    let tables = stored_rows(store, model);
+    let mut bulk = crate::Bulk::new(1).unwrap();
+    let (misses, mut pages) = (store.stats().page_misses, 0);
+    for _ in 0..passes {
+        let mut ranges = Vec::new();
+        for (table, (_, rows)) in (0..3).flat_map(|_| tables.iter().enumerate()) {
+            let mut cuts: Vec<[u8; 32]> = (0..rng.below(3)).map(|_| cut(rng, rows)).collect();
+            cuts.sort_unstable();
+            let starts: Vec<[u8; 32]> = std::iter::once(ZERO).chain(cuts.iter().copied()).collect();
+            let ends = cuts.into_iter().map(Some).chain([None]);
+            ranges.extend(starts.into_iter().zip(ends).map(|(start, end)| (table, start, end)));
+        }
+        let mut stream = bulk.stream(&store.reader());
+        let odds = rng.below(2);
+        let announced: Vec<bool> = ranges.iter().map(|_| rng.below(8) >= odds).collect();
+        for ((table, start, end), _) in ranges.iter().zip(&announced).filter(|(_, announced)| **announced) {
+            stream.expect(tables[*table].0, start, end.as_ref()).unwrap();
+        }
+        for ((table, start, end), announced) in ranges.iter().zip(announced) {
+            let (storage, rows) = &tables[*table];
+            let want: Rows = rows.iter().filter(|(key, _)| key >= start && end.is_none_or(|end| *key < end)).cloned().collect();
+            let places = store.reader().places(*storage, start, end.as_ref()).count();
+            if announced && places < 200 && rng.below(2) == 0 {
+                let count = stream.count(*storage, start, end.as_ref()).unwrap();
+                assert!(count >= want.len() as u64 && (*start != ZERO || end.is_some() || count == rows.len() as u64));
+            }
+            assert!(streamed(&mut stream, *storage, start, end.as_ref()).unwrap() == want);
+            pages += places;
+        }
+        assert!(odds > 0 || stream.read_alone() == 0);
+    }
+    assert!(store.stats().page_misses == misses);
+    pages
+}
+
+#[test]
+fn streams_give_every_entry_once_and_in_order_beside_dirty_and_frozen_pages_and_over_a_base() {
+    let (base, top) = (fresh_prefix(), fresh_prefix());
+    let (universe, mut rng) = (universe(0x57e, 500), Rng(0x57e));
+    let (mut model, mut number) = (empty_model(), 1);
+    let config = Config { pool_pages: 512, ..small_config() };
+    let mut store = Store::create(base.as_slice(), config).unwrap();
+    commit_to(&mut store, &mut rng, &mut model, &universe, &mut number, 250, 10);
+    build_filters(&mut store);
+    let mut store = cold(store, base.as_slice(), config);
+    let filters = store.roster().each_storage().flat_map(|(storage, _)| store.roster().groups(storage)).filter(|group| group.filter() != 0).count();
+    let pages = check_streams(&store, &model, &mut rng, 16);
+    assert!(filters > 0 && pages > 2048, "{filters} filters, {pages} pages");
+    commit_to(&mut store, &mut rng, &mut model, &universe, &mut number, 260, 10);
+    assert!(store.dirty_pages() > 0);
+    check_streams(&store, &model, &mut rng, 4);
+    let reading = store.lull().read();
+    store.checkpoint_background(0).unwrap();
+    commit_to(&mut store, &mut rng, &mut model, &universe, &mut number, 264, 10);
+    assert!(store.checkpointing() && store.dirty_pages() > 0);
+    check_streams(&store, &model, &mut rng, 4);
+    drop(reading);
+    store.checkpoint_settle().unwrap();
+    drop(cold(store, base.as_slice(), config));
+    let mut store = Store::open_overlay(base.as_slice(), top.as_slice(), config).unwrap();
+    commit_to(&mut store, &mut rng, &mut model, &universe, &mut number, 290, 10);
+    store.checkpoint().unwrap();
+    drop(store);
+    let store = Store::open_overlay(base.as_slice(), top.as_slice(), config).unwrap();
+    check_streams(&store, &model, &mut rng, 4);
+    drop(store);
+    remove_files(base.as_slice());
+    remove_files(top.as_slice());
+}
+
+#[test]
+fn a_stream_reads_pages_that_lie_side_by_side_together_and_goes_round_in_its_buffers() {
+    let (prefix, mut rng, mut model, mut changes) = (fresh_prefix(), Rng(0x51de), empty_model(), ChangeSet::new());
+    for _ in 0..20_000 {
+        let (key, value) = (rng.bytes32(), random_account(&mut rng, false));
+        changes.set_account_hashed(&key, &value);
+        model.accounts.insert(key, value);
+    }
+    let config = Config { pool_pages: 2048, ..small_config() };
+    let mut store = Store::create(prefix.as_slice(), config).unwrap();
+    store.commit(&block_info(1), &mut changes).unwrap();
+    let store = cold(store, prefix.as_slice(), config);
+    assert!(check_streams(&store, &model, &mut rng, 8) > 2048);
+    drop(store);
+    remove_files(prefix.as_slice());
+}
+
+#[test]
+fn a_stream_refuses_a_damaged_page_and_one_of_another_kind_and_reads_the_others() {
+    let prefix = fresh_prefix();
+    let (universe, mut rng) = (universe(0xdab, 300), Rng(0xdab));
+    let (mut model, mut number) = (empty_model(), 1);
+    let mut store = Store::create(prefix.as_slice(), small_config()).unwrap();
+    commit_to(&mut store, &mut rng, &mut model, &universe, &mut number, 120, 10);
+    let store = cold(store, prefix.as_slice(), small_config());
+    let tables = stored_rows(&store, &model);
+    let (storage, rows) = tables[1..].iter().max_by_key(|(_, rows)| rows.len()).unwrap();
+    let places: Vec<_> = store.reader().places(*storage, &ZERO, None).collect();
+    assert!(places.len() > 4);
+    let bad = places[places.len() / 2];
+    let (low, high) = (crate::view::head_key(bad.lower()), crate::view::head_key(places[places.len() / 2 + 1].lower()));
+    let (_, offset) = store.shared().place(bad.page()).unwrap();
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(format!("{}.pages", str::from_utf8(&prefix).unwrap())).unwrap();
+    let mut whole = [0u8; PAGE_SIZE];
+    file.read_exact_at(&mut whole, offset).unwrap();
+    let mut flipped = whole;
+    flipped[2000] ^= 1;
+    let mut other = whole;
+    page::init(&mut other, page::KIND_ACCOUNT, page::skip(&whole), bad.page());
+    page::seal(&mut other);
+    let mut elsewhere = whole;
+    page::set_id(&mut elsewhere, bad.page() + 1);
+    page::seal(&mut elsewhere);
+    for image in [flipped, other, elsewhere] {
+        file.write_all_at(&image, offset).unwrap();
+        for announced in [true, false] {
+            let mut bulk = crate::Bulk::new(1).unwrap();
+            let mut stream = bulk.stream(&store.reader());
+            if announced {
+                stream.expect(*storage, &ZERO, None).unwrap();
+            }
+            assert!(matches!(streamed(&mut stream, *storage, &ZERO, None), Err(Error::Corrupt(_))));
+            drop(stream);
+            let mut stream = bulk.stream(&store.reader());
+            let parts = [(ZERO, Some(low)), (high, None)].map(|(start, end)| streamed(&mut stream, *storage, &start, end.as_ref()).unwrap());
+            assert!(parts.concat() == rows.iter().filter(|(key, _)| *key < low || *key >= high).cloned().collect::<Rows>());
+        }
+    }
+    file.write_all_at(&whole, offset).unwrap();
+    check_streams(&store, &model, &mut rng, 1);
+    drop(store);
+    remove_files(prefix.as_slice());
 }

@@ -1,9 +1,11 @@
 use crate::fans::Fans;
+use crate::fill::Filler;
 use crate::state::Error;
 use crate::strip::Strip;
 use crate::subtrie::{prefix_end, prefix_of, prefix_start, ref_entry, MAX_DEPTH, TAG_EMPTY};
+use crate::tops::Old;
 use coil::changes::SlotChange;
-use coil::frontier::TrieRead;
+use coil::frontier::Cells;
 use coil::view::{Cursor, Miss, StoreRead};
 use coil::codec::Home;
 use coil::roster::ACCOUNTS;
@@ -18,18 +20,25 @@ use u256::U256;
 pub use roots::lanes::{AccountEntry, Change, Span, Wanted, Write};
 
 const WINDOW: usize = 1 << 14;
-const LARGE: u64 = 1 << 16;
+const LARGE: u64 = 1 << 10;
 
 #[derive(Clone, Copy)]
 pub enum Tops<'a> {
     Blank,
-    Arena(TrieRead<'a>),
+    Arena(Cells<'a>),
 }
 
 impl Tops<'_> {
     fn approach(&self, level: usize, index: usize) {
         if let Tops::Arena(trie) = self {
             trie.approach(level, index);
+        }
+    }
+
+    pub fn chunk_missing(&self, level: usize, index: usize) -> Option<usize> {
+        match self {
+            Tops::Blank => None,
+            Tops::Arena(trie) => trie.chunk_missing(level, index),
         }
     }
 }
@@ -59,6 +68,10 @@ impl FrontierRead for Tops<'_> {
             }
             _ => trie.trip_fault(),
         }
+    }
+
+    fn is_missing(&self, level: usize, index: usize) -> bool {
+        self.chunk_missing(level, index).is_some()
     }
 }
 
@@ -147,12 +160,13 @@ impl Kind for U256 {
 pub struct Lane {
     pub slots: Strip<U256>,
     pub accounts: Strip<AccountValue>,
-    desk: Desk,
+    pub desk: Desk,
+    pub filler: Option<Filler>,
 }
 
 impl Lane {
     pub fn new() -> Lane {
-        Lane { slots: Strip::new(), accounts: Strip::new(), desk: Desk::new() }
+        Lane { slots: Strip::new(), accounts: Strip::new(), desk: Desk::new(), filler: None }
     }
 
     pub fn is_broken(&self) -> bool {
@@ -196,8 +210,9 @@ pub struct Part<'a, V: Kind> {
     pub from: usize,
     pub top: usize,
     pub changes: &'a [V::Change],
-    pub spans: Vec<Span>,
-    pub ready: Vec<Write>,
+    pub spans: &'a [Span],
+    pub ready: &'a [Write],
+    pub keeps_olds: bool,
 }
 
 impl<V: Kind> Part<'_, V> {
@@ -242,6 +257,19 @@ impl<V: Kind> Part<'_, V> {
         Site { span: Span { from: cell, to: cell + 1, low, high }, depth }
     }
 
+    fn write(&self, writes: &[Write]) -> Vec<Old> {
+        let mut olds = Vec::new();
+        let Tops::Arena(cells) = &self.tops else { return olds };
+        for write in writes.iter().filter(|write| self.top == 0 || write.level > self.top) {
+            if self.keeps_olds && write.level < self.depth && (write.level % 2 == 1 || write.level == cells.known()) {
+                let (tag, bytes) = self.tops.get(write.level, write.index);
+                olds.push(Old { trie: self.owner, level: write.level as u8, prefix: write.index as u32, tag, bytes });
+            }
+            cells.put(write.level, write.index, write.tag, &write.bytes);
+        }
+        olds
+    }
+
     pub fn weight(&self) -> usize {
         let each = if let Kept::Whole = self.kept { 48 } else { 8 };
         self.spans.iter().map(|span| each + span.high - span.low).sum()
@@ -250,19 +278,15 @@ impl<V: Kind> Part<'_, V> {
 
 pub struct Folded<V: LeafValue> {
     pub writes: Vec<Write>,
-    pub top_at: usize,
     pub before: u64,
     pub after: u64,
     pub olds: Vec<(usize, Option<V>)>,
+    pub replaced: Vec<Old>,
 }
 
 impl<V: LeafValue> Folded<V> {
     fn new() -> Folded<V> {
-        Folded { writes: Vec::new(), top_at: 0, before: 0, after: 0, olds: Vec::new() }
-    }
-
-    pub fn tops(&self) -> Result<&[Write], Error> {
-        self.writes.get(self.top_at..).ok_or(Error::Corrupt)
+        Folded { writes: Vec::new(), before: 0, after: 0, olds: Vec::new(), replaced: Vec::new() }
     }
 
     pub fn absorb(&mut self, early: &Folded<V>) {
@@ -276,6 +300,7 @@ pub enum Outcome<V: LeafValue> {
     Folded(Folded<V>),
     Away(Site),
     Large,
+    Lacks(usize),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -549,7 +574,7 @@ impl<V: Kind> Bench<'_, '_, '_, '_, V> {
         for (at, (part, work)) in self.parts.iter().zip(self.works.iter_mut()).enumerate() {
             let Outcome::Folded(folded) = &mut work.outcome else { continue };
             if !part.ready.is_empty() {
-                folded.writes.extend_from_slice(part.ready.as_slice());
+                folded.writes.extend_from_slice(part.ready);
                 folded.writes.sort_unstable_by_key(|write| write.index);
             }
             if part.top < part.from {
@@ -567,8 +592,13 @@ impl<V: Kind> Bench<'_, '_, '_, '_, V> {
             self.rehang(climbs.as_mut_slice(), owners.as_slice())?;
         }
         for (climb, owner) in climbs.into_iter().zip(owners) {
-            if let Outcome::Folded(folded) = &mut self.works.get_mut(owner).ok_or(Error::Corrupt)?.outcome {
-                (folded.writes, folded.top_at) = climb.into_writes();
+            let (work, part) = self.works.get_mut(owner).zip(self.parts.get(owner)).ok_or(Error::Corrupt)?;
+            if let Some((level, index)) = climb.lacks {
+                work.outcome = Outcome::Lacks(part.tops.chunk_missing(level, index).ok_or(Error::Corrupt)?);
+            } else if let Outcome::Folded(folded) = &mut work.outcome {
+                let (writes, top_at) = climb.into_writes();
+                folded.replaced = part.write(&writes);
+                folded.writes = writes.into_iter().skip(top_at).collect();
             }
         }
         Ok(())

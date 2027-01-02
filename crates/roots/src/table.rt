@@ -1,4 +1,3 @@
-use crate::sheets::Sheets;
 use record::snapshot::Place;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -30,7 +29,6 @@ const PLACE_AT: usize = 4;
 const STATE_AT: usize = 5;
 const COUNT_AT: usize = 6;
 const ENTRY_WORDS: usize = 7;
-pub const LINE: usize = 48;
 
 struct Cells {
     words: Vec<AtomicU64>,
@@ -179,41 +177,21 @@ impl Rows {
     }
 }
 
-#[inline]
-pub fn line_of(key: &[u8; 32], state: &TrieState) -> [u8; LINE] {
-    let mut line = [0u8; LINE];
-    let mut i = 0usize;
-    while i < 32 {
-        line[i] = key[i];
-        i += 1;
-    }
-    let meta = ((state.depth as u64) << ID_SHIFT | state.id as u64).to_le_bytes();
-    let count = state.count.to_le_bytes();
-    i = 0;
-    while i < 8 {
-        line[32 + i] = meta[i];
-        line[40 + i] = count[i];
-        i += 1;
-    }
-    line
-}
-
 pub struct Table {
     rows: Arc<Rows>,
     live: usize,
     filled: usize,
-    lines: Sheets,
     broken: bool,
 }
 
 impl Table {
     pub fn new() -> Table {
-        Table { rows: Rows::blank(MIN_CAPACITY), live: 0, filled: 0, lines: Sheets::new(LINE), broken: false }
+        Table { rows: Rows::blank(MIN_CAPACITY), live: 0, filled: 0, broken: false }
     }
 
     #[inline]
     pub fn is_broken(&self) -> bool {
-        self.broken || self.lines.is_broken()
+        self.broken
     }
 
     #[inline]
@@ -224,22 +202,6 @@ impl Table {
     #[inline]
     pub fn len(&self) -> usize {
         self.live
-    }
-
-    #[inline]
-    pub fn lines(&self) -> Sheets {
-        self.lines.clone()
-    }
-
-    #[inline]
-    fn strike(&mut self, key: &[u8; 32], id: u32) -> bool {
-        if self.lines.row(id as usize).get(0..32) == Some(key.as_slice()) {
-            if !self.lines.write(id as usize, &[0u8; LINE]) {
-                self.broken = true;
-                return false;
-            }
-        }
-        true
     }
 
     #[inline]
@@ -320,25 +282,9 @@ impl Table {
     #[inline]
     pub fn put(&mut self, key: &[u8; 32], state: TrieState, place: Place) -> bool {
         let words = words_of(key);
-        let existing = {
-            let cells = &self.rows.cells;
-            match cells.find(&words) {
-                Some(index) => {
-                    let before = cells.state(index).id;
-                    cells.settle(index, &state, &place);
-                    Some(before)
-                }
-                None => None,
-            }
-        };
-        if let Some(before) = existing {
-            if before != state.id && !self.strike(key, before) {
-                return false;
-            }
-            if !self.lines.write(state.id as usize, &line_of(key, &state)) {
-                self.broken = true;
-                return false;
-            }
+        let held = &self.rows.cells;
+        if let Some(index) = held.find(&words) {
+            held.settle(index, &state, &place);
             return true;
         }
         if self.filled.saturating_add(1).saturating_mul(2) > self.rows.cells.capacity() {
@@ -380,10 +326,6 @@ impl Table {
         }
         cells.settle(index, &state, &place);
         self.live = self.live.saturating_add(1);
-        if !self.lines.write(state.id as usize, &line_of(key, &state)) {
-            self.broken = true;
-            return false;
-        }
         true
     }
 
@@ -397,7 +339,6 @@ impl Table {
             state
         };
         self.live = self.live.saturating_sub(1);
-        let _ = self.strike(key, state.id);
         Some(state)
     }
 }

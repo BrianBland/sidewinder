@@ -138,6 +138,7 @@ impl<'a> Player<'a> {
         let mut roots = rootd::RootState::empty(rootd::Config { arena_bytes: ROOT_ARENA, backing: sysraw::PageBacking::Transparent, ..rootd::Config::new() }).or_stop("replay roots");
         let root = roots.apply(&mut store, &mut tape.before, anchor).or_stop("first root");
         store.commit(&coil::BlockInfo { number: anchor, hash, parent_hash: [0; 32] }, &mut tape.before).or_stop("first commit");
+        roots.advance(&mut store, 0).or_stop("first tries");
         store.checkpoint().or_stop("first checkpoint");
         let mut hashes = std::mem::take(&mut tape.hashes);
         hashes.insert(anchor, hash);
@@ -199,6 +200,7 @@ impl<'a> Player<'a> {
         let (header_rlp, read) = encoded(&header);
         let hash = next.map_or_else(|| header.hash(), |next| next.header.parent_hash);
         self.store.commit(&coil::BlockInfo { number: header.number, hash, parent_hash: header.parent_hash }, &mut changes).or_stop("replay commit");
+        self.roots.advance(&mut self.store, 0).or_stop("replay tries");
         self.hashes.insert(header.number, hash);
         self.heads.push((hash, read.clone()));
         metrics::committed(&read, [executed - began, rooted - executed, now_ns() - rooted], false, &self.store.stats());

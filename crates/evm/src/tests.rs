@@ -472,14 +472,13 @@ fn thawed_code_keeps_bytes_and_every_analysis_entry() {
     let original = crate::Bytecode::new(code.as_slice());
     let cancun = crate::opcode::build_table(&Spec::cancun());
     let osaka = crate::opcode::build_table(&Spec::osaka());
-    assert!(!original.analyzed());
     let plain = original.script(&cancun, Fork::Cancun).unwrap().1;
     let image = original.freeze();
     let thawed = crate::Bytecode::thaw(&image);
-    assert!(thawed.analyzed());
     assert!(same(thawed.bytes(), code.as_slice()));
     assert_eq!(thawed.padded().len(), original.padded().len());
     let thawed_plain = thawed.script(&cancun, Fork::Cancun).unwrap().1;
+    assert!(std::ptr::eq(plain, thawed_plain));
     let mut pc: usize = 0;
     while pc < code.len() + 8 {
         assert_eq!(thawed_plain.lookup(pc), plain.lookup(pc));

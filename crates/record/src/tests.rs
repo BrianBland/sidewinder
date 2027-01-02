@@ -760,13 +760,6 @@ fn a_checkpoint_gives_back_its_groups_and_fills() {
 }
 
 #[test]
-fn frontier_shape_count_cannot_wrap_around_the_header() {
-    let mut meta = [0u8; 16];
-    meta[8..].copy_from_slice(&(1u64 << 60).to_le_bytes());
-    assert!(crate::snapshot::metadata(&meta, 4096).is_none());
-}
-
-#[test]
 fn short_pages_cannot_supply_a_key_or_word() {
     let mut page = [0u8; 42];
     page[2] = 1;
@@ -781,33 +774,8 @@ fn a_code_index_that_is_too_small_is_refused() {
 }
 
 #[test]
-fn frontier_frame_rejects_a_tear_and_patches_only_the_named_words() {
-    let mut baseline = [0x5a; 4096];
-    let mut fresh = baseline;
-    fresh[..32].fill(1);
-    fresh[2016..2080].fill(2);
-    fresh[4064..].fill(3);
-    let mask = (1u128 << 127) | (1u128 << 64) | (1u128 << 63) | 1;
-    let mut data = Vec::new();
-    crate::frontier::encode(&mut data, 42, mask, &fresh);
-    let mut head = [0u8; crate::frontier::FRAME_HEADER];
-    crate::frontier::seal(&mut head, &data);
-    for len in 0..data.len() {
-        assert!(crate::frontier::patch(&data[..len]).is_none());
-        assert!(!crate::frontier::sealed(&head, &data[..len]));
-    }
-    let (id, places, patch, rest) = crate::frontier::patch(&data).unwrap();
-    assert_eq!(id, 42);
-    assert!(rest.is_empty());
-    crate::frontier::apply(&mut baseline, places, patch).unwrap();
-    assert_eq!(baseline, fresh);
-    data[33] ^= 0x80;
-    assert!(!crate::frontier::sealed(&head, &data));
-}
-
-#[test]
 fn frontier_layout_checks_depth_and_bounds() {
-    use crate::layout::{FANOUT, FANOUT_BYTES, MAX_DEPTH, PAGE, REF_SIZE, build, bytes_for, page_of, page_range};
+    use crate::layout::{FANOUT, FANOUT_BYTES, MAX_DEPTH, REF_SIZE, build, bytes_for};
 
     assert!(build(MAX_DEPTH + 1, 0).is_none());
     assert!(bytes_for(MAX_DEPTH + 1).is_none());
@@ -822,8 +790,4 @@ fn frontier_layout_checks_depth_and_bounds() {
     assert!(shape.tag_offset(3, 4096).is_none());
     assert!(shape.children_offsets(2, 255).is_some_and(|(t, r)| t + FANOUT <= shape.end && r + FANOUT_BYTES <= shape.end));
     assert!(shape.children_offsets(3, 0).is_none());
-    assert_eq!(page_of(PAGE * 2 + 5, PAGE * 3), Some(2));
-    assert!(page_of(PAGE * 3, PAGE * 3).is_none());
-    assert_eq!(page_range(1, 2, PAGE * 2), Some((PAGE, PAGE * 2)));
-    assert!(page_range(2, 2, PAGE * 2).is_none());
 }

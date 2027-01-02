@@ -102,7 +102,7 @@ fn main() {
         std::process::exit(1);
     }
     let started = Instant::now();
-    state.persist(snapshot.as_bytes()).expect("save");
+    state.save(snapshot.as_bytes(), &head.hash).expect("save");
     println!("snapshot save {:.2}s", started.elapsed().as_secs_f64());
     println!("RESULT ok");
 }

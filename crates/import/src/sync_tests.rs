@@ -325,9 +325,8 @@ fn sync(tag: u32, seed: u64, mode: u8) {
         assert!(reopened.finished().unwrap() && reopened.newest_header().unwrap() == Some(last));
         shared = reopened;
         store = Store::open(prefix.as_slice(), store_config()).unwrap();
-        let mut lazy = root_config();
-        lazy.eager_storage = false;
-        roots = RootState::build(&mut store, lazy, first.number).unwrap();
+        roots = RootState::empty(root_config()).unwrap();
+        roots.build_accounts(&mut store, first.number).unwrap();
     }
     if !kill {
         assert!(matches!(shared.replay(&mut store, &mut roots, &first), Err(Error::Root(_))));
@@ -352,6 +351,11 @@ fn sync(tag: u32, seed: u64, mode: u8) {
     let rebuilt = RootState::build(&mut store, root_config(), last.number).unwrap();
     assert!(rebuilt.root() == root);
     assert!(rebuilt.account_trie().count == roots.account_trie().count);
+    let large = shared.large_owners()[0];
+    let mut planting = roots.plant(1).unwrap().unwrap();
+    assert!(roots.plant_cell(&mut planting, 3, &trie::NodeRef::hash(&[3; 32]), true, 5));
+    let wrong = roots.plant_storage(&mut store, &large, planting).unwrap();
+    assert!(matches!(shared.replay(&mut store, &mut roots, &last), Err(Error::Root(root)) if root == wrong));
     if !kill {
         let liars: Vec<u64> = net.wire.dropped.iter().filter(|dropped| matches!(dropped.cause, snap::sync::Cause::Lied(_))).map(|dropped| dropped.peer).collect();
         assert!(liars.contains(&7) && liars.contains(&8) && liars.len() == 2, "{:?}", net.wire.dropped);

@@ -419,21 +419,19 @@ fn prove(settings: &Settings, shared: &Shared, last: &Pivot) {
     config.backing = sysraw::PageBacking::Transparent;
     let first = shared.first().unwrap_or_else(|error| fault("the plan", format!("{:?}", error)));
     news!("Y\tproving the state\tfrom={}\tup_to={}", store.head().number, last.number);
-    let mut roots = if store.head().number == first.number {
-        let mut roots = RootState::empty(config).unwrap_or_else(|error| fault("the state trie", format!("{:?}", error)));
+    let number = store.head().number;
+    let mut roots = RootState::empty(config).unwrap_or_else(|error| fault("the state trie", format!("{:?}", error)));
+    if number == first.number {
         let _ = shared.plant(&mut store, &mut roots).unwrap_or_else(|error| fault("the state trie", format!("{:?}", error)));
-        roots
     } else {
-        config.eager_storage = false;
-        let number = store.head().number;
-        RootState::build(&mut store, config, number).unwrap_or_else(|error| fault("the state trie", format!("{:?}", error)))
-    };
+        let _ = roots.build_accounts(&mut store, number).unwrap_or_else(|error| fault("the state trie", format!("{:?}", error)));
+    }
     let root = shared.replay(&mut store, &mut roots, last).unwrap_or_else(|error| match error {
         import::Error::Root(found) => fault("the state is not the one of the header", format!("root 0x{}", hex(&found))),
         other => fault("the access lists", format!("{:?}", other)),
     });
     store.checkpoint().unwrap_or_else(|error| fault("the store cannot be saved", format!("{:?}", error)));
-    roots.persist(format!("{}/roots", settings.datadir).as_bytes()).unwrap_or_else(|error| fault("the state trie cannot be saved", format!("{:?}", error)));
+    roots.save(format!("{}/roots", settings.datadir).as_bytes(), &last.hash).unwrap_or_else(|error| fault("the state trie cannot be saved", format!("{:?}", error)));
     news!("I\tsnap_sync\tproved\t{}\t0x{}\troot=0x{}", last.number, hex(&last.hash), hex(&root));
 }
 

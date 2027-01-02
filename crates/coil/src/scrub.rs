@@ -1,7 +1,6 @@
 use crate::codec::{AccountValue, EMPTY_STORAGE_ROOT, Home, PAGE_SIZE, decode_account};
 use crate::filter::{self, Mark};
 use crate::io::Error;
-use crate::page;
 use crate::pool::Pool;
 use crate::roster::{ACCOUNTS, Roster};
 use crate::store::ZERO_KEY;
@@ -162,8 +161,8 @@ fn big_step<V: FnMut(&[u8; 32], &[u8; 32], &[([u8; 32], U256)], Part)>(reader: &
     let end = reader.stop(big.storage, &big.next, max_pages);
     let mut slots = Vec::new();
     reader.bring(big.storage, &big.next, end.as_ref())?;
-    sound(reader.read().scan(big.storage, &mut Cursor::new(&big.next), end.as_ref(), |key, bytes, index| {
-        slots.push((*key, page::word_at(bytes, index).ok_or(Miss::Corrupt)?));
+    sound(reader.read().scan(big.storage, &mut Cursor::new(&big.next), end.as_ref(), |key, entry| {
+        slots.push((*key, entry.word().ok_or(Miss::Corrupt)?));
         Ok(true)
     }))?;
     reader.sift(big.storage, slots.iter().map(|(key, _)| key))?;
@@ -202,11 +201,12 @@ pub(crate) fn step<V: FnMut(&[u8; 32], &[u8; 32], &[([u8; 32], U256)], Part)>(
     let stop = reader.stop(ACCOUNTS, &low, max_pages / 4);
     let mut found: Vec<([u8; 32], AccountValue, Home)> = Vec::new();
     reader.bring(ACCOUNTS, &low, stop.as_ref())?;
-    sound(reader.read().scan(ACCOUNTS, &mut Cursor::new(&low), stop.as_ref(), |key, bytes, index| {
-        let (value, home) = decode_account(page::value_at(bytes, index)).ok_or(Miss::Corrupt)?;
+    sound(reader.read().scan(ACCOUNTS, &mut Cursor::new(&low), stop.as_ref(), |key, entry| {
+        let (value, home) = entry.stored().and_then(decode_account).ok_or(Miss::Corrupt)?;
         found.push((*key, value, home));
         Ok(true)
     }))?;
+    reader.sift(ACCOUNTS, found.iter().map(|(key, _, _)| key))?;
     let mut resume: Option<[u8; 32]> = None;
     for (index, (key, value, home)) in found.iter().enumerate() {
         result.accounts += 1;

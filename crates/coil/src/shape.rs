@@ -390,7 +390,7 @@ impl Shaper<'_> {
     }
 
     fn note(&mut self, spot: &Spot) -> Result<(), Error> {
-        if spot.filter == 0 && spot.storage != ACCOUNTS && spot.leaves.len() >= self.filtered {
+        if spot.filter == 0 && spot.leaves.len() >= self.filtered {
             self.owed.insert((spot.storage, spot.leaf(0)?.border));
         }
         let group = Group::new(spot.depth, spot.filter, spot.leaves.as_slice()).ok_or(DAMAGED)?;
@@ -451,7 +451,7 @@ impl Shaper<'_> {
         filter::blank(built.as_mut_slice(), 0);
         for leaf in leaves.iter() {
             let data = self.pool.page(self.pool.standing(leaf.page as u64).ok_or(DAMAGED)?);
-            if page::kind(data) != KIND_SLOT {
+            if page::kind(data) != kind_of(storage) {
                 return Err(DAMAGED);
             }
             filter::take_in(built.as_mut_slice(), depth, data, leaf.border);

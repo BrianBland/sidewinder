@@ -406,12 +406,14 @@ class EthereumEndToEnd(unittest.TestCase):
             node.stop(signal.SIGTERM)
             data, kept = (os.path.join(node.directory, name) for name in (node.name, "kept"))
             shutil.copytree(data, kept)
-            states = [os.path.join(data, "head.fstate" + end) for end in ("", "1")]
-            for saves, file in enumerate(sorted(states, key=os.path.getmtime)):
+            images = [os.path.join(data, "head.tops" + end) for end in ("0", "1")]
+            for saves, file in enumerate(sorted(images, key=lambda file: os.path.exists(file) and os.path.getmtime(file))):
                 shutil.rmtree(data)
                 shutil.copytree(kept, data)
                 node.start()
-                os.rename(file, file + ".kept")
+                had = os.path.exists(file)
+                if had:
+                    os.rename(file, file + ".kept")
                 os.mkdir(file)
                 with ThreadPoolExecutor(1) as pool:
                     pool.submit(node.raw_call, "engine_newPayloadV4", theirs[0], [], ZERO, [])
@@ -419,7 +421,8 @@ class EthereumEndToEnd(unittest.TestCase):
                 self.assertEqual(node.since_start().count("\tpersist_done\t"), saves)
                 node.stop()
                 os.rmdir(file)
-                os.rename(file + ".kept", file)
+                if had:
+                    os.rename(file + ".kept", file)
                 node.start()
                 opened = int(re.search(r"coil\thead\t(\d+)", node.since_start()).group(1))
                 self.assertEqual(opened, [700, 444][saves])

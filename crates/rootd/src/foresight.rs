@@ -19,6 +19,7 @@ const ZERO_KEY: [u8; 32] = [0u8; 32];
 pub struct Cells {
     pub kept: Kept,
     pub depth: usize,
+    pub trie: Option<u32>,
 }
 
 struct Owner {
@@ -35,9 +36,16 @@ pub struct Foresight {
 }
 
 impl Cells {
+    fn level_to_read(&self, roots: &RootState, owner: &[u8; 32], key: &[u8; 32]) -> usize {
+        let cell = prefix_of(key, self.depth);
+        match self.trie {
+            Some(id) if roots.arena.tops(id).chunk_missing(self.depth, cell).is_some() => roots.arena.frontier.known(id),
+            Some(_) | None => self.depth + self.kept.fan_key(owner, self.depth, cell).is_some_and(|fan| roots.workers.fans.holds(&fan)) as usize,
+        }
+    }
+
     fn gaps(&self, roots: &RootState, reads: &StoreRead, owner: &[u8; 32], storage: u32, key: &[u8; 32], pages: &mut Vec<u64>) -> Result<(), Miss> {
-        let held = self.kept.fan_key(owner, self.depth, prefix_of(key, self.depth)).is_some_and(|fan| roots.workers.fans.holds(&fan));
-        let depth = self.depth + held as usize;
+        let depth = self.level_to_read(roots, owner, key);
         let cell = prefix_of(key, depth);
         reads.storage_gaps(storage, &prefix_start(cell, depth), prefix_end(cell, depth).as_ref(), REACH_PAGES, pages)
     }

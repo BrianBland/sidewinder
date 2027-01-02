@@ -1,80 +1,24 @@
-use crate::fans::Fans;
+use crate::fill::{Gap, Owner, Storages};
 use crate::foresight::Cells;
-use crate::workers::{Fit, Workers, Found, Need, settle};
-use crate::lanes::{AccountEntry, Change, Folded, Kept, Kind, Part, Reads, Site, Span, Tally, Tops, Wanted, Write};
-use crate::state::{Config, Error, RootState, StorageBuild};
+use crate::image::LEAST_SAVED;
+use crate::lanes::{AccountEntry, Change, Folded, Kept, Kind, Outcome, Part, Site, Span, Tally, Tops, Wanted, Write};
+use crate::state::{Error, RootState};
 use crate::strip::CellRef;
-use crate::subtrie::{depth_for, next_depth, prefix_of, root_of_ref, MAX_DEPTH, TAG_EMPTY};
+use crate::subtrie::{next_depth, prefix_of, root_of_ref, MAX_DEPTH, TAG_EMPTY, TAG_HASH};
 use crate::table::TrieState;
-use crate::tops::Arena;
+use crate::tops::{Arena, Old};
+use crate::workers::{Need, Outcomes};
 use coil::changes::{AccountChange, SlotChange};
-use coil::{AccountValue, ChangeSet, Leaves, Store, EMPTY_STORAGE_ROOT};
-use roots::state::{successor, Growth};
+use coil::{AccountValue, ChangeSet, Leaves, Store};
+use sys::time::monotonic_nanos;
 use trie::{NodeRef, EMPTY_ROOT};
 use u256::U256;
 
 const TOP: usize = 1;
 const PARTS_PER_LANE: usize = 2;
 const SPLIT_CELLS: usize = 32;
-const CHUNK_LEAVES: u64 = 1 << 15;
-const SAMPLE: u64 = 1 << 16;
-const ACCOUNT_BATCH: usize = 1 << 16;
-const GROW_CELLS: u64 = 1024;
-const GROW_AHEAD: usize = 128;
-const COPY_SLICE: usize = 8192;
-const UNLIMITED: u64 = u64::MAX;
+const PLANTED_TOGETHER: usize = 4;
 const ZERO_KEY: [u8; 32] = [0u8; 32];
-
-pub trait Tracked: Kind {
-    fn leaves(config: &Config) -> u64;
-    fn state_of(roots: &RootState, owner: &[u8; 32]) -> TrieState;
-    fn track(roots: &mut RootState, owner: &[u8; 32], state: TrieState) -> Result<(), Error>;
-    fn run(workers: &mut Workers, store: &mut dyn Leaves, parts: Vec<Part<Self>>) -> Result<(Vec<Fit<Self>>, Found), Error>;
-}
-
-impl Tracked for AccountValue {
-    fn leaves(config: &Config) -> u64 {
-        config.account_leaves
-    }
-
-    fn state_of(roots: &RootState, _owner: &[u8; 32]) -> TrieState {
-        roots.accounts
-    }
-
-    fn track(roots: &mut RootState, _owner: &[u8; 32], state: TrieState) -> Result<(), Error> {
-        roots.track_accounts(state);
-        Ok(())
-    }
-
-    fn run(workers: &mut Workers, store: &mut dyn Leaves, parts: Vec<Part<Self>>) -> Result<(Vec<Fit<Self>>, Found), Error> {
-        let mut found = workers.run(store, Vec::new(), parts, &|_| Vec::new())?;
-        Ok((std::mem::take(&mut found.accounts), found))
-    }
-}
-
-impl Tracked for U256 {
-    fn leaves(config: &Config) -> u64 {
-        config.storage_leaves
-    }
-
-    fn state_of(roots: &RootState, owner: &[u8; 32]) -> TrieState {
-        roots.storage.get(owner).unwrap_or(TrieState::untracked())
-    }
-
-    fn track(roots: &mut RootState, owner: &[u8; 32], state: TrieState) -> Result<(), Error> {
-        if state.depth == 0 {
-            roots.storage.remove(owner);
-        } else if !roots.storage.put(owner, state, roots.arena.frontier.place(state.id)) {
-            return Err(Error::Corrupt);
-        }
-        Ok(())
-    }
-
-    fn run(workers: &mut Workers, store: &mut dyn Leaves, parts: Vec<Part<Self>>) -> Result<(Vec<Fit<Self>>, Found), Error> {
-        let mut found = workers.run(store, parts, Vec::new(), &|_| Vec::new())?;
-        Ok((std::mem::take(&mut found.storage), found))
-    }
-}
 
 fn spans_of<V: Kind>(changes: &[V::Change], depth: usize) -> Vec<Span> {
     if depth == 0 {
@@ -107,22 +51,6 @@ fn split(spans: Vec<Span>, depth: usize, lanes: usize) -> Vec<Vec<Span>> {
     parts
 }
 
-fn estimate<V: Kind>(store: &mut dyn Leaves, owner: &[u8; 32]) -> Result<u64, Error> {
-    let mut seen = 0u64;
-    let mut last = ZERO_KEY;
-    let scanned = V::scan(&mut Reads::Store(store), owner, None, &ZERO_KEY, None, |key, _| {
-        seen += 1;
-        last = *key;
-        seen < SAMPLE
-    });
-    scanned.map_err(|_| Error::Corrupt)?;
-    if seen < SAMPLE {
-        return Ok(seen);
-    }
-    let reached = u64::from_be_bytes(*last.first_chunk::<8>().ok_or(Error::Corrupt)?) as u128 + 1;
-    Ok((((seen as u128) << 64) / reached).min(UNLIMITED as u128) as u64)
-}
-
 fn entries_of(changes: &ChangeSet) -> Vec<AccountEntry> {
     let mut entries: Vec<AccountEntry> = Vec::with_capacity(changes.accounts.len());
     let mut accounts = changes.accounts.iter().enumerate().peekable();
@@ -153,6 +81,7 @@ type Olds<V> = Vec<(usize, Option<V>)>;
 #[derive(Clone, Copy)]
 enum Place {
     Nowhere,
+    Refused,
     Arena(u32),
 }
 
@@ -164,54 +93,87 @@ struct Trie<'a, V: Kind> {
     changes: &'a [V::Change],
 }
 
+impl<V: Kind> Clone for Trie<'_, V> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<V: Kind> Copy for Trie<'_, V> {}
+
 impl<'a, V: Kind> Trie<'a, V> {
     fn of(owner: [u8; 32], state: TrieState, changes: &'a [V::Change]) -> Trie<'a, V> {
         let place = if state.depth == 0 { Place::Nowhere } else { Place::Arena(state.id) };
         Trie { owner, depth: state.depth, place, count: state.count, changes }
     }
 
+    fn owner(&self) -> Owner {
+        V::account(&self.owner).copied()
+    }
+
     fn state(&self) -> TrieState {
         match self.place {
-            Place::Nowhere => TrieState { depth: 0, id: 0, count: self.count },
+            Place::Nowhere | Place::Refused => TrieState { depth: 0, id: 0, count: self.count },
             Place::Arena(id) => TrieState { depth: self.depth, id, count: self.count },
         }
     }
 
-    fn kept(&self, arena: &Arena) -> Kept {
-        match self.place {
-            Place::Nowhere => Kept::Whole,
-            Place::Arena(id) => arena.kept(id),
-        }
-    }
-
-    fn part<'b>(&self, arena: &'b Arena, spans: Vec<Span>) -> Part<'b, V>
+    fn part<'b>(&self, arena: &'b Arena, spans: &'b [Span], ready: &'b [Write]) -> Part<'b, V>
     where
         'a: 'b,
     {
-        let tops = match self.place {
-            Place::Nowhere => Tops::Blank,
-            Place::Arena(id) => arena.tops(id),
+        let (kept, tops) = match self.place {
+            Place::Nowhere => (Kept::Whole, Tops::Blank),
+            Place::Refused => (Kept::Never, Tops::Blank),
+            Place::Arena(id) => (arena.kept(id), arena.tops(id)),
         };
-        Part { slot: 0, owner: self.owner, kept: self.kept(arena), tops, depth: self.depth, from: self.depth, top: 0, changes: self.changes, spans, ready: Vec::new() }
+        Part { slot: 0, owner: self.owner, kept, tops, depth: self.depth, from: self.depth, top: 0, changes: self.changes, spans, ready, keeps_olds: arena.olds.is_some() }
     }
 
-    fn parts<'b>(&self, arena: &'b Arena, groups: Vec<Vec<Span>>) -> Vec<Part<'b, V>>
-    where
-        'a: 'b,
-    {
+    fn jobs(self, groups: Vec<Vec<Span>>) -> impl Iterator<Item = Job<'a, V>> {
         let top = if groups.len() > 1 { TOP } else { 0 };
-        groups.into_iter().map(|spans| Part { top, ..self.part(arena, spans) }).collect()
-    }
-
-    fn below(&self, cell: usize) -> usize {
-        self.changes.partition_point(|change| prefix_of(change.key(), self.depth) < cell)
+        groups.into_iter().map(move |spans| Job { trie: self, top, spans, ready: Vec::new() })
     }
 }
 
-#[derive(Clone, Copy)]
-enum Source {
-    Leaves,
-    Planted,
+struct Job<'a, V: Kind> {
+    trie: Trie<'a, V>,
+    top: usize,
+    spans: Vec<Span>,
+    ready: Vec<Write>,
+}
+
+impl<'a, V: Kind> Job<'a, V> {
+    fn part<'b>(&'b self, arena: &'b Arena, slot: usize) -> Part<'b, V> {
+        Part { slot, top: self.top, ..self.trie.part(arena, &self.spans, &self.ready) }
+    }
+
+    fn renew(&mut self, roots: &RootState) {
+        if let Place::Nowhere = self.trie.place {
+            let mut trie = Trie::of(self.trie.owner, roots.state_of(&self.trie.owner()), self.trie.changes);
+            if trie.depth == 0 {
+                trie.place = Place::Refused;
+            }
+            *self = Job { trie, top: 0, spans: spans_of::<V>(trie.changes, trie.depth), ready: Vec::new() };
+        }
+    }
+}
+
+fn parts<'b, V: Kind>(jobs: &'b [Job<V>], folded: &[Option<Folded<V>>], arena: &'b Arena) -> Vec<Part<'b, V>> {
+    jobs.iter().zip(folded).enumerate().filter(|(_, (_, folded))| folded.is_none()).map(|(slot, (job, _))| job.part(arena, slot)).collect()
+}
+
+fn place<V: Kind>(jobs: &[Job<V>], folded: &mut [Option<Folded<V>>], outcomes: Outcomes<V>, gaps: &mut Vec<Gap>) -> Result<(), Error> {
+    for (slot, outcome) in outcomes {
+        let (job, folded) = jobs.get(slot).zip(folded.get_mut(slot)).ok_or(Error::Corrupt)?;
+        match outcome {
+            Outcome::Folded(done) => *folded = Some(done),
+            Outcome::Large => gaps.push(Gap::Trie(job.trie.owner())),
+            Outcome::Lacks(chunk) => gaps.push(Gap::Chunk(job.trie.owner(), chunk)),
+            Outcome::Away(_) => return Err(Error::Corrupt),
+        }
+    }
+    Ok(())
 }
 
 pub struct Planting {
@@ -222,213 +184,187 @@ pub struct Planting {
 }
 
 fn root_of_top<V: Kind>(folded: &Folded<V>) -> Result<[u8; 32], Error> {
-    folded.tops()?.first().map(|top| root_of_ref(top.tag, &top.bytes)).ok_or(Error::Corrupt)
+    folded.writes.first().map(|top| root_of_ref(top.tag, &top.bytes)).ok_or(Error::Corrupt)
 }
 
 impl RootState {
-    fn join<V: Kind>(&mut self, store: &mut dyn Leaves, trie: &Trie<V>, from: usize, ready: Vec<Write>) -> Result<Folded<V>, Error> {
-        let part = Part { from, ready, ..trie.part(&self.arena, Vec::new()) };
+    fn join<V: Kind>(&mut self, store: &mut dyn Leaves, trie: &Trie<V>, (from, top): (usize, usize), ready: &[Write]) -> Result<Folded<V>, Error> {
+        let part = Part { from, top, ..trie.part(&self.arena, &[], ready) };
         let mut tally = Tally::default();
         let folded = self.workers.run_here(store, part, &mut tally)?;
         self.stats.count(&tally);
         Ok(folded)
     }
 
-    fn fill<V: Tracked>(&mut self, store: &mut dyn Leaves, trie: &Trie<V>, source: Source) -> Result<Folded<V>, Error> {
-        let level = (0..trie.depth).find(|level| trie.count >> (4 * level) as u32 <= CHUNK_LEAVES).unwrap_or(trie.depth);
-        let width = 4 * (trie.depth - level) as u32;
-        let chunks = 1usize << (4 * level) as u32;
-        let mut ready: Vec<Write> = Vec::with_capacity(chunks);
-        let (mut before, mut after, mut olds) = (0u64, 0u64, Vec::new());
-        let mut low = 0usize;
-        while low < chunks {
-            let high = chunks.min(low + self.workers.lanes() * PARTS_PER_LANE);
-            let mut parts = Vec::with_capacity(high - low);
-            for chunk in low..high {
-                let (from, to) = (chunk << width, (chunk + 1) << width);
-                let mut part = Part { kept: Kept::Never, top: level, ..trie.part(&self.arena, Vec::new()) };
-                match (source, trie.place) {
-                    (Source::Leaves, _) => part.spans.push(Span { from, to, low: trie.below(from), high: trie.below(to) }),
-                    (Source::Planted, Place::Arena(id)) => part.ready.extend((from..to).map(|cell| self.arena.read(id, trie.depth, cell))),
-                    (Source::Planted, Place::Nowhere) => return Err(Error::Corrupt),
-                }
-                parts.push(part);
-            }
-            if chunks > 1 {
-                settle(store, parts.iter().flat_map(|part| part.spans.iter()).map(|span| Need::of::<V>(&trie.owner, Site { span: *span, depth: trie.depth })).collect())?;
-            }
-            let (fits, found) = V::run(&mut self.workers, store, parts)?;
+    fn run(&mut self, store: &mut dyn Leaves, storage: &mut [Job<U256>], accounts: &mut [Job<AccountValue>], ahead: &[Job<AccountValue>]) -> Result<(Vec<Folded<U256>>, Vec<Folded<AccountValue>>), Error> {
+        let (mut slots, mut tops) = (Vec::new(), Vec::new());
+        slots.resize_with(storage.len(), || None);
+        tops.resize_with(accounts.len(), || None);
+        loop {
+            let arena = &self.arena;
+            let ahead: Vec<Part<AccountValue>> = ahead.iter().map(|job| job.part(arena, 0)).collect();
+            let found = self.workers.run(store, parts(storage, &slots, arena), parts(accounts, &tops, arena), &ahead)?;
             self.stats.count(&found.tally);
-            for fit in fits {
-                let folded = fit.ok_or(Error::Corrupt)?;
-                ready.extend_from_slice(folded.tops()?);
-                before += folded.before;
-                after += folded.after;
-                olds.extend(folded.olds);
-                if let Place::Arena(id) = trie.place {
-                    folded.writes.iter().for_each(|write| self.arena.put(id, write));
-                }
+            self.stats.settle_nanos += found.waited;
+            #[cfg(test)]
+            {
+                self.batch_misses.storage += found.missed.0;
+                self.batch_misses.accounts += found.missed.1;
             }
-            low = high;
+            let mut gaps = Vec::new();
+            place(storage, &mut slots, found.storage, &mut gaps)?;
+            place(accounts, &mut tops, found.accounts, &mut gaps)?;
+            if gaps.is_empty() {
+                let (slots, tops) = (slots.into_iter().collect::<Option<_>>(), tops.into_iter().collect::<Option<_>>());
+                return slots.zip(tops).ok_or(Error::Corrupt);
+            }
+            self.fill(store, gaps)?;
+            storage.iter_mut().zip(&slots).filter(|(_, folded)| folded.is_none()).for_each(|(job, _)| job.renew(self));
+            accounts.iter_mut().zip(&tops).filter(|(_, folded)| folded.is_none()).for_each(|(job, _)| job.renew(self));
         }
-        let top = self.join(store, trie, level, ready)?;
-        if let Place::Arena(id) = trie.place {
-            top.writes.iter().for_each(|write| self.arena.put(id, write));
-        }
-        self.stats.fills += 1;
-        Ok(Folded { before, after, olds, ..top })
     }
 
-    fn raise<V: Tracked>(&mut self, store: &mut dyn Leaves, owner: &[u8; 32], changes: &[V::Change]) -> Result<([u8; 32], Olds<V>), Error> {
-        let leaves = V::leaves(&self.config);
-        let count = estimate::<V>(store, owner)?.saturating_add(changes.len() as u64);
-        let wanted = depth_for(count, leaves);
-        let depth = self.arena.reach(wanted, 0);
-        self.stats.refused += (depth < wanted) as u64;
-        let mut trie = Trie { owner: *owner, depth: depth_for(count, 1).max(1), place: Place::Nowhere, count, changes };
-        if depth > 0 {
-            trie.depth = depth;
-            trie.place = Place::Arena(self.arena.alloc(depth)?);
-        }
-        let filled = self.fill(store, &trie, Source::Leaves)?;
-        trie.count = filled.after;
-        self.resize(store, trie)?;
-        Ok((root_of_top(&filled)?, filled.olds))
-    }
-
-    fn close<V: Tracked>(&mut self, store: &mut dyn Leaves, mut trie: Trie<V>, fits: Vec<Fit<V>>) -> Result<([u8; 32], Olds<V>), Error> {
+    fn close<V: Kind>(&mut self, store: &mut dyn Leaves, mut trie: Trie<V>, folds: Vec<Folded<V>>) -> Result<([u8; 32], Olds<V>), Error> {
         let mut ready: Vec<Write> = Vec::new();
         let mut olds = Vec::new();
-        let split = fits.len() > 1;
+        let split = folds.len() > 1;
         let mut root = EMPTY_ROOT;
-        for fit in fits {
-            let Some(folded) = fit else { return self.raise(store, &trie.owner, trie.changes) };
+        for folded in folds {
             match trie.place {
-                Place::Nowhere => trie.count = folded.after,
-                Place::Arena(_) => {
-                    trie.count = (trie.count + folded.after).checked_sub(folded.before).ok_or(Error::Corrupt)?;
-                    self.arena.put_all(&trie.owner, trie.state(), folded.writes.as_slice());
-                }
+                Place::Nowhere | Place::Refused => (trie.count, root) = (folded.after, root_of_top(&folded)?),
+                Place::Arena(_) => trie.count = (trie.count + folded.after).checked_sub(folded.before).ok_or(Error::Corrupt)?,
             }
+            self.keep_olds_of(folded.replaced);
             if split {
-                ready.extend_from_slice(folded.tops()?);
-            } else if let Place::Nowhere = trie.place {
-                root = root_of_top(&folded)?;
+                ready.extend(folded.writes);
             }
             olds.extend(folded.olds);
         }
         if split {
-            let top = self.join(store, &trie, TOP, ready)?;
-            self.arena.put_all(&trie.owner, trie.state(), top.writes.as_slice());
+            let top = self.join(store, &trie, (TOP, 0), &ready)?;
+            self.keep_olds_of(top.replaced);
         }
         if let Place::Arena(id) = trie.place {
             root = self.arena.root_at(id);
         }
-        self.resize(store, trie)?;
+        self.keep_track(&trie.owner(), trie.state())?;
         Ok((root, olds))
     }
 
-    fn resize<V: Tracked>(&mut self, store: &mut dyn Leaves, trie: Trie<V>) -> Result<(), Error> {
-        let state = trie.state();
-        let wanted = next_depth(state.depth, trie.count, V::leaves(&self.config));
-        let target = if wanted > state.depth { self.arena.reach(wanted, state.depth) } else { wanted };
-        let growing = state.depth > 0 && self.arena.growing(state.id).is_some();
-        if wanted == state.depth || (wanted > state.depth && growing) {
-            return V::track(self, &trie.owner, state);
+    fn keep_olds_of(&mut self, replaced: Vec<Old>) {
+        if let Some(olds) = self.arena.olds.as_mut() {
+            olds.extend(replaced);
         }
-        if target == state.depth || !self.arena.fits(target) {
-            self.stats.refused += 1;
-            return V::track(self, &trie.owner, state);
-        }
-        if target > state.depth && state.depth > 0 && self.config.grow_beside {
-            self.arena.begin_growth(V::account(&trie.owner).copied(), state)?;
-            return V::track(self, &trie.owner, state);
-        }
-        let mut fresh = TrieState { depth: target, id: 0, count: trie.count };
-        if target > state.depth {
-            self.workers.fans.remove(&trie.owner);
-            fresh.id = self.arena.alloc(target)?;
-            let filled = self.fill(store, &Trie::<V>::of(trie.owner, fresh, trie.changes), Source::Leaves)?;
-            if filled.after != trie.count {
-                return Err(Error::Corrupt);
-            }
-            self.stats.refused += (target < wanted) as u64;
-        } else {
-            self.stats.collapses += 1;
-            if target > 0 {
-                fresh.id = self.arena.alloc(target)?;
-                self.arena.copy_levels(state.id, fresh.id, target);
-            }
-        }
-        self.arena.release(state);
-        V::track(self, &trie.owner, fresh)
     }
 
-    pub(crate) fn root_of_trie<V: Tracked>(&mut self, store: &mut dyn Leaves, owner: &[u8; 32]) -> Result<[u8; 32], Error> {
-        let state = V::state_of(self, owner);
+    pub(crate) fn state_of(&self, owner: &Owner) -> TrieState {
+        match owner {
+            None => self.accounts,
+            Some(key) => self.storage.get(key).unwrap_or(TrieState::untracked()),
+        }
+    }
+
+    fn track(&mut self, owner: &Owner, state: TrieState) -> Result<(), Error> {
+        match owner {
+            None => self.track_accounts(state),
+            Some(key) if state.depth == 0 => drop(self.storage.remove(key)),
+            Some(key) => {
+                if !self.storage.put(key, state, self.arena.frontier.place(state.id)) {
+                    return Err(Error::Corrupt);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn keep_track(&mut self, owner: &Owner, state: TrieState) -> Result<(), Error> {
+        self.track(owner, state)?;
+        if next_depth(state.depth, state.count, self.config.leaves_of(owner)) != state.depth {
+            self.uneven.insert(*owner, state.count);
+        } else if !self.uneven.is_empty() {
+            self.uneven.remove(owner);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn note_shape(&mut self, owner: &Owner) {
+        let state = self.state_of(owner);
+        if let Some(key) = owner {
+            if state.depth >= LEAST_SAVED {
+                self.deep.insert(*key);
+            } else {
+                self.deep.remove(key);
+            }
+        }
+        if state.depth > 0 && self.arena.frontier.missing(state.id) > 0 {
+            self.hollow.insert(*owner);
+        } else {
+            self.hollow.remove(owner);
+        }
+    }
+
+    fn is_hollow(&self) -> bool {
+        !self.hollow.is_empty() || !self.waiting.is_empty()
+    }
+
+    fn reshape_all(&mut self, store: &mut dyn Leaves) -> Result<(), Error> {
+        for (owner, count) in std::mem::take(&mut self.uneven) {
+            let state = TrieState { count, ..self.state_of(&owner) };
+            let wanted = next_depth(state.depth, count, self.config.leaves_of(&owner));
+            let least = wanted.min(state.depth);
+            let depth = self.arena.reach(wanted, least);
+            self.stats.refused += (depth < wanted) as u64;
+            if depth != state.depth && (depth == 0 || depth > least || self.arena.fits(depth)) {
+                self.reshape(store, &owner, state, depth)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn reshape(&mut self, store: &mut dyn Leaves, owner: &Owner, state: TrieState, depth: usize) -> Result<(), Error> {
+        let id = if depth == 0 {
+            0
+        } else if state.depth == 0 {
+            let root = match owner {
+                None => self.root,
+                Some(key) => store.account_hashed(key)?.ok_or(Error::Corrupt)?.storage_root,
+            };
+            let id = self.arena.alloc(depth, 0)?;
+            self.arena.put(id, &Write { level: 0, index: 0, tag: TAG_HASH, bytes: root });
+            id
+        } else {
+            self.arena.reshaped(state, depth)?
+        };
+        self.stats.grows += (depth > state.depth) as u64;
+        self.stats.collapses += (depth < state.depth) as u64;
+        self.workers.fans.remove(&owner.unwrap_or(ZERO_KEY));
+        self.arena.release(state);
+        self.track(owner, TrieState { depth, id, count: state.count })?;
+        self.note_shape(owner);
+        Ok(())
+    }
+
+    pub(crate) fn root_of_storage(&mut self, store: &mut dyn Leaves, owner: &[u8; 32]) -> Result<[u8; 32], Error> {
+        let state = self.state_of(&Some(*owner));
         if state.depth > 0 {
             return Ok(self.arena.root_at(state.id));
         }
-        let trie = Trie::<V>::of(*owner, state, &[]);
-        let parts = trie.parts(&self.arena, vec![vec![Span { from: 0, to: 1, low: 0, high: 0 }]]);
-        let (fits, found) = V::run(&mut self.workers, store, parts)?;
-        self.stats.count(&found.tally);
-        Ok(self.close(store, trie, fits)?.0)
-    }
-
-    pub fn build_storage(&mut self, store: &mut dyn Leaves) -> Result<StorageBuild, Error> {
-        self.check_fault()?;
-        self.poisoned = true;
-        let mut out = StorageBuild { tries: 0, tracked: 0 };
-        let mut cursor = Some(ZERO_KEY);
-        while let Some(start) = cursor.take() {
-            let mut owners: Vec<([u8; 32], [u8; 32])> = Vec::new();
-            let mut seen = 0usize;
-            let scanned = store.scan_accounts(&start, None, &mut |key, value| {
-                if value.storage_root != EMPTY_STORAGE_ROOT {
-                    owners.push((*key, value.storage_root));
-                }
-                seen += 1;
-                if seen == ACCOUNT_BATCH {
-                    cursor = successor(key);
-                }
-                seen < ACCOUNT_BATCH
-            });
-            scanned.map_err(Error::Store)?;
-            let whole = |owner: [u8; 32]| Trie::<U256>::of(owner, TrieState::untracked(), &[]);
-            let parts = owners.iter().map(|(owner, _)| whole(*owner).part(&self.arena, vec![Span { from: 0, to: 1, low: 0, high: 0 }])).collect();
-            let (fits, found) = U256::run(&mut self.workers, store, parts)?;
-            self.stats.count(&found.tally);
-            for ((owner, expected), fit) in owners.iter().zip(fits) {
-                if self.close(store, whole(*owner), vec![fit])?.0 != *expected {
-                    return Err(Error::RootMismatch);
-                }
-                out.tries += 1;
-                out.tracked += self.storage.get(owner).is_some() as u64;
-            }
-        }
-        self.check_fault()?;
-        self.poisoned = false;
-        Ok(out)
+        let mut jobs: Vec<Job<U256>> = Trie::of(*owner, state, &[]).jobs(vec![vec![Span { from: 0, to: 1, low: 0, high: 0 }]]).collect();
+        let (folds, _) = self.run(store, &mut jobs, &mut [], &[])?;
+        Ok(self.close(store, jobs.pop().ok_or(Error::Corrupt)?.trie, folds)?.0)
     }
 
     pub fn build_accounts(&mut self, store: &mut dyn Leaves, block: u64) -> Result<[u8; 32], Error> {
-        self.check_fault()?;
-        self.poisoned = true;
-        self.arena.release(self.accounts);
-        self.track_accounts(TrieState::untracked());
-        let root = self.root_of_trie::<AccountValue>(store, &ZERO_KEY)?;
-        self.check_fault()?;
-        self.arrive(root, block);
-        Ok(root)
+        self.rebuild(store, Storages::Kept, block)
     }
 
     pub fn plant(&mut self, depth: usize) -> Result<Option<Planting>, Error> {
         self.check_fault()?;
+        self.storages = Storages::Kept;
         if depth == 0 || depth > MAX_DEPTH || !self.arena.fits(depth) {
             return Ok(None);
         }
-        Ok(Some(Planting { id: self.arena.alloc(depth)?, depth, next: 0, leaves: 0 }))
+        Ok(Some(Planting { id: self.arena.alloc(depth, depth)?, depth, next: 0, leaves: 0 }))
     }
 
     fn plant_empty(&mut self, planting: &mut Planting, until: usize) {
@@ -449,19 +385,28 @@ impl RootState {
         true
     }
 
-    fn plant_close<V: Tracked>(&mut self, store: &mut dyn Leaves, owner: &[u8; 32], mut planting: Planting) -> Result<[u8; 32], Error> {
+    fn plant_close<V: Kind>(&mut self, store: &mut dyn Leaves, owner: &[u8; 32], mut planting: Planting) -> Result<[u8; 32], Error> {
         self.check_fault()?;
         self.poisoned = true;
-        let cells = 1usize << (4 * planting.depth) as u32;
-        self.plant_empty(&mut planting, cells);
-        let state = TrieState { depth: planting.depth, id: planting.id, count: planting.leaves };
-        let filled = self.fill(store, &Trie::<V>::of(*owner, state, &[]), Source::Planted)?;
-        self.arena.release(V::state_of(self, owner));
+        let Planting { id, depth, leaves, .. } = planting;
+        self.plant_empty(&mut planting, 1usize << (4 * depth) as u32);
+        let trie = Trie::<V>::of(*owner, TrieState { depth, id, count: leaves }, &[]);
+        let level = depth.saturating_sub(PLANTED_TOGETHER);
+        let width = 4 * (depth - level) as u32;
+        let mut tops: Vec<Write> = Vec::new();
+        for piece in 0..1usize << (4 * level) as u32 {
+            let cells: Vec<Write> = (piece << width..(piece + 1) << width).map(|cell| self.arena.read(id, depth, cell)).collect();
+            let folded = self.join(store, &trie, (depth, level), &cells)?;
+            tops.extend(folded.writes);
+        }
+        let folded = self.join(store, &trie, (level, 0), &tops)?;
+        self.arena.release(self.state_of(&trie.owner()));
         self.workers.fans.remove(owner);
-        V::track(self, owner, state)?;
+        self.keep_track(&trie.owner(), trie.state())?;
+        self.note_shape(&trie.owner());
         self.check_fault()?;
         self.poisoned = false;
-        root_of_top(&filled)
+        root_of_top(&folded)
     }
 
     pub fn plant_accounts(&mut self, store: &mut dyn Leaves, planting: Planting, block: u64) -> Result<[u8; 32], Error> {
@@ -478,9 +423,13 @@ impl RootState {
         self.arena.release(TrieState { depth: planting.depth, id: planting.id, count: 0 });
     }
 
-    pub(crate) fn cells<V: Tracked>(&self, owner: &[u8; 32]) -> Cells {
-        let trie = Trie::<V>::of(*owner, V::state_of(self, owner), &[]);
-        Cells { kept: trie.kept(&self.arena), depth: trie.depth }
+    pub(crate) fn cells<V: Kind>(&self, owner: &[u8; 32]) -> Cells {
+        let trie = Trie::<V>::of(*owner, self.state_of(&V::account(owner).copied()), &[]);
+        let id = match trie.place {
+            Place::Nowhere | Place::Refused => None,
+            Place::Arena(id) => Some(id),
+        };
+        Cells { kept: trie.part(&self.arena, &[], &[]).kept, depth: trie.depth, trie: id }
     }
 
     pub(crate) fn apply_sealed(&mut self, store: &mut dyn Leaves, changes: &mut ChangeSet) -> Result<[u8; 32], Error> {
@@ -518,191 +467,101 @@ impl RootState {
             if let Some(state) = self.storage.remove(&entry.key) {
                 self.arena.release(state);
             }
+            self.uneven.remove(&Some(entry.key));
+            self.hollow.remove(&Some(entry.key));
+            self.deep.remove(&entry.key);
             self.workers.fans.remove(&entry.key);
         }
         Ok(())
     }
 
+    fn gaps_under<V: Kind>(&self, jobs: &[Job<V>], gaps: &mut Vec<Gap>) {
+        for job in jobs {
+            let Place::Arena(id) = job.trie.place else { continue };
+            if self.arena.frontier.missing(id) > 0 {
+                let chunks = job.spans.iter().filter_map(|span| self.arena.tops(id).chunk_missing(job.trie.depth, span.from));
+                gaps.extend(chunks.map(|chunk| Gap::Chunk(job.trie.owner(), chunk)));
+            }
+        }
+    }
+
+    fn fill_under(&mut self, store: &mut dyn Leaves, storage: &[Job<U256>], accounts: [&[Job<AccountValue>]; 2]) -> Result<(), Error> {
+        let mut gaps = Vec::new();
+        self.gaps_under(storage, &mut gaps);
+        accounts.iter().for_each(|jobs| self.gaps_under(jobs, &mut gaps));
+        if gaps.is_empty() {
+            return Ok(());
+        }
+        ask_for(store, storage)?;
+        accounts.iter().try_for_each(|jobs| ask_for(store, jobs))?;
+        self.fill(store, gaps)
+    }
+
     fn fold(&mut self, store: &mut dyn Leaves, slots: &[SlotChange], entries: &mut [AccountEntry]) -> Result<([u8; 32], Olds<AccountValue>), Error> {
-        let began = sys::time::monotonic_nanos();
+        let began = monotonic_nanos();
         self.ready();
         self.forget_deleted(slots, entries)?;
         let lanes = self.workers.lanes();
-        let mut tries: Vec<(usize, Trie<U256>, usize)> = Vec::new();
-        let mut storage: Vec<Part<U256>> = Vec::new();
+        let (mut tries, mut storage): (Vec<(usize, usize)>, Vec<Job<U256>>) = (Vec::new(), Vec::new());
         for (at, entry) in entries.iter().enumerate().filter(|(_, entry)| entry.writes_storage()) {
             let written = slots.get(entry.slot_start..entry.slot_end).ok_or(Error::Corrupt)?;
-            let trie = Trie::<U256>::of(entry.key, U256::state_of(self, &entry.key), written);
-            let parts = trie.parts(&self.arena, split(spans_of::<U256>(written, trie.depth), trie.depth, lanes));
-            self.stats.storage_lanes += (parts.len() > 1) as u64;
-            tries.push((at, trie, parts.len()));
-            storage.extend(parts);
+            let trie = Trie::<U256>::of(entry.key, self.state_of(&Some(entry.key)), written);
+            let groups = split(spans_of::<U256>(written, trie.depth), trie.depth, lanes);
+            self.stats.storage_lanes += (groups.len() > 1) as u64;
+            tries.push((at, groups.len()));
+            storage.extend(trie.jobs(groups));
         }
-        let depth = self.accounts.depth;
-        let groups = split(spans_of::<AccountValue>(entries, depth), depth, lanes);
-        self.stats.account_lanes += (groups.len() > 1) as u64;
-        let waits = |span: &Span| storage.is_empty() || entries.get(span.low..span.high).is_some_and(|some| some.iter().any(|entry| entry.writes_storage()));
-        let (late, early): (Vec<Vec<Span>>, Vec<Vec<Span>>) = groups.into_iter().map(|group| group.into_iter().partition(|span| waits(span))).unzip();
         let accounts = Trie::<AccountValue>::of(ZERO_KEY, self.accounts, entries);
-        let first: Vec<Part<AccountValue>> = early.into_iter().map(|spans| Part { top: depth, ..accounts.part(&self.arena, spans) }).collect();
-        let whole = accounts.part(&self.arena, Vec::new());
-        let ahead = |fans: &Fans| late.iter().flatten().flat_map(|span| whole.reads(fans, span)).map(|site| Need::of::<AccountValue>(&ZERO_KEY, site)).collect();
-        let found = self.workers.run(store, storage, first, &ahead)?;
-        self.stats.count(&found.tally);
-        #[cfg(test)]
-        {
-            self.batch_misses.storage += found.missed.0;
-            self.batch_misses.early += found.missed.1;
-        }
-        self.stats.settle_nanos += found.waited;
-        let mut fits = found.storage.into_iter();
-        for (at, trie, parts) in tries {
-            let (root, _) = self.close(store, trie, fits.by_ref().take(parts).collect())?;
+        let groups = split(spans_of::<AccountValue>(entries, accounts.depth), accounts.depth, lanes);
+        self.stats.account_lanes += (groups.len() > 1) as u64;
+        let waits = |span: &Span| storage.is_empty() || accounts.depth == 0 || entries.get(span.low..span.high).is_some_and(|some| some.iter().any(|entry| entry.writes_storage()));
+        let (late, early): (Vec<Vec<Span>>, Vec<Vec<Span>>) = groups.into_iter().map(|group| group.into_iter().partition(|span| waits(span))).unzip();
+        let mut early: Vec<Job<AccountValue>> = accounts.jobs(early).map(|job| Job { top: accounts.depth, ..job }).collect();
+        let late: Vec<Job<AccountValue>> = accounts.jobs(late).collect();
+        self.fill_under(store, &storage, [&early, &late])?;
+        let (folds, early) = self.run(store, &mut storage, &mut early, &late)?;
+        let late: Vec<Vec<Span>> = late.into_iter().map(|job| job.spans).collect();
+        let (mut folds, mut jobs) = (folds.into_iter(), storage.into_iter());
+        for (at, parts) in tries {
+            let trie = jobs.by_ref().take(parts).last().ok_or(Error::Corrupt)?.trie;
+            let (root, _) = self.close(store, trie, folds.by_ref().take(parts).collect())?;
             self.stats.storage_tries += 1;
             entries.get_mut(at).ok_or(Error::Corrupt)?.root = Some(root);
         }
-        let hashed_at = sys::time::monotonic_nanos();
+        let hashed_at = monotonic_nanos();
         self.stats.storage_nanos += hashed_at - began;
         let accounts = Trie::<AccountValue>::of(ZERO_KEY, self.accounts, entries);
-        let early: Vec<Folded<AccountValue>> = found.accounts.into_iter().collect::<Option<_>>().ok_or(Error::Corrupt)?;
-        let parts = accounts.parts(&self.arena, late).into_iter().zip(early.iter()).map(|(part, early)| Part { ready: early.writes.clone(), ..part }).collect();
-        let (mut fits, found) = AccountValue::run(&mut self.workers, store, parts)?;
-        self.stats.count(&found.tally);
-        #[cfg(test)]
-        {
-            self.batch_misses.accounts += found.missed.1;
-        }
-        self.stats.settle_nanos += found.waited;
-        for (fit, early) in fits.iter_mut().zip(early.iter()) {
-            if let Some(folded) = fit {
-                folded.absorb(early);
-            }
-        }
-        let closed = self.close(store, accounts, fits)?;
-        self.stats.account_nanos += sys::time::monotonic_nanos() - hashed_at;
+        let mut jobs: Vec<Job<AccountValue>> = accounts.jobs(late).zip(&early).map(|(job, early)| Job { ready: early.writes.clone(), ..job }).collect();
+        let (_, mut folds) = self.run(store, &mut [], &mut jobs, &[])?;
+        folds.iter_mut().zip(&early).for_each(|(folded, early)| folded.absorb(early));
+        let closed = self.close(store, jobs.pop().ok_or(Error::Corrupt)?.trie, folds)?;
+        self.stats.account_nanos += monotonic_nanos() - hashed_at;
         Ok(closed)
     }
 
-    fn grow<V: Tracked>(&mut self, store: &mut dyn Leaves, growth: &mut Growth, owner: &[u8; 32], until: u64) -> Result<bool, Error> {
-        let depth = growth.depth;
-        let state = TrieState { depth: depth + 1, id: growth.to, count: V::state_of(self, owner).count };
-        let each = (state.count / growth.cells().max(1) as u64).max(1);
-        let per = (self.config.grow_leaves / each).clamp(1, GROW_CELLS) as usize;
-        let trie = Trie::<V>::of(*owner, state, &[]);
-        let need = |(low, high): (usize, usize)| Need::of::<V>(owner, Site { span: Span { from: low, to: high, low: 0, high: 0 }, depth });
-        loop {
-            self.arena.copy_slice(growth, COPY_SLICE);
-            let mut chunks: Vec<(usize, usize)> = Vec::new();
-            while chunks.len() < self.workers.lanes() {
-                let Some(chunk) = growth.next(per, chunks.is_empty()) else { break };
-                chunks.push(chunk);
-            }
-            let mut warm = 0usize;
-            while let Some(chunk) = chunks.get(warm) {
-                if !need(*chunk).is_resident(store)? {
-                    break;
-                }
-                warm += 1;
-            }
-            let cold = chunks.get(warm).copied();
-            if until == UNLIMITED {
-                settle(store, chunks.iter().skip(warm).map(|chunk| need(*chunk)).collect())?;
-            } else if let Some((first, _)) = cold {
-                growth.cursor = first;
-                chunks.truncate(warm);
-            }
-            let spans = chunks.iter().map(|(low, high)| vec![Span { from: low * 16, to: high * 16, low: 0, high: 0 }]);
-            let parts = spans.map(|spans| Part { kept: Kept::Never, top: depth, ..trie.part(&self.arena, spans) }).collect();
-            let (fits, found) = V::run(&mut self.workers, store, parts)?;
-            self.stats.count(&found.tally);
-            self.stats.settle_nanos += found.waited;
-            #[cfg(test)]
-            {
-                self.batch_misses.split += found.missed.0 + found.missed.1;
-            }
-            for (chunk, fit) in chunks.iter().zip(fits) {
-                for write in fit.ok_or(Error::Corrupt)?.writes.iter() {
-                    if write.level > depth {
-                        self.arena.put(growth.to, write);
-                    } else if self.arena.read(growth.from, write.level, write.index) != *write {
-                        return Err(Error::RootMismatch);
-                    }
-                }
-                if !growth.mark_range(chunk.0, chunk.1) {
-                    return Err(Error::Corrupt);
-                }
-            }
-            if growth.left == 0 && growth.copied() {
-                return Ok(true);
-            }
-            if until != UNLIMITED && (cold.is_some() || sys::time::monotonic_nanos() >= until) {
-                break;
-            }
-        }
-        let mut from = growth.cursor;
-        for _ in 0..GROW_AHEAD {
-            let Some(chunk) = growth.peek(from, per) else { break };
-            need(chunk).reach(store)?;
-            from = chunk.1;
-        }
-        Ok(false)
-    }
-
-    fn finish_growth<V: Tracked>(&mut self, growth: &Growth, owner: &[u8; 32]) -> Result<(), Error> {
-        let state = V::state_of(self, owner);
-        if state.depth != growth.depth || state.id != growth.from {
-            return Err(Error::Corrupt);
-        }
-        self.arena.frontier.watch(growth.from, false);
-        V::track(self, owner, TrieState { depth: growth.depth + 1, id: growth.to, count: state.count })?;
-        self.arena.release(state);
-        self.stats.grows += 1;
-        Ok(())
-    }
-
-    fn advance_all(&mut self, store: &mut dyn Leaves, until: u64) -> Result<(), Error> {
-        store.prefetch_poll(false).map_err(Error::Store)?;
-        let mut waiting = std::mem::take(&mut self.arena.growths).into_iter();
-        for mut growth in waiting.by_ref() {
-            let whole = match growth.owner {
-                Some(owner) => self.grow::<U256>(store, &mut growth, &owner, until)?,
-                None => self.grow::<AccountValue>(store, &mut growth, &ZERO_KEY, until)?,
-            };
-            match (whole, growth.owner) {
-                (false, _) => self.arena.growths.push(growth),
-                (true, Some(owner)) => self.finish_growth::<U256>(&growth, &owner)?,
-                (true, None) => self.finish_growth::<AccountValue>(&growth, &ZERO_KEY)?,
-            }
-            if until != UNLIMITED && sys::time::monotonic_nanos() >= until {
-                break;
-            }
-        }
-        let served = std::mem::replace(&mut self.arena.growths, waiting.collect());
-        self.arena.growths.extend(served);
-        Ok(())
-    }
-
-    pub fn advance(&mut self, store: &mut Store, budget_nanos: u64) -> Result<usize, Error> {
+    pub fn advance(&mut self, store: &mut Store, budget: u64) -> Result<bool, Error> {
         if store.head().number != self.block {
-            return Ok(self.growing());
+            return Ok(self.is_hollow());
         }
-        self.advance_leaves(store, budget_nanos)
-    }
-
-    pub(crate) fn advance_leaves(&mut self, store: &mut dyn Leaves, budget_nanos: u64) -> Result<usize, Error> {
         self.begin()?;
-        if self.growing() == 0 {
-            return Ok(0);
-        }
-        let began = sys::time::monotonic_nanos();
-        self.turn_version();
         self.poisoned = true;
-        self.advance_all(store, began.saturating_add(budget_nanos))?;
-        let took = sys::time::monotonic_nanos() - began;
-        self.stats.grow_nanos += took;
-        self.stats.grow_longest_nanos = self.stats.grow_longest_nanos.max(took);
+        self.reshape_all(store)?;
+        let (began, mut spent) = (monotonic_nanos(), 0);
+        while self.is_hollow() && spent < budget {
+            self.fill_some(store, budget)?;
+            spent = monotonic_nanos() - began;
+        }
         self.check_fault()?;
         self.poisoned = false;
-        Ok(self.growing())
+        Ok(self.is_hollow())
     }
+}
+
+fn ask_for<V: Kind>(store: &mut dyn Leaves, jobs: &[Job<V>]) -> Result<(), Error> {
+    for Job { trie, spans, .. } in jobs {
+        for span in spans {
+            let _ = Need::of::<V>(&trie.owner, Site { span: *span, depth: trie.depth }).reach(store)?;
+        }
+    }
+    Ok(())
 }

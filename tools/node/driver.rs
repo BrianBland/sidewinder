@@ -552,15 +552,15 @@ fn base_service(base: &options::Base, sizes: &memory::Sizes) -> Option<rpc_servi
 
 fn base_fit(base: &mut options::Base) -> Result<memory::Plan, String> {
     let (persist, roots) = base_tries(base);
-    let roots_on_disk = memory::roots_on_disk(&persist, &roots);
     let state_pages = memory::pages_on_disk(match &base.snapshot {
         Some(snapshot) => [snapshot.coil.clone(), snapshot.overlay.clone()],
         None => ["base", "live"].map(|name| beside(&base.shared.home, name)),
     });
+    let tops = memory::tops(&persist, &roots, state_pages);
     let l1 = l1_directory(base).map_or(0, |_| l1_net::MOST_MEMORY);
     let (sizes, plan) = base.shared.asked.fit(memory::Kind::Base, |sizes| {
         let rpc = base_service(base, sizes).map_or(0, |config| rpc_service::most_memory(&config));
-        let usual = memory::Wants { roots_on_disk, state_pages, rpc, l1, ..memory::Wants::of(sizes, base.shared.knobs.checkpoint_pages) };
+        let usual = memory::Wants { tops, state_pages, rpc, l1, ..memory::Wants::of(sizes, base.shared.knobs.checkpoint_pages) };
         match base.goal {
             options::Goal::Sequence(_) => memory::Wants { fetches: false, ..usual },
             options::Goal::Follow | options::Goal::Until(_) => usual,

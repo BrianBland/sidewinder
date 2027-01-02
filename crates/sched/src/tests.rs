@@ -636,6 +636,15 @@ fn published_code_images_carry_across_blocks_and_replay_to_node_results() {
 }
 
 #[test]
+fn code_that_was_loaded_but_never_analyzed_stays_in_memory() {
+    let (parked, hash) = (Parked::new(), [7u8; 32]);
+    let mut codes = keyed::lawful::HashMap::default();
+    codes.insert(hash, Rc::new(evm::Bytecode::new(&[0x60, 0x00, 0x56])));
+    crate::publish_codes(&parked, &codes);
+    assert!(crate::StateReader::image(&parked, &hash).is_some_and(|image| evm::Bytecode::thaw(&image).bytes() == [0x60, 0x00, 0x56]));
+}
+
+#[test]
 fn code_images_carry_across_blocks_of_every_fork() {
     let vector = &BLOCKS[0];
     let raws = raw_transactions(vector);

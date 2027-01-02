@@ -1,7 +1,9 @@
+use crate::halt::OrStop;
 use sysraw::memory::PAGE_2M;
 use sysraw::numbers::{MADV_COLLAPSE, MADV_HUGEPAGE};
 
 const MB: u64 = 1 << 20;
+const TOP_BYTES_A_PAGE: u64 = 100;
 const LEAST_ARENA: u64 = 64 * MB;
 const REST: u64 = 512 * MB;
 const LEAST_IDLE: u64 = 64 * MB;
@@ -144,7 +146,7 @@ pub fn cores() -> usize {
 }
 
 pub struct Wants {
-    pub roots_on_disk: u64,
+    pub tops: u64,
     pub state_pages: u64,
     pub fetches: bool,
     pub rpc: u64,
@@ -168,7 +170,7 @@ impl Wants {
             ("code", crate::run::CODE_CACHE as u64),
             ("txpool", bytes(sizes.txpool_mb + sizes.txpool_blob_mb)),
         ];
-        Wants { roots_on_disk: 0, state_pages: 0, fetches: true, rpc: 0, l1: 0, peers: 0, blocks_kept: 0, parts, arena: bytes(sizes.arena_mb) }
+        Wants { tops: 0, state_pages: 0, fetches: true, rpc: 0, l1: 0, peers: 0, blocks_kept: 0, parts, arena: bytes(sizes.arena_mb) }
     }
 }
 
@@ -176,9 +178,9 @@ pub fn pages_on_disk(stores: [String; 2]) -> u64 {
     stores.map(|prefix| std::fs::metadata(format!("{}.pages", prefix)).map_or(0, |file| file.len() / coil::PAGE_SIZE as u64)).iter().sum()
 }
 
-pub fn roots_on_disk(persist: &str, roots: &str) -> u64 {
-    let size = |prefix: &str| [".fpages", ".fpages1"].map(|suffix| std::fs::metadata(format!("{}{}", prefix, suffix)).map_or(0, |file| file.len()));
-    size(persist).into_iter().chain(size(roots)).max().unwrap_or(0)
+pub fn tops(persist: &str, roots: &str, state_pages: u64) -> u64 {
+    let used = |prefix: &str| rootd::Images::open(prefix.as_bytes()).or_stop("the saved tops of the state tries").1.map_or(0, |image| image.arena_used());
+    used(persist).max(used(roots)).max(state_pages * TOP_BYTES_A_PAGE)
 }
 
 pub fn settle(plan: &Plan) {
@@ -254,9 +256,9 @@ fn check(have: u64, wants: &Wants) -> Result<Plan, String> {
         ("rest", REST.saturating_add(wants.blocks_kept)),
     ]);
     let spent = others.iter().fold(0u64, |sum, part| sum.saturating_add(part.1));
-    let least = wants.roots_on_disk.max(LEAST_ARENA);
+    let least = wants.tops.max(LEAST_ARENA);
     if wants.arena < least {
-        return Err(format!("the saved tops of the state trie take {} MB and the trie arena is capped at {} MB", least.div_ceil(MB), wants.arena / MB));
+        return Err(format!("the tops of the state tries take about {} MB and the trie arena is capped at {} MB", least.div_ceil(MB), wants.arena / MB));
     }
     let arena = wants.arena.min(have.saturating_sub(spent));
     let list: Vec<String> = [("trie", arena.max(least))].iter().chain(others.iter()).map(|(name, bytes)| format!("{}={}", name, bytes / MB)).collect();
@@ -273,7 +275,7 @@ mod tests {
 
     fn fits(kind: Kind, gigabytes: u64, tops_mb: u64) -> bool {
         let asked = Asked { memory: Some(gigabytes << 30), ..Asked::default() };
-        asked.fit(kind, |sizes| Wants { roots_on_disk: tops_mb << 20, rpc: 2 << 30, ..Wants::of(sizes, 0) }).is_ok()
+        asked.fit(kind, |sizes| Wants { tops: tops_mb << 20, rpc: 2 << 30, ..Wants::of(sizes, 0) }).is_ok()
     }
 
     #[test]
@@ -289,7 +291,7 @@ mod tests {
     fn memory_that_the_tops_do_not_need_goes_to_the_pages() {
         let sizes_with = |gigabytes: u64, tops_mb: u64| {
             let asked = Asked { memory: Some(gigabytes << 30), ..Asked::default() };
-            let Ok((sizes, plan)) = asked.fit(Kind::Base, |sizes| Wants { roots_on_disk: tops_mb << 20, rpc: 4 << 30, ..Wants::of(sizes, 0) }) else { panic!("{gigabytes} GB are enough") };
+            let Ok((sizes, plan)) = asked.fit(Kind::Base, |sizes| Wants { tops: tops_mb << 20, rpc: 4 << 30, ..Wants::of(sizes, 0) }) else { panic!("{gigabytes} GB are enough") };
             assert!(plan.total_mb <= plan.have_mb);
             assert!(sizes.arena_mb as u64 >= tops_mb);
             sizes.pool_mb
@@ -303,7 +305,7 @@ mod tests {
     fn filters_come_before_the_caches_and_after_the_tops() {
         let sizes_with = |gigabytes: u64| {
             let asked = Asked { memory: Some(gigabytes << 30), ..Asked::default() };
-            let Ok((sizes, plan)) = asked.fit(Kind::Base, |sizes| Wants { roots_on_disk: 11_000 << 20, state_pages: 104_000_000, rpc: 2 << 30, ..Wants::of(sizes, 0) }) else { panic!("{gigabytes} GB are enough") };
+            let Ok((sizes, plan)) = asked.fit(Kind::Base, |sizes| Wants { tops: 11_000 << 20, state_pages: 104_000_000, rpc: 2 << 30, ..Wants::of(sizes, 0) }) else { panic!("{gigabytes} GB are enough") };
             assert!(plan.total_mb <= plan.have_mb && sizes.arena_mb >= 11_000);
             (sizes.filters_mb, sizes.pool_mb, sizes.value_mb)
         };

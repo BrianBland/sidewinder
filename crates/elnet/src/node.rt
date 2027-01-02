@@ -231,6 +231,23 @@ fn close_fd(fd: i32) {
     let _ = sys::file::close(fd);
 }
 
+fn room_for(sockets: usize) -> Result<(), sys::Errno> {
+    let mut held: Vec<i32> = Vec::with_capacity(sockets);
+    let room = loop {
+        if held.len() >= sockets {
+            break Ok(());
+        }
+        match sys::net::socket(SOCK_STREAM | SOCK_CLOEXEC) {
+            Ok(fd) => held.push(fd),
+            Err(errno) => break Err(errno),
+        }
+    };
+    for fd in held {
+        close_fd(fd);
+    }
+    room
+}
+
 fn open_socket(kind: i64, ip: [u8; 4], port: u16) -> Result<(i32, u16), sys::Errno> {
     let fd = sys::net::socket(kind | SOCK_NONBLOCK | SOCK_CLOEXEC)?;
     match prepare(fd, kind, ip, port) {
@@ -254,6 +271,7 @@ fn prepare(fd: i32, kind: i64, ip: [u8; 4], port: u16) -> Result<u16, sys::Errno
 impl<K: KeyOps> NodeOf<K> {
     pub fn new(config: Config) -> Result<NodeOf<K>, sys::Errno> {
         let Some(public_key) = K::public_key(&config.secret) else { return Err(sys::Errno(EINVAL)) };
+        room_for(config.target_peers)?;
         let mut entropy = Entropy::new(&config.seed);
         let (tcp_fd, tcp_port) = match config.tcp_port {
             Some(port) => {

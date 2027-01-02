@@ -947,8 +947,8 @@ fn cold_store(prefix: &[u8], built: bool) -> (Store, RootState, Address) {
     store.commit(&block(1), &mut changes).unwrap();
     let mut config = root_config();
     config.memo_bytes = 4096;
-    config.eager_storage = false;
-    let mut roots = RootState::build(&mut store, config, 1).unwrap();
+    let mut roots = RootState::empty(config).unwrap();
+    roots.build_accounts(&mut store, 1).unwrap();
     if built {
         roots.warm_storage(&mut store, &keccak::keccak256(&contract)).unwrap();
     }

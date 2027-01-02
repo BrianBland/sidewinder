@@ -1,5 +1,6 @@
 pub mod alloc;
 pub mod approach;
+pub mod bulk;
 pub mod changes;
 pub mod cidx;
 pub mod code;
@@ -34,6 +35,7 @@ pub mod wal;
 #[cfg(test)]
 mod tests;
 
+pub use crate::bulk::{Bulk, Stream};
 pub use crate::changes::ChangeSet;
 pub use crate::codec::{AccountValue, EMPTY_CODE_HASH, EMPTY_STORAGE_ROOT, PAGE_SIZE};
 pub use crate::frontier::Frontier;

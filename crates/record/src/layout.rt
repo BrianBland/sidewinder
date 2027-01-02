@@ -4,9 +4,7 @@ pub const MAX_DEPTH: usize = 8;
 pub const REF_SIZE: usize = 32;
 pub const FANOUT: usize = 16;
 pub const FANOUT_BYTES: usize = FANOUT * REF_SIZE;
-pub const PAGE: usize = 4096;
 const MAX_BASE: usize = 1usize << 48;
-const MAX_SPAN: usize = 1usize << 40;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Layout {
@@ -14,6 +12,7 @@ pub struct Layout {
     pub base: usize,
     pub refs: [usize; MAX_DEPTH + 1],
     pub tags: [usize; MAX_DEPTH + 1],
+    pub marks: [usize; MAX_DEPTH + 1],
     pub end: usize,
 }
 
@@ -48,6 +47,7 @@ pub fn build(depth: usize, base: usize) -> Option<Layout>
         base,
         refs: [0; MAX_DEPTH + 1],
         tags: [0; MAX_DEPTH + 1],
+        marks: [0; MAX_DEPTH + 1],
         end: base,
     };
     let mut at = base;
@@ -68,9 +68,10 @@ pub fn build(depth: usize, base: usize) -> Option<Layout>
     }
     level = 0;
     while level <= depth {
+        out.marks[level] = at;
         let nodes = level_nodes(level)?;
-        let spare = ((nodes + 63) / 64).checked_mul(8)?;
-        at = align64(at.checked_add(spare)?)?;
+        let marks = ((nodes + 63) / 64).checked_mul(8)?;
+        at = align64(at.checked_add(marks)?)?;
         level += 1;
     }
     if at < base {
@@ -83,31 +84,6 @@ pub fn build(depth: usize, base: usize) -> Option<Layout>
 #[inline]
 pub fn bytes_for(depth: usize) -> Option<usize> {
     build(depth, 0).map(|shape| shape.end)
-}
-
-#[inline]
-pub fn page_of(at: usize, used: usize) -> Option<usize>
-    ensures in_pages { (page : _) → result ≡ Some page → (at < used) × (page * 4096 ≤ at) × (page < (used + 4095) / 4096) }
-{
-    if at >= used || used > MAX_SPAN {
-        return None;
-    }
-    Some(at / PAGE)
-}
-
-#[inline]
-pub fn page_range(page: usize, pages_in_use: usize, arena_len: usize) -> Option<(usize, usize)>
-    ensures in_arena { (start : _) (end : _) → result ≡ Some (start, end) → (start + 4096 ≡ end) × (end ≤ arena_len) × (page < pages_in_use) }
-{
-    if page >= pages_in_use {
-        return None;
-    }
-    let start = page.checked_mul(PAGE)?;
-    let end = start.checked_add(PAGE)?;
-    if end > arena_len {
-        return None;
-    }
-    Some((start, end))
 }
 
 impl Layout {
@@ -146,6 +122,21 @@ impl Layout {
         let base = self.tags[depth];
         let at = base.checked_add(index)?;
         if at >= self.end {
+            return None;
+        }
+        Some(at)
+    }
+
+    #[inline]
+    pub fn mark_offset(&self, depth: usize, word: usize) -> Option<usize>
+        ensures in_shape { (at : _) → result ≡ Some at → (depth ≤ self.now.depth) × (self.now.depth ≤ 8) × (at + 8 ≤ self.now.end) }
+    {
+        if depth > self.depth || self.depth > MAX_DEPTH {
+            return None;
+        }
+        let at = self.marks[depth].checked_add(word.checked_mul(8)?)?;
+        let end = at.checked_add(8)?;
+        if end > self.end {
             return None;
         }
         Some(at)

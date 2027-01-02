@@ -606,6 +606,21 @@ def tear(siege, dice, protected):
     return kind
 
 
+def spoil_images(siege, dice):
+    images = [path for path in (siege.path("data/head.tops%d" % at) for at in range(2)) if os.path.exists(path) and os.path.getsize(path)]
+    spoilt = dice.sample(images, min(len(images), dice.choice([0, 1, 1, 2])))
+    for path in spoilt:
+        with open(path, "r+b") as file:
+            if dice.random() < 0.5:
+                file.truncate(dice.randrange(os.path.getsize(path)))
+            else:
+                file.seek(dice.randrange(os.path.getsize(path)))
+                byte = file.read(1)
+                file.seek(-1, os.SEEK_CUR)
+                file.write(bytes([byte[0] ^ 1 << dice.randrange(8)]))
+    return len(spoilt)
+
+
 def clean_stop(log):
     text = open(log, errors="replace").read()
     expect("\nE\tstopped\t" in "\n" + text, "no word on why it stopped:\n" + text[-1500:])
@@ -658,7 +673,7 @@ def finishes(siege, enodes, number, digest):
 def killed(siege, torn):
     dice = random.Random(siege.options.seed)
     enodes, digest = crash_chain(siege, KILLED)
-    lives, tears, last = 0, 0, 0
+    lives, tears, spoilt, last = 0, 0, 0, 0
     until = time.time() + 45
     while time.time() < until and lives < 12:
         child, log = siege.node(enodes, extra=["--persist-every", "1500"] if torn else [])
@@ -680,13 +695,16 @@ def killed(siege, torn):
             begun = re.findall(r"^I\tpersist_begin\tblock=(\d+)", text, re.M)
             protected = max([last] + [int(block) for block in begun])
             tears += tear(siege, dice, protected) != "nothing"
+            lost = spoil_images(siege, dice)
+            spoilt += lost
+            last = 0 if lost else last
         if last >= KILLED - 200:
             finishes(siege, enodes, KILLED, digest)
             shutil.rmtree(siege.path("data"))
             last = 0
     finishes(siege, enodes, KILLED, digest)
-    expect(lives >= 4 and (tears or not torn), "%d lives, %d torn tails: too few to mean anything" % (lives, tears))
-    siege.note = "%d lives, %d torn tails" % (lives, tears)
+    expect(lives >= 4 and ((tears and spoilt) or not torn), "%d lives, %d torn tails, %d spoilt images: too few to mean anything" % (lives, tears, spoilt))
+    siege.note = "%d lives, %d torn tails, %d spoilt images" % (lives, tears, spoilt)
 
 
 def killed_often(siege):
@@ -865,7 +883,7 @@ def full_disk(siege):
 def few_files(siege):
     honest, digest = siege.chain("honest", BLOCKS)
     enodes, _, _, _ = siege.serve(["127.1.0.1,%s,%d,%d" % (honest, BLOCKS, BLOCKS)])
-    survives(siege, enodes, digest, [("%d files" % count, {"prefix": ["prlimit", "--nofile=%d" % count]}) for count in (8, 14, 18, 22, 26, 32)])
+    survives(siege, enodes, digest, [("%d files" % count, {"prefix": ["prlimit", "--nofile=%d" % count]}) for count in (8, 14, 18, 22, 26, 32, 48, 64, 80, 96)])
 
 
 def asked_to_stop(siege):

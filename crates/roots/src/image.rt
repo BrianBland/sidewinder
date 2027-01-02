@@ -1,0 +1,63 @@
+use record::codec::{get_u64, key32, put_u64};
+use crate::subtrie::MAX_DEPTH;
+
+pub const SUM: usize = 8;
+pub const HEAD: usize = 104;
+pub const ENTRY: usize = 48;
+const MAGIC: u64 = 0x3130_5350_4f54_5753;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Head {
+    pub number: u64,
+    pub block: u64,
+    pub hash: [u8; 32],
+    pub root: [u8; 32],
+    pub arena: u64,
+}
+
+impl Head {
+    pub fn encode(&self) -> [u8; HEAD] {
+        let mut out = [0u8; HEAD];
+        put_u64(&mut out, SUM, MAGIC);
+        put_u64(&mut out, 16, self.number);
+        put_u64(&mut out, 24, self.block);
+        out[32..64].copy_from_slice(&self.hash);
+        out[64..96].copy_from_slice(&self.root);
+        put_u64(&mut out, 96, self.arena);
+        out
+    }
+
+    pub fn decode(bytes: &[u8; HEAD]) -> Option<Head> {
+        if get_u64(bytes, SUM) != MAGIC {
+            return None;
+        }
+        Some(Head { number: get_u64(bytes, 16), block: get_u64(bytes, 24), hash: key32(&bytes[32..64]), root: key32(&bytes[64..96]), arena: get_u64(bytes, 96) })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Entry {
+    pub owner: [u8; 32],
+    pub depth: usize,
+    pub levels: usize,
+    pub count: u64,
+}
+
+impl Entry {
+    pub fn encode(&self) -> [u8; ENTRY] {
+        let mut out = [0u8; ENTRY];
+        out[0..32].copy_from_slice(&self.owner);
+        put_u64(&mut out, 32, (self.levels as u64) << 32 | self.depth as u64 & 0xffff_ffff);
+        put_u64(&mut out, 40, self.count);
+        out
+    }
+
+    pub fn decode(bytes: &[u8; ENTRY]) -> Option<Entry> {
+        let shape = get_u64(bytes, 32);
+        let (depth, levels) = ((shape & 0xffff_ffff) as usize, (shape >> 32) as usize);
+        if depth > MAX_DEPTH || levels > depth || (levels == 0) != (depth == 0) {
+            return None;
+        }
+        Some(Entry { owner: key32(&bytes[0..32]), depth, levels, count: get_u64(bytes, 40) })
+    }
+}

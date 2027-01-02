@@ -1,49 +1,17 @@
 use crate::lanes::{Climb, Desk, FrontierRead, Write};
 use crate::leaf::{Leaf, shared_nibbles};
-use crate::sheets::{Sheets, ROWS};
-use crate::spill::{RUN_PAGES, due_nanos, next_run, next_stream, padded_len};
 use crate::strip::Strip;
 use crate::subtrie::{
     NODE_BRANCH, NODE_EMPTY, TAG_BRANCH, TAG_EMPTY, TAG_HASH, combine, depth_for, encode_account_leaf, encode_slot_leaf, next_depth, nibble_at, prefix_end, prefix_of, prefix_start, root_of_ref,
 };
-use crate::table::{LINE, Table, TrieState, line_of};
+use crate::table::{Table, TrieState};
 use record::account::AccountValue;
 use record::snapshot::Place;
 use std::collections::BTreeMap;
 use u256::U256;
 
 #[test]
-fn sheets_cow_and_bounds() {
-    let mut sheets = Sheets::new(8);
-    let mut known: Vec<u64> = Vec::new();
-    let mut state = 0x9e37_79b9u64;
-    for round in 0..20u64 {
-        let lent = sheets.clone();
-        let held = known.clone();
-        for _ in 0..100 {
-            state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(round);
-            let row = (state >> 33) as usize % (known.len() + 90);
-            if known.len() <= row {
-                known.resize(row + 1, 0);
-            }
-            known[row] = state;
-            sheets.write(row, &state.to_le_bytes());
-        }
-        for (sheets, known) in [(&lent, &held), (&sheets, &known)] {
-            let mut bytes = vec![7u8];
-            sheets.append_to(&mut bytes);
-            let expected: Vec<u8> = known.iter().flat_map(|word| word.to_le_bytes()).collect();
-            assert_eq!((sheets.rows(), sheets.len()), (known.len(), expected.len()));
-            assert_eq!(&bytes[1..], expected.as_slice());
-        }
-    }
-    assert!(sheets.rows() > ROWS);
-    assert_eq!(sheets.row(ROWS + 3), known[ROWS + 3].to_le_bytes());
-    assert_eq!(sheets.row(usize::MAX), &[]);
-}
-
-#[test]
-fn table_grows_and_replaces_lines() {
+fn table_grows_and_replaces_states() {
     let mut table = Table::new();
     let early = table.rows();
     let mut known: BTreeMap<[u8; 32], u64> = BTreeMap::new();
@@ -68,11 +36,9 @@ fn table_grows_and_replaces_lines() {
         assert_eq!(cur.place(&key).map(|p| p.pack()), known.get(&key).copied());
         assert_eq!(table.len(), known.len());
     }
-    let lines = table.lines();
     for (key, packed) in known.iter() {
         let state = TrieState { depth: 3, id: (packed >> 12) as u32, count: *packed };
         assert_eq!(table.get(key), Some(state));
-        assert_eq!(lines.row(state.id as usize), line_of(key, &state));
     }
 }
 
@@ -86,7 +52,7 @@ fn leaves_with_one_key_break_the_strip() {
 }
 
 #[test]
-fn subtrie_and_spill_edge_cases() {
+fn subtrie_edge_cases() {
     assert_eq!(nibble_at(&[0xabu8; 32], 0), 0xa);
     assert_eq!(nibble_at(&[0xabu8; 32], 1), 0xb);
     assert_eq!(nibble_at(&[0xabu8; 32], 63), 0xb);
@@ -108,18 +74,6 @@ fn subtrie_and_spill_edge_cases() {
     tags[0] = TAG_BRANCH;
     tags[1] = TAG_HASH;
     assert_eq!(combine(&tags, &[1u8; 512], &mut node), Some(NODE_BRANCH));
-
-    assert_eq!(padded_len(0, 4096), Some(0));
-    assert_eq!(padded_len(1, 4096), Some(4096));
-    assert_eq!(padded_len(1, 0), None);
-    assert_eq!(due_nanos(1000, 0), None);
-    assert_eq!(due_nanos(1000, 1000), Some(1_000_000_000));
-    assert_eq!(next_stream(0, 100, 4096), Some((0, 100)));
-    assert_eq!(next_stream(100, 100, 4096), None);
-    let pages = [10u32, 11, 12, 20];
-    let targets = [0u8, 0, 1, 1];
-    assert_eq!(next_run(&pages, &targets, 0), Some((0, 2, 10, 0)));
-    assert_eq!(next_run(&pages, &targets, 2), Some((2, 3, 12, 1)));
 }
 
 #[test]
@@ -148,43 +102,24 @@ fn lookout_rung_and_twig_edge_cases() {
 }
 
 #[test]
-fn state_parsers_and_growth_edge_cases() {
-    use crate::state::{encode_sidecar_fixed, parse_resume_layout, Form, Growth, PATCH_TAIL, SIDECAR_TAIL};
+fn an_image_names_what_it_holds_and_nothing_else_is_read() {
+    use crate::image::{Entry, Head};
 
-    let saved = |form: Form, table_rows: u64, end: u64| {
-        let mut bytes = encode_sidecar_fixed(form.magic(), 1, &[0u8; 32], 1, 8, 0, 0, 0, table_rows, 1, 4097, 0).to_vec();
-        bytes.resize(120 + 48 + 8 + 16, 0);
-        if let Form::Patched { base_pages, .. } = form {
-            bytes.extend_from_slice(&end.to_le_bytes());
-            bytes.extend_from_slice(&(base_pages as u64).to_le_bytes());
-        }
-        bytes.extend_from_slice(&[0u8; SIDECAR_TAIL]);
-        bytes
-    };
-    let (whole, patched) = (Form::Whole { pages: 2 }, Form::Patched { base_pages: 7, end: 8192 });
-    let layout = parse_resume_layout(&saved(whole, 1, 0)).unwrap();
-    assert!((layout.meta_at, layout.slots_at, layout.slots_end) == (176, 192, 192) && layout.form == whole);
-    let bytes = saved(patched, 1, 8192);
-    assert_eq!(bytes.len(), 192 + PATCH_TAIL + SIDECAR_TAIL);
-    assert!(parse_resume_layout(&bytes).unwrap().form == patched);
-    assert!(parse_resume_layout(&saved(patched, 1, 8191)).is_none());
-    assert!(parse_resume_layout(&saved(patched, 1, 1 << 40)).is_none());
-    assert!(parse_resume_layout(&saved(whole, 1 << 31, 0)).is_none());
-    assert!(parse_resume_layout(&bytes[..191]).is_none());
-    let mut other = saved(whole, 1, 0);
-    other[0] ^= 1;
-    assert!(parse_resume_layout(&other).is_none());
-    assert!(whole.patched() == Form::Patched { base_pages: 2, end: 0 });
-
-    assert!(Growth::new(None, 0, 1, 8).is_none());
-    let mut g = Growth::new(None, 0, 1, 1).unwrap();
-    assert_eq!(g.cells(), 16);
-    assert_eq!(g.next(4, true), Some((0, 4)));
-    assert!(g.mark_range(0, 4));
-    assert_eq!(g.left, 12);
-    assert!(g.unmark(2));
-    assert_eq!(g.left, 13);
-    assert!(!g.unmark(1000));
+    let head = Head { number: 7, block: 1 << 40, hash: [1; 32], root: [2; 32], arena: 99 };
+    let bytes = head.encode();
+    assert_eq!(Head::decode(&bytes), Some(head));
+    assert!((8..16).all(|at| {
+        let mut other = bytes;
+        other[at] ^= 1;
+        Head::decode(&other).is_none()
+    }));
+    let entry = Entry { owner: [3; 32], depth: 5, levels: 4, count: u64::MAX };
+    assert_eq!(Entry::decode(&entry.encode()), Some(entry));
+    let empty = Entry { depth: 0, levels: 0, ..entry };
+    assert_eq!(Entry::decode(&empty.encode()), Some(empty));
+    for (depth, levels) in [(5, 6), (9, 1), (5, 0), (0, 1)] {
+        assert!(Entry::decode(&Entry { depth, levels, ..entry }.encode()).is_none());
+    }
 }
 
 struct SeedRng(u64);
@@ -344,6 +279,10 @@ impl FrontierRead for Blank {
     fn children(&self, _level: usize, _index: usize, tags: &mut [u8; 16], refs: &mut [u8; 512]) {
         tags.fill(TAG_EMPTY);
         refs.fill(0);
+    }
+
+    fn is_missing(&self, _level: usize, _index: usize) -> bool {
+        false
     }
 }
 

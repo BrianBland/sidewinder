@@ -843,6 +843,7 @@ impl Shared {
             }
             root = from_root(roots.apply(store, &mut changes, number))?;
             from_coil(store.commit(&BlockInfo { number, hash: header.hash, parent_hash: parent }, &mut changes))?;
+            from_root(roots.advance(store, 0))?;
             parent = header.hash;
             expected = header.state_root;
             number += 1;
@@ -853,7 +854,27 @@ impl Shared {
         if expected != root {
             return Err(Error::Root(root));
         }
+        self.check_larges(store, roots)?;
         Ok(root)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn large_owners(&self) -> Vec<[u8; 32]> {
+        held(&self.state).unwrap().larges.iter().map(|large| large.start.account).collect()
+    }
+
+    fn check_larges(&self, store: &mut Store, roots: &mut RootState) -> Result<(), Error> {
+        for large in held(&self.state)?.larges.iter() {
+            if roots.storage_trie(&large.start.account).is_none() {
+                continue;
+            }
+            let stored = from_coil(store.account_hashed(&large.start.account))?.ok_or(Error::Cells)?;
+            let root = from_root(roots.warm_storage(store, &large.start.account))?;
+            if stored.storage_root != root {
+                return Err(Error::Root(root));
+            }
+        }
+        Ok(())
     }
 
     pub fn remove_working_files(&self) {

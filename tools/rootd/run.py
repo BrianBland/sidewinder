@@ -33,7 +33,7 @@ def take(arguments, name, default):
 FRONTIER = """usage: ./sidewinder frontier --store SNAPSHOT/coil --out DIR/state [--expected 0xROOT] [--threads N] [--arena-gb G]
 
 Reads every account and slot of a snapshot and writes the upper levels of the state trie, which the node
-keeps in memory, as DIR/state.fpages and DIR/state.fstate. The snapshot is not changed.
+keeps in memory, as DIR/state.tops0. The snapshot is not changed.
 
   --store P      the snapshot written by ./sidewinder import (its files are P.pages, P.code, ...)
   --out P        where to write; the node takes the same P as --roots
@@ -42,7 +42,8 @@ keeps in memory, as DIR/state.fpages and DIR/state.fstate. The snapshot is not c
   --arena-gb G   address space for the trie while it is built (default 48; Base mainnet in late 2026 fills 11)
 
 It ends with "frontier root equals header state root: true" and RESULT ok, or it writes nothing worth keeping.
-Time: about a quarter of an hour on many cores and NVMe. Memory: what the arena fills and as much again for the pages, about 22 GB for Base mainnet."""
+Time: as long as the drive needs to read the store once or the cores to hash it; about a minute for Base mainnet
+with 32 threads and a fast NVMe drive. Memory: about 15 GB for Base mainnet in late 2026."""
 
 
 def frontier_plan(arguments):
@@ -70,9 +71,9 @@ def frontier(binary, plan):
     os.makedirs(os.path.dirname(out), exist_ok=True)
     code = subprocess.run([binary, "--store", store, "--overlay", overlay(store)] + flags).returncode
     if code == 0:
-        print("wrote %s.fpages and its state file; start the node with --roots %s" % (out, out))
+        print("wrote %s.tops0; start the node with --roots %s" % (out, out))
     else:
-        for suffix in (".fpages", ".fpages1", ".fstate", ".fstate1"):
+        for suffix in (".tops0", ".tops1"):
             if os.path.exists(out + suffix):
                 os.unlink(out + suffix)
         print("frontier: FAILED (code %d); nothing was kept at %s" % (code, out))

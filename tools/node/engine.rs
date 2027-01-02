@@ -488,7 +488,7 @@ impl<'r> Engine<'r> {
                 crate::seal_roots(self.run, built.state.diff(), number)
             } else {
                 built.state.absorb(delta);
-                self.reroot(&mut built.state, number, &built.prior)
+                self.reroot(&mut built.state, number)
             };
             rooted = roots.rooted;
             (block.header.state_root, block.header.withdrawals_root) = (roots.root, roots.withdrawals);
@@ -545,15 +545,10 @@ impl<'r> Engine<'r> {
         Grown::Kept
     }
 
-    fn reroot(&mut self, state: &mut Cumulative, number: u64, prior: &B256) -> crate::Sealing {
+    fn reroot(&mut self, state: &mut Cumulative, number: u64) -> crate::Sealing {
         let depth = self.run.roots.account_trie().depth;
         let mut changes = follow::reseal_changes(state, depth);
         let root = self.run.roots.apply(&mut self.run.store, &mut changes, number).or_stop("reseal rootd");
-        if self.run.roots.account_trie().depth != depth {
-            crate::roots_revert(self.run, state.diff(), number - 1, prior);
-            println!("E\treseal_whole\t{}\tdepth\t{}\t{}", number, depth, self.run.roots.account_trie().depth);
-            return crate::seal_roots(self.run, state.diff(), number);
-        }
         crate::Sealing { root, withdrawals: crate::passer_root(self.run), rooted: crate::now_ns(), changes }
     }
 

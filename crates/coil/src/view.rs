@@ -1,7 +1,7 @@
 use crate::approach::{ahead, near, touch};
 use crate::codec::{AccountValue, Home, PAGE_SIZE, compare, decode_account, decode_word, inline_blob, key32};
 use crate::filter::{self, Mark};
-use crate::page::{self, KIND_ACCOUNT, KIND_SLOT};
+use crate::page::{self, Entries, Entry, KIND_ACCOUNT, KIND_SLOT};
 use crate::pool::Index;
 use crate::roster::{ACCOUNTS, Place, Roster, wrapped_end};
 use crate::store::{coded_entry, coded_search};
@@ -165,7 +165,21 @@ impl<P> Clone for StoreRead<'_, P> {
 
 impl<P> Copy for StoreRead<'_, P> {}
 
+impl<'a> StoreRead<'a> {
+    pub(crate) fn page(&self, page: u64) -> Option<&'a [u8]> {
+        self.pages.page(page)
+    }
+
+    pub(crate) fn place(&self, page: u64) -> Option<(i32, u64)> {
+        self.pages.place(page)
+    }
+}
+
 impl<'a, P: Pages> StoreRead<'a, P> {
+    pub fn places(&self, storage: u32, start: &[u8; 32], end: Option<&[u8; 32]>) -> impl Iterator<Item = Place<'a>> + use<'a, P> {
+        self.roster.between(storage, head(start), last_head(end))
+    }
+
     pub fn new(pages: &'a P, roster: &'a Roster) -> StoreRead<'a, P> {
         StoreRead { pages, roster }
     }
@@ -174,10 +188,6 @@ impl<'a, P: Pages> StoreRead<'a, P> {
         let bytes = self.pages.page(place.page())?;
         near(bytes);
         if page::kind(bytes) == kind_of(storage) { Ok(bytes) } else { Err(Miss::Corrupt) }
-    }
-
-    fn find(&self, storage: u32, key: &[u8; 32]) -> Result<Found<'a>, Miss> {
-        self.find_at(storage, &self.roster.place(storage, head(key)).ok_or(Miss::Corrupt)?, key)
     }
 
     fn find_at(&self, storage: u32, place: &Place<'_>, key: &[u8; 32]) -> Result<Found<'a>, Miss> {
@@ -192,16 +202,20 @@ impl<'a, P: Pages> StoreRead<'a, P> {
         Ok(filter.is_none_or(|bytes| Mark::of(place.depth(), key).is_in(bytes)))
     }
 
-    fn stored(&self, storage: u32, key: &[u8; 32]) -> Result<Answer, Miss> {
+    fn look(&self, storage: u32, key: &[u8; 32]) -> Result<Option<Found<'a>>, Miss> {
         let place = self.roster.place(storage, head(key)).ok_or(Miss::Corrupt)?;
         match self.find_at(storage, &place, key) {
             Err(Miss::Need(page)) if place.filter().is_some() => match self.lets_in(&place, key) {
                 Ok(true) => Err(Miss::Passed { page, storage, head: head(key) }),
-                Ok(false) => Ok(Answer::Denied),
+                Ok(false) => Ok(None),
                 Err(miss) => Err(beside(page, miss)),
             },
-            found => word_of(found?).map(Answer::Page),
+            found => found.map(Some),
         }
+    }
+
+    fn stored(&self, storage: u32, key: &[u8; 32]) -> Result<Answer, Miss> {
+        self.look(storage, key)?.map_or(Ok(Answer::Denied), |found| word_of(found).map(Answer::Page))
     }
 
     fn changing(&self, storage: u32, key: &[u8; 32]) -> Result<U256, Miss> {
@@ -214,7 +228,7 @@ impl<'a, P: Pages> StoreRead<'a, P> {
     }
 
     fn entry(&self, account_key: &[u8; 32]) -> Result<Option<&'a [u8]>, Miss> {
-        Ok(self.find(ACCOUNTS, account_key)?.map(|(bytes, index)| page::value_at(bytes, index)))
+        Ok(self.look(ACCOUNTS, account_key)?.flatten().map(|(bytes, index)| page::value_at(bytes, index)))
     }
 
     pub(crate) fn sound(&self) -> Result<(), Miss> {
@@ -308,25 +322,27 @@ impl<'a, P: Pages> StoreRead<'a, P> {
             Home::Stored(storage) => storage,
             Home::Inline => return scan_packed(self.packed(account_key)?, cursor, end, visit),
         };
-        self.scan(storage, cursor, end, |key, bytes, index| Ok(visit(key, page::word_at(bytes, index).ok_or(Miss::Corrupt)?)))
+        self.scan(storage, cursor, end, |key, entry| Ok(visit(key, entry.word().ok_or(Miss::Corrupt)?)))
     }
 
     pub fn scan_accounts<F: FnMut(&[u8; 32], &AccountValue) -> bool>(&self, cursor: &mut Cursor, end: Option<&[u8; 32]>, mut visit: F) -> Result<(), Miss> {
-        self.scan(ACCOUNTS, cursor, end, |key, bytes, index| Ok(visit(key, &decode_account(page::value_at(bytes, index)).ok_or(Miss::Corrupt)?.0)))
+        self.scan(ACCOUNTS, cursor, end, |key, entry| Ok(visit(key, &entry.stored().and_then(decode_account).ok_or(Miss::Corrupt)?.0)))
     }
 
-    pub(crate) fn scan<F: FnMut(&[u8; 32], &[u8], usize) -> Result<bool, Miss>>(&self, storage: u32, cursor: &mut Cursor, end: Option<&[u8; 32]>, mut visit: F) -> Result<(), Miss> {
+    pub(crate) fn scan<F: FnMut(&[u8; 32], &Entry<'_>) -> Result<bool, Miss>>(&self, storage: u32, cursor: &mut Cursor, end: Option<&[u8; 32]>, mut visit: F) -> Result<(), Miss> {
         let start = cursor.from;
         for place in self.roster.between(storage, head(&start), last_head(end)) {
             cursor.reach(&head_key(place.lower()));
             let bytes = self.leaf(storage, &place)?;
             let from = if place.lower() <= head(&start) { seek(&place, bytes, &start).ok_or(Miss::Corrupt)?.1 } else { 0 };
-            for index in from..page::count(bytes) {
-                let key = page::whole_key(bytes, index, place.lower()).ok_or(Miss::Corrupt)?;
-                if end.is_some_and(|end| compare(key.as_slice(), end.as_slice()) >= 0) {
+            let mut entries = Entries::of(bytes, place.lower());
+            entries.skip_by(from).ok_or(Miss::Corrupt)?;
+            for entry in entries {
+                let (key, entry) = entry.ok_or(Miss::Corrupt)?;
+                if end.is_some_and(|end| key >= *end) {
                     return Ok(());
                 }
-                if cursor.passes(&key) && !visit(&key, bytes, index)? {
+                if cursor.passes(&key) && !visit(&key, &entry)? {
                     return Ok(());
                 }
             }
@@ -335,18 +351,27 @@ impl<'a, P: Pages> StoreRead<'a, P> {
     }
 }
 
-fn scan_packed(blob: &[u8], cursor: &mut Cursor, end: Option<&[u8; 32]>, mut visit: impl FnMut(&[u8; 32], U256) -> bool) -> Result<(), Miss> {
+pub fn packed_words(blob: &[u8]) -> impl Iterator<Item = Option<([u8; 32], U256)>> + '_ {
     let mut at = 0usize;
-    while at < blob.len() {
-        let (_, key, value, next) = coded_entry(blob, at).ok_or(Miss::Corrupt)?;
-        at = next;
-        if compare(key, cursor.from.as_slice()) < 0 {
+    std::iter::from_fn(move || {
+        (at < blob.len()).then(|| {
+            let (_, key, value, next) = coded_entry(blob, at).or_else(|| {
+                at = blob.len();
+                None
+            })?;
+            at = next;
+            Some((key32(key), decode_word(value)?))
+        })
+    })
+}
+
+fn scan_packed(blob: &[u8], cursor: &mut Cursor, end: Option<&[u8; 32]>, mut visit: impl FnMut(&[u8; 32], U256) -> bool) -> Result<(), Miss> {
+    for entry in packed_words(blob) {
+        let (key, word) = entry.ok_or(Miss::Corrupt)?;
+        if key < cursor.from {
             continue;
         }
-        if end.is_some_and(|end| compare(key, end.as_slice()) >= 0) {
-            break;
-        }
-        if cursor.passes(&key32(key)) && !visit(&key32(key), decode_word(value).ok_or(Miss::Corrupt)?) {
+        if end.is_some_and(|end| key >= *end) || (cursor.passes(&key) && !visit(&key, word)) {
             break;
         }
     }

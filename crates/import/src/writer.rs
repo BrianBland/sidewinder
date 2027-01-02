@@ -6,7 +6,7 @@ use coil::codec::compare;
 use coil::io::io;
 use coil::map::FILL_UNIT;
 use coil::page;
-use coil::roster::{ACCOUNTS, Group, MOST_LEAVES, end_of};
+use coil::roster::{Group, MOST_LEAVES, end_of};
 use coil::shape::{Batch, PACKED, Part, Site};
 use coil::view::head;
 use groups::words::{DEEPEST, Leaf};
@@ -69,7 +69,7 @@ impl<'a> Out<'a> {
     }
 
     fn filter(&mut self, storage: u32, depth: u32, part: Part<'_>, leaves: usize) -> Result<u32, Error> {
-        if storage == ACCOUNTS || leaves < self.sizes.filter_pages {
+        if leaves < self.sizes.filter_pages {
             return Ok(0);
         }
         self.lay(|bytes, page| {

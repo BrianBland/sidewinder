@@ -51,7 +51,7 @@ impl Trodden {
 }
 
 pub struct Older {
-    spans: BTreeMap<(usize, usize), Span>,
+    spans: BTreeMap<(usize, usize), (usize, Span)>,
 }
 
 impl Older {
@@ -155,7 +155,7 @@ impl Lookout {
             let from = level;
             let mut path = Path::new();
             loop {
-                if level == place.depth {
+                if level == place.depth || self.window.is_missing(&place, level, index) {
                     return Some(Climb { nodes, hang: Some(Hang { from, depth: level, prefix: index, node: expected }) });
                 }
                 self.window.children(&place, level, index, &mut tags, &mut refs);
@@ -243,6 +243,15 @@ impl Lookout {
         Ok(span)
     }
 
+    fn below(&self, place: &Place, level: usize, prefix: usize) -> Option<usize> {
+        let (known, next) = (self.window.known(place), level + 1 + level % 2);
+        if next >= place.depth || self.window.is_missing(place, level, prefix) {
+            return None;
+        }
+        let between = known > level && known < next && (0..FANOUT).any(|nibble| self.window.is_missing(place, known, prefix * FANOUT + nibble));
+        Some(if between { known } else { next })
+    }
+
     pub fn climb_older<E, F: FnMut(usize, usize, usize) -> Result<Vec<(usize, u8, [u8; 32])>, E>>(&self, place: Option<Place>, root: &[u8; 32], key: &[u8; 32], older: &mut Older, mut olds: F) -> Result<(Climb, bool), E> {
         let mut nodes: Vec<Vec<u8>> = Vec::new();
         if *root == EMPTY_ROOT {
@@ -253,17 +262,16 @@ impl Lookout {
         let mut prefix = 0usize;
         loop {
             let hang = Hang { from: level, depth: level, prefix, node: expected };
-            let below = if level == 0 { 1 } else { level + 2 };
-            let Some(place) = place.filter(|place| below < place.depth) else { return Ok((Climb { nodes, hang: Some(hang) }, true)) };
-            if older.spans.get(&(level, prefix)).is_none_or(|span| !same_ref(&span.node, &expected)) {
+            if older.spans.get(&(level, prefix)).is_none_or(|(_, span)| !same_ref(&span.node, &expected)) {
+                let Some((place, below)) = place.and_then(|place| Some((place, self.below(&place, level, prefix)?))) else { return Ok((Climb { nodes, hang: Some(hang) }, true)) };
                 match self.span(&place, level, prefix, below, &expected, &mut olds)? {
-                    Some(span) => older.spans.insert((level, prefix), span),
+                    Some(span) => older.spans.insert((level, prefix), (below, span)),
                     None => return Ok((Climb { nodes, hang: Some(hang) }, false)),
                 };
             }
-            let Some(span) = older.spans.get(&(level, prefix)) else { return Ok((Climb { nodes, hang: Some(hang) }, false)) };
+            let Some((below, span)) = older.spans.get(&(level, prefix)) else { return Ok((Climb { nodes, hang: Some(hang) }, false)) };
             let mut rung = &span.top;
-            while level < below {
+            while level < *below {
                 if level == 0 || rung.encoded.len() >= INLINE_LIMIT {
                     nodes.push(rung.encoded.clone());
                 }
@@ -275,7 +283,7 @@ impl Lookout {
                 }
                 prefix = prefix * FANOUT + nibble as usize;
                 level += 1;
-                if level < below {
+                if level < *below {
                     if let Some(child) = span.child(nibble) {
                         rung = child;
                     } else {

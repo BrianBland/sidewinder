@@ -93,8 +93,7 @@ pub fn commit_block(
     if root != *state_root {
         return Err(CommitError::RootMismatch(root));
     }
-    match store.commit(block, changes) {
-        Ok(_) => Ok(root),
-        Err(error) => Err(CommitError::Store(error)),
-    }
+    store.commit(block, changes).map_err(CommitError::Store)?;
+    roots.advance(store, 0).map_err(CommitError::Root)?;
+    Ok(root)
 }

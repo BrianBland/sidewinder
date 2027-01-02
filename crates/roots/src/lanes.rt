@@ -205,6 +205,7 @@ impl Write {
 pub trait FrontierRead {
     fn get(&self, level: usize, index: usize) -> (u8, [u8; 32]);
     fn children(&self, level: usize, index: usize, tags: &mut [u8; 16], refs: &mut [u8; 512]);
+    fn is_missing(&self, level: usize, index: usize) -> bool;
 }
 
 struct View<R: FrontierRead> {
@@ -289,6 +290,7 @@ fn extension(scratch: &mut Vec<u8>, path: &[u8], child: &NodeRef) -> NodeRef
 enum Link {
     Node(NodeRef),
     Cell(usize),
+    Lacks(usize, usize),
 }
 
 fn chain<R: FrontierRead>(scratch: &mut Vec<u8>, view: &View<R>, writes: &[Write], depth: usize, level: usize, index: usize, nibble: usize) -> Option<Link> {
@@ -307,6 +309,9 @@ fn chain<R: FrontierRead>(scratch: &mut Vec<u8>, view: &View<R>, writes: &[Write
         }
         if at_depth >= depth {
             return Some(Link::Cell(at));
+        }
+        if view.reader.is_missing(at_depth, at) {
+            return Some(Link::Lacks(at_depth, at));
         }
         if !view.children(writes, at_depth, at, &mut tags, &mut refs) {
             return None;
@@ -359,6 +364,7 @@ pub struct Climb<R: FrontierRead> {
     writes: Vec<Write>,
     dirty: Vec<usize>,
     pub hangs: Vec<Hang>,
+    pub lacks: Option<(usize, usize)>,
 }
 
 impl<R: FrontierRead> Climb<R> {
@@ -366,7 +372,7 @@ impl<R: FrontierRead> Climb<R> {
         if depth > MAX_DEPTH || from > depth || top > from {
             return None;
         }
-        let mut climb = Climb { view: View { reader, ranges: [(0usize, 0usize); MAX_DEPTH + 1] }, depth, from, top, writes, dirty: Vec::new(), hangs: Vec::new() };
+        let mut climb = Climb { view: View { reader, ranges: [(0usize, 0usize); MAX_DEPTH + 1] }, depth, from, top, writes, dirty: Vec::new(), hangs: Vec::new(), lacks: None };
         climb.view.ranges[from] = (0, climb.writes.len());
         if !parents(&mut climb.dirty, &climb.writes, climb.view.ranges[from]) {
             return None;
@@ -386,6 +392,12 @@ impl<R: FrontierRead> Climb<R> {
 
     pub fn stop(&mut self) {
         self.top = self.from;
+    }
+
+    fn lack(&mut self, level: usize, index: usize) -> bool {
+        self.lacks = Some((level, index));
+        self.stop();
+        true
     }
 
     pub fn into_writes(self) -> (Vec<Write>, usize) {
@@ -414,6 +426,7 @@ impl<R: FrontierRead> Climb<R> {
                     (write.tag, write.bytes) = ref_entry(&node, false);
                 }
                 Some(Link::Cell(cell)) => self.hangs.push(Hang { at, cell, base: level }),
+                Some(Link::Lacks(level, index)) => return self.lack(level, index),
                 None => return false,
             }
         } else if kind != NODE_EMPTY {

@@ -68,6 +68,7 @@ impl<T> Cells<T> {
 
 pub struct Index {
     arena: Arc<HugeArena>,
+    shared: Arc<Shared>,
     pub(crate) fault: Fault,
     page_of: Cells<AtomicU64>,
     state: Cells<AtomicU8>,
@@ -84,7 +85,8 @@ fn noted(epoch: u32, at: usize) -> u64 {
 }
 
 impl Index {
-    fn new(arena: Arc<HugeArena>, frames: usize, fault: Fault) -> Index {
+    fn new(arena: Arc<HugeArena>, frames: usize, shared: Arc<Shared>) -> Index {
+        let fault = shared.fault.clone();
         let slots = (frames * 2).next_power_of_two().max(16);
         Index {
             arena,
@@ -96,8 +98,14 @@ impl Index {
             touched: Cells::new(frames, || AtomicU64::new(0), &fault),
             saving: AtomicU32::new(0),
             frozen: RwLock::new(None),
+            shared,
             fault,
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn place(&self, page: u64) -> Option<(i32, u64)> {
+        self.shared.place(page)
     }
 
     #[inline(always)]
@@ -396,7 +404,6 @@ pub struct Pool {
     since: u32,
     ring: Ring,
     fd: i32,
-    shared: Arc<Shared>,
     reads_inflight: u32,
     retries: Cells<AtomicU8>,
     resubmit: Vec<usize>,
@@ -422,7 +429,8 @@ impl Pool {
         let tiller = till(at, [&data, &filters]);
         let fault = shared.fault.clone();
         Ok(Pool {
-            index: Arc::new(Index::new(Arc::new(arena), frames, fault.clone())),
+            fd: shared.pages,
+            index: Arc::new(Index::new(Arc::new(arena), frames, shared)),
             tiller,
             frames,
             data,
@@ -436,8 +444,6 @@ impl Pool {
             epoch: 1,
             since: 1,
             ring,
-            fd: shared.pages,
-            shared,
             reads_inflight: 0,
             retries: Cells::new(frames, || AtomicU8::new(0), &fault),
             resubmit: Vec::new(),
@@ -456,7 +462,7 @@ impl Pool {
     }
 
     pub fn shared(&self) -> &Arc<Shared> {
-        &self.shared
+        &self.index.shared
     }
 
     pub fn data_frames(&self) -> usize {
@@ -889,7 +895,7 @@ impl Pool {
 
     fn start(&mut self, page: u64, wanted: u8) -> Result<usize, Error> {
         self.check_fault()?;
-        let frame = self.acquire(if self.shared.live.is_filter(page) { Kind::Filter } else { Kind::Data })?;
+        let frame = self.acquire(if self.shared().live.is_filter(page) { Kind::Filter } else { Kind::Data })?;
         self.assign(frame, page);
         self.mark(frame, LOADING | wanted);
         self.table_insert(page, frame);
@@ -914,7 +920,7 @@ impl Pool {
 
     fn submit_read(&mut self, frame: usize) -> Result<bool, Error> {
         let page = self.held(frame);
-        let Some((fd, offset)) = self.shared.place(page) else { return Ok(false) };
+        let Some((fd, offset)) = self.index.place(page) else { return Ok(false) };
         self.read(&Sqe::read(fd, self.frame_ptr(frame), PAGE_SIZE as u32, offset, frame as u64))?;
         Ok(true)
     }
@@ -954,8 +960,8 @@ impl Pool {
                 at = end;
                 continue;
             }
-            let Some((fd, offset)) = self.shared.place(first + at as u64) else { return Ok(false) };
-            while end < count && self.standing(first + end as u64).is_none() && self.shared.place(first + end as u64) == Some((fd, offset + ((end - at) * PAGE_SIZE) as u64)) {
+            let Some((fd, offset)) = self.index.place(first + at as u64) else { return Ok(false) };
+            while end < count && self.standing(first + end as u64).is_none() && self.index.place(first + end as u64) == Some((fd, offset + ((end - at) * PAGE_SIZE) as u64)) {
                 end += 1;
             }
             let span = out.get_mut(at * PAGE_SIZE..end * PAGE_SIZE).ok_or(Error::TooLarge)?;

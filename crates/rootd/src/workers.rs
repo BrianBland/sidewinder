@@ -1,9 +1,10 @@
 use crate::fans::Fans;
 use crate::lanes::{Batch, Done, Folded, Kind, Lane, Outcome, Part, Reads, Site, Tally, drain, run_parts};
-use crate::pool::Pool;
+use crate::pool::{Job, Pool};
 use crate::state::Error;
 use crate::subtrie::{prefix_end, prefix_start};
 use coil::{AccountValue, Leaves};
+use std::collections::BTreeMap;
 use std::sync::atomic::AtomicUsize;
 use u256::U256;
 
@@ -30,10 +31,6 @@ impl Need {
 
     pub fn reach(&self, store: &mut dyn Leaves) -> Result<Option<u64>, Error> {
         store.reach_range(self.account.as_ref(), &self.start, self.end.as_ref(), REACH_PAGES).map_err(Error::Store)
-    }
-
-    pub fn is_resident(&self, store: &mut dyn Leaves) -> Result<bool, Error> {
-        store.range_resident(self.account.as_ref(), &self.start, self.end.as_ref(), REACH_PAGES).map_err(Error::Store)
     }
 }
 
@@ -81,61 +78,36 @@ pub fn settle(store: &mut dyn Leaves, needs: Vec<Need>) -> Result<(), Error> {
     Ok(())
 }
 
-pub type Fit<V> = Option<Folded<V>>;
+pub type Outcomes<V> = Vec<(usize, Outcome<V>)>;
 
+#[derive(Default)]
 pub struct Found {
-    pub storage: Vec<Fit<U256>>,
-    pub accounts: Vec<Fit<AccountValue>>,
+    pub storage: Outcomes<U256>,
+    pub accounts: Outcomes<AccountValue>,
     pub tally: Tally,
     pub missed: (u64, u64),
     pub waited: u64,
 }
 
-struct Turn<'a, V: Kind> {
-    parts: Vec<Part<'a, V>>,
-    found: Vec<Fit<V>>,
-}
-
-impl<'a, V: Kind> Turn<'a, V> {
-    fn new(mut parts: Vec<Part<'a, V>>) -> Turn<'a, V> {
-        for (slot, part) in parts.iter_mut().enumerate() {
-            part.slot = slot;
-        }
-        let found = parts.iter().map(|_| None).collect();
-        Turn { parts, found }
+fn take<'a, V: Kind>(fans: &Fans, parts: Vec<Part<'a, V>>, outcomes: Outcomes<V>, found: &mut Outcomes<V>, needs: &mut Vec<Need>) -> Result<Vec<Part<'a, V>>, Error> {
+    if outcomes.len() != parts.len() {
+        return Err(Error::Corrupt);
     }
-
-    fn take(&mut self, fans: &Fans, parts: Vec<Part<'a, V>>, outcomes: Vec<(usize, Outcome<V>)>, needs: &mut Vec<Need>) -> Result<u64, Error> {
-        if outcomes.len() != parts.len() {
-            return Err(Error::Corrupt);
+    let mut away: BTreeMap<usize, Site> = BTreeMap::new();
+    for (slot, outcome) in outcomes {
+        match outcome {
+            Outcome::Away(site) => drop(away.insert(slot, site)),
+            Outcome::Folded(_) | Outcome::Large | Outcome::Lacks(_) => found.push((slot, outcome)),
         }
-        let mut away: Vec<Option<Site>> = self.found.iter().map(|_| None).collect();
-        for (slot, outcome) in outcomes {
-            match outcome {
-                Outcome::Folded(folded) => *self.found.get_mut(slot).ok_or(Error::Corrupt)? = Some(folded),
-                Outcome::Away(site) => *away.get_mut(slot).ok_or(Error::Corrupt)? = Some(site),
-                Outcome::Large => {}
-            }
-        }
-        for part in parts {
-            let Some(site) = *away.get(part.slot).ok_or(Error::Corrupt)? else { continue };
-            needs.push(Need::of::<V>(&part.owner, site));
-            needs.extend(part.spans.iter().flat_map(|span| part.reads(fans, span)).map(|site| Need::of::<V>(&part.owner, site)));
-            self.parts.push(part);
-        }
-        Ok(self.parts.len() as u64)
     }
-
-    fn finish(&mut self, lane: &mut Lane, fans: &Fans, store: &mut dyn Leaves, tally: &mut Tally) -> Result<(), Error> {
-        for part in std::mem::take(&mut self.parts) {
-            match run_parts(lane, Reads::Store(store), fans, std::slice::from_ref(&part), tally)?.pop() {
-                Some((slot, Outcome::Folded(folded))) => *self.found.get_mut(slot).ok_or(Error::Corrupt)? = Some(folded),
-                Some((_, Outcome::Large)) => {}
-                Some((_, Outcome::Away(_))) | None => return Err(Error::Corrupt),
-            }
-        }
-        Ok(())
+    let mut left = Vec::new();
+    for part in parts {
+        let Some(site) = away.get(&part.slot) else { continue };
+        needs.push(Need::of::<V>(&part.owner, *site));
+        needs.extend(part.spans.iter().flat_map(|span| part.reads(fans, span)).map(|site| Need::of::<V>(&part.owner, site)));
+        left.push(part);
     }
+    Ok(left)
 }
 
 fn pack(parts: &mut [Part<U256>], lanes: usize) -> Vec<(usize, usize)> {
@@ -154,89 +126,107 @@ fn pack(parts: &mut [Part<U256>], lanes: usize) -> Vec<(usize, usize)> {
     packs
 }
 
-struct Crew {
+pub struct Crew {
     lane: Lane,
     pool: Option<Pool>,
     lanes: usize,
 }
 
 impl Crew {
-    fn drain(&mut self, store: &dyn Leaves, batch: &Batch) -> Result<Done, Error> {
-        if self.lanes > 1 && batch.len() > 1 && self.pool.is_none() {
-            self.pool = Some(Pool::new(self.lanes - 1));
+    pub fn run(&mut self, parts: usize, job: &Job) -> Result<Done, Error> {
+        if self.lanes < 2 || parts < 2 {
+            return job(&mut self.lane);
         }
+        self.pool.get_or_insert_with(|| Pool::new(self.lanes - 1)).run(&mut self.lane, job)
+    }
+
+    fn drain(&mut self, store: &dyn Leaves, batch: &Batch) -> Result<Done, Error> {
         let mut done = Err(Error::Corrupt);
-        let (pool, lane) = (&mut self.pool, &mut self.lane);
         let read = store.read(&mut |reads| {
-            done = match pool {
-                Some(pool) if batch.len() > 1 => pool.run(lane, reads, batch),
-                _ => drain(lane, reads, batch, &AtomicUsize::new(0)),
-            }
+            let next = AtomicUsize::new(0);
+            done = self.run(batch.len(), &|lane: &mut Lane| drain(lane, reads, batch, &next));
         });
         read.map_err(Error::Store)?;
         done
     }
+
+    fn finish<V: Kind>(&mut self, store: &mut dyn Leaves, fans: &Fans, parts: Vec<Part<V>>, found: &mut Outcomes<V>, tally: &mut Tally) -> Result<(), Error> {
+        for part in parts {
+            found.extend(run_parts(&mut self.lane, Reads::Store(store), fans, std::slice::from_ref(&part), tally)?);
+        }
+        Ok(())
+    }
 }
 
 pub struct Workers {
-    crew: Crew,
+    crew: Option<Crew>,
+    lanes: usize,
     pub fans: Fans,
 }
 
 impl Workers {
     pub fn new(lanes: usize, memo_bytes: usize) -> Workers {
-        Workers { crew: Crew { lane: Lane::new(), pool: None, lanes: lanes.max(1) }, fans: Fans::new(memo_bytes) }
+        let lanes = lanes.max(1);
+        Workers { crew: Some(Crew { lane: Lane::new(), pool: None, lanes }), lanes, fans: Fans::new(memo_bytes) }
     }
 
     pub fn lanes(&self) -> usize {
-        self.crew.lanes
+        self.lanes
     }
 
     pub fn is_broken(&self) -> bool {
-        self.crew.lane.is_broken()
+        self.crew.as_ref().is_none_or(|crew| crew.lane.is_broken())
     }
 
     pub fn ready(&self) {
-        if let Some(pool) = &self.crew.pool {
+        if let Some(pool) = self.crew.as_ref().and_then(|crew| crew.pool.as_ref()) {
             pool.prime();
         }
     }
 
-    pub fn run<'a>(&mut self, store: &mut dyn Leaves, storage: Vec<Part<'a, U256>>, accounts: Vec<Part<'a, AccountValue>>, ahead: &dyn Fn(&Fans) -> Vec<Need>) -> Result<Found, Error> {
-        let mut found = Found { storage: Vec::new(), accounts: Vec::new(), tally: Tally::default(), missed: (0, 0), waited: 0 };
-        let mut slots = Turn::new(storage);
-        let mut tops = Turn::new(accounts);
+    pub fn lend_crew(&mut self) -> Result<Crew, Error> {
+        self.crew.take().ok_or(Error::Poisoned)
+    }
+
+    pub fn give_back(&mut self, crew: Crew) {
+        self.crew = Some(crew);
+    }
+
+    pub fn run<'a>(&'a mut self, store: &mut dyn Leaves, mut storage: Vec<Part<'a, U256>>, mut accounts: Vec<Part<'a, AccountValue>>, ahead: &[Part<'a, AccountValue>]) -> Result<Found, Error> {
+        let Workers { crew, fans, lanes } = self;
+        let crew = crew.as_mut().ok_or(Error::Poisoned)?;
+        let mut found = Found::default();
         for turn in 0..TRIES {
-            if slots.parts.is_empty() && tops.parts.is_empty() {
+            if storage.is_empty() && accounts.is_empty() {
                 break;
             }
-            let mut storage = std::mem::take(&mut slots.parts);
-            let packs = pack(storage.as_mut_slice(), self.crew.lanes);
-            let batch = Batch { storage, packs, accounts: std::mem::take(&mut tops.parts), fans: &self.fans };
-            let done = self.crew.drain(store, &batch)?;
-            let Batch { storage, accounts, .. } = batch;
+            let packs = pack(storage.as_mut_slice(), *lanes);
+            let batch = Batch { storage, packs, accounts, fans };
+            let done = crew.drain(store, &batch)?;
             let mut needs: Vec<Need> = Vec::new();
             found.tally.absorb(&done.tally);
-            found.missed.0 += slots.take(&self.fans, storage, done.storage, &mut needs)?;
-            found.missed.1 += tops.take(&self.fans, accounts, done.accounts, &mut needs)?;
+            storage = take(fans, batch.storage, done.storage, &mut found.storage, &mut needs)?;
+            accounts = take(fans, batch.accounts, done.accounts, &mut found.accounts, &mut needs)?;
+            found.missed.0 += storage.len() as u64;
+            found.missed.1 += accounts.len() as u64;
             if turn == 0 && !needs.is_empty() {
-                needs.extend(ahead(&self.fans));
+                let sites = ahead.iter().flat_map(|part| part.spans.iter().flat_map(|span| part.reads(fans, span)).map(|site| (part.owner, site)));
+                needs.extend(sites.map(|(owner, site)| Need::of::<AccountValue>(&owner, site)));
             }
             let began = sys::time::monotonic_nanos();
             settle(store, needs)?;
             found.waited += sys::time::monotonic_nanos() - began;
         }
-        slots.finish(&mut self.crew.lane, &self.fans, store, &mut found.tally)?;
-        tops.finish(&mut self.crew.lane, &self.fans, store, &mut found.tally)?;
-        found.storage = slots.found;
-        found.accounts = tops.found;
+        crew.finish(store, fans, storage, &mut found.storage, &mut found.tally)?;
+        crew.finish(store, fans, accounts, &mut found.accounts, &mut found.tally)?;
         Ok(found)
     }
 
     pub fn run_here<V: Kind>(&mut self, store: &mut dyn Leaves, part: Part<V>, tally: &mut Tally) -> Result<Folded<V>, Error> {
-        match run_parts(&mut self.crew.lane, Reads::Store(store), &self.fans, std::slice::from_ref(&part), tally)?.pop() {
+        let lane = &mut self.crew.as_mut().ok_or(Error::Poisoned)?.lane;
+        match run_parts(lane, Reads::Store(store), &self.fans, std::slice::from_ref(&part), tally)?.pop() {
             Some((_, Outcome::Folded(folded))) => Ok(folded),
-            _ => Err(Error::Corrupt),
+            Some((_, Outcome::Away(_) | Outcome::Large | Outcome::Lacks(_))) | None => Err(Error::Corrupt),
         }
     }
 }

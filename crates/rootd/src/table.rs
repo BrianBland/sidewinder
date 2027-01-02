@@ -1,5 +1,5 @@
 use coil::frontier::Place;
-pub use roots::table::{LINE, Rows, Table, TrieState, line_of};
+pub use roots::table::{Rows, Table, TrieState};
 use std::sync::{Arc, Mutex};
 
 pub struct Signs {
@@ -36,7 +36,7 @@ impl Signs {
 
 #[cfg(test)]
 mod tests {
-    use super::{LINE, Signs, Table, TrieState, line_of};
+    use super::{Signs, Table, TrieState};
     use coil::frontier::Place;
     use std::collections::BTreeMap;
 
@@ -63,34 +63,10 @@ mod tests {
             assert_eq!(table.len(), known.len());
         }
         assert!(table.capacity() > 1024);
-        let lines = table.lines();
-        let live = (0..lines.rows()).filter(|row| lines.row(*row) != [0u8; LINE].as_slice()).count();
-        assert_eq!(live, known.len());
         for (key, packed) in known.iter() {
             assert_eq!(idle.place(key).unwrap().pack(), *packed);
             let state = TrieState { depth: 3, id: (packed >> 12) as u32, count: *packed };
             assert_eq!(table.get(key), Some(state));
-            assert_eq!(lines.row(state.id as usize), line_of(key, &state));
         }
-    }
-
-    #[test]
-    fn an_id_given_on_before_its_old_owner_lets_go_keeps_the_new_owners_line() {
-        let place = Place::unpack(1 << 12 | 3).unwrap();
-        let state = |id| TrieState { depth: 3, id, count: 9 };
-        let (moved, gone, heir) = ([1u8; 32], [2u8; 32], [3u8; 32]);
-        let mut table = Table::new();
-        for (old, id) in [(moved, 5), (gone, 6)] {
-            table.put(&old, state(id), place);
-            table.put(&heir, state(id), place);
-            if old == moved {
-                table.put(&old, state(8), place);
-            } else {
-                table.remove(&old);
-            }
-            assert_eq!(table.lines().row(id as usize), line_of(&heir, &state(id)));
-        }
-        assert_eq!(table.lines().row(8), line_of(&moved, &state(8)));
-        assert_eq!(table.lines().row(5), [0u8; LINE]);
     }
 }

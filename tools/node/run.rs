@@ -153,6 +153,8 @@ pub struct CoilRun {
     pub saver: Saver,
     pub changes: coil::ChangeSet,
     pub behind: bool,
+    hollow: bool,
+    opened_at: u64,
 
     pub phase: BlockTime,
     pub codes: node::CodeCache,
@@ -273,7 +275,6 @@ pub fn plant(datadir: &str, accounts: &[genesis::Account], hash: &B256, timestam
         assert_eq!(root, genesis::state_root(accounts), "rootd genesis root disagrees with the trie");
         store.commit(&coil::BlockInfo { number: 0, hash: *hash, parent_hash: [0u8; 32] }, &mut changes).or_stop("genesis commit");
         store.checkpoint().or_stop("genesis checkpoint");
-        roots_state.persist(roots.as_bytes()).or_stop("genesis rootd save");
         drop(store);
         write_atomic(&hashes, format!("0 {} {}\n", hex(hash), timestamp).as_bytes()).or_stop("hashes file");
         news!("I\tgenesis\tinitialized\t0x{}\troot=0x{}\taccounts={}", hex(hash), hex(&root), accounts.len());
@@ -307,9 +308,7 @@ fn roots_config(sizes: &Sizes) -> rootd::Config {
     config.arena_bytes = sizes.arena_mb << 20;
     config.memo_bytes = sizes.memo_mb << 20;
     config.root_lanes = sizes.root_lanes;
-    config.grow_beside = true;
     config.backing = sysraw::PageBacking::Transparent;
-    config.save_journal_bytes = rootd::SAVE_JOURNAL_BYTES;
     config
 }
 
@@ -319,11 +318,18 @@ pub fn coil_open(files: &Planted, persist: &str, anchor: Anchor, shared: &Shared
         coil::Error::OldStoreSyncOrImportAgain => halt::stop(&format!("the store at {} is in a format this version does not read: sync again, or import again", files.base)),
         other => halt::stop(&format!("coil overlay cannot be opened: {:?}", other)),
     });
+    let images = |prefix: &str| rootd::Images::open(prefix.as_bytes()).or_stop("the saved tops of the state tries");
+    let (kept_images, saved) = images(persist);
+    let usable = |image: &rootd::Image| image.block() >= anchor.number && reaches(&store, image.block());
+    let (saved, resumed) = match saved.filter(usable) {
+        Some(image) => (Some(image), true),
+        None => (images(&files.roots).1.filter(usable), false),
+    };
+    let unwound = go_back(&mut store, saved.as_ref().map_or(anchor.number, rootd::Image::block));
+    let image = saved.filter(|image| *image.hash() == store.head().hash);
     let opened = now_ns();
-    let resumed = !persist.is_empty() && rootd::RootState::persisted_block(persist.as_bytes()).or_stop("rootd persisted state").is_some();
-    let roots = load_roots(&mut store, if resumed { persist } else { &files.roots }, roots_config(&shared.sizes));
+    let roots = load_roots(&mut store, image, roots_config(&shared.sizes));
     let loaded = now_ns();
-    let unwound = align_roots(&mut store, &roots);
     let head = store.head();
     news!("I	coil	head	{}	roots_block	{}	resumed	{}	unwound	{}	open_ms	{}	roots_ms	{}",
         head.number, roots.block(), resumed, unwound, (opened - started) / 1_000_000, (loaded - opened) / 1_000_000);
@@ -331,48 +337,60 @@ pub fn coil_open(files: &Planted, persist: &str, anchor: Anchor, shared: &Shared
     if head.number < anchor.number || recent.hash(head.number) != Some(head.hash) {
         halt::stop(&format!("the store is at {} 0x{}, which {} does not name; the saved head is {} 0x{}", head.number, hex(&head.hash), files.hashes, anchor.number, hex(&anchor.hash)));
     }
-    let saver = Saver::new(persist.to_string(), Rhythm { blocks: shared.knobs.persist_every, nanos: shared.knobs.persist_apart }, head.number, store.lsn());
+    let saver = Saver::new(persist.to_string(), kept_images, Rhythm { blocks: shared.knobs.persist_every, nanos: shared.knobs.persist_apart }, head.number, store.lsn());
     let mut run = CoilRun::new(store, roots, recent, saver, shared.sizes.jobs);
-    let kept = Kept::saved(persist, &anchor.hash).filter(|_| !persist.is_empty());
+    let kept = Kept::saved(persist, &anchor.hash);
     if head.number > anchor.number {
         let header = kept.as_ref().map(|kept| kept.header.as_slice()).or_stop("the header of the block the node was going back to");
         news!("I\tcoil\tback\t{}\tto\t{}\tas before the stop", head.number, anchor.number);
         rewind_to(&mut run, header, None).or_stop("the way back");
     }
     if let Some(kept) = kept {
-        let header = node::parse_header(&kept.header).or_stop("persisted header");
+        let header = node::parse_header(&kept.header).or_stop("the saved header");
         if header.state_root != run.roots.root() {
-            halt::stop(&format!("persisted state root at block {} does not match its header", anchor.number));
+            halt::stop(&format!("the state root at block {} does not match its header", anchor.number));
         }
         run.recent.keep(anchor.number, kept, [anchor.number; 2]);
+        if !resumed {
+            run.saver.begin(&run.store, &mut run.roots, &run.recent, Pace::Calm, false);
+        }
     }
     metrics::head(anchor.number, Some(anchor.time));
     run
 }
 
-fn load_roots(store: &mut coil::Store, path: &str, config: rootd::Config) -> rootd::RootState {
-    let mut roots = std::thread::scope(|scope| {
-        let roots = scope.spawn(|| rootd::RootState::resume(path.as_bytes(), config));
+fn load_roots(store: &mut coil::Store, image: Option<rootd::Image>, config: rootd::Config) -> rootd::RootState {
+    let resumed = std::thread::scope(|scope| {
+        let roots = image.map(|image| scope.spawn(move || rootd::RootState::resume(&image, config)));
         let started = now_ns();
         store.load_filters().or_stop("the filters");
         news!("I\tfilters\t{}\tread_ms\t{}", store.stats().filters_held, (now_ns() - started) / 1_000_000);
-        roots.join().or_stop("the thread of the state root")
-    })
-    .or_stop("rootd persisted state");
+        roots.map(|roots| roots.join().or_stop("the thread of the state root"))
+    });
+    let roots = resumed.unwrap_or_else(|| {
+        let block = store.head().number;
+        news!("I\ttops\tnone saved for block {}: they are made from the whole store, which takes about a minute on a large chain", block);
+        rootd::RootState::build(store, config, block)
+    });
+    let mut roots = roots.or_stop("the tops of the state tries");
     roots.merge_pages(MERGE_BREATH);
     store.hold_extents(EXTENTS_ROUND);
     roots
 }
 
-fn align_roots(store: &mut coil::Store, roots: &rootd::RootState) -> u64 {
+fn reaches(store: &coil::Store, block: u64) -> bool {
+    store.landing(block).is_some_and(|landing| landing.number == block)
+}
+
+fn go_back(store: &mut coil::Store, target: u64) -> u64 {
     let head = store.head().number;
-    if head < roots.block() {
-        halt::stop(&format!("coil head {} is behind rootd {}", head, roots.block()));
+    if !reaches(store, target) {
+        halt::stop(&format!("the store is at block {} and has no way back to {}, the newest block whose header was saved: sync again, or import again", head, target));
     }
-    while store.head().number > roots.block() {
-        store.unwind().unwrap_or_else(|error| halt::stop(&format!("coil unwind to rootd block {}: {:?}", roots.block(), error)));
+    while store.head().number > target {
+        let _ = store.unwind().or_stop("coil unwind");
     }
-    head - roots.block()
+    head - target
 }
 
 impl CoilRun {
@@ -385,6 +403,8 @@ impl CoilRun {
             saver,
             changes: coil::ChangeSet::new(),
             behind: true,
+            hollow: true,
+            opened_at: now_ns(),
             phase: BlockTime::default(),
             codes: node::CodeCache::new(CODE_CACHE),
             parallel,
@@ -403,7 +423,7 @@ impl CoilRun {
     }
 
     pub fn save_step(&mut self) {
-        self.saver.step(&mut self.roots, self.behind);
+        self.saver.step();
     }
 
     pub fn keep(&mut self, number: u64, header: &[u8], body: Option<Body>) {
@@ -424,7 +444,16 @@ impl CoilRun {
     pub fn idle(&mut self) -> bool {
         self.save_step();
         self.store.filter_step().or_stop("building a filter");
-        scrub_step(self)
+        self.fill(FILL_IDLE_NANOS) || scrub_step(self)
+    }
+
+    fn fill(&mut self, budget: u64) -> bool {
+        let left = self.roots.advance(&mut self.store, budget).or_stop("filling the tops of the tries");
+        if self.hollow && !left {
+            news!("I\ttops\twhole\tblock\t{}\tms\t{}", self.roots.block(), (now_ns() - self.opened_at) / 1_000_000);
+        }
+        self.hollow = left;
+        left
     }
 
     pub fn close(mut self) {
@@ -461,18 +490,16 @@ pub fn sync_directory(name: &str) -> std::io::Result<()> {
     std::fs::File::open(parent)?.sync_all()
 }
 
-pub const GROW_NANOS: u64 = 2_000_000;
-pub const GROW_AT_ONCE_SECONDS: u64 = 60;
+const FILL_BESIDE_BLOCKS_NANOS: u64 = 2_000_000;
+const FILL_IDLE_NANOS: u64 = 5_000_000;
+pub const BEHIND_SECONDS: u64 = 60;
 
 pub fn coil_grow(run: &mut CoilRun, timestamp: u64) {
-    let behind = unix_seconds() > timestamp.saturating_add(GROW_AT_ONCE_SECONDS);
+    let behind = unix_seconds() > timestamp.saturating_add(BEHIND_SECONDS);
     if std::mem::replace(&mut run.behind, behind) != behind {
         crate::place::gather(!behind);
     }
-    if run.roots.growing() > 0 {
-        let budget = if run.behind { u64::MAX } else { GROW_NANOS };
-        let _ = run.roots.advance(&mut run.store, budget).or_stop("growing a trie");
-    }
+    let _ = run.fill(FILL_BESIDE_BLOCKS_NANOS);
 }
 
 pub fn poll_failed(told_at: &mut u64, error: sys::Errno) {
@@ -657,6 +684,7 @@ pub fn coil_store(run: &mut CoilRun, header: &ExecHeader, hash: &B256, matched: 
         run.store.commit_stride(&matched.info, &mut run.changes).or_stop("commit");
     }
     run.committed_at = now_ns();
+    run.saver.committed();
     run.phase.commit = now_ns() - began;
     let saved = run.saver.whole();
     for block in earlier {

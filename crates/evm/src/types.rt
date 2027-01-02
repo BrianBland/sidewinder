@@ -118,12 +118,6 @@ impl Bytecode {
         Bytecode { image: Arc::clone(&frozen.image) }
     }
 
-    pub fn analyzed(&self) -> bool {
-        let image = &self.image;
-        let elders = [&image.merge, &image.shanghai, &image.amsterdam];
-        image.analysis.get().is_some() || image.analysis_clz.get().is_some() || elders.into_iter().any(|elder| elder.get().is_some())
-    }
-
     #[inline]
     pub fn padded(&self) -> &[u8] {
         self.image.padded.as_slice()

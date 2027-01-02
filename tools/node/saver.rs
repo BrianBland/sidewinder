@@ -1,9 +1,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use rootd::{PersistJob, RootState};
+use rootd::{Images, RootState};
 
 use crate::archive::Archive;
 use crate::halt::{self, OrStop};
@@ -12,9 +12,7 @@ use crate::run::now_ns;
 
 const BLOCKS_PATIENCE: Duration = Duration::from_secs(1);
 pub const PERSIST_NANOS: u64 = 60_000_000_000;
-const CALM_BYTES_A_SECOND: u64 = 32 << 20;
-const STEP_PAGES: usize = 512;
-const STEP_PAGES_BEHIND: usize = 4096;
+const LOOK_AGAIN: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy)]
 pub struct Rhythm {
@@ -30,11 +28,13 @@ pub enum Pace {
 struct Saving {
     block: u64,
     hurry: Arc<AtomicBool>,
-    thread: JoinHandle<Result<(u64, PersistJob), String>>,
+    turn: Arc<AtomicBool>,
+    thread: JoinHandle<Result<u64, String>>,
 }
 
 pub struct Saver {
     prefix: String,
+    images: Arc<Mutex<Images>>,
     rhythm: Rhythm,
     whole: u64,
     whole_lsn: u64,
@@ -44,8 +44,8 @@ pub struct Saver {
 }
 
 impl Saver {
-    pub fn new(prefix: String, rhythm: Rhythm, block: u64, lsn: u64) -> Saver {
-        Saver { prefix, rhythm, whole: block, whole_lsn: lsn, begun_at: now_ns(), under_way: None, blocks: None }
+    pub fn new(prefix: String, images: Images, rhythm: Rhythm, block: u64, lsn: u64) -> Saver {
+        Saver { prefix, images: Arc::new(Mutex::new(images)), rhythm, whole: block, whole_lsn: lsn, begun_at: now_ns(), under_way: None, blocks: None }
     }
 
     pub fn whole(&self) -> u64 {
@@ -62,61 +62,68 @@ impl Saver {
         number.saturating_sub(self.newest()) >= self.rhythm.blocks && (undo_due || rested)
     }
 
-    pub fn step(&mut self, roots: &mut RootState, behind: bool) {
-        let Some(saving) = &self.under_way else { return };
-        if roots.persisting() {
-            roots.persist_step(if behind { STEP_PAGES_BEHIND } else { STEP_PAGES });
-        }
-        if saving.thread.is_finished() {
-            self.finish(roots);
+    pub fn step(&mut self) {
+        if self.under_way.as_ref().is_some_and(|saving| saving.thread.is_finished()) {
+            self.finish();
         }
     }
 
-    pub fn finish(&mut self, roots: &mut RootState) {
+    pub fn committed(&self) {
+        if let Some(saving) = &self.under_way {
+            saving.turn.store(true, Ordering::Release);
+            saving.thread.thread().unpark();
+        }
+    }
+
+    pub fn finish(&mut self) {
         let Some(saving) = self.under_way.take() else { return };
-        roots.persist_hand_over();
         saving.hurry.store(true, Ordering::Release);
+        saving.thread.thread().unpark();
         let done = saving.thread.join().unwrap_or_else(|_| halt::stop("the thread that saves the state root died"));
-        let (lsn, job) = done.unwrap_or_else(|error| halt::stop(&format!("saving the state root failed: {}", error)));
-        roots.persist_settle(job).or_stop("saving the state root failed");
-        (self.whole, self.whole_lsn) = (saving.block, lsn);
+        self.whole_lsn = done.unwrap_or_else(|error| halt::stop(&format!("saving the state root failed: {}", error)));
+        self.whole = saving.block;
     }
 
     pub fn save(&mut self, store: &coil::Store, roots: &mut RootState, recent: &Recent, pace: Pace, behind: bool) {
-        self.finish(roots);
+        self.finish();
+        if self.whole != roots.block() {
+            self.begin(store, roots, recent, pace, behind);
+        }
+    }
+
+    pub fn begin(&mut self, store: &coil::Store, roots: &mut RootState, recent: &Recent, pace: Pace, behind: bool) {
         let block = roots.block();
         if block > store.head().number {
             halt::stop(&format!("the state root is at block {} and the store at {}", block, store.head().number));
         }
-        if self.prefix.is_empty() || self.whole == block {
-            return;
-        }
-        let image = recent.image(self.whole, block).or_stop("a block whose hash is not known, or with no block below it that a start can go back to, cannot be saved");
-        let (prefix, wal, lull, lsn) = (self.prefix.clone(), store.wal_handle(), store.lull(), store.lsn());
-        let mut job = roots.persist_begin(prefix.as_bytes()).or_stop("rootd persist");
-        eprintln!("I\tpersist_begin\tblock={}\tpages={}", block, job.pages());
-        let blocks = self.blocks.clone().zip(recent.hash(block));
-        let hurry = Arc::new(AtomicBool::new(behind));
-        let hurried = Arc::clone(&hurry);
-        let rate = match pace {
-            Pace::AtOnce => 0,
-            Pace::Calm => CALM_BYTES_A_SECOND,
-        };
+        let names = recent.image(self.whole, block).or_stop("a block whose hash is not known, or with no block below it that a start can go back to, cannot be saved");
+        let (prefix, wal, lsn) = (self.prefix.clone(), store.wal_handle(), store.lsn());
+        let hash = recent.hash(block).or_stop("the hash of the block to save");
+        let began = now_ns();
+        let image = roots.image(&hash).or_stop("the tops of the state tries");
+        eprintln!("I\tpersist_begin\tblock={}\tbytes={}\tus={}", block, image.len(), (now_ns() - began) / 1_000);
+        let (images, blocks) = (Arc::clone(&self.images), self.blocks.clone());
+        let hurry = Arc::new(AtomicBool::new(behind || matches!(pace, Pace::AtOnce)));
+        let turn = Arc::new(AtomicBool::new(false));
+        let (hurried, given) = (Arc::clone(&hurry), Arc::clone(&turn));
         let work = move || {
             crate::place::aside();
             let started = now_ns();
             wal.sync().map_err(|error| format!("coil wal sync {:?}", error))?;
-            image.write(&prefix)?;
-            let mut block_kept = None;
-            let settle = || block_kept = blocks.map(|(files, hash)| files.settle(block, &hash, BLOCKS_PATIENCE));
-            job.run_then(rate, &hurried, &lull, settle).map_err(|error| format!("{:?}", error))?;
+            let block_kept = blocks.map(|files| files.settle(block, &hash, BLOCKS_PATIENCE));
+            names.write(&prefix)?;
+            let mut images = images.lock().unwrap_or_else(PoisonError::into_inner);
+            let wait = || while !hurried.load(Ordering::Acquire) && !given.swap(false, Ordering::AcqRel) {
+                std::thread::park_timeout(LOOK_AGAIN);
+            };
+            images.write(image, &wait).map_err(|error| format!("{:?}", error))?;
             eprintln!("I\tpersist_done\tblock={}\tblock_kept={:?}\tms={}", block, block_kept, (now_ns() - started) / 1_000_000);
-            Ok((lsn, job))
+            Ok(lsn)
         };
         self.begun_at = now_ns();
-        self.under_way = Some(Saving { block, hurry, thread: std::thread::Builder::new().spawn(work).or_stop("the thread that saves the state") });
+        self.under_way = Some(Saving { block, hurry, turn, thread: std::thread::Builder::new().spawn(work).or_stop("the thread that saves the state") });
         if matches!(pace, Pace::AtOnce) {
-            self.finish(roots);
+            self.finish();
         }
     }
 }

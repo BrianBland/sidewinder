@@ -26,14 +26,22 @@ impl Anchor {
     }
 
     pub fn saved(prefix: &str) -> Option<(Anchor, Kept)> {
-        let number = rootd::RootState::persisted_block(prefix.as_bytes()).unwrap_or_else(|error| halt::stop(&format!("persisted state {} cannot be read: {:?}", prefix, error)))?;
+        let (_, tops) = rootd::Images::open(prefix.as_bytes()).unwrap_or_else(|error| halt::stop(&format!("the saved tops {} cannot be read: {:?}", prefix, error)));
+        let number = tops.map(|tops| tops.block());
+        if number.is_none() && !std::fs::exists(format!("{}.head", prefix)).or_stop("the headers of the saved blocks") {
+            return None;
+        }
         let text = std::fs::read_to_string(format!("{}.hashes", prefix)).unwrap_or_else(|error| halt::stop(&format!("{}.hashes, which names the saved blocks, cannot be read: {}", prefix, error)));
-        let names: HashMap<B256, Named> = text.lines().filter_map(Anchor::read).filter(|(at, ..)| *at <= number).map(|name| (name.1, name)).collect();
+        let names: HashMap<B256, Named> = text.lines().filter_map(Anchor::read).filter(|(at, ..)| number.is_none_or(|number| *at <= number)).map(|name| (name.1, name)).collect();
         let starts = Kept::all(prefix).or_stop("the headers of the saved blocks").into_iter().filter_map(|kept| {
             let (number, hash, time) = *names.get(&keccak::keccak256(kept.header.as_slice()))?;
             Some((Anchor { number, hash, time: time? }, kept))
         });
-        Some(starts.max_by_key(|(anchor, _)| anchor.number).or_stop(&format!("neither persisted block {} nor a block below it has its hash and time in {}.hashes and its header in {}.head", number, prefix, prefix)))
+        let start = match number {
+            Some(_) => starts.max_by_key(|(anchor, _)| anchor.number),
+            None => starts.last(),
+        };
+        Some(start.or_stop(&format!("{}.hashes and {}.head name no block to start from, at or below {:?}", prefix, prefix, number)))
     }
 
     pub fn last_of(path: &str) -> Anchor {

@@ -18,7 +18,6 @@ use crate::io::{
     sync_directory, write_all,
 };
 use crate::packer::{self, Code};
-use crate::page;
 use crate::pool::{Frames, Pool, lane_token, page_token};
 use crate::record::{self, FLAG_ACCOUNT, FLAG_NEW, FLAG_OLD, KIND_APPLY, KIND_UNWIND, Reader, Section, starts_of};
 use crate::job::{self, Job, Written};
@@ -820,7 +819,11 @@ impl Store {
     }
 
     fn seek_account(&mut self, address: &[u8; 20]) -> Result<Sought<Option<AccountValue>>, Error> {
-        self.look(self.sight().account(address), |stats| &mut stats.hot_account_hits)
+        let seen = self.sight().account(address);
+        if let Err(Miss::Passed { storage, head, .. }) = seen {
+            self.let_through(storage, head);
+        }
+        self.look(seen, |stats| &mut stats.hot_account_hits)
     }
 
     fn seek_slot(&mut self, address: &[u8; 20], slot: &[u8; 32]) -> Result<Sought<U256>, Error> {
@@ -828,12 +831,18 @@ impl Store {
         match seen {
             Err(Miss::Passed { storage, head, .. }) => {
                 self.count_ask((*address, *slot), Asked::LetIn);
-                self.roster.group(storage, head).filter(|group| self.owes(group)).map(|group| self.owed.groups.insert((storage, group.start())));
+                self.let_through(storage, head);
             }
             Err(Miss::Either { .. }) => self.count_ask((*address, *slot), Asked::NotHeld),
             Ok(_) | Err(Miss::Need(_) | Miss::Corrupt) => {}
         }
         self.look(seen, |stats| &mut stats.hot_slot_hits)
+    }
+
+    fn let_through(&mut self, storage: u32, head: u64) {
+        if let Some(group) = self.roster.group(storage, head).filter(|group| self.owes(group)) {
+            self.owed.groups.insert((storage, group.start()));
+        }
     }
 
     fn owes(&self, group: &Group) -> bool {
@@ -853,7 +862,7 @@ impl Store {
 
     pub fn load_filters(&mut self) -> Result<(), Error> {
         self.check_fault()?;
-        for storage in ACCOUNTS + 1..self.roster.numbers() {
+        for storage in ACCOUNTS..self.roster.numbers() {
             for group in self.roster.groups(storage) {
                 if self.pool.reads_inflight() >= FILTERS_AT_ONCE {
                     self.pool.drain(FILTERS_AT_ONCE / 4)?;
@@ -958,7 +967,7 @@ impl Store {
         match self.seek_account(address)? {
             Sought::Held(value) => Ok(Some(value)),
             Sought::Away(away) => {
-                self.awaiting = self.start(away.page)?;
+                self.reach(&away)?;
                 Ok(None)
             }
         }
@@ -968,10 +977,7 @@ impl Store {
         match self.seek_slot(address, slot)? {
             Sought::Held(value) => Ok(Some(value)),
             Sought::Away(away) => {
-                self.awaiting = self.start(away.page)?;
-                if let Some(filter) = away.filter {
-                    self.start(filter)?;
-                }
+                self.reach(&away)?;
                 let neighbour = U256::from_be_bytes(slot).overflowing_add(U256::ONE).0.to_be_bytes();
                 if let Some(away) = self.sight().slot(address, &neighbour).err().and_then(Miss::pages) {
                     self.start(away.page)?;
@@ -979,6 +985,11 @@ impl Store {
                 Ok(None)
             }
         }
+    }
+
+    fn reach(&mut self, away: &Away) -> Result<(), Error> {
+        self.awaiting = self.start(away.page)?;
+        away.filter.map_or(Ok(0), |filter| self.start(filter)).map(|_| ())
     }
 
     fn start(&mut self, page: u64) -> Result<u64, Error> {
@@ -1187,9 +1198,9 @@ impl Store {
         settle(self, |reader| {
             merged.clear();
             count = 0;
-            reader.scan(storage, &mut Cursor::new(&ZERO_KEY), None, |key, bytes, index| {
+            reader.scan(storage, &mut Cursor::new(&ZERO_KEY), None, |key, entry| {
                 let mut word = [0u8; 32];
-                let len = encode_word(page::word_at(bytes, index).ok_or(Miss::Corrupt)?, &mut word);
+                let len = encode_word(entry.word().ok_or(Miss::Corrupt)?, &mut word);
                 blob_push(&mut merged, key.as_slice(), word.get(..len).ok_or(Miss::Corrupt)?);
                 count += 1;
                 Ok(true)

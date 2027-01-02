@@ -156,6 +156,7 @@ pub fn write_all(fd: i32, data: &[u8], offset: u64) -> Result<(), Error> {
 }
 
 pub const READ: i64 = O_RDONLY;
+pub const DIRECT: i64 = O_DIRECT;
 pub const WRITE: i64 = O_RDWR | O_CREAT;
 
 pub struct File(pub i32);

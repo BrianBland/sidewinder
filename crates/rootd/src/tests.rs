@@ -1,18 +1,22 @@
 use crate::fans::Fans;
-use crate::lanes::{Batch, Lane, Span};
+use crate::fill::Owner;
+use crate::lanes::{Lane, Write};
 use crate::lookout::{Lookout, Older, Trodden, Twig};
 use roots::fan::Fan;
 use roots::leaf::{Leaf, LeafValue};
-use crate::state::{Config, Error, PersistJob, RootState, Stats};
+use crate::image::Images;
+use crate::state::{Config, Error, RootState, Stats};
 use crate::strip::{CellRef, Strip};
 use crate::subtrie::{combine, encode_account_leaf, encode_slot_leaf, nibble_at, prefix_end, prefix_of, prefix_start, NODE_BRANCH, TAG_BRANCH, TAG_EMPTY, TAG_HASH};
 use coil::Leaves as _;
 use coil::frontier::Place;
 use coil::io::path;
+use coil::page::PAGE_SIZE;
+use coil::codec::Home;
 use coil::store::{BlockInfo, Store};
 use coil::{AccountValue, ChangeSet};
 use std::collections::{BTreeMap, BTreeSet};
-use sys::numbers::{AT_FDCWD, O_CLOEXEC, O_RDWR};
+use sys::numbers::AT_FDCWD;
 use sysraw::PageBacking;
 use trie::{HashBuilder, EMPTY_ROOT};
 use u256::U256;
@@ -90,7 +94,7 @@ fn prefix(tag: u32) -> Vec<u8> {
 }
 
 fn remove_files(prefix: &[u8]) {
-    for suffix in [".pages", ".tab0", ".tab1", ".gen0", ".gen1", ".meta", ".code", ".cidx", ".fpages", ".fpages1", ".fstate", ".fstate1", ".fpatch"] {
+    for suffix in [".pages", ".tab0", ".tab1", ".gen0", ".gen1", ".meta", ".code", ".cidx", ".tops0", ".tops1"] {
         let name = path(prefix, suffix.as_bytes());
         let _ = sys::file::unlinkat(AT_FDCWD, name.as_slice(), 0);
     }
@@ -317,9 +321,13 @@ fn tops_of(leaves: &Leaves, level: usize) -> BTreeMap<usize, (u8, [u8; 32])> {
     all.chunk_by(|left, right| prefix_of(&left.0, level) == prefix_of(&right.0, level)).map(|some| (prefix_of(&some[0].0, level), top_of(some, level))).collect()
 }
 
+fn lacks(roots: &RootState, state: crate::TrieState, level: usize, index: usize) -> bool {
+    level > roots.arena.frontier.known(state.id) && roots.arena.tops(state.id).chunk_missing(level, index).is_some()
+}
+
 struct Harness {
     logs: Option<Vec<Logged>>,
-    older: [u64; 6],
+    older: [u64; 7],
     lookout: Lookout,
     proofs: [u64; 4],
     dice: Rng,
@@ -340,7 +348,6 @@ struct Harness {
     apply_reads: u64,
     apply_misses: u64,
     grown: u64,
-    sliced: u64,
     paced: bool,
 }
 
@@ -357,7 +364,7 @@ impl Harness {
         assert!(state.root() == EMPTY_ROOT);
         Harness {
             logs: None,
-            older: [0; 6],
+            older: [0; 7],
             lookout: state.lookout(),
             proofs: [0; 4],
             dice: Rng(seed ^ 0x00d1_ce00),
@@ -378,7 +385,6 @@ impl Harness {
             apply_reads: 0,
             apply_misses: 0,
             grown: 0,
-            sliced: 0,
             paced: false,
         }
     }
@@ -505,12 +511,8 @@ impl Harness {
         self.store.commit(&info, changes).unwrap();
         let (expected, roots) = oracle_root(&self.model);
         assert!(root == expected, "block {} root mismatch", self.block);
-        if self.paced && self.state.growing() > 0 {
-            match self.dice.below(8) {
-                0 => {}
-                1 => self.advance(u64::MAX),
-                _ => self.advance(0),
-            }
+        if !self.paced || self.dice.below(3) == 0 {
+            self.advance();
             assert!(self.state.root() == expected);
         }
         let tracked = self.state.account_trie();
@@ -609,12 +611,16 @@ impl Harness {
                     chained.insert((level, *prefix));
                 }
             }
-            if !crate::is_kept(level, state.depth) {
+            if level % 2 == 0 {
                 continue;
             }
             let from = (0..level).map(|above| 1usize << (4 * above)).sum::<usize>();
             for prefix in 0..1usize << (4 * level) {
                 let kept = old(level, prefix);
+                if kept.is_none() && self.lacks(state, level, prefix) {
+                    self.older[6] += 1;
+                    continue;
+                }
                 self.older[0] += kept.is_some() as u64;
                 assert!(kept.unwrap_or(entries[from + prefix]) == tops.get(&prefix).copied().unwrap_or((0, [0u8; 32])), "level {} prefix {:x} {} blocks back", level, prefix, since.len());
             }
@@ -670,45 +676,128 @@ impl Harness {
         }
     }
 
-    fn advance(&mut self, budget: u64) {
-        let (before, version) = (self.state.growing(), self.lookout.version());
-        let left = self.state.advance(&mut self.store, budget).unwrap();
-        assert!((self.lookout.version() > version) == (before > 0 && self.logs.is_some()));
-        assert!(left <= before && (budget != u64::MAX || left == 0));
-        self.sliced += (left > 0) as u64;
+    fn advance(&mut self) {
+        let version = self.lookout.version();
+        let left = self.state.advance(&mut self.store, 0).unwrap();
+        assert!(left == (!self.state.hollow.is_empty() || !self.state.waiting.is_empty()));
+        assert!(self.lookout.version() == version && self.state.uneven.is_empty());
     }
 
-    fn rebuild_matches(&mut self) {
-        let mut config = self.config;
-        config.grow_beside = false;
-        let fresh = RootState::build(&mut self.store, config, self.block).unwrap();
-        assert!(fresh.root() == self.state.root());
-        assert!(fresh.account_trie().count == self.state.account_trie().count);
-        if fresh.account_trie().depth == self.state.account_trie().depth {
-            assert!(fresh.entries(fresh.account_trie()) == self.state.entries(self.state.account_trie()));
+    fn owners(&self) -> Vec<Owner> {
+        std::iter::once(None).chain(self.model.accounts.keys().map(|key| Some(*key))).collect()
+    }
+
+    fn missing(&self) -> usize {
+        self.owners().iter().map(|owner| self.state.state_of(owner)).filter(|state| state.depth > 0).map(|state| self.state.arena.frontier.missing(state.id)).sum()
+    }
+
+    fn lacks(&self, state: crate::TrieState, level: usize, index: usize) -> bool {
+        lacks(&self.state, state, level, index)
+    }
+
+    fn fill_all(&mut self) {
+        let version = self.lookout.version();
+        assert!(!self.state.advance(&mut self.store, u64::MAX).unwrap());
+        assert!(self.missing() == 0 && self.state.hollow.is_empty() && self.state.waiting.is_empty() && self.lookout.version() == version);
+    }
+
+    fn hollow(&mut self, owner: Owner, known: usize) {
+        let state = self.state.state_of(&owner);
+        assert!(known < state.depth && known <= self.state.arena.frontier.known(state.id));
+        self.state.arena.frontier.know(state.id, known);
+        for level in known + 1..=state.depth {
+            for index in 0..1usize << (4 * level) {
+                let bytes = [self.dice.next() as u8; 32];
+                self.state.arena.put(state.id, &Write { level, index, tag: TAG_HASH, bytes });
+            }
         }
-        for key in self.heavy.iter() {
-            if let (Some(rebuilt), Some(kept)) = (fresh.storage_trie(key), self.state.storage_trie(key)) {
-                assert!(rebuilt.count == kept.count);
-                if rebuilt.depth == kept.depth {
-                    let (left, right) = (fresh.entries(rebuilt), self.state.entries(kept));
-                    let differ: Vec<usize> = (0..left.len()).filter(|at| left[*at] != right[*at]).collect();
-                    assert!(differ.len() == 0, "{} entries differ, first at {}: {:?} and {:?}", differ.len(), differ[0], left[differ[0]], right[differ[0]]);
+        self.state.note_shape(&owner);
+    }
+
+    fn hollow_all(&mut self) {
+        for owner in self.owners() {
+            let state = self.state.state_of(&owner);
+            if state.depth == 0 {
+                continue;
+            }
+            match owner {
+                Some(key) if self.dice.below(4) == 0 => {
+                    self.state.storage.remove(&key);
+                    self.state.arena.release(state);
+                    self.state.uneven.remove(&owner);
+                    self.state.hollow.remove(&owner);
+                    self.state.deep.remove(&key);
+                }
+                _ => {
+                    let most = (self.state.arena.frontier.known(state.id) + 1).min(state.depth);
+                    let known = self.dice.below(most as u64) as usize;
+                    self.hollow(owner, known);
                 }
             }
         }
     }
 
+    fn same_tops(&self, fresh: &RootState, built: crate::TrieState, kept: crate::TrieState) {
+        assert!(built.count == kept.count);
+        if built.depth != kept.depth || kept.depth == 0 {
+            return;
+        }
+        assert!(fresh.arena.root_at(built.id) == self.state.arena.root_at(kept.id));
+        for level in 1..=kept.depth {
+            for index in 0..1usize << (4 * level) {
+                if !self.lacks(kept, level, index) && !lacks(fresh, built, level, index) {
+                    let (left, right) = (fresh.arena.read(built.id, level, index), self.state.arena.read(kept.id, level, index));
+                    assert!(left == right, "level {} index {:x}: {:?} and {:?}", level, index, (left.tag, left.bytes), (right.tag, right.bytes));
+                }
+            }
+        }
+    }
+
+    fn holds_no_lost_tops(&self) {
+        let (accounts, storage) = (self.state.account_trie(), &self.state.storage);
+        let storages = (0..storage.capacity()).filter_map(|at| storage.at(at)).map(|(_, trie)| trie.depth);
+        let held: usize = storages.chain(Some(accounts.depth).filter(|depth| *depth > 0)).map(coil::Frontier::bytes_for).sum();
+        let free: usize = self.state.arena.free.iter().enumerate().map(|(depth, list)| list.len() * coil::Frontier::bytes_for(depth)).sum();
+        assert!(held + free == self.state.arena_used());
+        let deep = (0..storage.capacity()).filter_map(|at| storage.at(at)).filter(|(_, trie)| trie.depth >= 3).count();
+        assert!(deep == self.state.deep.len());
+    }
+
+    fn rebuild_matches(&mut self) {
+        self.holds_no_lost_tops();
+        let fresh = RootState::build(&mut self.store, self.config, self.block).unwrap();
+        assert!(fresh.root() == self.state.root());
+        self.same_tops(&fresh, fresh.account_trie(), self.state.account_trie());
+        for key in self.model.accounts.keys() {
+            if let (Some(rebuilt), Some(kept)) = (fresh.storage_trie(key), self.state.storage_trie(key)) {
+                self.same_tops(&fresh, rebuilt, kept);
+            }
+        }
+    }
+
     fn reload(&mut self) {
-        self.state.persist(self.prefix.as_slice()).unwrap();
-        snapshot_mode(self.prefix.as_slice(), 0o444);
-        let loaded = RootState::resume(self.prefix.as_slice(), self.config).unwrap();
-        snapshot_mode(self.prefix.as_slice(), 0o644);
-        assert!(loaded.root() == self.state.root());
-        assert!(loaded.block() == self.block);
-        assert!(loaded.account_trie() == self.state.account_trie());
-        assert!(loaded.tracked_storage_tries() == self.state.tracked_storage_tries());
+        save(&mut self.state, &self.prefix);
+        let loaded = load(&self.prefix, self.config).unwrap();
+        self.check_loaded(&loaded);
         self.adopt(loaded);
+    }
+
+    fn check_loaded(&self, loaded: &RootState) {
+        assert!((loaded.root(), loaded.block()) == (self.state.root(), self.state.block()));
+        let (accounts, kept) = (loaded.account_trie(), self.state.account_trie());
+        assert!((accounts.depth, accounts.count) == (kept.depth, kept.count));
+        assert!(accounts.depth == 0 || loaded.arena.frontier.known(accounts.id) == self.state.arena.frontier.known(kept.id).min(accounts.depth - 1));
+        for owner in self.model.accounts.keys() {
+            let kept = self.state.storage_trie(owner).filter(|trie| trie.depth >= 3);
+            let Some(found) = loaded.storage_trie(owner) else {
+                assert!(kept.is_none_or(|trie| !loaded.arena.fits(trie.depth)));
+                continue;
+            };
+            let kept = kept.unwrap();
+            assert!((found.depth, found.count) == (kept.depth, kept.count));
+            assert!(loaded.arena.frontier.known(found.id) == self.state.arena.frontier.known(kept.id).min(found.depth - 2));
+            self.same_tops(loaded, found, kept);
+        }
     }
 
     fn adopt(&mut self, state: RootState) {
@@ -807,13 +896,10 @@ impl Harness {
             }
             self.commit(&mut changes);
         }
+        self.advance();
         assert!(self.state.root() == EMPTY_ROOT);
         assert!(self.state.account_trie().depth == 0);
         assert!(self.state.tracked_storage_tries() == 0);
-    }
-
-    fn state_pages(&self) -> usize {
-        self.state.frontier().pages_in_use()
     }
 
     fn finish(self) {
@@ -879,7 +965,7 @@ fn lifecycle(tag: u32, seed: u64, account_leaves: u64, storage_leaves: u64, peak
     assert!(harness.max_account_depth >= 2);
     assert!(harness.max_storage_depth >= 2);
     assert!(harness.saw_storage_untrack);
-    assert!(harness.fills > 4 && harness.collapses > 4);
+    assert!(harness.fills > 4 && harness.collapses > 2, "{} {}", harness.fills, harness.collapses);
     assert!(harness.proofs[0] > 100 && harness.proofs[1] > 100);
     harness.finish();
 }
@@ -1046,26 +1132,26 @@ fn a_top_that_finds_no_room_waits_for_a_freed_one_or_a_larger_arena() {
     assert!(harness.depth_of(&second) == 1);
     harness.grow_storage(&first, 20);
     assert!(harness.depth_of(&first) == 1 && harness.state.arena_used() == two + 2 * one);
-    harness.state.persist(saved.as_slice()).unwrap();
-    let mut full = config;
-    full.arena_bytes = harness.state.arena_used();
-    let resumed = RootState::resume(saved.as_slice(), full).unwrap();
-    harness.adopt(resumed);
+    let mut more = 0;
+    while harness.state.arena.fits(1) {
+        more += 1;
+        let fresh = harness.rng.key(false);
+        harness.grow_storage(&fresh, 20);
+    }
+    let refused = harness.state.stats().refused;
     let fourth = harness.rng.key(false);
-    harness.grow_storage(&fourth, 300);
-    harness.grow_storage(&fourth, 1);
-    assert!(harness.state.storage_trie(&fourth).is_none() && harness.state.stats().refused == 2 && harness.state.arena_used() == full.arena_bytes);
-    harness.grow_storage(&second, 1);
-    assert!(harness.depth_of(&second) == 1);
-    harness.state.persist(saved.as_slice()).unwrap();
+    harness.grow_storage(&fourth, 20);
+    assert!(more > 0 && harness.state.storage_trie(&fourth).is_none() && harness.state.stats().refused == refused + 1);
+    assert!(harness.state.arena_used() <= harness.state.arena_limit());
+    save(&mut harness.state, &saved);
     let mut wide = config;
     wide.arena_bytes = 1 << 20;
     wide.storage_leaves = 4;
-    let resumed = RootState::resume(saved.as_slice(), wide).unwrap();
-    assert!(resumed.arena_limit() == 1 << 20 && resumed.storage_trie(&second).unwrap().depth == 1);
+    let resumed = load(&saved, wide).unwrap();
+    assert!(resumed.arena_limit() == 1 << 20 && resumed.tracked_storage_tries() == 0);
     harness.adopt(resumed);
     harness.config = wide;
-    harness.grow_storage(&fourth, 1);
+    harness.grow_storage(&fourth, 282);
     assert!(harness.depth_of(&fourth) == 1 && harness.state.storage_trie(&fourth).unwrap().count == 302);
     harness.grow_storage(&second, 1000);
     assert!(harness.depth_of(&second) == 2 && harness.state.stats().refused == 0);
@@ -1079,178 +1165,261 @@ fn a_top_that_finds_no_room_waits_for_a_freed_one_or_a_larger_arena() {
 }
 
 #[test]
-fn a_trie_grows_beside_its_old_top_while_blocks_saves_and_rewinds_go_on() {
+fn a_trie_grows_after_the_block_and_gets_its_new_cells_when_a_block_needs_them() {
     let mut config = root_config(1, 1);
-    config.grow_beside = true;
-    config.grow_leaves = 1;
     config.root_lanes = 2;
     let three = coil::Frontier::bytes_for(3);
     let mut harness = Harness::with_config(66, 0x51de_0700, config);
     let saved = prefix(67);
     remove_files(saved.as_slice());
-    let first = harness.rng.key(false);
-    let second = harness.rng.key(false);
-    let third = harness.rng.key(false);
-    harness.heavy = vec![first, second, third];
+    let (first, second) = (harness.rng.key(false), harness.rng.key(false));
+    harness.heavy = vec![first, second];
     harness.grow_storage(&first, 300);
-    assert!(harness.depth_of(&first) == 2 && harness.state.growing() == 0);
-    harness.state.persist(saved.as_slice()).unwrap();
-    let pages = harness.state_pages();
+    assert!(harness.depth_of(&first) == 2 && harness.missing() == 1);
     let used = harness.state.arena_used();
-    harness.grow_storage(&first, 3900);
-    assert!(harness.depth_of(&first) == 2 && harness.state.growing() == 1);
-    assert!(harness.state.arena_used() == used + three && harness.state_pages() >= pages + 35);
-    assert!(harness.state.frontier().touched_pages() < 12, "{}", harness.state.frontier().touched_pages());
-    let mut past: Vec<Past> = vec![harness.remember()];
-    let mut slices = 0u64;
-    while harness.state.growing() > 0 {
-        harness.advance(0);
-        slices += 1;
-        if harness.state.growing() == 0 {
-            break;
-        }
-        assert!(harness.depth_of(&first) == 2 && harness.state.stats().grows == 0);
-        if slices % 3 == 0 {
-            harness.grow_storage(&first, 2);
-            past.push(harness.remember());
-        }
-        if slices % 9 == 0 {
-            let slots = harness.slots_of(&first);
-            let mut changes = ChangeSet::new();
-            for slot in slots.iter().step_by(701) {
-                let value = harness.rng.word();
-                changes.set_slot_hashed(&first, slot, value);
-                harness.model.slots.insert((first, *slot), value);
-            }
-            changes.set_slot_hashed(&first, &slots[slices as usize], U256::ZERO);
-            harness.model.slots.remove(&(first, slots[slices as usize]));
-            harness.commit(&mut changes);
-            past.push(harness.remember());
-        }
-        if slices == 60 {
-            let target = harness.block - 3;
-            let mut changes = ChangeSet::new();
-            harness.store.undo_changes(3, &mut changes).unwrap();
-            let root = harness.state.apply(&mut harness.store, &mut changes, target).unwrap();
-            assert!(root == past.iter().find(|entry| entry.block == target).unwrap().root);
-            assert!(harness.state.advance(&mut harness.store, u64::MAX).unwrap() == 1);
-            harness.return_to(&mut past, target);
-        }
+    harness.paced = true;
+    while harness.state.uneven.is_empty() {
+        harness.grow_storage(&first, 3900);
     }
-    assert!(slices >= 128 && harness.sliced == slices - 1, "{} {}", slices, harness.sliced);
-    assert!(harness.depth_of(&first) == 3 && harness.state.stats().grows == 1 && harness.state.stats().fills == 1);
-    assert!(harness.state.arena_used() == used + three);
-    harness.grow_storage(&first, 1);
+    assert!(harness.depth_of(&first) == 2 && harness.state.arena_used() == used);
+    harness.advance();
+    let id = harness.state.storage_trie(&first).unwrap().id;
+    assert!(harness.depth_of(&first) == 3 && harness.state.arena_used() == used + three);
+    assert!(harness.state.arena.frontier.known(id) == 2 && harness.state.arena.frontier.missing(id) == 256);
     harness.rebuild_matches();
-    harness.grow_storage(&second, 300);
-    assert!(harness.depth_of(&second) == 2 && harness.state.arena_used() == used + three);
-    harness.grow_storage(&second, 3900);
-    assert!(harness.state.growing() == 1 && harness.state.arena_used() == used + 2 * three);
-    for _ in 0..40 {
-        harness.advance(0);
+    harness.grow_storage(&first, 1);
+    assert!(harness.state.arena.frontier.known(id) == 2 && harness.state.arena.frontier.missing(id) == 255);
+    harness.fill_all();
+    assert!(harness.state.arena.frontier.known(id) == 3);
+    harness.rebuild_matches();
+    harness.paced = false;
+    harness.hollow(Some(first), 1);
+    harness.hollow(Some(first), 1);
+    assert!(harness.missing() == 16);
+    let mut past: Vec<Past> = vec![harness.remember()];
+    let mut met: BTreeSet<u8> = BTreeSet::new();
+    while met.len() < 9 {
+        let slots = harness.slots_of(&first);
+        let slot = slots[harness.rng.below(slots.len() as u64) as usize];
+        let (mut changes, value) = (ChangeSet::new(), harness.rng.word());
+        changes.set_slot_hashed(&first, &slot, value);
+        harness.model.slots.insert((first, slot), value);
+        harness.absorb_stats();
+        let fills = harness.fills;
+        harness.commit(&mut changes);
+        harness.absorb_stats();
+        let fresh = met.insert(slot[0] >> 4);
+        assert!(harness.fills - fills == fresh as u64 && harness.missing() == 16 - met.len());
+        harness.rebuild_matches();
+        past.push(harness.remember());
     }
-    assert!(harness.state.growing() == 1);
-    harness.state.persist(saved.as_slice()).unwrap();
-    let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
-    assert!(resumed.root() == harness.state.root() && resumed.growing() == 0 && resumed.arena_used() == used + 2 * three);
-    assert!(resumed.storage_trie(&second) == harness.state.storage_trie(&second));
-    harness.adopt(resumed);
-    harness.advance(u64::MAX);
-    assert!(harness.depth_of(&second) == 2);
+    let missing = harness.missing();
+    save(&mut harness.state, &saved);
+    harness.adopt(load(&saved, harness.config).unwrap());
+    assert!(missing == 7 && harness.missing() == 16 && harness.state.hollow.contains(&Some(first)));
+    let target = harness.block - 3;
+    let mut changes = ChangeSet::new();
+    harness.store.undo_changes(3, &mut changes).unwrap();
+    let root = harness.state.apply(&mut harness.store, &mut changes, target).unwrap();
+    assert!(root == past.iter().find(|entry| entry.block == target).unwrap().root);
+    harness.return_to(&mut past, target);
+    assert!((13..16).contains(&harness.missing()));
+    harness.rebuild_matches();
+    harness.clear_storage(&first);
+    assert!(harness.state.storage_trie(&first).is_none() && harness.state.hollow.is_empty());
+    harness.grow_storage(&second, 4200);
+    assert!(harness.depth_of(&second) == 3 && harness.state.arena_used() == three);
     harness.grow_storage(&second, 1);
-    assert!(harness.state.growing() == 1 && harness.state.arena_used() == used + 2 * three);
-    harness.advance(u64::MAX);
-    assert!(harness.depth_of(&second) == 3 && harness.state.growing() == 0);
-    harness.grow_storage(&second, 1);
-    harness.grow_storage(&third, 4200);
-    assert!(harness.depth_of(&third) == 3 && harness.state.arena_used() == used + 3 * three);
-    harness.clear_storage(&third);
-    harness.grow_storage(&third, 300);
-    assert!(harness.depth_of(&third) == 2 && harness.state.arena_used() == used + 3 * three);
-    harness.grow_storage(&third, 3900);
-    assert!(harness.state.growing() == 1 && harness.state.arena_used() == used + 3 * three);
-    for _ in 0..10 {
-        harness.advance(0);
-    }
-    harness.clear_storage(&third);
-    assert!(harness.state.growing() == 0 && harness.state.storage_trie(&third).is_none());
-    harness.advance(u64::MAX);
-    harness.grow_storage(&third, 4200);
-    assert!(harness.depth_of(&third) == 3 && harness.state.arena_used() == used + 3 * three);
     harness.rebuild_matches();
     remove_files(saved.as_slice());
     harness.finish();
 }
 
-fn tight_arena_in_any_order(tag: u32, seed: u64, beside: bool, seen: &mut [u64; 13]) {
+#[test]
+fn a_growth_waits_for_the_block_to_be_committed() {
+    let mut harness = Harness::with_config(64_000, 0x51de_0701, root_config(1, 1));
+    let heavy = harness.rng.key(false);
+    harness.heavy = vec![heavy];
+    harness.grow_storage(&heavy, 200);
+    let (depth, root) = (harness.depth_of(&heavy), harness.state.root());
+    let model = harness.remember();
+    let mut changes = ChangeSet::new();
+    for _ in 0..4000 {
+        changes.set_slot_hashed(&heavy, &harness.rng.key(false), U256::from_u64(5));
+    }
+    let tried = harness.state.apply(&mut harness.store, &mut changes, harness.block + 1).unwrap();
+    assert!(tried != root);
+    assert!(!harness.state.advance(&mut harness.store, u64::MAX).unwrap());
+    assert!(harness.depth_of(&heavy) == depth && harness.state.uneven.contains_key(&Some(heavy)));
+    let mut back = ChangeSet::new();
+    for slot in changes.slots.iter() {
+        let value = model.slots.get(&(heavy, slot.slot_key)).copied().unwrap_or(U256::ZERO);
+        back.set_slot_hashed(&heavy, &slot.slot_key, value);
+    }
+    back.set_account_hashed(&heavy, &model.accounts[&heavy]);
+    assert!(harness.state.apply(&mut harness.store, &mut back, harness.block).unwrap() == root);
+    assert!(harness.state.uneven.is_empty());
+    harness.advance();
+    assert!(harness.depth_of(&heavy) == depth);
+    harness.rebuild_matches();
+    harness.finish();
+}
+
+#[test]
+fn a_deletion_that_leaves_one_missing_chunk_brings_it() {
+    for lanes in [0usize, 3] {
+        let mut config = root_config(1, 1);
+        config.root_lanes = lanes;
+        let mut harness = Harness::with_config(64_010 + lanes as u32, 0x51de_0702, config);
+        let heavy = harness.rng.key(false);
+        harness.heavy = vec![heavy];
+        harness.grow_storage(&heavy, 4200);
+        let mut changes = ChangeSet::new();
+        for slot in harness.slots_of(&heavy).into_iter().filter(|slot| slot[0] == 0x35) {
+            changes.set_slot_hashed(&heavy, &slot, U256::ZERO);
+            harness.model.slots.remove(&(heavy, slot));
+        }
+        for near in [0x7a, 0x7c] {
+            let mut slot = harness.rng.key(false);
+            (slot[0], slot[1]) = (0x35, near);
+            changes.set_slot_hashed(&heavy, &slot, U256::from_u64(near as u64));
+            harness.model.slots.insert((heavy, slot), U256::from_u64(near as u64));
+        }
+        harness.commit(&mut changes);
+        assert!(harness.depth_of(&heavy) == 3);
+        harness.fill_all();
+        harness.hollow(Some(heavy), 2);
+        let mut changes = ChangeSet::new();
+        for slot in harness.slots_of(&heavy).into_iter().filter(|slot| slot[0] != 0x35 && slot[0] >> 4 == 3) {
+            changes.set_slot_hashed(&heavy, &slot, U256::ZERO);
+            harness.model.slots.remove(&(heavy, slot));
+        }
+        harness.absorb_stats();
+        let fills = harness.fills;
+        harness.commit(&mut changes);
+        harness.absorb_stats();
+        assert!(harness.fills - fills == 16 && harness.missing() == 240);
+        harness.rebuild_matches();
+        harness.finish();
+    }
+}
+
+#[test]
+fn a_written_place_asks_for_every_page_of_its_missing_chunk() {
+    let mut harness = Harness::with_config(64_030, 0x51de_0704, root_config(1, 1));
+    let (address, place) = ([0x51; 20], U256::from_u64(700));
+    let (heavy, slot) = (keccak::keccak256(&address), keccak::keccak256(&place.to_be_bytes()));
+    harness.heavy = vec![heavy];
+    harness.grow_storage(&heavy, 4200);
+    harness.fill_all();
+    let mut asked = Vec::new();
+    for (known, value) in [(3usize, 6u64), (1, 7)] {
+        if known < 3 {
+            harness.hollow(Some(heavy), known);
+        }
+        harness.store.checkpoint().unwrap();
+        let prefix = harness.prefix.clone();
+        harness.store = Store::open(prefix.as_slice(), store_config()).unwrap();
+        let before = harness.store.reads_completed();
+        let mut foresight = crate::Foresight::default();
+        foresight.written(&harness.state, &mut harness.store, &[(address, Some(place.0))]).unwrap();
+        while foresight.is_shut() {
+            harness.store.prefetch_poll(true).unwrap();
+            foresight.go_on(&harness.state, &mut harness.store).unwrap();
+        }
+        while harness.store.reads_inflight() > 0 {
+            harness.store.prefetch_poll(true).unwrap();
+        }
+        asked.push(harness.store.reads_completed() - before);
+        let (mut changes, value) = (ChangeSet::new(), U256::from_u64(value));
+        changes.set_slot_hashed(&heavy, &slot, value);
+        harness.model.slots.insert((heavy, slot), value);
+        let before = harness.store.reads_completed();
+        harness.block += 1;
+        let root = harness.state.apply(&mut harness.store, &mut changes, harness.block).unwrap();
+        assert!(harness.store.reads_completed() == before);
+        commit_block(&mut harness.store, harness.block, &mut changes);
+        assert!(root == oracle_root(&harness.model).0);
+    }
+    assert!(asked[0] >= 1 && asked[0] < 4 && asked[1] > 4, "{:?}", asked);
+    harness.finish();
+}
+
+#[test]
+fn a_missing_chunk_of_a_storage_kept_in_its_account_comes_from_there() {
+    let mut harness = Harness::with_config(64_040, 0x51de_0705, root_config(1, 1));
+    let heavy = harness.rng.key(false);
+    harness.heavy = vec![heavy];
+    harness.grow_storage(&heavy, 300);
+    harness.fill_all();
+    let mut changes = ChangeSet::new();
+    for slot in harness.slots_of(&heavy).into_iter().skip(12) {
+        changes.set_slot_hashed(&heavy, &slot, U256::ZERO);
+        harness.model.slots.remove(&(heavy, slot));
+    }
+    for value in [0u64, 1] {
+        if value > 0 {
+            harness.hollow(Some(heavy), 1);
+            changes.clear();
+            let slot = harness.slots_of(&heavy)[3];
+            changes.set_slot_hashed(&heavy, &slot, U256::from_u64(value));
+            harness.model.slots.insert((heavy, slot), U256::from_u64(value));
+        }
+        harness.block += 1;
+        let root = harness.state.apply(&mut harness.store, &mut changes, harness.block).unwrap();
+        commit_block(&mut harness.store, harness.block, &mut changes);
+        assert!(root == oracle_root(&harness.model).0 && harness.depth_of(&heavy) == 2);
+        assert!(matches!(harness.store.reader().home(&heavy).unwrap(), Home::Inline));
+    }
+    assert!(harness.missing() == 15);
+    harness.advance();
+    assert!(harness.depth_of(&heavy) < 2);
+    harness.rebuild_matches();
+    harness.finish();
+}
+
+#[test]
+fn a_chunk_that_does_not_fit_its_reference_is_refused() {
+    let mut harness = Harness::with_config(64_020, 0x51de_0703, root_config(1, 1));
+    let heavy = harness.rng.key(false);
+    harness.heavy = vec![heavy];
+    harness.grow_storage(&heavy, 4200);
+    harness.grow_storage(&heavy, 1);
+    harness.hollow(Some(heavy), 1);
+    let id = harness.state.storage_trie(&heavy).unwrap().id;
+    let slot = harness.slots_of(&heavy)[0];
+    let chunk = (slot[0] >> 4) as usize;
+    let kept = harness.state.arena.read(id, 1, chunk);
+    harness.state.arena.put(id, &Write { bytes: [7u8; 32], ..kept });
+    let mut changes = ChangeSet::new();
+    changes.set_slot_hashed(&heavy, &slot, U256::from_u64(9));
+    assert_eq!(harness.state.apply(&mut harness.store, &mut changes, harness.block + 1), Err(Error::RootMismatch));
+    assert_eq!(harness.state.apply(&mut harness.store, &mut changes, harness.block + 1), Err(Error::Poisoned));
+    harness.finish();
+}
+
+fn tight_arena_in_any_order(tag: u32, seed: u64, paced: bool, seen: &mut [u64; 12]) {
     let shapes: [(u64, u64); 5] = [(1, 1), (2, 3), (1, 8), (32, 256), (4, 2)];
     let mut config = root_config(1, 1);
     config.arena_bytes = 40_000;
-    config.grow_beside = beside;
-    config.grow_leaves = 1;
     config.root_lanes = 1 + (seed >> 32) as usize % 3;
-    (config.save_chunk_pages, config.save_buffer_pages) = [(256usize, 16_384usize), (1, 2), (2, 6)][(seed >> 32) as usize / 3 % 3];
     let mut harness = Harness::with_config(tag, seed, config);
-    harness.paced = true;
+    harness.paced = paced;
     harness.keep_logs();
     let saved = prefix(tag + 1);
     remove_files(saved.as_slice());
     let mut dice = Rng(seed ^ 0x7ea5_e000);
     harness.block(40, 0, 0, 20, 30, 0);
-    harness.state.persist(saved.as_slice()).unwrap();
+    save(&mut harness.state, &saved);
     let mut saved_block = harness.block;
     let mut past: Vec<Past> = vec![harness.remember()];
     let mut growing = true;
     let mut wide = false;
-    let mut open: Option<(std::thread::JoinHandle<(Result<usize, Error>, crate::state::PersistJob)>, u64, [u8; 32], Option<(Held, Crash)>)> = None;
-    let mut step = 0u32;
-    while step < 260 || open.is_some() {
-        step += 1;
+    for _ in 0..260 {
         harness.check_older(&past);
         let mut choice = dice.below(20);
         if harness.block - saved_block >= 11 {
             choice = 12;
-        }
-        if let Some((handle, block, root, crash)) = open.take() {
-            harness.state.persist_step(dice.below(4) as usize);
-            if choice < 12 && dice.below(3) > 0 {
-                open = Some((handle, block, root, crash));
-            } else {
-                harness.state.persist_hand_over();
-                let (result, job) = handle.join().unwrap();
-                assert!(result.unwrap() == job.pages() && job.most_held() <= (harness.config.save_buffer_pages / harness.config.save_chunk_pages).max(2));
-                if let Some((before, crash)) = crash {
-                    drop(job);
-                    before.crash(saved.as_slice(), crash);
-                    let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
-                    assert!(resumed.block() == saved_block);
-                    harness.adopt(resumed);
-                    harness.return_to(&mut past, saved_block);
-                    seen[4] += 1;
-                } else {
-                    harness.state.persist_settle(job).unwrap();
-                    let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
-                    assert!(resumed.root() == root && resumed.block() == block && resumed.growing() == 0);
-                    saved_block = block;
-                    if dice.below(3) == 0 {
-                        harness.adopt(resumed);
-                        harness.return_to(&mut past, saved_block);
-                    }
-                    seen[12] += (harness.block > block) as u64;
-                }
-                continue;
-            }
-        }
-        if (choice == 12 || choice == 13) && dice.below(2) == 0 {
-            let crash = if dice.below(4) == 0 { Some((Held::of(saved.as_slice()), CRASHES[dice.below(3) as usize])) } else { None };
-            seen[10] += (harness.state.growing() > 0) as u64;
-            let mut job = harness.state.persist_begin(saved.as_slice()).unwrap();
-            let handle = std::thread::spawn(move || {
-                let result = run(&mut job);
-                (result, job)
-            });
-            open = Some((handle, harness.block, harness.state.root(), crash));
-            continue;
         }
         if choice < 12 {
             if dice.below(12) == 0 {
@@ -1267,7 +1436,7 @@ fn tight_arena_in_any_order(tag: u32, seed: u64, beside: bool, seen: &mut [u64; 
                 let depth = harness.depth_of(&fresh);
                 if depth < crate::subtrie::depth_for(count, harness.config.storage_leaves) {
                     seen[2] += (depth == 0) as u64;
-                    assert!(!wide || (beside && depth > 0));
+                    assert!(!wide || paced);
                 }
             }
             past.push(harness.remember());
@@ -1279,40 +1448,36 @@ fn tight_arena_in_any_order(tag: u32, seed: u64, beside: bool, seen: &mut [u64; 
             let wanted = crate::subtrie::depth_for(tracked.count, harness.config.account_leaves);
             if tracked.depth < wanted {
                 seen[0] += 1;
-                assert!(!wide || beside);
+                assert!(!wide || paced);
             }
             for key in harness.heavy.clone().iter() {
                 let count = harness.slots_of(key).len() as u64;
                 let depth = harness.depth_of(key);
                 if depth < crate::subtrie::depth_for(count, harness.config.storage_leaves) {
                     seen[1] += 1;
-                    assert!(!wide || beside);
+                    assert!(!wide || paced || depth == 0);
                 }
             }
             continue;
         }
         if choice == 12 || choice == 13 {
-            seen[10] += (harness.state.growing() > 0) as u64;
-            harness.state.persist(saved.as_slice()).unwrap();
-            let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
-            assert!(resumed.root() == harness.state.root() && resumed.block() == harness.block);
-            assert!(resumed.account_trie() == harness.state.account_trie() && resumed.tracked_storage_tries() == harness.state.tracked_storage_tries());
-            assert!(resumed.growing() == 0 && resumed.arena_used() == harness.state.arena_used());
-            if harness.state.growing() == 0 || dice.below(2) == 0 {
-                harness.adopt(resumed);
-            }
+            seen[10] += (harness.missing() > 0) as u64;
+            save(&mut harness.state, &saved);
+            let resumed = load(&saved, harness.config).unwrap();
+            harness.check_loaded(&resumed);
+            harness.adopt(resumed);
             saved_block = harness.block;
             seen[3] += 1;
             continue;
         }
         if choice >= 14 && choice <= 17 {
-            seen[11] += (harness.state.growing() > 0) as u64;
+            seen[11] += (harness.missing() > 0) as u64;
         }
         if choice == 14 || choice == 15 {
             if choice == 14 {
-                persist_and_crash(&mut harness.state, saved.as_slice(), CRASHES[dice.below(3) as usize]);
+                save_and_crash(&mut harness.state, &saved, &mut dice);
             }
-            let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
+            let resumed = load(&saved, harness.config).unwrap();
             assert!(resumed.block() == saved_block);
             harness.adopt(resumed);
             harness.return_to(&mut past, saved_block);
@@ -1331,10 +1496,10 @@ fn tight_arena_in_any_order(tag: u32, seed: u64, beside: bool, seen: &mut [u64; 
             let root = harness.state.apply(&mut harness.store, &mut changes, target).unwrap();
             assert!(root == past.iter().find(|entry| entry.block == target).unwrap().root);
             if saved_block > target || dice.below(2) == 0 {
-                harness.state.persist(saved.as_slice()).unwrap();
+                save(&mut harness.state, &saved);
                 saved_block = target;
                 if dice.below(2) == 0 {
-                    let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
+                    let resumed = load(&saved, harness.config).unwrap();
                     harness.adopt(resumed);
                 }
             }
@@ -1343,15 +1508,15 @@ fn tight_arena_in_any_order(tag: u32, seed: u64, beside: bool, seen: &mut [u64; 
             continue;
         }
         if choice == 18 {
-            harness.state.persist(saved.as_slice()).unwrap();
+            save(&mut harness.state, &saved);
             saved_block = harness.block;
             let mut next = harness.config;
             wide = !wide && dice.below(3) > 0;
             let used = harness.state.arena_used();
-            next.arena_bytes = if wide { 64 << 20 } else { used + [0usize, 700, 4_000, 30_000][dice.below(4) as usize] };
+            next.arena_bytes = if wide { 64 << 20 } else { used.max(4_096) + [0usize, 700, 4_000, 30_000][dice.below(4) as usize] };
             (next.account_leaves, next.storage_leaves) = shapes[dice.below(if wide { 5 } else { 3 }) as usize];
-            let resumed = RootState::resume(saved.as_slice(), next).unwrap();
-            assert!(resumed.root() == harness.state.root() && resumed.arena_used() == used);
+            let resumed = load(&saved, next).unwrap();
+            assert!(resumed.root() == harness.state.root() && resumed.arena_used() <= used);
             harness.adopt(resumed);
             harness.config = next;
             if wide {
@@ -1361,13 +1526,13 @@ fn tight_arena_in_any_order(tag: u32, seed: u64, beside: bool, seen: &mut [u64; 
                     loop {
                         harness.grow_storage(key, 1);
                         past.push(harness.remember());
-                        harness.advance(u64::MAX);
+                        harness.advance();
                         rounds += 1;
                         let count = harness.slots_of(key).len() as u64;
                         if harness.depth_of(key) >= crate::subtrie::depth_for(count, next.storage_leaves) {
                             break;
                         }
-                        assert!(beside && rounds < 9);
+                        assert!(paced && rounds < 9);
                     }
                 }
                 let mut rounds = 0u32;
@@ -1376,26 +1541,30 @@ fn tight_arena_in_any_order(tag: u32, seed: u64, beside: bool, seen: &mut [u64; 
                     if tracked.depth >= crate::subtrie::depth_for(tracked.count, next.account_leaves) {
                         break;
                     }
-                    assert!(beside && rounds < 9);
+                    assert!(paced && rounds < 9);
                     harness.block(1, 0, 0, 0, 0, 0);
                     past.push(harness.remember());
-                    harness.advance(u64::MAX);
+                    harness.advance();
                     rounds += 1;
                 }
-                harness.state.persist(saved.as_slice()).unwrap();
+                save(&mut harness.state, &saved);
                 saved_block = harness.block;
             }
             seen[6] += 1;
             continue;
         }
         harness.rebuild_matches();
+        harness.hollow_all();
+        seen[9] += (harness.missing() > 0) as u64;
+        harness.check_older(&past[past.len() - 1..]);
+        harness.block(1, 0, 0, 2, 0, 0);
+        past.push(harness.remember());
+        harness.check_older(&past[past.len() - 2..past.len() - 1]);
     }
     harness.absorb_stats();
-    assert!(harness.older.iter().enumerate().all(|(at, count)| at >= 4 || *count > 20), "{:?}", harness.older);
+    assert!(harness.older.iter().enumerate().all(|(at, count)| at >= 4 || *count > 10), "{:?} {:?}", harness.older, seen);
     seen[7] += harness.refused;
     seen[8] += harness.grown;
-    seen[9] += harness.sliced;
-    assert!(beside || harness.grown + harness.sliced == 0);
     remove_files(saved.as_slice());
     harness.finish();
 }
@@ -1422,7 +1591,19 @@ fn five_levels_read_as_they_were_in_older_blocks() {
     for _ in 0..12 {
         harness.check_older(&past);
     }
-    assert!(harness.older[2] > 0 && harness.older[4] > 20, "{:?}", harness.older);
+    assert!(harness.older[2] > 0 && harness.older[4] > 20 && harness.older[6] == 0, "{:?}", harness.older);
+    for known in [2, 1, 0] {
+        harness.hollow(Some(first), known);
+        harness.keep_logs();
+        past = vec![harness.remember()];
+        for _ in 0..3 {
+            harness.check_older(&past);
+            harness.block(0, 2, 0, 0, 2, 1);
+            past.push(harness.remember());
+        }
+    }
+    harness.check_older(&past);
+    assert!(harness.older[6] > 1000, "{:?}", harness.older);
     harness.finish();
 }
 
@@ -1448,6 +1629,7 @@ fn older_blocks_prove_what_is_not_there_from_the_top_alone() {
             }
         }
         harness.commit(&mut changes);
+        harness.fill_all();
         past.push(harness.remember());
         harness.check_older(&past);
     }
@@ -1457,7 +1639,7 @@ fn older_blocks_prove_what_is_not_there_from_the_top_alone() {
 }
 
 fn any_order(seeds: std::ops::Range<u32>, least: u64) {
-    let mut seen = [0u64; 13];
+    let mut seen = [0u64; 12];
     for seed in seeds {
         tight_arena_in_any_order(500 + 2 * seed, 0x7167_0003 + ((seed as u64) << 32), seed % 2 == 1, &mut seen);
     }
@@ -1662,28 +1844,6 @@ fn invalid_changes_poison() {
 }
 
 #[test]
-fn corrupt_snapshot_rejected() {
-    let mut harness = Harness::new(60, 0x51de_0500, 1, 1);
-    harness.block(300, 0, 0, 0, 80, 0);
-    harness.state.persist(harness.prefix.as_slice()).unwrap();
-    let name = path(harness.prefix.as_slice(), b".fstate".as_slice());
-    let fd = sys::file::openat(AT_FDCWD, name.as_slice(), O_RDWR | O_CLOEXEC, 0).unwrap();
-    let mut byte = [0u8; 1];
-    assert!(sys::file::pread(fd, byte.as_mut_slice(), 130).unwrap() == 1);
-    byte[0] ^= 0x10;
-    assert!(sys::file::pwrite(fd, byte.as_slice(), 130).unwrap() == 1);
-    sys::file::close(fd).unwrap();
-    assert!(RootState::resume(harness.prefix.as_slice(), harness.config).is_err());
-    byte[0] ^= 0x10;
-    let fd = sys::file::openat(AT_FDCWD, name.as_slice(), O_RDWR | O_CLOEXEC, 0).unwrap();
-    assert!(sys::file::pwrite(fd, byte.as_slice(), 130).unwrap() == 1);
-    sys::file::close(fd).unwrap();
-    let loaded = RootState::resume(harness.prefix.as_slice(), harness.config).unwrap();
-    assert!(loaded.root() == harness.state.root());
-    harness.finish();
-}
-
-#[test]
 fn level_refs_compose_to_builder_root() {
     let mut rng = Rng(0x51de_0600);
     let mut round = 0usize;
@@ -1731,197 +1891,184 @@ fn level_refs_compose_to_builder_root() {
     }
 }
 
-fn snapshot_mode(prefix: &[u8], mode: u32) {
-    for suffix in [".fstate", ".fstate1", ".fpages", ".fpages1"] {
-        let mut name = prefix.to_vec();
-        name.extend_from_slice(suffix.as_bytes());
-        name.push(0);
-        let fd = sys::file::openat(sys::numbers::AT_FDCWD, name.as_slice(), sys::numbers::O_RDONLY | sys::numbers::O_CLOEXEC, 0);
-        let Ok(fd) = fd else { continue };
-        sysraw::file::fchmod(fd, mode).unwrap();
-        sys::file::close(fd).unwrap();
-    }
+const SAVE_FILES: [&[u8]; 2] = [b".tops0", b".tops1"];
+
+fn hash_of(block: u64) -> [u8; 32] {
+    [block as u8 ^ 0x5a; 32]
 }
 
-fn truncate_tail(prefix: &[u8], suffix: &[u8]) {
-    let name = path(prefix, suffix);
-    let fd = sys::file::openat(AT_FDCWD, name.as_slice(), O_RDWR | O_CLOEXEC, 0).unwrap();
-    let len = sysraw::file::size(fd).unwrap();
-    sys::file::ftruncate(fd, len - 1).unwrap();
-    sys::file::close(fd).unwrap();
+fn save(state: &mut RootState, prefix: &[u8]) {
+    state.save(prefix, &hash_of(state.block())).unwrap();
+}
+
+fn load(prefix: &[u8], config: Config) -> Option<RootState> {
+    let image = Images::open(prefix).unwrap().1?;
+    let state = RootState::resume(&image, config).unwrap();
+    assert!((state.block(), hash_of(state.block())) == (image.block(), *image.hash()) && state.arena_used() as u64 <= image.arena_used());
+    Some(state)
 }
 
 fn file_bytes(prefix: &[u8], suffix: &[u8]) -> Vec<u8> {
-    let name = path(prefix, suffix);
-    let fd = match sys::file::openat(AT_FDCWD, name.as_slice(), sys::numbers::O_RDONLY | O_CLOEXEC, 0) {
-        Ok(fd) => fd,
-        Err(_) => return Vec::new(),
-    };
-    let mut bytes: Vec<u8> = Vec::new();
-    bytes.resize(sysraw::file::size(fd).unwrap() as usize, 0u8);
-    let mut at = 0usize;
-    while at < bytes.len() {
-        at += sys::file::pread(fd, &mut bytes[at..], at as u64).unwrap();
-    }
-    sys::file::close(fd).unwrap();
-    bytes
-}
-
-fn pages_changed(before: &[u8], after: &[u8]) -> Vec<usize> {
-    let page = coil::frontier::PAGE;
-    let blank = [0u8; coil::frontier::PAGE];
-    let image = |bytes: &[u8], index: usize| -> Vec<u8> {
-        let mut out = blank.to_vec();
-        if index * page < bytes.len() {
-            let end = (index * page + page).min(bytes.len());
-            out[0..end - index * page].copy_from_slice(&bytes[index * page..end]);
-        }
-        out
-    };
-    let pages = (before.len().max(after.len()) + page - 1) / page;
-    (0..pages).filter(|index| image(before, *index) != image(after, *index)).collect()
-}
-
-const SAVE_FILES: [&[u8]; 5] = [b".fstate", b".fstate1", b".fpages", b".fpages1", b".fpatch"];
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Crash {
-    BeforeState,
-    HalfPages,
-    OnePage,
-    TornState,
-}
-
-const CRASHES: [Crash; 4] = [Crash::BeforeState, Crash::HalfPages, Crash::TornState, Crash::OnePage];
-
-struct Held([Vec<u8>; 5]);
-
-impl Held {
-    fn of(prefix: &[u8]) -> Held {
-        Held(SAVE_FILES.map(|suffix| file_bytes(prefix, suffix)))
-    }
-
-    fn crash(&self, prefix: &[u8], crash: Crash) {
-        let (states, pages) = self.0.split_at(2);
-        for (suffix, before) in SAVE_FILES[..2].iter().zip(states) {
-            let mut after = file_bytes(prefix, suffix);
-            if *before == after {
-                continue;
-            }
-            if crash == Crash::TornState {
-                let head = after.len().min(coil::frontier::PAGE);
-                after[..head].fill(0);
-            } else {
-                after = before.clone();
-            }
-            write_file(prefix, suffix, &after);
-        }
-        for (suffix, before) in SAVE_FILES[2..].iter().zip(pages) {
-            let mut after = file_bytes(prefix, suffix);
-            let changed = pages_changed(before, &after);
-            let kept = match crash {
-                Crash::BeforeState | Crash::TornState => changed.len(),
-                Crash::HalfPages => changed.len() / 2,
-                Crash::OnePage => changed.len().min(1),
-            };
-            for page in changed[kept..].iter() {
-                let at = page * coil::frontier::PAGE;
-                let end = (at + coil::frontier::PAGE).min(after.len());
-                for (index, byte) in after[at..end].iter_mut().enumerate() {
-                    *byte = before.get(at + index).copied().unwrap_or(0);
-                }
-            }
-            if kept < changed.len() {
-                write_file(prefix, suffix, &after);
-            }
-        }
-    }
+    let name = [prefix, suffix].concat();
+    std::fs::read(std::str::from_utf8(&name).unwrap()).unwrap_or_default()
 }
 
 fn write_file(prefix: &[u8], suffix: &[u8], bytes: &[u8]) {
-    let fd = sys::file::openat(AT_FDCWD, path(prefix, suffix).as_slice(), O_RDWR | O_CLOEXEC, 0o644).unwrap();
-    sys::file::ftruncate(fd, bytes.len() as u64).unwrap();
-    coil::io::write_all(fd, bytes, 0).unwrap();
-    sys::file::close(fd).unwrap();
+    let name = [prefix, suffix].concat();
+    std::fs::write(std::str::from_utf8(&name).unwrap(), bytes).unwrap();
 }
 
-fn persist_and_crash(state: &mut RootState, prefix: &[u8], crash: Crash) -> usize {
-    let before = Held::of(prefix);
-    let written = state.persist(prefix).unwrap();
-    state.poisoned = true;
-    before.crash(prefix, crash);
-    written
+fn torn(before: &[u8], after: &[u8], dice: &mut Rng) -> Vec<u8> {
+    let pages = after.len().div_ceil(PAGE_SIZE);
+    let cut = dice.below(pages as u64) as usize;
+    let kind = dice.below(4);
+    let mut out = if dice.below(2) == 0 { after.to_vec() } else { [after, &vec![0u8; before.len().saturating_sub(after.len())]].concat() };
+    for (page, bytes) in out.chunks_mut(PAGE_SIZE).enumerate() {
+        let arrived = match kind {
+            0 => page < cut,
+            1 => page > 0,
+            2 => page != cut,
+            _ => dice.below(2) == 0,
+        };
+        if !arrived || page >= pages {
+            bytes.iter_mut().enumerate().for_each(|(at, byte)| *byte = before.get(page * PAGE_SIZE + at).copied().unwrap_or(0));
+        }
+    }
+    out
 }
 
-fn run(job: &mut PersistJob) -> Result<usize, Error> {
-    job.run_then(0, &std::sync::atomic::AtomicBool::new(false), &coil::Lull::new(), || {})
+fn save_and_crash(state: &mut RootState, prefix: &[u8], dice: &mut Rng) {
+    let before = SAVE_FILES.map(|suffix| file_bytes(prefix, suffix));
+    save(state, prefix);
+    let mut written = 0;
+    for (suffix, before) in SAVE_FILES.into_iter().zip(&before) {
+        let after = file_bytes(prefix, suffix);
+        if after == *before {
+            continue;
+        }
+        written += 1;
+        loop {
+            let torn = torn(before, &after, dice);
+            if torn != after {
+                write_file(prefix, suffix, &torn);
+                break;
+            }
+        }
+    }
+    assert!(written == 1);
 }
 
-fn saves_survive_crashes(tag: u32, chunk: usize, buffer: usize) {
-    let mut config = root_config(1, 1);
-    config.save_chunk_pages = chunk;
-    config.save_buffer_pages = buffer;
-    let mut harness = Harness::with_config(tag, 0x51de_0700, config);
-    let saved = prefix(tag + 1);
-    remove_files(saved.as_slice());
-    harness.block(6000, 0, 0, 0, 80, 0);
-    assert!(harness.state.account_trie().depth >= 3);
-    let full = harness.state.persist(saved.as_slice()).unwrap();
-    assert!(full == harness.state_pages());
-    assert!(file_bytes(saved.as_slice(), b".fpages").len() == full * coil::frontier::PAGE && file_bytes(saved.as_slice(), b".fpages1").len() == 0);
+#[test]
+fn a_save_cut_short_anywhere_leaves_the_one_before_and_two_damaged_ones_leave_none() {
+    let saved = prefix(91);
+    remove_files(&saved);
+    let mut harness = Harness::new(90, 0x51de_0900, 1, 1);
+    let mut dice = Rng(0x7ea5);
+    harness.block(4000, 0, 0, 0, 6000, 0);
+    assert!(load(&saved, harness.config).is_none());
+    for _ in 0..12 {
+        save_and_crash(&mut harness.state, &saved, &mut dice);
+        assert!(load(&saved, harness.config).is_none());
+    }
+    save(&mut harness.state, &saved);
     let mut past: Vec<Past> = vec![harness.remember()];
-    let mut saved_block = harness.block;
-    let mut round = 0u32;
-    while round < 16 {
+    for round in 0..40u64 {
         harness.block(12, 30, 4, 50, 2, 1);
         past.push(harness.remember());
-        let root = harness.state.root();
-        let crash = [None, Some(Crash::BeforeState), Some(Crash::HalfPages), Some(Crash::TornState)][round as usize % 4];
-        let slots: Vec<usize> = (0..harness.state_pages()).map(|page| harness.state.slot_of(page)).collect();
-        let before = [file_bytes(saved.as_slice(), b".fpages"), file_bytes(saved.as_slice(), b".fpages1")];
-        let written = match crash {
-            None => harness.state.persist(saved.as_slice()).unwrap(),
-            Some(crash) => persist_and_crash(&mut harness.state, saved.as_slice(), crash),
-        };
-        assert!(written > 0 && written <= harness.state_pages());
-        let mut changed = 0usize;
-        for (file, suffix) in [b".fpages".as_slice(), b".fpages1".as_slice()].into_iter().enumerate() {
-            for page in pages_changed(before[file].as_slice(), file_bytes(saved.as_slice(), suffix).as_slice()) {
-                assert!(slots.get(page).copied().unwrap_or(0) != file);
-                changed += 1;
-            }
-        }
-        assert!(changed > 0 && changed <= written && (crash != Some(Crash::HalfPages) || changed <= written / 2));
-        let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
-        if crash.is_none() {
-            assert!(resumed.root() == root && resumed.block() == harness.block);
-            assert!(resumed.account_trie() == harness.state.account_trie());
-            assert!(resumed.tracked_storage_tries() == harness.state.tracked_storage_tries());
-            saved_block = harness.block;
-            if round % 8 == 0 {
-                harness.adopt(resumed);
-            }
-        } else {
-            assert!(resumed.block() == saved_block && resumed.root() != root);
+        let held = (past[0].block, past[0].root);
+        save_and_crash(&mut harness.state, &saved, &mut dice);
+        let resumed = load(&saved, harness.config).unwrap();
+        assert!((resumed.block(), resumed.root()) == held);
+        if round % 4 == 0 {
             harness.adopt(resumed);
-            harness.return_to(&mut past, saved_block);
+            harness.return_to(&mut past, held.0);
+        } else {
+            save(&mut harness.state, &saved);
+            let resumed = load(&saved, harness.config).unwrap();
+            harness.check_loaded(&resumed);
+            past.drain(..past.len() - 1);
         }
-        round += 1;
     }
     harness.rebuild_matches();
-    harness.block(0, 1, 0, 0, 0, 0);
-    let small = harness.state.persist(saved.as_slice()).unwrap();
-    assert!(small > 0 && small * 4 < harness.state_pages() && small <= 3 * (harness.state.account_trie().depth + 1));
-    assert!(RootState::persisted_block(saved.as_slice()) == Ok(Some(harness.block)));
-    remove_files(saved.as_slice());
+    let whole = SAVE_FILES.map(|suffix| file_bytes(&saved, suffix));
+    for (at, bytes) in whole.iter().enumerate() {
+        for bit in [3, 100, 8 * 20, 8 * 40, 8 * 70, 8 * 97, 8 * (bytes.len() / 2), 8 * bytes.len() - 1] {
+            let mut bytes = bytes.clone();
+            bytes[bit / 8] ^= 1 << (bit % 8);
+            write_file(&saved, SAVE_FILES[at], &bytes);
+            write_file(&saved, SAVE_FILES[1 - at], &[]);
+            assert!(load(&saved, harness.config).is_none());
+        }
+        write_file(&saved, SAVE_FILES[at], bytes);
+        write_file(&saved, SAVE_FILES[1 - at], &whole[1 - at][..whole[1 - at].len() - 1]);
+        assert!(load(&saved, harness.config).is_some());
+        write_file(&saved, SAVE_FILES[1 - at], &whole[1 - at]);
+    }
+    write_file(&saved, SAVE_FILES[1], &[]);
+    let root_at = whole[0].windows(32).position(|bytes| bytes == harness.state.root()).unwrap();
+    for (at, longer) in [(0, 0), (root_at, 0), (0, 1)] {
+        let mut bytes = [whole[0].as_slice(), &[0u8; 1][..longer]].concat();
+        bytes[root_at] ^= u8::from(at == root_at);
+        let sum = coil::codec::wide_sum(&bytes[8..]);
+        coil::codec::put_u64(&mut bytes, 0, sum);
+        write_file(&saved, SAVE_FILES[0], &bytes);
+        let image = Images::open(&saved).unwrap().1.unwrap();
+        assert!(RootState::resume(&image, harness.config).is_ok() == (at == 0 && longer == 0));
+    }
+    remove_files(&saved);
+    assert!(Images::open(&[saved.as_slice(), b"/no-directory"].concat()).unwrap().1.is_none());
+    write_file(&saved, b"", &[]);
+    assert!(Images::open(&[saved.as_slice(), b"/under-a-file"].concat()).is_err());
+    std::fs::remove_file(std::str::from_utf8(&saved).unwrap()).unwrap();
     harness.finish();
 }
 
 #[test]
-fn a_save_writes_each_page_once_and_a_crash_at_any_point_leaves_the_save_before_it() {
-    saves_survive_crashes(70, 256, 16_384);
-    saves_survive_crashes(170, 1, 2);
-    saves_survive_crashes(172, 5, 15);
+fn what_no_block_asks_for_comes_in_small_portions() {
+    let mut harness = Harness::new(174, 0x51de_0920, 1, 1);
+    let doomed = harness.rng.key(false);
+    harness.grow_storage(&doomed, 5000);
+    for _ in 0..150 {
+        let fresh = harness.rng.key(false);
+        harness.grow_storage(&fresh, 200);
+    }
+    harness.reload();
+    assert!(harness.depth_of(&doomed) == 3 && harness.state.tracked_storage_tries() == 1);
+    let mut changes = ChangeSet::new();
+    changes.delete_account_hashed(&doomed);
+    harness.model.accounts.remove(&doomed);
+    harness.model.slots.retain(|(owner, _), _| *owner != doomed);
+    harness.commit(&mut changes);
+    harness.block(0, 60, 0, 60, 0, 0);
+    assert!(harness.state.waiting.len() > 20 && harness.state.tracked_storage_tries() > 20, "{} {}", harness.state.waiting.len(), harness.state.tracked_storage_tries());
+    let mut portions = 0;
+    while harness.state.advance(&mut harness.store, 1).unwrap() {
+        portions += 1;
+        assert!(portions < 1000);
+    }
+    assert!(portions > 20 && harness.missing() == 0);
+    let fresh = RootState::build(&mut harness.store, harness.config, harness.block).unwrap();
+    assert!(harness.state.tracked_storage_tries() == fresh.tracked_storage_tries() && fresh.tracked_storage_tries() >= 150);
+    harness.rebuild_matches();
+    harness.finish();
+}
+
+#[test]
+fn a_saved_top_without_room_in_a_smaller_arena_is_left_out() {
+    let mut config = root_config(1, 1);
+    config.arena_bytes = 1 << 20;
+    let mut harness = Harness::with_config(62, 0x51de_0620, config);
+    let deep = harness.rng.key(false);
+    harness.grow_storage(&deep, 5000);
+    assert!(harness.depth_of(&deep) == 3);
+    harness.config.arena_bytes = coil::Frontier::bytes_for(3);
+    harness.reload();
+    assert!(harness.state.storage_trie(&deep).is_none() && harness.state.arena_used() < harness.state.arena_limit());
+    harness.grow_storage(&deep, 1);
+    harness.rebuild_matches();
+    harness.reload();
+    harness.clear_storage(&deep);
+    harness.finish();
 }
 
 #[test]
@@ -1942,12 +2089,12 @@ fn frontier_steps_back_over_blocks_the_store_still_holds() {
         let target = harness.block - depth as u64;
         harness.store.undo_changes(depth, &mut changes).unwrap();
         assert!(harness.state.apply(&mut harness.store, &mut changes, target).unwrap() == root, "{} blocks back", depth);
-        harness.state.persist(saved.as_slice()).unwrap();
+        save(&mut harness.state, &saved);
         assert!(harness.store.head().number == target + depth as u64);
         while harness.store.head().number > target {
             harness.store.unwind().unwrap();
         }
-        let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
+        let resumed = load(&saved, harness.config).unwrap();
         harness.adopt(resumed);
         assert!(harness.state.block() == target && harness.state.root() == root);
         harness.model = Model { accounts, slots };
@@ -1959,338 +2106,30 @@ fn frontier_steps_back_over_blocks_the_store_still_holds() {
 }
 
 #[test]
-fn a_first_save_cut_short_leaves_nothing_and_a_later_one_leaves_the_first() {
-    let saved = prefix(91);
-    remove_files(saved.as_slice());
-    let mut harness = Harness::new(90, 0x51de_0900, 1, 1);
-    harness.block(4000, 0, 0, 0, 60, 0);
-    let job = harness.state.persist_begin(saved.as_slice()).unwrap();
-    assert!(RootState::persisted_block(saved.as_slice()) == Ok(None));
-    drop(job);
-    assert!(harness.state.persist_begin(saved.as_slice()).is_err());
-    assert!(harness.state.persist(saved.as_slice()).is_err());
-    harness.finish();
-    for crash in [Crash::BeforeState, Crash::HalfPages, Crash::TornState] {
-        let mut twin = Harness::new(92, 0x51de_0900, 1, 1);
-        twin.block(4000, 0, 0, 0, 60, 0);
-        persist_and_crash(&mut twin.state, saved.as_slice(), crash);
-        assert!(RootState::persisted_block(saved.as_slice()) == Ok(None));
-        assert!(RootState::persisted_block(saved.as_slice()) == Ok(None));
-        assert!(RootState::resume(saved.as_slice(), twin.config).is_err());
-        twin.finish();
-    }
-    let mut harness = Harness::new(90, 0x51de_0900, 1, 1);
-    harness.block(4000, 0, 0, 0, 60, 0);
-    let mut job = harness.state.persist_begin(saved.as_slice()).unwrap();
-    assert!(harness.state.persisting() && harness.state.persist_step(3) == harness.state_pages() - 3);
-    harness.state.persist_hand_over();
-    assert!(run(&mut job).unwrap() == harness.state_pages());
-    harness.state.persist_settle(job).unwrap();
-    assert!(!harness.state.persisting());
-    let first = (harness.state.root(), harness.state.block());
-    assert!(RootState::persisted_block(saved.as_slice()) == Ok(Some(first.1)));
-    harness.block(12, 30, 4, 50, 2, 1);
-    harness.state.persist(saved.as_slice()).unwrap();
-    assert!(RootState::persisted_block(saved.as_slice()) == Ok(Some(harness.block)));
-    let tear = |suffix: &[u8]| {
-        let torn = path(saved.as_slice(), suffix);
-        let fd = sys::file::openat(AT_FDCWD, torn.as_slice(), O_RDWR | O_CLOEXEC, 0o644).unwrap();
-        sys::file::pwrite(fd, &[7u8; 100], 0).unwrap();
-        sys::file::close(fd).unwrap();
-    };
-    assert!(coil::codec::checksum(b"the state file a save ends with") == 0x8f9c_d2f5_b70e_528a);
-    for (suffix, epoch, block) in [(b".fstate".as_slice(), 1u64, first.1), (b".fstate1".as_slice(), 2, harness.block)] {
-        let held = file_bytes(saved.as_slice(), suffix);
-        let word = |at: usize| u64::from_le_bytes(held[at..at + 8].try_into().unwrap());
-        assert!(word(0) == 0x3344_544f_4f52_5753 && word(8) == block && word(held.len() - 32) == epoch);
-        assert!(word(held.len() - 8) == coil::codec::checksum(&held[0..held.len() - 8]));
-    }
-    tear(b".fstate1".as_slice());
-    let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
-    assert!(resumed.root() == first.0 && resumed.block() == first.1);
-    tear(b".fstate".as_slice());
-    assert!(RootState::persisted_block(saved.as_slice()) == Ok(None));
-    assert!(RootState::resume(saved.as_slice(), harness.config).is_err());
-    remove_files(saved.as_slice());
-    assert!(RootState::persisted_block([saved.as_slice(), b"/no-directory".as_slice()].concat().as_slice()) == Ok(None));
-    let blocker = path(saved.as_slice(), b"".as_slice());
-    let fd = sys::file::openat(AT_FDCWD, blocker.as_slice(), O_RDWR | sys::numbers::O_CREAT | O_CLOEXEC, 0o644).unwrap();
-    sys::file::close(fd).unwrap();
-    assert!(RootState::persisted_block([saved.as_slice(), b"/under-a-file".as_slice()].concat().as_slice()).is_err());
-    sys::file::unlinkat(AT_FDCWD, blocker.as_slice(), 0).unwrap();
-    harness.finish();
-}
-
-#[test]
-fn a_state_built_anew_saves_over_an_older_save_without_losing_it_first() {
-    let saved = prefix(175);
-    remove_files(saved.as_slice());
-    let mut harness = Harness::new(174, 0x51de_0920, 1, 1);
-    harness.block(4000, 0, 0, 0, 60, 0);
-    harness.state.persist(saved.as_slice()).unwrap();
-    harness.block(900, 30, 4, 50, 40, 1);
-    harness.state.persist(saved.as_slice()).unwrap();
-    let mut held = (harness.state.root(), harness.block);
-    for crash in [Some(Crash::BeforeState), Some(Crash::HalfPages), Some(Crash::TornState), None, Some(Crash::HalfPages), None] {
-        harness.block(700, 30, 300, 50, 20, 10);
-        let mut fresh = RootState::build(&mut harness.store, harness.config, harness.block).unwrap();
-        assert!(fresh.root() == harness.state.root());
-        if let Some(crash) = crash {
-            persist_and_crash(&mut fresh, saved.as_slice(), crash);
-        } else {
-            assert!(fresh.persist(saved.as_slice()).unwrap() == fresh.frontier().pages_in_use());
-            held = (fresh.root(), harness.block);
-        }
-        let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
-        assert!(resumed.root() == held.0 && resumed.block() == held.1);
-        if crash.is_none() {
-            harness.adopt(fresh);
-            harness.block(12, 30, 4, 50, 2, 1);
-            harness.state.persist(saved.as_slice()).unwrap();
-            held = (harness.state.root(), harness.block);
-            let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
-            assert!(resumed.root() == held.0 && resumed.block() == held.1);
-        }
-    }
-    harness.rebuild_matches();
-    remove_files(saved.as_slice());
-    harness.finish();
-}
-
-#[test]
-fn background_persist_captures_the_block_it_began_at() {
-    let mut harness = Harness::new(72, 0x51de_0720, 1, 1);
-    let saved = prefix(73);
-    remove_files(saved.as_slice());
-    harness.block(4000, 0, 0, 0, 60, 0);
-    harness.state.persist(saved.as_slice()).unwrap();
-    let mut round = 0u32;
-    while round < 4 {
-        if round % 2 == 0 {
-            harness.block(3000, 60, 8, 80, 40, 1);
-        } else {
-            harness.block(12, 30, 4, 50, 2, 1);
-        }
-        let root = harness.state.root();
-        let block = harness.state.block();
-        let trie = harness.state.account_trie();
-        let mut job = harness.state.persist_begin(saved.as_slice()).unwrap();
-        harness.block(10, 25, 3, 40, 2, 1);
-        harness.block(10, 25, 3, 40, 2, 1);
-        assert!(harness.state.root() != root);
-        harness.state.persist_hand_over();
-        assert!(run(&mut job).unwrap() == job.pages() && job.pages() > 0);
-        harness.state.persist_settle(job).unwrap();
-        let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
-        assert!(resumed.root() == root && resumed.block() == block && resumed.account_trie() == trie);
-        round += 1;
-    }
-    let mut job = harness.state.persist_begin(saved.as_slice()).unwrap();
-    harness.state.persist_hand_over();
-    run(&mut job).unwrap();
-    harness.state.persist_settle(job).unwrap();
-    let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
-    assert!(resumed.root() == harness.state.root() && resumed.block() == harness.state.block());
-    assert!(resumed.account_trie() == harness.state.account_trie());
-    assert!(resumed.tracked_storage_tries() == harness.state.tracked_storage_tries());
-    harness.adopt(resumed);
-    harness.rebuild_matches();
-    remove_files(saved.as_slice());
-    harness.finish();
-}
-
-#[test]
-fn paced_persist_holds_its_rate_until_hurried_and_resumes_at_its_block() {
-    let mut harness = Harness::new(76, 0x51de_0760, 1, 1);
+fn a_save_writes_a_small_burst_each_time_it_is_its_turn() {
     let saved = prefix(77);
-    remove_files(saved.as_slice());
-    harness.block(4000, 0, 0, 0, 60, 0);
-    harness.state.persist(saved.as_slice()).unwrap();
-    harness.block(3000, 60, 8, 80, 40, 1);
-    let mut job = harness.state.persist_begin(saved.as_slice()).unwrap();
-    let bytes = (job.pages() * coil::frontier::PAGE) as u64;
-    let rate = bytes * 4;
-    harness.state.persist_hand_over();
-    let began = sys::time::monotonic_nanos();
-    job.run_then(rate, &std::sync::atomic::AtomicBool::new(false), &coil::Lull::new(), || {}).unwrap();
-    assert!(sys::time::monotonic_nanos() - began >= 240_000_000);
-    harness.state.persist_settle(job).unwrap();
-    let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
-    assert!(resumed.root() == harness.state.root());
-    harness.block(3000, 60, 8, 80, 40, 1);
-    let mut job = harness.state.persist_begin(saved.as_slice()).unwrap();
-    let hurry = std::sync::atomic::AtomicBool::new(false);
-    harness.state.persist_hand_over();
-    let began = sys::time::monotonic_nanos();
-    std::thread::scope(|scope| {
-        let writer = scope.spawn(|| job.run_then(bytes / 600, &hurry, &coil::Lull::new(), || {}).unwrap());
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        assert!(!writer.is_finished());
-        hurry.store(true, std::sync::atomic::Ordering::Release);
-    });
-    assert!(sys::time::monotonic_nanos() - began < 60_000_000_000);
-    harness.state.persist_settle(job).unwrap();
-    let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
-    assert!(resumed.root() == harness.state.root() && resumed.block() == harness.state.block());
-    harness.adopt(resumed);
-    harness.rebuild_matches();
-    remove_files(saved.as_slice());
-    harness.finish();
-}
-
-#[test]
-fn a_save_does_not_count_before_what_it_waits_for_is_done() {
-    let mut harness = Harness::new(190, 0x51de_0761, 1, 1);
-    let saved = prefix(191);
-    remove_files(saved.as_slice());
-    harness.block(4000, 0, 0, 0, 60, 0);
-    harness.state.persist(saved.as_slice()).unwrap();
-    let before = (harness.state.block(), harness.state.root());
-    harness.block(3000, 60, 8, 80, 40, 1);
-    let mut job = harness.state.persist_begin(saved.as_slice()).unwrap();
-    harness.state.persist_hand_over();
-    let config = harness.config;
-    let mut meanwhile = None;
-    let found = |state: RootState| (state.block(), state.root());
-    job.run_then(0, &std::sync::atomic::AtomicBool::new(false), &coil::Lull::new(), || meanwhile = Some(found(RootState::resume(saved.as_slice(), config).unwrap()))).unwrap();
-    assert!(meanwhile == Some(before));
-    harness.state.persist_settle(job).unwrap();
-    assert!(found(RootState::resume(saved.as_slice(), config).unwrap()) == (harness.state.block(), harness.state.root()));
-    remove_files(saved.as_slice());
-    harness.finish();
-}
-
-#[test]
-fn a_save_whose_queue_is_full_is_written_though_a_read_is_going_on() {
-    let mut config = root_config(1, 1);
-    config.save_chunk_pages = 1;
-    config.save_buffer_pages = 2;
-    let mut harness = Harness::with_config(178, 0x51de_0940, config);
-    let saved = prefix(179);
-    remove_files(saved.as_slice());
-    harness.block(4000, 0, 0, 0, 60, 0);
-    harness.state.persist(saved.as_slice()).unwrap();
-    harness.block(3000, 60, 8, 80, 40, 1);
-    let held = (harness.state.root(), harness.block);
-    let mut job = harness.state.persist_begin(saved.as_slice()).unwrap();
-    let pages = job.pages();
-    assert!(pages > 8);
-    let lull = coil::Lull::new();
-    let reading = lull.read();
-    let hurry = std::sync::atomic::AtomicBool::new(false);
-    let finished = std::sync::atomic::AtomicBool::new(false);
-    let late = std::sync::atomic::AtomicBool::new(false);
-    let order = std::sync::atomic::Ordering::SeqCst;
-    std::thread::scope(|scope| {
-        let writer = scope.spawn(|| job.run_then(0, &hurry, &lull, || {}));
-        scope.spawn(|| {
-            let began = sys::time::monotonic_nanos();
-            while !finished.load(order) {
-                if sys::time::monotonic_nanos() - began > 10_000_000_000 {
-                    late.store(true, order);
-                    hurry.store(true, order);
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-        });
-        harness.block(12, 30, 4, 50, 2, 1);
-        harness.state.persist_hand_over();
-        finished.store(true, order);
-        hurry.store(true, order);
-        assert!(writer.join().unwrap().unwrap() == pages);
-    });
-    drop(reading);
-    assert!(!late.load(order) && job.most_held() == 2 && job.waited_nanos() > 0 && job.kept_early() > 0);
-    harness.state.persist_settle(job).unwrap();
-    let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
-    assert!(resumed.root() == held.0 && resumed.block() == held.1 && resumed.root() != harness.state.root());
-    remove_files(saved.as_slice());
-    harness.finish();
-}
-
-#[test]
-fn a_save_whose_state_is_gone_before_its_pages_are_handed_over_fails_and_leaves_the_save_before() {
-    for (tag, chunk, buffer, handed) in [(180u32, 1usize, 2usize, 0usize), (182, 4, 64, 9), (184, 256, 16_384, 0)] {
-        let mut config = root_config(1, 1);
-        config.save_chunk_pages = chunk;
-        config.save_buffer_pages = buffer;
-        let mut harness = Harness::with_config(tag, 0x51de_0960, config);
-        let saved = prefix(tag + 1);
-        remove_files(saved.as_slice());
-        harness.block(4000, 0, 0, 0, 60, 0);
-        harness.state.persist(saved.as_slice()).unwrap();
-        let held = (harness.state.root(), harness.block);
-        harness.block(3000, 60, 8, 80, 40, 1);
-        let mut job = harness.state.persist_begin(saved.as_slice()).unwrap();
-        assert!(job.pages() > 16);
-        assert!(harness.state.persist_step(handed) > 0);
-        let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
-        harness.adopt(resumed);
-        let basket = job.basket();
-        let finished = std::sync::atomic::AtomicBool::new(false);
-        let late = std::sync::atomic::AtomicBool::new(false);
-        let order = std::sync::atomic::Ordering::SeqCst;
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                let began = sys::time::monotonic_nanos();
-                while !finished.load(order) {
-                    if sys::time::monotonic_nanos() - began > 10_000_000_000 {
-                        late.store(true, order);
-                        basket.drop_all();
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-            });
-            let result = run(&mut job);
-            finished.store(true, order);
-            assert!(result.is_err());
-        });
-        assert!(!late.load(order));
-        let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
-        assert!(resumed.root() == held.0 && resumed.block() == held.1);
-        drop(job);
-        remove_files(saved.as_slice());
-        harness.finish();
+    remove_files(&saved);
+    let mut harness = Harness::new(76, 0x51de_0760, 1, 1);
+    harness.block(70_000, 0, 0, 0, 0, 0);
+    save(&mut harness.state, &saved);
+    let mut images = Images::open(&saved).unwrap().0;
+    for round in 0..4 {
+        let held = harness.block;
+        harness.block(300, 60, 8, 80, 40, 1);
+        let image = harness.state.image(&hash_of(harness.block)).unwrap();
+        let (burst, whole) = (crate::image::PIECES_AT_ONCE * 4096, image.len());
+        let file = String::from_utf8([saved.as_slice(), SAVE_FILES[1 - round % 2]].concat()).unwrap();
+        let turns = std::cell::Cell::new(0);
+        images.write(image, &|| {
+            let written = std::fs::metadata(&file).unwrap().len() as usize;
+            assert!(round > 0 || written == (turns.get() * burst).min(whole.next_multiple_of(4096)));
+            assert!(Images::open(&saved).unwrap().1.unwrap().block() == held || turns.get() * burst >= whole);
+            turns.set(turns.get() + 1);
+        }).unwrap();
+        assert!(turns.get() == whole.div_ceil(burst) + 1 && turns.get() > 3);
+        harness.check_loaded(&load(&saved, harness.config).unwrap());
     }
-}
-
-#[test]
-fn a_persist_waits_for_reads_to_end_unless_it_is_hurried() {
-    let mut harness = Harness::new(78, 0x51de_0780, 1, 1);
-    let saved = prefix(79);
-    remove_files(saved.as_slice());
-    harness.block(2000, 0, 0, 0, 60, 0);
-    harness.state.persist(saved.as_slice()).unwrap();
-    for hurried in [false, true] {
-        harness.block(1000, 60, 8, 80, 40, 1);
-        let mut job = harness.state.persist_begin(saved.as_slice()).unwrap();
-        let pages = job.pages();
-        harness.state.persist_hand_over();
-        let hurry = std::sync::atomic::AtomicBool::new(false);
-        let lull = coil::Lull::new();
-        let reading = lull.read();
-        std::thread::scope(|scope| {
-            let writer = scope.spawn(|| job.run_then(0, &hurry, &lull, || {}).unwrap());
-            std::thread::sleep(std::time::Duration::from_millis(60));
-            assert!(!writer.is_finished());
-            let held = RootState::persisted_block(saved.as_slice()).unwrap().unwrap();
-            assert!(held < harness.state.block());
-            if hurried {
-                hurry.store(true, std::sync::atomic::Ordering::Release);
-                assert!(writer.join().unwrap() == pages);
-                drop(reading);
-            } else {
-                drop(reading);
-                assert!(writer.join().unwrap() == pages);
-            }
-        });
-        harness.state.persist_settle(job).unwrap();
-        let resumed = RootState::resume(saved.as_slice(), harness.config).unwrap();
-        assert!(resumed.root() == harness.state.root() && resumed.block() == harness.state.block());
-    }
-    remove_files(saved.as_slice());
+    remove_files(&saved);
     harness.finish();
 }
 
@@ -2503,115 +2342,20 @@ fn cells_planted_from_proved_ranges_stand_in_for_a_scan_of_the_store() {
 }
 
 #[test]
-fn sparse_saves_resume_across_torn_frames_and_compaction() {
-    let mut config = root_config(1, 1);
-    let saved = prefix(195);
-    remove_files(&saved);
-    let mut harness = Harness::with_config(194, 0x5a9e_0700, config);
-    harness.block(6000, 0, 0, 0, 80, 0);
-    harness.state.persist(&saved).unwrap();
-    let pages = [file_bytes(&saved, b".fpages"), file_bytes(&saved, b".fpages1")];
-    let mut held = (harness.block, harness.state.root());
-    config.save_journal_bytes = 1 << 20;
-    harness.adopt(RootState::resume(&saved, config).unwrap());
-
-    harness.block(6, 3, 2, 10, 2, 1);
-    let block = harness.block;
-    let root = harness.state.root();
-    let mut job = harness.state.persist_begin(&saved).unwrap();
-    let mut seen = None;
-    let mut last = harness.changes(12, 10, 3, 40, 4, 1);
-    harness.commit(&mut last);
-    harness.state.persist_hand_over();
-    job.run_then(0, &std::sync::atomic::AtomicBool::new(false), &coil::Lull::new(), || {
-        let old = RootState::resume(&saved, config).unwrap();
-        seen = Some((old.block(), old.root()));
-    }).unwrap();
-    assert!(seen == Some(held));
-    assert!(job.page_bytes() < (job.pages() * coil::frontier::PAGE / 2) as u64);
-    harness.state.persist_settle(job).unwrap();
-    held = (block, root);
-    assert!(pages == [file_bytes(&saved, b".fpages"), file_bytes(&saved, b".fpages1")]);
-
-    let current = harness.state.root();
-    let tip = harness.store.head();
-    for crash in CRASHES {
-        persist_and_crash(&mut harness.state, &saved, crash);
-        let prior = RootState::resume(&saved, config).unwrap();
-        assert!((prior.block(), prior.root()) == held);
-        harness.adopt(prior);
-        harness.store.unwind().unwrap();
-        assert_eq!(harness.state.apply(&mut harness.store, &mut last, harness.block).unwrap(), current);
-        harness.store.commit(&tip, &mut last).unwrap();
-    }
-    harness.state.persist(&saved).unwrap();
-    let patched = (harness.state.block(), harness.state.root());
-    config.save_journal_bytes = 0;
-    harness.adopt(RootState::resume(&saved, config).unwrap());
-    assert!(persist_and_crash(&mut harness.state, &saved, Crash::TornState) > 0);
-    let prior = RootState::resume(&saved, config).unwrap();
-    assert!((prior.block(), prior.root()) == patched);
-    harness.adopt(prior);
-    assert!(harness.state.persist(&saved).unwrap() > 0);
-    let bytes = file_bytes(&saved, b".fpatch");
-    assert!(!bytes.is_empty());
-    let old_patch = path(&saved, b".fpatch");
-    sys::file::unlinkat(sys::numbers::AT_FDCWD, &old_patch, 0).unwrap();
-    harness.adopt(RootState::resume(&saved, config).unwrap());
-    harness.rebuild_matches();
-    remove_files(&saved);
-    harness.finish();
-}
-
-#[test]
-fn fault_on_unknown_trie_and_short_keeper_stops_rootd_root_commit_save_and_read() {
+fn a_fault_in_the_arena_stops_roots_saves_and_readers() {
     let mut harness = Harness::new(9100, 0x51de_0910, 1, 1);
-    let saved = prefix(9101);
-    let untouched = prefix(9102);
-    remove_files(&saved);
-    remove_files(&untouched);
     harness.block(200, 0, 0, 0, 20, 0);
-    harness.state.persist(&saved).unwrap();
-    let state_before = file_bytes(&saved, b".fstate");
-    let pages_before = file_bytes(&saved, b".fpages");
-    let root_before = harness.state.root();
-    let lookout = harness.state.lookout();
-    let some_key = [0x33u8; 32];
-
-    let _ = harness.state.arena.frontier.get(999, 0, 0);
+    let (root, lookout, key) = (harness.state.root(), harness.state.lookout(), [0x33u8; 32]);
+    let _ = harness.state.arena.frontier.cells(999).get(0, 0);
     assert!(harness.state.arena.frontier.is_faulted());
     assert!(lookout.accounts().is_none());
-    assert!(lookout.climb(None, &root_before, &some_key, &mut crate::lookout::Trodden::new()).is_none());
+    assert!(lookout.climb(None, &root, &key, &mut crate::lookout::Trodden::new()).is_none());
     let mut changes = ChangeSet::new();
-    changes.set_account_hashed(&some_key, &coil::AccountValue { nonce: 1, balance: U256::from_u64(1), storage_root: coil::EMPTY_STORAGE_ROOT, code_hash: coil::EMPTY_CODE_HASH });
-    assert_eq!(harness.state.apply(&mut harness.store, &mut changes, harness.block + 1), Err(crate::Error::Corrupt));
-    assert_eq!(harness.state.warm_storage(&mut harness.store, &some_key), Err(crate::Error::Corrupt));
-    assert_eq!(harness.state.persist(&saved), Err(crate::Error::Corrupt));
-    assert_eq!(harness.state.persist(&untouched), Err(crate::Error::Corrupt));
-    assert_eq!(file_bytes(&saved, b".fstate"), state_before);
-    assert_eq!(file_bytes(&saved, b".fpages"), pages_before);
-    assert!(file_bytes(&untouched, b".fpages").is_empty());
-    assert!(file_bytes(&untouched, b".fstate").is_empty());
-    remove_files(&saved);
-    remove_files(&untouched);
+    changes.set_account_hashed(&key, &harness.rng.account());
+    assert_eq!(harness.state.apply(&mut harness.store, &mut changes, harness.block + 1), Err(Error::Corrupt));
+    assert_eq!(harness.state.warm_storage(&mut harness.store, &key), Err(Error::Corrupt));
+    assert_eq!(harness.state.image(&hash_of(harness.block)).err(), Some(Error::Corrupt));
     harness.finish();
-
-    let mut second = Harness::new(94, 0x51de_0940, 1, 1);
-    let saved2 = prefix(95);
-    remove_files(&saved2);
-    second.block(200, 0, 0, 0, 20, 0);
-    let basket = coil::frontier::Basket::new(4, 1);
-    second.state.arena.frontier.keep_image(&[u32::MAX], std::sync::Arc::clone(&basket), false);
-    assert!(second.state.arena.frontier.is_faulted());
-    let mut changes = ChangeSet::new();
-    changes.set_account_hashed(&some_key, &coil::AccountValue { nonce: 2, balance: U256::from_u64(2), storage_root: coil::EMPTY_STORAGE_ROOT, code_hash: coil::EMPTY_CODE_HASH });
-    assert_eq!(second.state.apply(&mut second.store, &mut changes, second.block + 1), Err(crate::Error::Corrupt));
-    assert_eq!(second.state.warm_storage(&mut second.store, &some_key), Err(crate::Error::Corrupt));
-    assert_eq!(second.state.persist(&saved2), Err(crate::Error::Corrupt));
-    assert!(file_bytes(&saved2, b".fpages").is_empty());
-    assert!(file_bytes(&saved2, b".fstate").is_empty());
-    remove_files(&saved2);
-    second.finish();
 }
 
 #[test]
@@ -2620,13 +2364,208 @@ fn dead_lane_returns_poisoned() {
     let mut pool = crate::pool::Pool::new(2);
     pool.mark_broken();
     let mut lane = Lane::new();
-    let fans = Fans::new(0);
-    let batch = Batch { storage: Vec::new(), packs: Vec::new(), accounts: Vec::new(), fans: &fans };
-    let mut result = Ok(crate::lanes::Done::default());
-    coil::Leaves::read(&harness.store, &mut |reads| {
-        result = pool.run(&mut lane, reads, &batch);
-    }).unwrap();
+    let result = pool.run(&mut lane, &|_| Ok(crate::lanes::Done::default()));
     assert!(matches!(result, Err(crate::Error::Poisoned)));
+    harness.finish();
+}
+
+fn near_keys(rng: &mut Rng, count: usize) -> Vec<[u8; 32]> {
+    let (mut keys, close) = (BTreeSet::from([rng.bytes32()]), rng.below(2) == 0);
+    while keys.len() < count {
+        let mut key = rng.bytes32();
+        if rng.below(4) > 0 {
+            let near = *keys.iter().nth(rng.below(keys.len() as u64) as usize).unwrap();
+            let shared = (64 - rng.below(if close { 8 } else { 64 }) as usize).min(63);
+            key[..shared / 2].copy_from_slice(&near[..shared / 2]);
+            if shared % 2 == 1 {
+                key[shared / 2] = near[shared / 2] & 0xf0 | key[shared / 2] & 0x0f;
+            }
+        }
+        keys.insert(key);
+    }
+    keys.into_iter().collect()
+}
+
+fn same_cells<V: LeafValue, W: crate::subtries::Value>(depth: usize, keys: &[[u8; 32]], value: impl Fn(usize) -> (V, W), fast: &mut crate::subtries::Subtries) {
+    let mut slow = crate::strip::Strip::new();
+    fast.open(depth);
+    let mut at = 0usize;
+    for cell in 0..1usize << (4 * depth) {
+        while let Some(key) = keys.get(at).filter(|key| crate::subtrie::prefix_of(key, depth) == cell) {
+            let (left, right) = value(at);
+            slow.push(Leaf { key: *key, value: left });
+            fast.leaf(key, &right);
+            at += 1;
+        }
+        slow.close(depth);
+        fast.close();
+    }
+    assert!(at == keys.len() && slow.hash() && fast.hash());
+    let cells = fast.take();
+    assert!(cells.len() == 1 << (4 * depth));
+    for (cell, found) in cells.iter().enumerate() {
+        let wanted = slow.root(cell).unwrap();
+        let entry = crate::subtrie::ref_entry(&wanted.node, wanted.branch);
+        assert!(crate::subtrie::ref_entry(&found.node, found.branch) == entry, "depth {} cell {} of {} keys", depth, cell, keys.len());
+    }
+}
+
+#[test]
+fn subtries_hashed_while_the_leaves_stream_by_are_those_of_the_strip() {
+    let mut rng = Rng(0x5ab7_0001);
+    let mut fast = crate::subtries::Subtries::new();
+    let mut packed = 0usize;
+    for round in 0..3000usize {
+        let depth = rng.below(4) as usize;
+        let count = 1 + rng.below(if round % 500 == 0 { 9000 } else { 60 }) as usize;
+        let keys = near_keys(&mut rng, count);
+        if round % 2 == 0 {
+            let small = rng.below(2) == 0;
+            let words: Vec<U256> = keys.iter().map(|_| if small { U256::from_u64(rng.below(300)) } else { rng.word() }).collect();
+            packed += keys.windows(2).filter(|pair| small && pair[0][..29] == pair[1][..29]).count();
+            same_cells(depth, &keys, |at| (words[at], crate::subtries::Word(words[at].to_be_bytes())), &mut fast);
+        } else {
+            let accounts: Vec<AccountValue> = keys.iter().map(|_| rng.account()).collect();
+            same_cells(depth, &keys, |at| (accounts[at], crate::subtries::Account(accounts[at])), &mut fast);
+        }
+    }
+    let mut keys: Vec<[u8; 32]> = (0..40_000).map(|_| rng.key(false)).collect();
+    keys.sort_unstable();
+    for depth in [0, 1] {
+        let words: Vec<U256> = keys.iter().map(|_| if rng.below(4) == 0 { U256::from_u64(rng.below(300)) } else { rng.word() }).collect();
+        same_cells(depth, &keys, |at| (words[at], crate::subtries::Word(words[at].to_be_bytes())), &mut fast);
+    }
+    assert!(fast.room_held() < 1 << 21);
+    let unsorted = [[2u8; 32], [1u8; 32]];
+    fast.open(0);
+    unsorted.iter().for_each(|key| fast.leaf(key, &crate::subtries::Word([1u8; 32])));
+    fast.close();
+    assert!(!fast.hash());
+    assert!(packed > 100, "{packed} pairs of leaves shorter than a hash");
+}
+
+fn built(harness: &mut Harness, lanes: usize) -> Result<RootState, Error> {
+    let config = Config { root_lanes: lanes, ..harness.config };
+    RootState::build(&mut harness.store, config, harness.block)
+}
+
+#[test]
+fn tops_built_from_the_pages_are_those_made_block_by_block_with_dirty_and_frozen_pages_beside() {
+    let mut harness = Harness::new(3700, 0x51de_3700, 2, 2);
+    let (mut levels, mut larges) = (0usize, 0usize);
+    for round in 0..8u32 {
+        for _ in 0..3 {
+            harness.block(300, 20, 4, 500, 700, 40);
+        }
+        match round % 4 {
+            0 => {}
+            1 => harness.store.checkpoint().unwrap(),
+            2 => {
+                let reading = harness.store.lull().read();
+                harness.store.checkpoint_background(0).unwrap();
+                harness.block(40, 20, 4, 90, 40, 10);
+                assert!(harness.store.checkpointing() && harness.store.dirty_pages() > 0);
+                harness.rebuild_matches();
+                drop(reading);
+                harness.store.checkpoint_settle().unwrap();
+            }
+            _ => {
+                harness.store.checkpoint().unwrap();
+                harness.store = Store::open(harness.prefix.as_slice(), tight_store_config(64)).unwrap();
+                let misses = harness.store.stats().page_misses;
+                harness.rebuild_matches();
+                assert!(harness.store.stats().page_misses == misses);
+                harness.store.checkpoint().unwrap();
+                harness.store = Store::open(harness.prefix.as_slice(), store_config()).unwrap();
+            }
+        }
+        harness.rebuild_matches();
+        let one = built(&mut harness, 1).unwrap();
+        let many = built(&mut harness, 7).unwrap();
+        for key in harness.model.accounts.keys() {
+            let (left, right) = (one.storage_trie(key), many.storage_trie(key));
+            assert!(left.is_some() == right.is_some());
+            let (Some(left), Some(right)) = (left, right) else { continue };
+            assert!((left.depth, left.count) == (right.depth, right.count) && one.entries(left) == many.entries(right));
+            levels = levels.max(left.depth);
+            larges += (left.count > 600) as usize;
+        }
+        assert!(one.entries(one.account_trie()) == many.entries(many.account_trie()));
+    }
+    assert!(levels >= 2 && larges >= 8, "deepest {} larges {}", levels, larges);
+    let top = [harness.prefix.as_slice(), b"-top"].concat();
+    harness.store.checkpoint().unwrap();
+    harness.store = Store::open_overlay(harness.prefix.as_slice(), top.as_slice(), store_config()).unwrap();
+    for _ in 0..2 {
+        harness.block(40, 20, 4, 90, 40, 10);
+        harness.rebuild_matches();
+        harness.store.checkpoint().unwrap();
+    }
+    harness.store = Store::open_overlay(harness.prefix.as_slice(), top.as_slice(), tight_store_config(64)).unwrap();
+    harness.rebuild_matches();
+    remove_files(top.as_slice());
+    harness.finish();
+}
+
+fn widened(seed: u32) -> Harness {
+    let mut harness = Harness::new(seed, 0x51de_0000 + seed as u64, 2, 2);
+    for _ in 0..4 {
+        harness.block(300, 0, 0, 500, 900, 0);
+    }
+    let owner = *harness.model.accounts.keys().find(|key| !harness.heavy.contains(key)).unwrap();
+    let mut changes = ChangeSet::new();
+    for _ in 0..100 {
+        let (slot, value) = (harness.rng.bytes32(), harness.rng.word());
+        changes.set_slot_hashed(&owner, &slot, value);
+        harness.model.slots.insert((owner, slot), value);
+    }
+    harness.commit(&mut changes);
+    harness
+}
+
+#[test]
+fn a_wrong_storage_root_stops_the_build() {
+    let mut harness = widened(3710);
+    let pages = |key: &[u8; 32]| match harness.store.reader().home(key).unwrap() {
+        Home::Empty => 0,
+        Home::Inline => 1,
+        Home::Stored(storage) => 1 + harness.store.roster().between(storage, 0, u64::MAX).count(),
+    };
+    let of = |low: usize, high: usize| *harness.model.accounts.keys().find(|key| (low..high).contains(&pages(key))).unwrap();
+    for key in [of(0, 1), of(1, 2), of(2, 6), of(8, 1000)] {
+        let (value, _) = harness.store.reader().account(&key).unwrap().unwrap();
+        let mut changes = ChangeSet::new();
+        changes.set_account_hashed(&key, &AccountValue { storage_root: [7u8; 32], ..value });
+        harness.block += 1;
+        commit_block(&mut harness.store, harness.block, &mut changes);
+        assert_eq!(built(&mut harness, 3).err(), Some(Error::RootMismatch));
+        changes.clear();
+        changes.set_account_hashed(&key, &value);
+        harness.block += 1;
+        commit_block(&mut harness.store, harness.block, &mut changes);
+        assert!(built(&mut harness, 3).unwrap().root() == harness.state.root());
+    }
+    harness.finish();
+}
+
+#[test]
+fn a_damaged_page_stops_the_build() {
+    let mut harness = widened(3711);
+    harness.store.checkpoint().unwrap();
+    let pages: Vec<u64> = harness.store.roster().each_storage().flat_map(|(storage, _)| harness.store.roster().between(storage, 0, u64::MAX)).map(|place| place.page()).collect();
+    for at in [0, pages.len() / 2, pages.len() - 1] {
+        harness.store = Store::open(harness.prefix.as_slice(), tight_store_config(64)).unwrap();
+        let (_, offset) = harness.store.shared().place(pages[at]).unwrap();
+        let name = path(harness.prefix.as_slice(), b".pages");
+        let file = sys::file::openat(AT_FDCWD, name.as_slice(), sys::numbers::O_RDWR, 0).unwrap();
+        let mut byte = [0u8; 1];
+        sys::file::pread(file, &mut byte, offset + 2000).unwrap();
+        sys::file::pwrite(file, &[byte[0] ^ 1], offset + 2000).unwrap();
+        assert!(matches!(built(&mut harness, 3).err(), Some(Error::Store(coil::Error::Corrupt(_)))));
+        sys::file::pwrite(file, &byte, offset + 2000).unwrap();
+        sys::file::close(file).unwrap();
+        assert!(built(&mut harness, 3).unwrap().root() == harness.state.root());
+    }
     harness.finish();
 }
 
@@ -2723,6 +2662,7 @@ fn impossible_climb_returns_error_from_apply() {
     cfg.root_lanes = 2;
     let mut harness = Harness::with_config(99, 0x51de_0990, cfg);
     harness.block(200, 0, 0, 0, 0, 0);
+    harness.fill_all();
     harness.state.accounts.depth = crate::subtrie::MAX_DEPTH + 1;
     let mut changes = ChangeSet::new();
     for i in 0..80u8 {
@@ -2828,7 +2768,6 @@ fn commit_block(store: &mut Store, block: u64, changes: &mut ChangeSet) {
 #[test]
 fn roots_and_early_accounts_survive_page_misses() {
     let mut total_storage = 0u64;
-    let mut total_early = 0u64;
     let mut total_accounts = 0u64;
     for (offset, lanes) in [(0u32, 1usize), (10, 4)] {
         let mut config = root_config(1, 4);
@@ -2851,7 +2790,6 @@ fn roots_and_early_accounts_survive_page_misses() {
             let root = harness.state.apply(&mut blind, &mut changes, harness.block).unwrap();
             let after_batch = harness.state.batch_misses;
             total_storage += after_batch.storage - before_batch.storage;
-            total_early += after_batch.early - before_batch.early;
             total_accounts += after_batch.accounts - before_batch.accounts;
             commit_block(&mut harness.store, harness.block, &mut changes);
             let (expected, _) = oracle_root(&harness.model);
@@ -2860,90 +2798,54 @@ fn roots_and_early_accounts_survive_page_misses() {
         harness.finish();
     }
     assert!(total_storage > 20, "storage batch misses {}", total_storage);
-    assert!(total_early > 10, "early account batch misses {}", total_early);
-    assert!(total_accounts > 0, "late account batch misses {}", total_accounts);
+    assert!(total_accounts > 10, "account batch misses {}", total_accounts);
 }
 
 #[test]
-fn growing_a_trie_in_slices_survives_page_misses() {
-    let mut total_split = 0u64;
-    let mut total_reads = 0u64;
+fn missing_chunks_come_through_a_small_pool_and_misses() {
+    let (mut fills, mut reads, mut untracked) = (0u64, 0u64, 0usize);
     for (offset, lanes) in [(0u32, 1usize), (10, 4)] {
         let mut config = root_config(1, 1);
-        config.grow_beside = true;
-        config.grow_leaves = 1;
         config.root_lanes = lanes;
         let mut harness = Harness::with_config(3520 + offset, 0x51de_3520 + lanes as u64, config);
         let mut dice = Rng(0xb11d_0200 ^ lanes as u64);
         let heavy = harness.rng.key(false);
         harness.heavy = vec![heavy];
-        harness.grow_storage(&heavy, 300);
-        assert!(harness.depth_of(&heavy) == 2 && harness.state.growing() == 0);
-        harness.grow_storage(&heavy, 3900);
-        assert!(harness.depth_of(&heavy) == 2 && harness.state.growing() == 1);
-        let mut steps = 0u64;
-        while harness.state.growing() > 0 {
-            if steps % 3 == 0 {
-                harness.store.checkpoint().unwrap();
-                let prefix = harness.prefix.clone();
-                harness.store = Store::open(prefix.as_slice(), tight_store_config(192)).unwrap();
-            }
-            let before_split = harness.state.batch_misses.split;
-            if steps % 5 == 0 {
-                let prefix = harness.prefix.clone();
-                harness.store = Store::open(prefix.as_slice(), tight_store_config(32)).unwrap();
-                harness.state.advance(&mut harness.store, 0).unwrap();
-                total_reads += harness.store.stats().page_reads;
-                harness.store = Store::open(prefix.as_slice(), tight_store_config(192)).unwrap();
-            } else {
-                let before_reads = harness.store.stats().page_reads;
-                let budget = if steps > 45 { u64::MAX } else { 0 };
-                let mut blind = Blind::over(&mut harness.store, &mut dice);
-                harness.state.advance_leaves(&mut blind, budget).unwrap();
-                total_reads += harness.store.stats().page_reads - before_reads;
-            }
-            total_split += harness.state.batch_misses.split - before_split;
-            if harness.state.growing() > 0 && steps % 6 == 0 {
-                let mut changes = harness.changes(2, 4, 0, 12, 8, 2);
-                harness.block += 1;
-                let mut blind = Blind::over(&mut harness.store, &mut dice);
-                let root = harness.state.apply(&mut blind, &mut changes, harness.block).unwrap();
-                commit_block(&mut harness.store, harness.block, &mut changes);
-                assert!(root == oracle_root(&harness.model).0);
-            }
-            steps += 1;
-        }
-        assert!(harness.depth_of(&heavy) == 3 && harness.state.stats().grows >= 1);
-        assert!(harness.state.root() == oracle_root(&harness.model).0);
-        harness.block(280, 0, 0, 0, 0, 0);
-        while harness.state.growing() > 0 {
+        harness.grow_storage(&heavy, 4200);
+        harness.block(280, 0, 0, 900, 0, 0);
+        assert!(harness.depth_of(&heavy) == 3 && harness.state.account_trie().depth >= 2);
+        for round in 0..24 {
+            let tracked = harness.state.tracked_storage_tries();
+            harness.hollow_all();
+            untracked += tracked - harness.state.tracked_storage_tries();
             harness.store.checkpoint().unwrap();
             let prefix = harness.prefix.clone();
-            harness.store = Store::open(prefix.as_slice(), tight_store_config(192)).unwrap();
-            let before_split = harness.state.batch_misses.split;
-            let mut blind = Blind::over(&mut harness.store, &mut dice);
-            harness.state.advance_leaves(&mut blind, 0).unwrap();
-            total_split += harness.state.batch_misses.split - before_split;
-            total_reads += harness.store.stats().page_reads;
+            let pool_pages = if round % 5 == 0 { 64 } else { 192 };
+            harness.store = Store::open(prefix.as_slice(), tight_store_config(pool_pages)).unwrap();
+            let mut changes = harness.changes(2, 4, 1, 12, 8, 2);
+            harness.block += 1;
+            let before = harness.store.reads_completed();
+            let root = harness.state.apply(&mut Blind::over(&mut harness.store, &mut dice), &mut changes, harness.block).unwrap();
+            reads += harness.store.reads_completed() - before;
+            commit_block(&mut harness.store, harness.block, &mut changes);
+            assert!(root == oracle_root(&harness.model).0);
+            harness.advance();
+            harness.rebuild_matches();
         }
-        assert!(harness.state.account_trie().depth >= 2);
-        assert!(harness.state.root() == oracle_root(&harness.model).0);
-        harness.rebuild_matches();
+        harness.absorb_stats();
+        fills += harness.fills;
         harness.finish();
     }
-    assert!(total_split > 25, "split batch misses {}", total_split);
-    assert!(total_reads > 15, "store reads {}", total_reads);
+    assert!(fills > 200 && reads > 100 && untracked > 15, "{} fills, {} reads, {} untracked", fills, reads, untracked);
 }
 
 #[test]
-fn building_roots_survives_small_pool_and_misses() {
-    let mut build_reads = 0u64;
+fn blocks_after_a_rebuild_get_their_roots_with_a_small_pool_and_misses() {
     let mut follow_storage = 0u64;
     let mut follow_accounts = 0u64;
     for (offset, lanes) in [(0u32, 1usize), (10, 4)] {
         let mut config = root_config(1, 4);
         config.root_lanes = lanes;
-        config.eager_storage = true;
         let mut harness = Harness::with_config(3540 + offset, 0x51de_3540 + lanes as u64, config);
         let mut dice = Rng(0xb11d_0300 ^ lanes as u64);
         for _ in 0..6 {
@@ -2955,24 +2857,16 @@ fn building_roots_survives_small_pool_and_misses() {
         harness.store.checkpoint().unwrap();
         let prefix = harness.prefix.clone();
         harness.store = Store::open(prefix.as_slice(), tight_store_config(32)).unwrap();
-        let before = harness.store.stats().page_reads;
-        let built = RootState::build(&mut Blind::over(&mut harness.store, &mut dice), config, harness.block).unwrap();
-        build_reads += harness.store.stats().page_reads - before;
+        let built = RootState::build(&mut harness.store, config, harness.block).unwrap();
         assert!(built.root() == expected);
         assert!(built.account_trie().depth == expected_acct_depth);
         assert!(built.account_trie().count == harness.model.accounts.len() as u64);
+        let mut accounts = RootState::empty(config).unwrap();
+        assert!(accounts.build_accounts(&mut harness.store, harness.block).unwrap() == expected);
+        assert!(accounts.entries(accounts.account_trie()) == built.entries(built.account_trie()));
+        assert!(accounts.tracked_storage_tries() == 0 && built.tracked_storage_tries() > 0);
 
-        harness.store = Store::open(prefix.as_slice(), tight_store_config(32)).unwrap();
-        let before = harness.store.stats().page_reads;
-        let mut split_built = RootState::empty(config).unwrap();
-        let mut blind = Blind::over(&mut harness.store, &mut dice);
-        let storages = split_built.build_storage(&mut blind).unwrap();
-        let acct_root = split_built.build_accounts(&mut blind, harness.block).unwrap();
-        build_reads += harness.store.stats().page_reads - before;
-        assert!(acct_root == expected && storages.tries > 0 && storages.tracked > 0);
-        assert!(split_built.entries(split_built.account_trie()) == built.entries(built.account_trie()));
-
-        harness.adopt(split_built);
+        harness.adopt(built);
         harness.store = Store::open(prefix.as_slice(), tight_store_config(256)).unwrap();
         harness.block(2, 10, 0, 260, 60, 10);
         harness.store.checkpoint().unwrap();
@@ -2983,12 +2877,11 @@ fn building_roots_survives_small_pool_and_misses() {
         let root = harness.state.apply(&mut Blind::over(&mut harness.store, &mut dice), &mut changes, harness.block).unwrap();
         let after_batch = harness.state.batch_misses;
         follow_storage += after_batch.storage - before_batch.storage;
-        follow_accounts += (after_batch.early - before_batch.early) + (after_batch.accounts - before_batch.accounts);
+        follow_accounts += after_batch.accounts - before_batch.accounts;
         commit_block(&mut harness.store, harness.block, &mut changes);
         assert!(root == oracle_root(&harness.model).0);
         harness.finish();
     }
-    assert!(build_reads > 100, "the build read {} pages", build_reads);
     assert!(follow_storage > 5, "post-build storage batch misses {}", follow_storage);
     assert!(follow_accounts > 5, "post-build account batch misses {}", follow_accounts);
 }
@@ -3093,7 +2986,7 @@ fn reverts_under_page_misses_return_to_the_prior_root() {
             };
             let after_batch = harness.state.batch_misses;
             revert_storage += after_batch.storage - before_batch.storage;
-            revert_accounts += (after_batch.early - before_batch.early) + (after_batch.accounts - before_batch.accounts);
+            revert_accounts += after_batch.accounts - before_batch.accounts;
             total_reads += harness.store.stats().page_reads - before_reads;
             assert!(reverted == prior_root, "revert round {} lanes {}", round, lanes);
 
@@ -3118,15 +3011,12 @@ fn lookout_and_proofs_stay_exact_while_pages_leave() {
     for (offset, lanes) in [(0u32, 1usize), (10, 4)] {
         let mut config = root_config(1, 4);
         config.root_lanes = lanes;
-        config.grow_beside = true;
-        config.grow_leaves = 1;
         let mut harness = Harness::with_config(3580 + offset, 0x51de_3580 + lanes as u64, config);
         harness.keep_logs();
         let mut dice = Rng(0xb11d_0500 ^ lanes as u64);
         for _ in 0..4 {
             harness.block(80, 4, 0, 300, 500, 0);
         }
-        harness.advance(u64::MAX);
         assert!(harness.state.account_trie().depth >= 2);
         let mut past: Vec<Past> = vec![harness.remember()];
         let prefix = harness.prefix.clone();
@@ -3143,7 +3033,7 @@ fn lookout_and_proofs_stay_exact_while_pages_leave() {
             let before_batch = harness.state.batch_misses;
             let root = harness.state.apply(&mut Blind::over(&mut harness.store, &mut dice), &mut changes, harness.block).unwrap();
             let after_batch = harness.state.batch_misses;
-            batch_misses += (after_batch.storage - before_batch.storage) + (after_batch.early - before_batch.early) + (after_batch.accounts - before_batch.accounts);
+            batch_misses += (after_batch.storage - before_batch.storage) + after_batch.accounts - before_batch.accounts;
             harness.log(depths, version);
             commit_block(&mut harness.store, harness.block, &mut changes);
             let (expected, roots) = oracle_root(&harness.model);

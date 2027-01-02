@@ -23,7 +23,7 @@ A map. Most of these were written by and for the agents that build sidewinder, s
 ## Design, by part
 | Document | Part |
 |---|---|
-| [STORE.md](STORE.md) | `coil`, the state store, and how `rootd` persists its frontier |
+| [STORE.md](STORE.md) | `coil`, the state store, and how `rootd` holds and saves the tops of the state tries |
 | [SCHED.md](SCHED.md) | `sched`, speculative parallel execution |
 | [ETHEREUM.md](ETHEREUM.md) | Blocks of Ethereum itself: the block rules, execution along an access list, and its runner |
 | [EVM.md](EVM.md) | The interpreter and the execution design around it |

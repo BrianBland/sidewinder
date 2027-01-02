@@ -205,12 +205,12 @@ pub fn forkchoice(chain: &mut Chain, wish: EthereumForkchoice, pool: Option<&Poo
     Ok(Answer::Forkchoice(standing(verdict, state.head_block_hash), None))
 }
 
-fn saved_tops(options: &Options) -> u64 {
+fn tops(options: &Options, state_pages: u64) -> u64 {
     let home = &options.shared.home;
     if must_sync(options) {
         return options.network.tops_after_the_first_sync();
     }
-    memory::roots_on_disk(&persist_of(home), &format!("{}/roots", home))
+    memory::tops(&persist_of(home), &format!("{}/roots", home), state_pages)
 }
 
 fn state_pages(options: &Options) -> u64 {
@@ -221,9 +221,10 @@ fn state_pages(options: &Options) -> u64 {
 }
 
 pub fn fit(options: &mut Options) -> Result<memory::Plan, String> {
-    let (roots_on_disk, state_pages) = (saved_tops(options), state_pages(options));
+    let state_pages = state_pages(options);
+    let tops = tops(options, state_pages);
     let (sizes, plan) = options.shared.asked.fit(Kind::Ethereum, |sizes| memory::Wants {
-        roots_on_disk,
+        tops,
         state_pages,
         rpc: rpc_service::most_memory(&rpc_config(&options.shared, sizes)).saturating_add(follow::MOST_WINDOW_BYTES as u64),
         peers: elnet::serve::MOST_MEMORY as u64,
