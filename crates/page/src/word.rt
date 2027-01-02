@@ -1,0 +1,193 @@
+#![dialect(Rust)]
+
+ghost { from native.List use get_elem?, take };
+
+use crate::bytes::{same, write};
+
+const LONGEST: usize = 32;
+const FIRST_CONSTANT: usize = 33;
+const FIRST_CUT: usize = 128;
+const E18: u128 = 1_000_000_000_000_000_000;
+
+static CONSTANTS: [[u128; 2]; 31] = [
+    [0, 1],
+    [0, 2],
+    [0, 3],
+    [0, 100],
+    [0, 257],
+    [0, (1 << 64) + 1],
+    [0, E18],
+    [0, 2 * E18],
+    [0, 3 * E18],
+    [0, 5 * E18],
+    [0, 6 * E18],
+    [0, 10 * E18],
+    [0, 14 * E18],
+    [0, 15 * E18],
+    [0, 18 * E18],
+    [0, 20 * E18],
+    [0, 25 * E18],
+    [0, 30 * E18],
+    [0, 35 * E18],
+    [0, 40 * E18],
+    [0, 50 * E18],
+    [0, 69 * E18],
+    [0, 70 * E18],
+    [0, 100 * E18],
+    [0, 200 * E18],
+    [0, 1000 * E18],
+    [0, 15_000 * E18],
+    [0, 50_000 * E18],
+    [0, 1_000_000 * E18],
+    [u128::MAX >> 48, u128::MAX],
+    [u128::MAX, u128::MAX],
+];
+
+static PLACES: [u8; 64] = [
+    11, 19, 6, 2, 31, 31, 31, 31, 28, 31, 31, 5, 31, 31, 31, 16, 31, 24, 14, 31, 31, 31,
+    31, 21, 29, 1, 27, 31, 31, 31, 31, 23, 31, 31, 31, 31, 31, 31, 31, 17, 31, 31, 31, 31,
+    26, 3, 9, 0, 13, 20, 10, 31, 4, 31, 30, 15, 12, 31, 7, 22, 31, 25, 8, 18,
+];
+
+#[derive(Clone, Copy)]
+pub struct Packed {
+    pub shape: u8,
+    len: usize,
+    bytes: [u8; 32],
+}
+
+impl Packed {
+    #[inline(always)]
+    pub fn stored(&self) -> &[u8]
+        ensures { result.now ≡ take self.now.len self.now.bytes }
+        total_if { ⊤ }
+        panics_only_if { 32 < self.now.len }
+    {
+        &self.bytes[..self.len]
+    }
+}
+
+#[inline(always)]
+fn whole(value: &[u8]) -> [u8; 32]
+    ensures { result ≡ specs.whole value.now }
+    total_if { ⊤ }
+    panics_only_if { 32 < length value.now }
+{
+    let mut word = [0u8; 32];
+    write(&mut word, LONGEST - value.len(), value);
+    word
+}
+
+#[inline(always)]
+fn constant(at: usize) -> Option<[u8; 32]>
+    ensures { result ≡ get_elem? specs.whole_constants at }
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+{
+    let [high, low] = CONSTANTS.get(at)?;
+    let mut word = [0u8; 32];
+    write(&mut word, 0, &high.to_be_bytes());
+    write(&mut word, 16, &low.to_be_bytes());
+    Some(word)
+}
+
+#[inline(always)]
+fn place_of(value: &[u8]) -> Option<usize>
+    ensures { specs.Trimmed value.now → result ≡ specs.place_of specs.whole_constants (specs.whole value.now) }
+    total_if { ⊤ }
+    panics_only_if { 32 < length value.now }
+{
+    let len = value.len();
+    if len == 0 {
+        return None;
+    }
+    let at = PLACES[(value[0] as usize * 158 + value[len / 2] as usize * 12 + len * 5) % 64] as usize;
+    same(&constant(at)?, &whole(value)).then_some(at)
+}
+
+#[inline(always)]
+fn longest_zeros(value: &[u8]) -> (usize, usize)
+    ensures { result ≡ specs.longest value.now }
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+{
+    let (mut place, mut run, mut zeros) = (value.len(), 0usize, 0usize);
+    let mut at = value.len();
+    while at > 0 {
+        at -= 1;
+        zeros = if value[at] == 0 { zeros + 1 } else { 0 };
+        if zeros >= run {
+            run = zeros;
+            place = at;
+        }
+    }
+    (place, run)
+}
+
+pub fn pack(value: &[u8]) -> Option<Packed>
+    ensures packs {
+        (packed : _) → result ≡ Some packed → specs.Trimmed value.now × (packed.len ≤ 32)
+            × ((packed.shape, take packed.len packed.bytes) ≡ specs.pack value.now)
+    }
+    ensures refuses { result ≡ None → ¬ (specs.Trimmed value.now) }
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+{
+    let len = value.len();
+    if len > LONGEST || (len > 0 && value[0] == 0) {
+        return None;
+    }
+    let mut bytes = [0u8; 32];
+    if let Some(at) = place_of(value) {
+        return Some(Packed { shape: (FIRST_CONSTANT + at) as u8, len: 0, bytes });
+    }
+    let (place, run) = longest_zeros(value);
+    if run < 2 {
+        write(&mut bytes, 0, value);
+        return Some(Packed { shape: len as u8, len, bytes });
+    }
+    let kept = len - run;
+    bytes[0] = ((run - 1) % 8 * 32 + place) as u8;
+    write(&mut bytes, 1, &value[..place]);
+    write(&mut bytes, 1 + place, &value[place + run..]);
+    Some(Packed { shape: (FIRST_CUT + (run - 1) / 8 * 32 + kept) as u8, len: 1 + kept, bytes })
+}
+
+#[inline(always)]
+pub fn stored_length(shape: u8) -> u8
+    ensures { result ≡ specs.stored_length shape }
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+{
+    let whole = if shape <= 32 { shape } else { 0 };
+    let cut = if shape >= 128 { shape % 32 + 1 } else { 0 };
+    whole + cut
+}
+
+#[inline(always)]
+pub fn unpack(shape: u8, stored: &[u8]) -> Option<[u8; 32]>
+    ensures { result ≡ specs.unpack shape stored.now }
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+{
+    let shape = shape as usize;
+    if stored.len() != stored_length(shape as u8) as usize {
+        return None;
+    }
+    if shape <= LONGEST {
+        return Some(whole(stored));
+    }
+    if shape < FIRST_CUT {
+        return constant(shape - FIRST_CONSTANT);
+    }
+    let second = stored[0] as usize;
+    let (kept, place) = (shape % 32, second % 32);
+    let run = shape / 32 % 4 * 8 + second / 32 + 1;
+    if place > kept || kept + run > LONGEST {
+        return None;
+    }
+    let mut word = [0u8; 32];
+    write(&mut word, LONGEST - kept - run, &stored[1..1 + place]);
+    write(&mut word, LONGEST - kept + place, &stored[1 + place..]);
+    Some(word)
+}

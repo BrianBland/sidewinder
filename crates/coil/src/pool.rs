@@ -116,7 +116,7 @@ impl Index {
         (page.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> self.shift) as usize & self.mask
     }
 
-    fn bytes(&self, frame: usize) -> &[u8] {
+    pub(crate) fn bytes(&self, frame: usize) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.arena.as_ptr().add(frame * PAGE_SIZE) as *const u8, PAGE_SIZE) }
     }
 
@@ -322,6 +322,7 @@ pub struct Pool {
     lanes: [Lane; CODE_LANES],
     landings: Cells<AtomicU64>,
     landed: u64,
+    pairs: Vec<(u64, u64)>,
     spans: Mapping,
     frozen: Option<Arc<Frozen>>,
     pub stats: Stats,
@@ -359,6 +360,7 @@ impl Pool {
             lanes: [Lane::Free; CODE_LANES],
             landings: Cells::new(LANDINGS, || AtomicU64::new(0), &fault),
             landed: 0,
+            pairs: Vec::new(),
             spans: io(Mapping::anonymous(CODE_LANES * CODE_SPAN, 0))?,
             frozen: None,
             stats: Stats::default(),
@@ -613,6 +615,22 @@ impl Pool {
         self.landed += 1;
     }
 
+    pub fn pair(&mut self, filter: u64, page: u64) {
+        let loading = self.index.find(filter).is_some_and(|frame| self.flags(frame) & LOADING != 0);
+        if loading && !self.pairs.contains(&(filter, page)) {
+            self.pairs.push((filter, page));
+        }
+    }
+
+    fn land_paired(&mut self, filter: u64) {
+        let mut woken = Vec::new();
+        self.pairs.retain(|(beside, page)| {
+            woken.extend((*beside == filter).then_some(*page));
+            *beside != filter
+        });
+        woken.into_iter().for_each(|page| self.land(page_token(page)));
+    }
+
     pub fn landings(&self) -> u64 {
         self.landed
     }
@@ -659,7 +677,10 @@ impl Pool {
             }
             None => false,
         };
+        let filter = page::kind(bytes) == page::KIND_FILTER;
         self.mark(at, if good { VALID | REFERENCED } else { FAILED });
+        self.stats.filter_reads += filter as u64;
+        self.land_paired(id);
     }
 
     fn set_lane(&mut self, lane: usize, to: Lane) {

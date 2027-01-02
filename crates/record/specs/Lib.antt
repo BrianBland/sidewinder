@@ -65,9 +65,6 @@ abbrev pub IsWritten : Bool → List ℕ → List ℕ → Type 0
 IsWritten true hash empty = (hash ≡ empty) → ⊥
 IsWritten false hash empty = hash ≡ empty
 
-abbrev pub same_place : Locator → Locator → Bool
-same_place it from = eqb it.base from.base && eqb it.bits from.bits
-
 -- A reader: bytes, and how far it is.
 pub record Reading : Type 0 where
   pub bytes : List ℕ

@@ -1,19 +1,61 @@
-use crate::approach::near;
-use crate::codec::{AccountValue, LOCATOR_EXTENT, LOCATOR_INLINE, LOCATOR_NONE, LOCATOR_SMALL, Locator, PAGE_SIZE, compare, decode_account, decode_word, inline_blob, key32};
-use crate::page;
+use crate::approach::{ahead, near};
+use crate::codec::{AccountValue, Home, PAGE_SIZE, compare, decode_account, decode_word, inline_blob, key32};
+use crate::filter::{self, Mark};
+use crate::page::{self, KIND_ACCOUNT, KIND_SLOT};
 use crate::pool::Index;
-use crate::segment::{Layout, Segment, fraction, first_head, head, head_key, skip};
+use crate::roster::{ACCOUNTS, Place, Roster, wrapped_end};
 use crate::store::{coded_entry, coded_search};
 use keyed::HashMap;
 use u256::U256;
 
-pub(crate) const LONGEST_CHAIN: usize = 1024;
 pub(crate) const READAHEAD: u64 = 32;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Miss {
     Need(u64),
+    Either { page: u64, filter: u64 },
+    Passed { page: u64, storage: u32, head: u64 },
     Corrupt,
+}
+
+#[derive(Clone, Copy)]
+pub struct Away {
+    pub page: u64,
+    pub filter: Option<u64>,
+}
+
+impl Away {
+    pub fn both(self) -> impl Iterator<Item = u64> {
+        [Some(self.page), self.filter].into_iter().flatten()
+    }
+}
+
+impl Miss {
+    pub fn pages(self) -> Option<Away> {
+        match self {
+            Miss::Need(page) | Miss::Passed { page, .. } => Some(Away { page, filter: None }),
+            Miss::Either { page, filter } => Some(Away { page, filter: Some(filter) }),
+            Miss::Corrupt => None,
+        }
+    }
+}
+
+pub type Sieve<'a> = Option<&'a [u8]>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Answer {
+    Entry(U256),
+    Page(U256),
+    Denied,
+}
+
+impl Answer {
+    pub fn value(self) -> U256 {
+        match self {
+            Answer::Entry(value) | Answer::Page(value) => value,
+            Answer::Denied => U256::ZERO,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -34,6 +76,7 @@ impl Reach {
 
 pub trait Pages {
     fn page(&self, id: u64) -> Result<&[u8], Miss>;
+    fn filter(&self, id: u64) -> Result<Sieve<'_>, Miss>;
     fn sound(&self) -> Result<(), Miss>;
 }
 
@@ -43,6 +86,10 @@ impl Pages for Index {
             Some(bytes) => Ok(bytes),
             None => self.sound().and(Err(Miss::Need(id))),
         }
+    }
+
+    fn filter(&self, id: u64) -> Result<Sieve<'_>, Miss> {
+        Pages::page(self, id).map(Some)
     }
 
     fn sound(&self) -> Result<(), Miss> {
@@ -58,15 +105,72 @@ impl Pages for Held {
         self.0.get(&id).map(|bytes| bytes.as_slice()).ok_or(Miss::Need(id))
     }
 
+    fn filter(&self, _id: u64) -> Result<Sieve<'_>, Miss> {
+        Ok(None)
+    }
+
     fn sound(&self) -> Result<(), Miss> {
         Ok(())
     }
 }
 
+#[inline(always)]
+pub fn head(key: &[u8; 32]) -> u64 {
+    let [a, b, c, d, e, f, g, h, ..] = *key;
+    u64::from_be_bytes([a, b, c, d, e, f, g, h])
+}
+
+pub(crate) fn head_key(head: u64) -> [u8; 32] {
+    let mut key = [0u8; 32];
+    key.iter_mut().zip(head.to_be_bytes()).for_each(|(room, byte)| *room = byte);
+    key
+}
+
+fn last_head(end: Option<&[u8; 32]>) -> u64 {
+    match end {
+        None => u64::MAX,
+        Some(end) => head(end).saturating_sub(end.iter().skip(8).all(|byte| *byte == 0) as u64),
+    }
+}
+
+pub(crate) fn kind_of(storage: u32) -> u8 {
+    if storage == ACCOUNTS { KIND_ACCOUNT } else { KIND_SLOT }
+}
+
+#[inline(always)]
+pub(crate) fn fraction(place: &Place<'_>, head: u64) -> u64 {
+    let lower = place.lower();
+    let (past, width) = (head.saturating_sub(lower), wrapped_end(place.upper()).wrapping_sub(lower));
+    if width == 0 {
+        return past;
+    }
+    let shift = width.leading_zeros();
+    ((past << shift) / ((width << shift >> 32) + 1)) << 32
+}
+
+pub(crate) fn seek(place: &Place<'_>, bytes: &[u8], key: &[u8; 32]) -> Option<(bool, usize)> {
+    let fraction = fraction(place, head(key));
+    ahead(bytes, fraction);
+    Some(page::search_near(bytes, key.get(page::skip(bytes)..)?, fraction))
+}
+
+type Found<'a> = Option<(&'a [u8], usize)>;
+
+fn word_or_zero(found: Option<Result<U256, Miss>>) -> Result<U256, Miss> {
+    found.unwrap_or(Ok(U256::ZERO))
+}
+
+fn word_of(found: Found<'_>) -> Result<U256, Miss> {
+    word_or_zero(found.map(|(bytes, index)| page::word_at(bytes, index).ok_or(Miss::Corrupt)))
+}
+
+fn beside(page: u64, miss: Miss) -> Miss {
+    if let Miss::Need(filter) = miss { Miss::Either { page, filter } } else { miss }
+}
+
 pub struct StoreRead<'a, P = Index> {
     pages: &'a P,
-    accounts: Segment,
-    small: Segment,
+    roster: &'a Roster,
 }
 
 impl<P> Clone for StoreRead<'_, P> {
@@ -77,61 +181,56 @@ impl<P> Clone for StoreRead<'_, P> {
 
 impl<P> Copy for StoreRead<'_, P> {}
 
-struct Chain<'a, P> {
-    pages: &'a P,
-    kind: u8,
-    skipped: usize,
-    next: u64,
-    left: usize,
-}
-
-impl<'a, P: Pages> Chain<'a, P> {
-    fn read(&mut self) -> Result<&'a [u8], Miss> {
-        let bytes = self.pages.page(self.next)?;
-        near(bytes);
-        self.left = self.left.checked_sub(1).ok_or(Miss::Corrupt)?;
-        if page::kind(bytes) != self.kind || page::skip(bytes) != self.skipped {
-            return Err(Miss::Corrupt);
-        }
-        self.next = page::next(bytes);
-        Ok(bytes)
-    }
-}
-
-impl<'a, P: Pages> Iterator for Chain<'a, P> {
-    type Item = Result<&'a [u8], Miss>;
-
-    fn next(&mut self) -> Option<Result<&'a [u8], Miss>> {
-        if self.next == 0 { None } else { Some(self.read()) }
-    }
-}
-
-pub(crate) fn beyond(bytes: &[u8], suffix: &[u8]) -> bool {
-    let count = page::count(bytes);
-    page::next(bytes) != 0 && (count == 0 || compare(suffix, page::key_at(bytes, count - 1)) > 0)
-}
-
 impl<'a, P: Pages> StoreRead<'a, P> {
-    pub fn new(pages: &'a P, accounts: Segment, small: Segment) -> StoreRead<'a, P> {
-        StoreRead { pages, accounts, small }
+    pub fn new(pages: &'a P, roster: &'a Roster) -> StoreRead<'a, P> {
+        StoreRead { pages, roster }
     }
 
-    fn chain(&self, kind: u8, skipped: usize, first: u64) -> Chain<'a, P> {
-        Chain { pages: self.pages, kind, skipped, next: first, left: LONGEST_CHAIN }
+    pub(crate) fn leaf(&self, storage: u32, place: &Place<'_>) -> Result<&'a [u8], Miss> {
+        let bytes = self.pages.page(place.page())?;
+        near(bytes);
+        if page::kind(bytes) == kind_of(storage) { Ok(bytes) } else { Err(Miss::Corrupt) }
     }
 
-    fn find(&self, segment: &Segment, key: &[u8; 32]) -> Result<Option<&'a [u8]>, Miss> {
-        let (id, size) = segment.home(key).ok_or(Miss::Corrupt)?;
-        let skipped = skip(size);
-        let suffix = key.get(skipped..).ok_or(Miss::Corrupt)?;
-        for bytes in self.chain(segment.kind, skipped, id) {
-            let bytes = bytes?;
-            if !beyond(bytes, suffix) {
-                let (found, index) = page::search_near(bytes, suffix, fraction(size, head(key)));
-                return Ok(found.then(|| page::value_at(bytes, index)));
-            }
+    fn find(&self, storage: u32, key: &[u8; 32]) -> Result<Found<'a>, Miss> {
+        self.find_at(storage, &self.roster.place(storage, head(key)).ok_or(Miss::Corrupt)?, key)
+    }
+
+    fn find_at(&self, storage: u32, place: &Place<'_>, key: &[u8; 32]) -> Result<Found<'a>, Miss> {
+        let bytes = self.leaf(storage, place)?;
+        let (found, index) = seek(place, bytes, key).ok_or(Miss::Corrupt)?;
+        Ok(found.then_some((bytes, index)))
+    }
+
+    pub(crate) fn lets_in(&self, place: &Place<'_>, key: &[u8; 32]) -> Result<bool, Miss> {
+        let held = place.filter().map(|page| self.pages.filter(page)).transpose()?.flatten();
+        let filter = held.map(|bytes| filter::whole(bytes).ok_or(Miss::Corrupt)).transpose()?;
+        Ok(filter.is_none_or(|bytes| Mark::of(place.depth(), key).is_in(bytes)))
+    }
+
+    fn stored(&self, storage: u32, key: &[u8; 32]) -> Result<Answer, Miss> {
+        let place = self.roster.place(storage, head(key)).ok_or(Miss::Corrupt)?;
+        match self.find_at(storage, &place, key) {
+            Err(Miss::Need(page)) if place.filter().is_some() => match self.lets_in(&place, key) {
+                Ok(true) => Err(Miss::Passed { page, storage, head: head(key) }),
+                Ok(false) => Ok(Answer::Denied),
+                Err(miss) => Err(beside(page, miss)),
+            },
+            found => word_of(found?).map(Answer::Page),
         }
-        Err(Miss::Corrupt)
+    }
+
+    fn changing(&self, storage: u32, key: &[u8; 32]) -> Result<U256, Miss> {
+        let place = self.roster.place(storage, head(key)).ok_or(Miss::Corrupt)?;
+        match (self.find_at(storage, &place, key), self.lets_in(&place, key)) {
+            (Err(Miss::Need(page)), Err(miss)) => Err(beside(page, miss)),
+            (Ok(None), Err(miss)) => Err(miss),
+            (found, _) => word_of(found?),
+        }
+    }
+
+    fn entry(&self, account_key: &[u8; 32]) -> Result<Option<&'a [u8]>, Miss> {
+        Ok(self.find(ACCOUNTS, account_key)?.map(|(bytes, index)| page::value_at(bytes, index)))
     }
 
     pub(crate) fn sound(&self) -> Result<(), Miss> {
@@ -143,161 +242,114 @@ impl<'a, P: Pages> StoreRead<'a, P> {
     }
 
     pub fn range_gaps(&self, account_key: Option<&[u8; 32]>, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64, gaps: &mut Vec<u64>) -> Result<(), Miss> {
-        let segment = match account_key {
-            None => self.accounts,
-            Some(account_key) => match self.account(account_key)? {
-                Some((_, locator)) if locator.kind == LOCATOR_EXTENT => locator.segment(),
-                Some((_, locator)) if locator.kind == LOCATOR_SMALL => {
-                    return match self.find(&self.small, account_key) {
-                        Err(Miss::Need(page)) => Ok(gaps.push(page)),
-                        found => found.map(|_| ()),
-                    };
-                }
-                Some((_, locator)) if locator.kind == LOCATOR_NONE || locator.kind == LOCATOR_INLINE => return Ok(()),
-                Some(_) => return Err(Miss::Corrupt),
-                None => return Ok(()),
+        let storage = match account_key {
+            None => ACCOUNTS,
+            Some(account_key) => match self.home(account_key)? {
+                Home::Empty | Home::Inline => return Ok(()),
+                Home::Stored(storage) => storage,
             },
         };
-        self.segment_gaps(&segment, start, end, limit, gaps)
+        self.storage_gaps(storage, start, end, limit, gaps)
     }
 
-    pub(crate) fn segment_gaps(&self, segment: &Segment, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64, gaps: &mut Vec<u64>) -> Result<(), Miss> {
-        let mut left = limit;
-        for (layout, from, to) in segment.halves(start, end).into_iter().flatten() {
-            left -= self.layout_gaps(&layout, &from, to.as_ref(), left, gaps)?;
+    pub(crate) fn storage_gaps(&self, storage: u32, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64, gaps: &mut Vec<u64>) -> Result<(), Miss> {
+        for place in self.roster.between(storage, head(start), last_head(end)).take(limit as usize) {
+            if let Err(miss) = self.leaf(storage, &place) {
+                gaps.push(miss.pages().ok_or(Miss::Corrupt)?.page);
+            }
         }
         Ok(())
     }
 
-    fn layout_gaps(&self, layout: &Layout, start: &[u8; 32], end: Option<&[u8; 32]>, limit: u64, gaps: &mut Vec<u64>) -> Result<u64, Miss> {
-        let (first, last, skipped) = (layout.bucket(start), layout.last_bucket(end), layout.skip());
-        let past = (last + 1).max(first).min(first.saturating_add(limit));
-        for bucket in first..past {
-            let bound = end.filter(|end| layout.bucket(end) == bucket);
-            for bytes in self.chain(layout.kind, skipped, layout.base + bucket) {
-                match bytes {
-                    Ok(bytes) => {
-                        if let Some(end) = bound {
-                            if !beyond(bytes, end.get(skipped..).ok_or(Miss::Corrupt)?) {
-                                break;
-                            }
-                        }
-                    }
-                    Err(Miss::Need(page)) => {
-                        gaps.push(page);
-                        break;
-                    }
-                    Err(Miss::Corrupt) => return Err(Miss::Corrupt),
-                }
-            }
-        }
-        Ok(past - first)
+    pub fn account(&self, key: &[u8; 32]) -> Result<Option<(AccountValue, Home)>, Miss> {
+        self.entry(key)?.map(|bytes| decode_account(bytes).ok_or(Miss::Corrupt)).transpose()
     }
 
-    pub fn account(&self, key: &[u8; 32]) -> Result<Option<(AccountValue, Locator)>, Miss> {
-        self.find(&self.accounts, key)?.map(|bytes| decode_account(bytes).ok_or(Miss::Corrupt)).transpose()
+    pub fn home(&self, key: &[u8; 32]) -> Result<Home, Miss> {
+        Ok(self.account(key)?.map_or(Home::Empty, |(_, home)| home))
     }
 
-    pub fn located(&self, key: &[u8; 32]) -> Result<Locator, Miss> {
-        Ok(self.account(key)?.map_or(Locator::none(), |(_, locator)| locator))
+    pub(crate) fn packed(&self, account_key: &[u8; 32]) -> Result<&'a [u8], Miss> {
+        self.entry(account_key)?.and_then(inline_blob).ok_or(Miss::Corrupt)
     }
 
-    pub(crate) fn packed(&self, kind: u8, account_key: &[u8; 32]) -> Result<&'a [u8], Miss> {
-        let home = if kind == LOCATOR_INLINE { self.accounts } else { self.small };
-        let found = match self.find(&home, account_key)? {
-            Some(bytes) if kind == LOCATOR_INLINE => inline_blob(bytes),
-            found => found,
-        };
-        found.ok_or(Miss::Corrupt)
+    fn inline_slot(&self, account_key: &[u8; 32], slot_key: &[u8; 32]) -> Result<U256, Miss> {
+        word_or_zero(coded_search(self.packed(account_key)?, slot_key).ok_or(Miss::Corrupt)?.map(|word| decode_word(word).ok_or(Miss::Corrupt)))
     }
 
-    pub fn slot(&self, locator: &Locator, account_key: &[u8; 32], slot_key: &[u8; 32]) -> Result<U256, Miss> {
+    pub fn slot(&self, home: Home, account_key: &[u8; 32], slot_key: &[u8; 32]) -> Result<Answer, Miss> {
         self.pages.sound()?;
-        let found = match locator.kind {
-            LOCATOR_NONE => None,
-            LOCATOR_SMALL | LOCATOR_INLINE => coded_search(self.packed(locator.kind, account_key)?, slot_key).ok_or(Miss::Corrupt)?,
-            LOCATOR_EXTENT => self.find(&locator.segment(), slot_key)?,
-            _ => return Err(Miss::Corrupt),
-        };
-        found.map_or(Ok(U256::ZERO), |bytes| decode_word(bytes).ok_or(Miss::Corrupt))
+        match home {
+            Home::Empty => Ok(Answer::Entry(U256::ZERO)),
+            Home::Inline => self.inline_slot(account_key, slot_key).map(Answer::Entry),
+            Home::Stored(storage) => self.stored(storage, slot_key),
+        }
     }
 
-    pub fn slot_hashed(&self, account_key: &[u8; 32], slot_key: &[u8; 32]) -> Result<U256, Miss> {
-        self.slot(&self.located(account_key)?, account_key, slot_key)
+    pub fn slot_to_change(&self, home: Home, account_key: &[u8; 32], slot_key: &[u8; 32]) -> Result<U256, Miss> {
+        self.pages.sound()?;
+        match home {
+            Home::Empty => Ok(U256::ZERO),
+            Home::Inline => self.inline_slot(account_key, slot_key),
+            Home::Stored(storage) => self.changing(storage, slot_key),
+        }
+    }
+
+    pub fn slot_hashed(&self, account_key: &[u8; 32], slot_key: &[u8; 32]) -> Result<Answer, Miss> {
+        self.slot(self.home(account_key)?, account_key, slot_key)
     }
 
     pub fn scan_storage<F: FnMut(&[u8; 32], U256) -> bool>(&self, account_key: &[u8; 32], cursor: &mut Cursor, end: Option<&[u8; 32]>, mut visit: F) -> Result<(), Miss> {
-        let locator = self.located(account_key)?;
-        match locator.kind {
-            LOCATOR_NONE => Ok(()),
-            LOCATOR_SMALL | LOCATOR_INLINE => {
-                let blob = self.packed(locator.kind, account_key)?;
-                let mut at = 0usize;
-                while at < blob.len() {
-                    let (_, key, value, next) = coded_entry(blob, at).ok_or(Miss::Corrupt)?;
-                    at = next;
-                    if compare(key, cursor.from.as_slice()) < 0 {
-                        continue;
-                    }
-                    if end.is_some_and(|end| compare(key, end.as_slice()) >= 0) {
-                        break;
-                    }
-                    if cursor.passes(&key32(key)) && !visit(&key32(key), decode_word(value).ok_or(Miss::Corrupt)?) {
-                        break;
-                    }
-                }
-                Ok(())
-            }
-            LOCATOR_EXTENT => self.scan_slots(&locator.segment(), cursor, end, visit),
-            _ => Err(Miss::Corrupt),
-        }
-    }
-
-    pub(crate) fn scan_slots<F: FnMut(&[u8; 32], U256) -> bool>(&self, extent: &Segment, cursor: &mut Cursor, end: Option<&[u8; 32]>, mut visit: F) -> Result<(), Miss> {
-        self.scan_segment(extent, cursor, end, |key, bytes, index| Ok(visit(key, page::word_at(bytes, index).ok_or(Miss::Corrupt)?)))
+        let storage = match self.home(account_key)? {
+            Home::Empty => return Ok(()),
+            Home::Stored(storage) => storage,
+            Home::Inline => return scan_packed(self.packed(account_key)?, cursor, end, visit),
+        };
+        self.scan(storage, cursor, end, |key, bytes, index| Ok(visit(key, page::word_at(bytes, index).ok_or(Miss::Corrupt)?)))
     }
 
     pub fn scan_accounts<F: FnMut(&[u8; 32], &AccountValue) -> bool>(&self, cursor: &mut Cursor, end: Option<&[u8; 32]>, mut visit: F) -> Result<(), Miss> {
-        self.scan_segment(&self.accounts, cursor, end, |key, bytes, index| Ok(visit(key, &decode_account(page::value_at(bytes, index)).ok_or(Miss::Corrupt)?.0)))
+        self.scan(ACCOUNTS, cursor, end, |key, bytes, index| Ok(visit(key, &decode_account(page::value_at(bytes, index)).ok_or(Miss::Corrupt)?.0)))
     }
 
-    pub(crate) fn scan_segment<F: FnMut(&[u8; 32], &[u8], usize) -> Result<bool, Miss>>(&self, segment: &Segment, cursor: &mut Cursor, end: Option<&[u8; 32]>, mut visit: F) -> Result<(), Miss> {
-        for (layout, from, to) in segment.halves(&cursor.from, end).into_iter().flatten() {
-            if !self.scan_layout(&layout, &from, cursor, to.as_ref(), &mut visit)? {
-                break;
+    pub(crate) fn scan<F: FnMut(&[u8; 32], &[u8], usize) -> Result<bool, Miss>>(&self, storage: u32, cursor: &mut Cursor, end: Option<&[u8; 32]>, mut visit: F) -> Result<(), Miss> {
+        let start = cursor.from;
+        for place in self.roster.between(storage, head(&start), last_head(end)) {
+            cursor.reach(&head_key(place.lower()));
+            let bytes = self.leaf(storage, &place)?;
+            let place_of = |key: &[u8; 32]| seek(&place, bytes, key).map(|(_, index)| index).ok_or(Miss::Corrupt);
+            let from = if place.lower() <= head(&start) { place_of(&start)? } else { 0 };
+            let to = match end.filter(|end| place.upper().is_none_or(|upper| head(end) < upper)) {
+                Some(end) => place_of(end)?,
+                None => page::count(bytes),
+            };
+            for index in from..to {
+                let key = page::whole_key(bytes, index, place.lower()).ok_or(Miss::Corrupt)?;
+                if cursor.passes(&key) && !visit(&key, bytes, index)? {
+                    return Ok(());
+                }
             }
         }
         Ok(())
     }
+}
 
-    fn scan_layout<F: FnMut(&[u8; 32], &[u8], usize) -> Result<bool, Miss>>(&self, layout: &Layout, start: &[u8; 32], cursor: &mut Cursor, end: Option<&[u8; 32]>, visit: &mut F) -> Result<bool, Miss> {
-        let (first, last, skipped) = (layout.bucket(start), layout.last_bucket(end), layout.skip());
-        for bucket in first..=last {
-            let lowest = first_head(layout.size, bucket).ok_or(Miss::Corrupt)?;
-            let head = if skipped > 0 { lowest } else { 0 };
-            cursor.reach(&if bucket == first { *start } else { head_key(lowest) });
-            let bound = end.filter(|end| layout.bucket(end) == bucket);
-            for bytes in self.chain(layout.kind, skipped, layout.base + bucket) {
-                let bytes = bytes?;
-                let count = page::count(bytes);
-                let from = if bucket == first { page::search(bytes, start.get(skipped..).ok_or(Miss::Corrupt)?).1 } else { 0 };
-                let to = match bound {
-                    Some(end) => page::search(bytes, end.get(skipped..).ok_or(Miss::Corrupt)?).1,
-                    None => count,
-                };
-                for index in from..to {
-                    let key = page::whole_key(bytes, index, head).ok_or(Miss::Corrupt)?;
-                    if cursor.passes(&key) && !visit(&key, bytes, index)? {
-                        return Ok(false);
-                    }
-                }
-                if to < count {
-                    break;
-                }
-            }
+fn scan_packed(blob: &[u8], cursor: &mut Cursor, end: Option<&[u8; 32]>, mut visit: impl FnMut(&[u8; 32], U256) -> bool) -> Result<(), Miss> {
+    let mut at = 0usize;
+    while at < blob.len() {
+        let (_, key, value, next) = coded_entry(blob, at).ok_or(Miss::Corrupt)?;
+        at = next;
+        if compare(key, cursor.from.as_slice()) < 0 {
+            continue;
         }
-        Ok(true)
+        if end.is_some_and(|end| compare(key, end.as_slice()) >= 0) {
+            break;
+        }
+        if cursor.passes(&key32(key)) && !visit(&key32(key), decode_word(value).ok_or(Miss::Corrupt)?) {
+            break;
+        }
     }
+    Ok(())
 }
 
 pub struct Cursor {

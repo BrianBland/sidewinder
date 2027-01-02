@@ -184,16 +184,6 @@ fn numbers_are_little_endian() {
     assert!(append(&mut out, 2, &[1u8, 1]) == 4 && out[2..5] == [1u8, 1, 0xa1]);
 }
 
-#[test]
-fn a_locator_moves_when_its_extent_does() {
-    let extent = Locator { kind: LOCATOR_EXTENT, bits: 3, base: 9, count: 100 };
-    assert!(!Locator { count: 7, ..extent }.moved(&extent));
-    assert!(Locator { bits: 4, ..extent }.moved(&extent));
-    assert!(Locator { base: 8, ..extent }.moved(&extent));
-    assert!(Locator::none().moved(&extent) && extent.moved(&Locator::none()));
-    assert!(!Locator { kind: LOCATOR_NONE, bits: 0, base: 1, count: 0 }.moved(&Locator::none()));
-}
-
 fn slot(byte: u8) -> [u8; 32] {
     let mut key = [byte / 7; 32];
     key[31] = byte;
@@ -657,14 +647,21 @@ fn a_broken_coded_blob_is_refused() {
 }
 
 #[test]
-fn oversized_inline_and_wrapping_page_are_refused() {
-    use crate::codec::{AccountValue, ENTRY_MAX, Locator, encode_entry};
-    use crate::segment::Segment;
+fn an_account_entry_names_its_home_and_nothing_else() {
+    use crate::codec::{AccountValue, ENTRY_MAX, Home, INLINE_MAX, decode_account, encode_entry, inline_blob};
 
+    let value = AccountValue { nonce: 7, balance: U256::from_u64(5), ..AccountValue::empty() };
     let mut bytes = [0u8; ENTRY_MAX];
-    assert!(encode_entry(&AccountValue::empty(), &Locator::inline(), &[1u8; ENTRY_MAX], &mut bytes).is_none());
-    let segment = Segment::new(u64::MAX, 1, page::leaf::KIND_SLOT);
-    assert!(segment.home(&[255u8; 32]).is_none());
+    for (home, blob) in [(Home::Empty, [].as_slice()), (Home::Inline, &[3u8; INLINE_MAX]), (Home::Stored(1), &[]), (Home::Stored(u32::MAX), &[])] {
+        let len = encode_entry(&value, home, blob, &mut bytes).unwrap();
+        assert_eq!(decode_account(&bytes[..len]), Some((value, home)));
+        assert_eq!(inline_blob(&bytes[..len]).unwrap_or_default(), blob);
+    }
+    for (home, blob) in [(Home::Inline, [1u8; ENTRY_MAX].as_slice()), (Home::Inline, &[]), (Home::Empty, &[1]), (Home::Stored(4), &[1])] {
+        assert!(encode_entry(&value, home, blob, &mut bytes).is_none());
+    }
+    let len = encode_entry(&value, Home::Stored(0), &[], &mut bytes).unwrap();
+    assert!(decode_account(&bytes[..len]).is_none());
 }
 
 #[test]
@@ -687,26 +684,22 @@ fn short_journals_do_not_reach_the_section_reader() {
 }
 
 #[test]
-fn allocator_rejects_bad_orders_overflow_and_truncated_extents() {
+fn a_page_number_comes_back_two_checkpoints_after_it_was_given() {
     use crate::alloc::Allocator;
-    let mut alloc = Allocator::new();
-    assert!(alloc.alloc(41).is_none());
-    alloc.next_page = u64::MAX;
-    assert!(alloc.alloc(0).is_none());
-    alloc.next_page = 9;
-    assert!(alloc.free(2, 3).is_none());
-    alloc.free(1, 3).unwrap();
-    assert!(alloc.freeze());
-    let mut bytes = Vec::new();
-    alloc.encode(&mut bytes).unwrap();
-    let mut restored = Allocator::decode(&bytes).unwrap();
-    restored.release_all().unwrap();
-    assert_eq!(restored.alloc(3), Some(1));
-    bytes[0] = 8;
-    assert!(Allocator::decode(&bytes).is_none());
-    bytes[0] = 9;
-    bytes.pop();
-    assert!(Allocator::decode(&bytes).is_none());
+    let mut alloc = Allocator::new(5, vec![3], vec![4]);
+    assert_eq!((alloc.allocated(), alloc.take(), alloc.take(), alloc.allocated()), (2, Some(3), Some(5), 4));
+    assert!(alloc.give(0).is_none() && alloc.give(6).is_none());
+    assert!(alloc.freeze() && alloc.leaving().is_empty());
+    alloc.settle();
+    assert_eq!(alloc.take(), Some(6));
+    assert!(alloc.freeze() && !alloc.freeze());
+    assert_eq!(alloc.leaving(), &[4]);
+    alloc.settle();
+    assert_eq!((alloc.take(), alloc.take()), (Some(4), Some(7)));
+    alloc.give(7).unwrap();
+    assert!(alloc.freeze() && alloc.unfreeze() && alloc.freeze() && alloc.freeze());
+    assert_eq!(alloc.leaving(), &[7]);
+    assert!(Allocator::new(1 << 32, Vec::new(), Vec::new()).take().is_none());
 }
 
 #[test]
@@ -747,20 +740,23 @@ fn a_code_entry_names_its_dictionary_wherever_it_can_be_named() {
 }
 
 #[test]
-fn checkpoint_does_not_accept_an_extent_that_wraps() {
-    use crate::alloc::Allocator;
-    use crate::manifest::{BlockInfo, decode, encode};
-    use crate::segment::Segment;
+fn a_checkpoint_gives_back_its_groups_and_fills() {
+    use crate::manifest::{BlockInfo, META_FIXED, Manifest, Shape, attach, decode, encode, overlay, shape};
     let head = BlockInfo { number: 7, hash: [1; 32], parent_hash: [2; 32] };
-    let accounts = Segment::new(1, 1, page::leaf::KIND_ACCOUNT);
-    let small = Segment::new(3, 0, page::leaf::KIND_SMALL);
-    let mut alloc = Allocator::new();
-    alloc.next_page = 4;
-    let mut bytes = Vec::new();
-    encode(&mut bytes, 1, 2, &head, (&accounts, 0), (&small, 0), 0, 1, &alloc).unwrap();
-    assert_eq!(decode(&bytes, 1, 2).unwrap().head, head);
-    bytes[96..104].fill(255);
-    assert!(decode(&bytes, 1, 2).is_none());
+    let mut meta = Vec::new();
+    encode(&mut meta, 1, 2, &Manifest { head, code_len: 64, wal_first: 3 });
+    attach(&mut meta, &Shape { groups: &[4; 12], fills: &[5; 3] }).unwrap();
+    assert!(attach(&mut meta, &Shape { groups: &[], fills: &[] }).is_none());
+    let found = decode(&meta, 1, 2).unwrap();
+    assert_eq!((found.head, found.code_len, found.wal_first), (head, 64, 3));
+    assert!(decode(&meta, 1, 3).is_none() && decode(&meta, 2, 2).is_none());
+    let parts = shape(&meta).unwrap();
+    assert_eq!((parts.groups, parts.fills), ([4u8; 12].as_slice(), [5u8; 3].as_slice()));
+    for end in 0..meta.len() {
+        assert!(shape(&meta[..end]).is_none());
+    }
+    assert_eq!(overlay(&mut meta), Some(3));
+    assert!(meta.len() == META_FIXED && shape(&meta).unwrap().groups.is_empty() && decode(&meta, 1, 2).is_some());
 }
 
 #[test]
@@ -780,34 +776,8 @@ fn short_pages_cannot_supply_a_key_or_word() {
 }
 
 #[test]
-fn a_failed_grow_does_not_leave_partial_state() {
-    use crate::alloc::Allocator;
-    use crate::cidx::table_bytes;
-    use crate::segment::{LARGEST, Segment, grow};
-
-    let mut alloc = Allocator::new();
-    alloc.next_page = u64::MAX;
-    let mut segment = Segment::new(1, 0, page::leaf::KIND_SLOT);
-    let before = segment;
-    assert!(grow(&mut segment, &mut alloc, 4, 3).is_none());
-    assert_eq!(segment, before);
-    assert!(grow(&mut segment, &mut alloc, LARGEST + 1, 3).is_none());
-    assert_eq!(segment, before);
-
-    let mut alloc = Allocator::new();
-    let a = alloc.alloc(0).unwrap();
-    let b = alloc.alloc(0).unwrap();
-    alloc.free(a, 0).unwrap();
-    assert!(alloc.freeze());
-    alloc.free(b, 0).unwrap();
-    assert!(alloc.freeze());
-    assert!(!alloc.freeze());
-    assert!(alloc.unfreeze());
-    assert!(alloc.leaving().is_empty());
-    assert!(alloc.freeze());
-    assert_eq!(alloc.leaving(), &[(a, 0)]);
-
-    assert!(table_bytes(&[(0, 48)]).is_none());
+fn a_code_index_that_is_too_small_is_refused() {
+    assert!(crate::cidx::table_bytes(&[(0, 48)]).is_none());
 }
 
 #[test]

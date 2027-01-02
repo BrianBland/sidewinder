@@ -1,0 +1,72 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use inl, inr, refl, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, ◌↔◌
+from Rattle.groups.specs use IsSpan, slot
+from native.Bits use two-pow-pos
+from native.Nat use div-div-eq-div-mul, div-le_self, div-lt_iff_lt-mul, div-mul-le_self, le-div_iff_mul-le, pow-add
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Two heads with the same bits above a directory: the same group means a slot among the group's.
+pub same-slots : (x y k : ℕ) → k ≤ 4 → x / 16 ≡ y / 16 → y % 16 % 2 ^ k ≡ 0
+    → (x / 2 ^ k ≡ y / 2 ^ k) ↔ ((y % 16 ≤ x % 16) × (x % 16 < y % 16 + 2 ^ k))
+same-slots x y zero _ above start = (λ same. omega only (same), λ in_it. omega only (in_it.0, in_it.1, above))
+same-slots x y (suc zero) _ above start =
+  (λ same. omega only (same, above, start), λ in_it. omega only (in_it.0, in_it.1, above, start))
+same-slots x y (suc (suc zero)) _ above start =
+  (λ same. omega only (same, above, start), λ in_it. omega only (in_it.0, in_it.1, above, start))
+same-slots x y (suc (suc (suc zero))) _ above start =
+  (λ same. omega only (same, above, start), λ in_it. omega only (in_it.0, in_it.1, above, start))
+same-slots x y (suc (suc (suc (suc zero)))) _ above start =
+  (λ same. omega only (same, above, start), λ in_it. omega only (in_it.0, in_it.1, above, start))
+same-slots x y (suc (suc (suc (suc (suc k))))) low _ _ = absurd (omega only (low))
+
+pub fits : (y k : ℕ) → k ≤ 4 → y % 16 % 2 ^ k ≡ 0 → y % 16 + 2 ^ k ≤ 16
+fits y zero _ start = omega
+fits y (suc zero) _ start = omega only (start)
+fits y (suc (suc zero)) _ start = omega only (start)
+fits y (suc (suc (suc zero))) _ start = omega only (start)
+fits y (suc (suc (suc (suc zero)))) _ start = omega only (start)
+fits y (suc (suc (suc (suc (suc k))))) low _ = absurd (omega only (low))
+
+same-power : (n k : ℕ) → n ≡ k → 2 ^ n ≡ 2 ^ k
+same-power n k same = ap (λ e. 2 ^ e) same
+
+pub part-of-16 : (j k : ℕ) → j + k ≡ 4 → 16 / 2 ^ j ≡ 2 ^ k
+part-of-16 zero k sum = same-power 4 k (omega only (sum))
+part-of-16 (suc zero) k sum = same-power 3 k (omega only (sum))
+part-of-16 (suc (suc zero)) k sum = same-power 2 k (omega only (sum))
+part-of-16 (suc (suc (suc zero))) k sum = same-power 1 k (omega only (sum))
+part-of-16 (suc (suc (suc (suc zero)))) k sum = same-power 0 k (omega only (sum))
+part-of-16 (suc (suc (suc (suc (suc j))))) k sum = absurd (omega only (sum))
+
+pub shifted : (head b k c : ℕ) → c ≡ b + k → head / 2 ^ c ≡ head / 2 ^ b / 2 ^ k
+shifted head b k c same =
+  ap (λ e. head / 2 ^ e) same ∙ ap (λ p. head / p) (pow-add 2 b k) ∙ sym (div-div-eq-div-mul head (2 ^ b) (2 ^ k))
+
+pub is-span : (start deep level k : ℕ) → level < 16 → deep + k ≡ 4 * level + 4 → k ≤ 4
+    → slot start level % 2 ^ k ≡ 0 → IsSpan start deep level (slot start level) (2 ^ k)
+is-span start deep level k low sum small aligned =
+  let b = 60 - 4 * level in
+  let whole : (head : ℕ) → head / 2 ^ (64 - 4 * level) ≡ head / 2 ^ b / 16 = λ head. shifted head b 4 (64 - 4 * level) (omega only (low)) in
+  let part : (head : ℕ) → head / 2 ^ (64 - deep) ≡ head / 2 ^ b / 2 ^ k = λ head. shifted head b k (64 - deep) (omega only (low, sum, small)) in
+  ( fits (start / 2 ^ b) k small aligned
+  , two-pow-pos k
+  , λ head above.
+      let upper : head / 2 ^ b / 16 ≡ start / 2 ^ b / 16 = sym (whole head) ∙ above ∙ whole start in
+      let both = same-slots (head / 2 ^ b) (start / 2 ^ b) k small upper aligned in
+      ( (λ same. both.0 (sym (part head) ∙ same ∙ part start))
+      , (λ inside. part head ∙ both.1 inside ∙ sym (part start)) ) )
+
+-- The shortest number above `last` and not above `first`.
+pub apart : (last first bits : ℕ) → last < first → first / 2 ^ bits ≢ last / 2 ^ bits
+    → (last < first / 2 ^ bits * 2 ^ bits) × (first / 2 ^ bits * 2 ^ bits ≤ first)
+apart last first bits lt differ =
+  let positive = two-pow-pos bits in
+  let most = div-mul-le_self first (2 ^ bits) in
+  let cases : (last < first / 2 ^ bits * 2 ^ bits) ⊎ (first / 2 ^ bits * 2 ^ bits ≤ last) = omega in
+  elim cases [
+    inl under ↦ (under, most)
+  | inr over ↦
+      let least : first / 2 ^ bits ≤ last / 2 ^ bits = (le-div_iff_mul-le positive).1 over in
+      let other : last / 2 ^ bits ≤ first / 2 ^ bits = (le-div_iff_mul-le positive).1 (omega only (lt, div-mul-le_self last (2 ^ bits))) in
+      absurd (differ (omega only (least, other)))
+  ]

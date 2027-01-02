@@ -1,0 +1,107 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Laying ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.page.crate.needs use leaf-lay-returns-goal, leaf-lay-returns-then-len-sub-goal
+from Rattle.page.crate.proofs.Bounds use mass-under
+from Rattle.page.crate.proofs.Edits use front-changed
+from Rattle.page.crate.proofs.Layout use length-front, length-keys, length-sizes, length-values, splice-middle, weight-is
+from Rattle.page.specs use Each, Entry, Head, Holds, front, keys, layout, mass, pair, sizes, sort, splice, values, weight, zeros
+from Rattle.page.specs.Lemmas.Shapes use length-zeros, zeros-more
+from native.List use length, length-append
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+all-taken : (head : Head) (es : List Entry) → Each head es
+    → length (keys es) + length (sizes (sort head) es) + length (values (sort head) es) ≡ weight (sort head) es
+all-taken head es each =
+    omega (length-keys head es each, length-sizes (sort head) es, length-values (sort head) es, weight-is head es each)
+
+-- The three parts of a page take the place of zeros, one after the other.
+mod _ (head : Head) (es : List Entry) (page counted one two new : List ℕ) (empty : Holds page head [])
+    (each : Each head es) (room : weight (sort head) es ≤ 4056) where
+
+  F : List ℕ
+  F = front head es
+  K : List ℕ
+  K = keys es
+  S : List ℕ
+  S = sizes (sort head) es
+  V : List ℕ
+  V = values (sort head) es
+  free : List ℕ
+  free = zeros (4056 - weight (sort head) es)
+
+  parts : (length F ≡ 40) × (length K + length S + length V ≡ weight (sort head) es)
+  unfolding F K S V
+  parts = (length-front head es empty.rest, all-taken head es each)
+
+  blank_ : page ≡ front head [] ++ (zeros (length K) ++ (zeros (length S) ++ (free ++ zeros (length V))))
+  unfolding layout free
+  blank_ =
+      let whole : 4056 - 0 ≡ length K + (length S + (4056 - weight (sort head) es + length V)) = omega (parts.1, room) in
+      empty.bytes
+        ∙ ap (λ l. front head [] ++ l) (append-nil (zeros (4056 - 0)) ∙ ap zeros whole
+          ∙ sym (zeros-more (length K) (length S + (4056 - weight (sort head) es + length V)))
+          ∙ ap (λ l. zeros (length K) ++ l) (sym (zeros-more (length S) (4056 - weight (sort head) es + length V))
+            ∙ ap (λ l. zeros (length S) ++ l) (sym (zeros-more (4056 - weight (sort head) es) (length V)))))
+
+  pub laid : (at_sizes at_values : ℕ) → at_sizes ≡ 40 + length (keys es) → at_values + length (values (sort head) es) ≡ 4096
+      → counted ≡ splice (splice page 2 (pair (length es))) 4 (pair (mass (sort head) es)) → one ≡ splice counted 40 (keys es)
+      → two ≡ splice one at_sizes (sizes (sort head) es) → new ≡ splice two at_values (values (sort head) es) → Holds new head es
+  unfolding layout F K S V free
+  laid at_sizes at_values sizes_at values_at first second third fourth =
+      let (lf, sum) = parts in
+      let zk = zeros (length K) in
+      let zs = zeros (length S) in
+      let zv = zeros (length V) in
+      let a : counted ≡ F ++ (zk ++ (zs ++ (free ++ zv))) =
+            first ∙ ap (λ p. splice (splice p 2 (pair (length es))) 4 (pair (mass (sort head) es))) blank_
+              ∙ front-changed head [] es (zk ++ (zs ++ (free ++ zv))) in
+      let b : one ≡ F ++ (K ++ (zs ++ (free ++ zv))) =
+            second ∙ ap (λ p. splice p 40 K) a
+              ∙ splice-middle F zk (zs ++ (free ++ zv)) K 40 (sym lf) (sym (length-zeros (length K))) in
+      let c : two ≡ (F ++ K) ++ (S ++ (free ++ zv)) =
+            third ∙ ap (λ p. splice p at_sizes S) (b ∙ sym (append_assoc F K (zs ++ (free ++ zv))))
+              ∙ splice-middle (F ++ K) zs (free ++ zv) S at_sizes (omega (sizes_at, lf, length-append F K)) (sym (length-zeros (length S))) in
+      let front_ = (F ++ K) ++ (S ++ free) in
+      let d : two ≡ front_ ++ (zv ++ []) =
+            c ∙ simp (append_assoc, append-nil) in
+      let here : at_values ≡ length front_ =
+            omega (values_at, lf, sum, room, length-append (F ++ K) (S ++ free), length-append F K, length-append S free,
+              length-zeros (4056 - weight (sort head) es)) in
+      record {
+        bytes = fourth ∙ ap (λ p. splice p at_values V) d ∙ splice-middle front_ zv [] V at_values here (sym (length-zeros (length V)))
+          ∙ simp (append_assoc, append-nil);
+        rest = empty.rest;
+        prefix = empty.prefix;
+        room = room;
+        each = each;
+      }
+
+pub leaf-lay-returns-then-len-sub {𝓁} : leaf-lay-returns-then-len-sub-goal {𝓁}
+leaf-lay-returns-then-len-sub known head es empty each many keys_is sizes_is values_is =
+    let all = all-taken head es each in
+    let k = ap length keys_is in let s = ap length sizes_is in let v = ap length values_is in
+    inr (refl, grind (all, k, s, v), known.end-page)
+
+pub leaf-lay-returns {𝓁} : leaf-lay-returns-goal {𝓁}
+leaf-lay-returns known head es empty each many keys_is sizes_is values_is =
+    let all = all-taken head es each in
+    let k = ap length keys_is in let s = ap length sizes_is in let v = ap length values_is in
+    let room : weight (sort head) es ≤ 4056 = grind (all, k, s, v) in
+    let under = mass-under (sort head) es in
+    let counts : known.args.entries % 65536 ≡ length es = omega (many, under, room) in
+    let holds : known.len-3.result % 65536 ≡ mass (sort head) es =
+          omega (known.len-3.ensures.value, v, length-values (sort head) es, under, room) in
+    inl (refl, laid head es known.args.page.old known.borrow-put_u16-2.new known.borrow-write.new known.borrow-write-2.new known.args.page.new
+      empty each room (40 + known.len-4.result) (4096 - known.len-5.result)
+      (omega (known.len-4.ensures.value, k)) (omega (known.len-5.ensures.value, v, all, room))
+      (known.put_u16-2.ensures.value
+        ∙ ap (λ p. splice p 4 (pair (known.len-3.result % 65536))) known.put_u16.ensures.value
+        ∙ ap (λ n. splice (splice known.args.page.old 2 (pair n)) 4 (pair (known.len-3.result % 65536))) counts
+        ∙ ap (λ n. splice (splice known.args.page.old 2 (pair (length es))) 4 (pair n)) holds)
+      (known.write.ensures.value ∙ ap (splice known.borrow-put_u16-2.new 40) keys_is)
+      (known.write-2.ensures.value ∙ ap (splice known.borrow-write.new (40 + known.len-4.result)) sizes_is)
+      (known.end-page ∙ known.write-3.ensures.value ∙ ap (splice known.borrow-write-2.new (4096 - known.len-5.result)) values_is))

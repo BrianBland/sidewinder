@@ -1,0 +1,174 @@
+#![dialect(Rust)]
+
+pub const DEEPEST: u32 = 64;
+pub const MOST_PAGES: usize = 65_535;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Leaf {
+    pub border: u64,
+    pub page: u32,
+}
+
+#[inline(always)]
+pub fn many(words: &[u32]) -> usize
+    total_if { ⊤ }
+    ensures { result ≡ specs.many words.now }
+    panics_only_if { length words.now < 1 }
+{
+    (words[0] % 65_536) as usize
+}
+
+#[inline(always)]
+pub fn depth(words: &[u32]) -> u32
+    total_if { ⊤ }
+    ensures { result ≡ specs.depth words.now }
+    panics_only_if { length words.now < 1 }
+{
+    words[0] / 65_536
+}
+
+#[inline(always)]
+pub fn filter(words: &[u32]) -> u32
+    total_if { ⊤ }
+    ensures { result ≡ specs.filter words.now }
+    panics_only_if { length words.now < 2 }
+{
+    words[1]
+}
+
+#[inline(always)]
+fn low_at(words: &[u32], many: usize, index: usize) -> u32
+    total_if { ⊤ }
+    ensures { result ≡ specs.low words.now many index }
+    panics_only_if { 65536 ≤ many ⊎ 65536 ≤ index }
+{
+    match words.get(2 + 2 * many + index) {
+        Some(low) => *low,
+        None => 0,
+    }
+}
+
+#[inline(always)]
+pub fn border_at(words: &[u32], index: usize) -> u64
+    total_if { ⊤ }
+    ensures { result ≡ specs.border words.now index }
+    panics_only_if { length words.now ≤ 2 + index ⊎ 65536 ≤ index }
+{
+    words[2 + index] as u64 * 4_294_967_296 + low_at(words, many(words), index) as u64
+}
+
+#[inline(always)]
+pub fn page_at(words: &[u32], index: usize) -> u32
+    total_if { ⊤ }
+    ensures { result ≡ specs.page words.now index }
+    panics_only_if { length words.now ≤ 2 + specs.many words.now + index ⊎ 65536 ≤ index }
+{
+    words[2 + many(words) + index]
+}
+
+#[inline(always)]
+fn reaches(words: &[u32], many: usize, index: usize, head: u64) -> bool
+    total_if { ⊤ }
+    ensures { many ≡ specs.many words.now → result ≡ leb (specs.border words.now index) head }
+    panics_only_if { length words.now ≤ 2 + index ⊎ 65536 ≤ index ⊎ 65536 ≤ many }
+{
+    let high = words[2 + index];
+    let wanted = (head >> 32) as u32;
+    if high == wanted { low_at(words, many, index) <= head as u32 } else { high < wanted }
+}
+
+#[inline(always)]
+fn guess(words: &[u32], many: usize, head: u64) -> usize
+    total_if { ⊤ }
+    ensures { (result < many) ⊎ (result ≡ 0) }
+    panics_only_if { length words.now < 1 ⊎ 65536 ≤ many }
+{
+    let depth = depth(words);
+    if depth >= DEEPEST {
+        return 0;
+    }
+    let guessed = (((head << depth) >> 32) * many as u64) >> 32;
+    if guessed < many as u64 { guessed as usize } else { many.saturating_sub(1) }
+}
+
+pub fn find(words: &[u32], head: u64) -> usize
+    total_if { ⊤ }
+    ensures holds { 1 ≤ specs.many words.now → specs.Holds words.now head result }
+    ensures only { specs.Ascending words.now → (other : ℕ) → specs.Holds words.now head other → other ≡ result }
+    panics_only_if { length words.now ≤ 1 + specs.many words.now }
+{
+    let many = many(words);
+    let mut at = guess(words, many, head);
+    'up: while at + 1 < many && reaches(words, many, at + 1, head) {
+        at += 1;
+    }
+    'down: while at > 0 && !reaches(words, many, at, head) {
+        at -= 1;
+    }
+    at
+}
+
+fn push_highs(leaves: &[Leaf], out: &mut Vec<u32>)
+    ensures { out.new ≡ out.old ++ specs.highs leaves.now }
+{
+    'highs: for leaf in leaves {
+        out.push((leaf.border >> 32) as u32);
+    }
+}
+
+fn push_pages(leaves: &[Leaf], out: &mut Vec<u32>)
+    ensures { out.new ≡ out.old ++ specs.pages leaves.now }
+{
+    'pages: for leaf in leaves {
+        out.push(leaf.page);
+    }
+}
+
+fn push_lows(leaves: &[Leaf], out: &mut Vec<u32>)
+    ensures { out.new ≡ out.old ++ specs.lows leaves.now }
+{
+    'lows: for leaf in leaves {
+        out.push(leaf.border as u32);
+    }
+}
+
+fn ascending(leaves: &[Leaf]) -> bool
+    ensures { result ≡ true → specs.Climbs leaves.now }
+{
+    let mut at = 1;
+    'climb: while at < leaves.len() {
+        if leaves[at].border <= leaves[at - 1].border {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
+fn narrow(leaves: &[Leaf]) -> bool
+    ensures { result ≡ true → specs.Zeros (specs.lows leaves.now) }
+{
+    'narrow: for leaf in leaves {
+        if leaf.border as u32 != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn encode(depth: u32, filter: u32, leaves: &[Leaf]) -> Option<Vec<u32>>
+    ensures { (words : List ℕ) → result ≡ Some words → specs.Encodes depth filter leaves.now words }
+{
+    if leaves.is_empty() || leaves.len() > MOST_PAGES || depth > DEEPEST || !ascending(leaves) {
+        return None;
+    }
+    let mut words = Vec::with_capacity(2 + 3 * leaves.len());
+    words.push(depth * 65_536 + leaves.len() as u32);
+    words.push(filter);
+    push_highs(leaves, &mut words);
+    push_pages(leaves, &mut words);
+    if !narrow(leaves) {
+        push_lows(leaves, &mut words);
+    }
+    Some(words)
+}

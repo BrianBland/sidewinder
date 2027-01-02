@@ -1,0 +1,86 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.page.specs use little, number, span, splice
+from Rattle.page.specs.Lemmas.Bytes use length-span, length-splice, span-after, span-before
+from native.List use drop, drop-drop, drop-take, length, length-append, length-take_of_le, set, take, take-append-drop
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from Rattle.page.crate.proofs.Layout use splice-middle
+
+pub outside : (b c : List ℕ) (at : ℕ) (piece : List ℕ) (from many : ℕ) → c ≡ splice b at piece → at ≤ length b
+    → (from + many ≤ at) ⊎ (at + length piece ≤ from) → span c from many ≡ span b from many
+outside b c at piece from many is fits (inl before) = ap (λ l. span l from many) is ∙ span-before b at piece from many before fits
+outside b c at piece from many is fits (inr after) = ap (λ l. span l from many) is ∙ span-after b at piece from many after fits
+
+pub same_number : (b c : List ℕ) (from to many : ℕ) → span c from many ≡ span b to many
+    → number c from many ≡ number b to many
+unfolding number
+same_number b c from to many is = ap little is
+
+pub copied : (bytes : List ℕ) (start end target many : ℕ) → end - start ≡ many → start + many ≤ length bytes
+    → take target bytes ++ (take (end - start) (drop start bytes) ++ drop (target + (end - start)) bytes)
+        ≡ splice bytes target (span bytes start many)
+unfolding splice
+copied bytes start end target many is fits =
+    let piece = span bytes start many in
+    let shape : take (end - start) (drop start bytes) ≡ piece = unfold span in ap (λ n. take n (drop start bytes)) is in
+    let long : end - start ≡ length piece = is ∙ sym (length-span bytes start many fits) in
+    ap (λ l. take target bytes ++ (l ++ drop (target + (end - start)) bytes)) shape
+      ∙ ap (λ n. take target bytes ++ (piece ++ drop (target + n) bytes)) long
+
+pub keeps : (b c : List ℕ) (at : ℕ) (piece : List ℕ) → c ≡ splice b at piece → length b ≡ 4096
+    → at + length piece ≤ 4096 → length c ≡ 4096
+keeps b c at piece is long fits = ap length is ∙ length-splice b at piece (omega (long, fits)) ∙ long
+
+-- What a range of a slice picks.
+pub picked : (b : List ℕ) (from many : ℕ) → drop from (take (from + many) b) ≡ span b from many
+unfolding span
+picked b from many =
+    let same : from + many - from ≡ many = omega in
+    drop-take from (from + many) b ∙ ap (λ n. take n (drop from b)) same
+
+pub picked_first : (b : List ℕ) (many : ℕ) → drop 0 (take many b) ≡ span b 0 many
+unfolding span
+picked_first b many = refl
+
+pub set_one : (b : List ℕ) (at x : ℕ) → at < length b → set b at x ≡ splice b at [ x ]
+unfolding splice
+set_one [] at x fits = absurd omega
+set_one (y ∷ b) zero x fits = refl
+set_one (y ∷ b) (suc at) x fits =
+    let rest : set b at x ≡ take at b ++ (x ∷ drop (at + 1) b) = set_one b at x omega in
+    let same : suc (at + 1) ≡ suc at + 1 = omega in
+    ap (λ t. y ∷ t) rest ∙ ap (λ n. y ∷ (take at b ++ (x ∷ drop n (y ∷ b)))) same
+
+-- Written over in the middle of three pieces, the other two stay.
+pub splice-within : (a m b piece : List ℕ) (at : ℕ) → at + length piece ≤ length m
+    → splice (a ++ (m ++ b)) (length a + at) piece ≡ a ++ (splice m at piece ++ b)
+unfolding splice
+splice-within a m b piece at fits =
+    let x = take at m in
+    let y = span m at (length piece) in
+    let z = drop (at + length piece) m in
+    let parts : m ≡ x ++ (y ++ z) =
+          sym (take-append-drop at m) ∙ ap (λ l. x ++ l) (unfold span in sym (take-append-drop (length piece) (drop at m))
+            ∙ ap (λ l. take (length piece) (drop at m) ++ l) (drop-drop (length piece) at m)) in
+    let whole : a ++ (m ++ b) ≡ (a ++ x) ++ (y ++ (z ++ b)) =
+          ap (λ l. a ++ (l ++ b)) parts ∙ simp append_assoc in
+    let here : length a + at ≡ length (a ++ x) = omega (length-append a x, length-take_of_le at m (omega fits)) in
+    ap (λ p. splice p (length a + at) piece) whole
+      ∙ splice-middle (a ++ x) y (z ++ b) piece (length a + at) here (sym (length-span m at (length piece) fits))
+      ∙ simp append_assoc
+
+pub span-join : (b : List ℕ) (from m n : ℕ) → span b from (m + n) ≡ span b from m ++ span b (from + m) n
+unfolding span
+span-join b from m n =
+    take-sum m n (drop from b) ∙ ap (λ l. take m (drop from b) ++ take n l) (drop-drop m from b)
+  where
+    take-sum : (m n : ℕ) (l : List ℕ) → take (m + n) l ≡ take m l ++ take n (drop m l)
+    take-sum zero n l = (let same : 0 + n ≡ n = omega in ap (λ k. take k l) same)
+    take-sum (suc m) n [] = grind
+    take-sum (suc m) n (x ∷ l) =
+        (let same : suc m + n ≡ suc (m + n) = omega in ap (λ k. take k (x ∷ l)) same) ∙ ap (λ t. x ∷ t) (take-sum m n l)
+
+pub span-drop : (b : List ℕ) (from many skip : ℕ) → drop skip (span b from many) ≡ span b (from + skip) (many - skip)
+unfolding span
+span-drop b from many skip = drop-take skip many (drop from b) ∙ ap (take (many - skip)) (drop-drop skip from b)

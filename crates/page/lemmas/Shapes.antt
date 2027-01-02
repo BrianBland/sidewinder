@@ -1,0 +1,198 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.page.specs use
+    Trimmed, constants, cut, later, lead, less, longest, opened, pack, packed_at, place_of, stored_length, unpack,
+    whole, whole_constants, zeros
+from Rattle.page.specs.Lemmas.Order use less-itself, neither_less
+from native.Bool use eqb, leb, ltb
+from native.List use drop, drop-drop, drop_of_length-le, get_elem?, length, length-append, length-drop, length-replicate, length-take, replicate, take, take_left, drop_left
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub length-zeros : (n : ℕ) → length (zeros n) ≡ n
+unfolding zeros
+length-zeros n = length-replicate n 0
+
+pub zeros-suc : (n : ℕ) → zeros (suc n) ≡ 0 ∷ zeros n
+unfolding zeros replicate
+zeros-suc n = refl
+
+pub zeros-none : zeros 0 ≡ []
+unfolding zeros replicate
+zeros-none = refl
+
+pub zeros-more : (m n : ℕ) → zeros m ++ zeros n ≡ zeros (m + n)
+zeros-more zero n = ap (λ l. l ++ zeros n) zeros-none ∙ (let same : n ≡ 0 + n = omega in ap zeros same)
+zeros-more (suc m) n =
+    let same : suc (m + n) ≡ suc m + n = omega in
+    ap (λ l. l ++ zeros n) (zeros-suc m) ∙ ap (λ l. 0 ∷ l) (zeros-more m n) ∙ sym (zeros-suc (m + n)) ∙ ap zeros same
+
+pub lead-least : (l : List ℕ) → lead l ≤ length l
+lead-least [] = omega
+lead-least (x ∷ l) = grind (lead-least l)
+
+lead-zeros : (l : List ℕ) → zeros (lead l) ++ drop (lead l) l ≡ l
+lead-zeros [] = ap (λ z. z ++ []) zeros-none
+lead-zeros (zero ∷ l) = ap (λ z. z ++ drop (lead l) l) (zeros-suc (lead l)) ∙ ap (λ t. 0 ∷ t) (lead-zeros l)
+lead-zeros (suc x ∷ l) =
+    let none : lead (suc x ∷ l) ≡ 0 = grind in
+    ap (λ n. zeros n ++ drop n (suc x ∷ l)) none ∙ ap (λ z. z ++ (suc x ∷ l)) zeros-none
+
+pub longest-fits : (l : List ℕ) → (longest l).0 + (longest l).1 ≤ length l
+longest-fits [] = omega
+longest-fits (x ∷ l) =
+    by_way (longest-fits l) (leb (longest l).1 (lead (x ∷ l))) refl
+  where
+    by_way : (longest l).0 + (longest l).1 ≤ length l → (b : Bool) → leb (longest l).1 (lead (x ∷ l)) ≡ b → (longest (x ∷ l)).0 + (longest (x ∷ l)).1 ≤ suc (length l)
+    by_way _ true is = grind (lead-least (x ∷ l))
+    by_way rest false is = grind rest
+
+abbrev Back : List ℕ → ℕ × ℕ → Type 0
+Back l at = take at.0 l ++ (zeros at.1 ++ drop (at.0 + at.1) l) ≡ l
+
+-- Nothing but zeros is taken out.
+pub longest-zeros : (l : List ℕ)
+    → take (longest l).0 l ++ (zeros (longest l).1 ++ drop ((longest l).0 + (longest l).1) l) ≡ l
+longest-zeros [] = ap (λ z. z ++ []) zeros-none
+longest-zeros (x ∷ l) = by_way (longest-zeros l) (leb (longest l).1 (lead (x ∷ l))) refl
+  where
+    by_way : Back l (longest l) → (b : Bool) → leb (longest l).1 (lead (x ∷ l)) ≡ b → Back (x ∷ l) (longest (x ∷ l))
+    by_way _ true is =
+        let at : longest (x ∷ l) ≡ (0, lead (x ∷ l)) = grind in
+        let none : 0 + lead (x ∷ l) ≡ lead (x ∷ l) = omega in
+        subst (Back (x ∷ l)) (sym at) (ap (λ n. zeros (lead (x ∷ l)) ++ drop n (x ∷ l)) none ∙ lead-zeros (x ∷ l))
+    by_way rest false is =
+        let at : longest (x ∷ l) ≡ (suc (longest l).0, (longest l).1) = grind in
+        let next : suc (longest l).0 + (longest l).1 ≡ suc ((longest l).0 + (longest l).1) = omega in
+        subst (Back (x ∷ l)) (sym at)
+          (ap (λ n. x ∷ (take (longest l).0 l ++ (zeros (longest l).1 ++ drop n (x ∷ l)))) next
+            ∙ ap (λ t. x ∷ t) rest)
+
+pub length-whole : (v : List ℕ) → length v ≤ 32 → length (whole v) ≡ 32
+length-whole v short = omega (length-append (zeros (32 - length v)) v, length-zeros (32 - length v))
+
+next-is : (o : Option ℕ) (i : ℕ) → later o ≡ some i → (j : ℕ) × (o ≡ some j) × (i ≡ suc j)
+next-is none i is = absurd grind
+next-is (some j) i is = (j, refl, grind)
+
+pub place-is : (list : List (List ℕ)) (w : List ℕ) (i : ℕ) → place_of list w ≡ some i → get_elem? list i ≡ some w
+place-is [] w i is = absurd grind
+place-is (one ∷ list) w i is = by_way (place-is list w) (less one w || less w one) refl
+  where
+    by_way : ((j : ℕ) → place_of list w ≡ some j → get_elem? list j ≡ some w) → (b : Bool) → (less one w || less w one) ≡ b
+        → get_elem? (one ∷ list) i ≡ some w
+    by_way rest false b_is =
+        let same : one ≡ w = neither_less one w (grind) (grind) in
+        let first : i ≡ 0 = grind in
+        ap (get_elem? (one ∷ list)) first ∙ ap some same
+    by_way rest true b_is =
+        let (j, o_is, next) = next-is (place_of list w) i (grind only (is, b_is)) in
+        ap (get_elem? (one ∷ list)) next ∙ rest j o_is
+
+-- And a word of the list has a place.
+pub place-found : (list : List (List ℕ)) (w : List ℕ) (i : ℕ) → get_elem? list i ≡ some w → (j : ℕ) × (place_of list w ≡ some j)
+place-found [] w i is = absurd grind
+place-found (one ∷ list) w zero is =
+    let same : one ≡ w = grind is in
+    (0, ap (λ l. cond (less one l || less l one) (later (place_of list l)) (some 0)) (sym same)
+      ∙ ap (λ b. cond (b || b) (later (place_of list one)) (some 0)) (less-itself one))
+place-found (one ∷ list) w (suc i) is = by_way (place-found list w i is) (less one w || less w one)
+  where
+    by_way : (j : ℕ) × (place_of list w ≡ some j) → (b : Bool) → (j : ℕ) × (cond b (later (place_of list w)) (some 0) ≡ some j)
+    by_way _ false = (0, refl)
+    by_way (j, rest) true = (suc j, ap later rest)
+
+-- The zeros in front of a trimmed word are those that `whole` put there.
+pub trim-whole : (v : List ℕ) → Trimmed v → drop (lead (whole v)) (whole v) ≡ v
+trim-whole v word = ap (λ n. drop n (whole v)) (front (32 - length v) v word.1) ∙ last
+  where
+    front : (n : ℕ) (v : List ℕ) → get_elem? v 0 ≢ some 0 → lead (zeros n ++ v) ≡ n + lead v
+    front zero v _ = ap (λ z. lead (z ++ v)) zeros-none ∙ omega
+    front (suc n) v differs = ap (λ z. lead (z ++ v)) (zeros-suc n) ∙ omega (front n v differs)
+    none : (v : List ℕ) → get_elem? v 0 ≢ some 0 → lead v ≡ 0
+    none [] _ = refl
+    none (zero ∷ v) differs = absurd (differs refl)
+    none (suc x ∷ v) _ = grind
+    last : drop (32 - length v + lead v) (whole v) ≡ v
+    last =
+        let long : 32 - length v + lead v ≡ length (zeros (32 - length v)) = omega (length-zeros (32 - length v), none v word.1) in
+        ap (λ n. drop n (whole v)) long ∙ drop_left (zeros (32 - length v)) v
+
+-- A word with a run of zeros taken out and put back.
+opened-cut : (v : List ℕ) (place run q r : ℕ) → place + run ≤ length v → length v ≤ 32 → run ≡ q * 8 + r + 1 → r < 8 → 2 ≤ run
+    → take place v ++ (zeros run ++ drop (place + run) v) ≡ v
+    → opened (128 + q * 32 + (length v - run)) ((r * 32 + place) ∷ (take place v ++ drop (place + run) v)) ≡ some (whole v)
+opened-cut v place run q r fits short is few some_ back =
+    let kept = length v - run in
+    let left = take place v ++ drop (place + run) v in
+    let shape = 128 + q * 32 + kept in
+    let byte = r * 32 + place in
+    let one : shape % 32 ≡ kept = omega in
+    let two : byte % 32 ≡ place = omega in
+    let three : shape / 32 % 4 * 8 + byte / 32 + 1 ≡ run = omega in
+    let no : (ltb (shape % 32) (byte % 32) || ltb 32 (shape % 32 + (shape / 32 % 4 * 8 + byte / 32 + 1))) ≡ false =
+          grind only (one, two, three, (let a : place ≤ kept = omega in a), (let b : kept + run ≤ 32 = omega in b)) in
+    let long : length (take place v) ≡ place = omega (length-take place v) in
+    let first : take (byte % 32) left ≡ take place v =
+          ap (λ n. take n left) (two ∙ sym long) ∙ take_left (take place v) (drop (place + run) v) in
+    let second : drop (byte % 32) left ≡ drop (place + run) v =
+          ap (λ n. drop n left) (two ∙ sym long) ∙ drop_left (take place v) (drop (place + run) v) in
+    let front : 32 - shape % 32 - (shape / 32 % 4 * 8 + byte / 32 + 1) ≡ 32 - length v = omega in
+    let found : opened shape (byte ∷ left) ≡ some (zeros (32 - shape % 32 - (shape / 32 % 4 * 8 + byte / 32 + 1))
+          ++ (take (byte % 32) left ++ (zeros (shape / 32 % 4 * 8 + byte / 32 + 1) ++ drop (byte % 32) left))) =
+          ap (λ b. cond b none (some (zeros (32 - shape % 32 - (shape / 32 % 4 * 8 + byte / 32 + 1))
+            ++ (take (byte % 32) left ++ (zeros (shape / 32 % 4 * 8 + byte / 32 + 1) ++ drop (byte % 32) left))))) no in
+    found
+      ∙ ap (λ n. some (zeros n ++ (take (byte % 32) left ++ (zeros (shape / 32 % 4 * 8 + byte / 32 + 1) ++ drop (byte % 32) left)))) front
+      ∙ ap (λ n. some (zeros (32 - length v) ++ (take (byte % 32) left ++ (zeros n ++ drop (byte % 32) left)))) three
+      ∙ ap (λ l. some (zeros (32 - length v) ++ (l ++ (zeros run ++ drop (byte % 32) left)))) first
+      ∙ ap (λ l. some (zeros (32 - length v) ++ (take place v ++ (zeros run ++ l)))) second
+      ∙ ap (λ l. some (zeros (32 - length v) ++ l)) back
+
+abbrev Right : List ℕ → ℕ × List ℕ → Type 0
+Right v c = (c.0 < 256) × (length c.1 ≡ stored_length c.0) × (length c.1 ≤ 32) × (unpack c.0 c.1 ≡ some (whole v))
+
+cut-right : (v : List ℕ) (place run : ℕ) → place + run ≤ length v → length v ≤ 32
+    → take place v ++ (zeros run ++ drop (place + run) v) ≡ v → Right v (cut v place run)
+unfolding unpack
+cut-right v place run fits short back = by_way (ltb run 2) refl
+  where
+    by_way : (b : Bool) → ltb run 2 ≡ b → Right v (cut v place run)
+    by_way true b_is = subst (Right v) (sym (ap (λ b. cond b (length v, v) (128 + (run - 1) / 8 * 32 + (length v - run),
+            ((run - 1) % 8 * 32 + place) ∷ (take place v ++ drop (place + run) v))) b_is))
+        (omega, grind, short, grind)
+    by_way false b_is =
+        let some_ : 2 ≤ run = grind in
+        let shape = 128 + (run - 1) / 8 * 32 + (length v - run) in
+        let bytes = ((run - 1) % 8 * 32 + place) ∷ (take place v ++ drop (place + run) v) in
+        let long : length bytes ≡ length v - run + 1 =
+              omega (length-append (take place v) (drop (place + run) v), length-take place v, length-drop (place + run) v) in
+        let same : length bytes ≡ stored_length shape =
+              (let low : shape % 32 ≡ length v - run = omega in grind only (long, low, (let a : 128 ≤ shape = omega in a))) in
+        let back_again = opened-cut v place run ((run - 1) / 8) ((run - 1) % 8) fits short omega omega some_ back in
+        subst (Right v) (sym (ap (λ b. cond b (length v, v) (shape, bytes)) b_is))
+          (omega, same, omega long, grind only (same, back_again, (let a : 128 ≤ shape = omega in a)))
+
+-- What is packed is unpacked as it was.
+pub pack-right : (v : List ℕ) → Trimmed v → Right v (pack v)
+unfolding pack unpack
+pack-right v word = by_place (place_of whole_constants (whole v)) refl
+  where
+    by_place : (o : Option ℕ) → place_of whole_constants (whole v) ≡ o → Right v (packed_at o v)
+    by_place none _ = cut-right v (longest v).0 (longest v).1 (longest-fits v) word.0 (longest-zeros v)
+    by_place (some i) is =
+        let at = place-is whole_constants (whole v) i is in
+        let few : i < 31 = at_bound whole_constants i at in
+        let past : leb (33 + i) 32 ≡ false = grind only few in
+        let under : ltb (33 + i) 128 ≡ true = grind only few in
+        let bare : stored_length (33 + i) ≡ 0 = grind only (past, under) in
+        let same : 33 + i - 33 ≡ i = omega in
+        (omega, sym bare, omega,
+          ap (λ n. cond (eqb 0 n) (cond (leb (33 + i) 32) (some (zeros (32 - (33 + i)) ++ []))
+              (cond (ltb (33 + i) 128) (get_elem? whole_constants (33 + i - 33)) none)) none) bare
+            ∙ ap (λ b. cond b (some (zeros (32 - (33 + i)) ++ [])) (cond (ltb (33 + i) 128) (get_elem? whole_constants (33 + i - 33)) none)) past
+            ∙ ap (λ b. cond b (get_elem? whole_constants (33 + i - 33)) none) under
+            ∙ ap (get_elem? whole_constants) same ∙ at)

@@ -1,19 +1,19 @@
-use crate::plan::Plan;
 use crate::{Error, from_coil};
-use coil::alloc::Allocator;
 use coil::code::last_dictionary;
-use coil::codec::push_u64;
 use crate::arena::Pages;
 use coil::io::{File, io, path, sync_directory, write_all};
-use coil::map;
+use coil::map::{self, Layout};
 use coil::packer::{Pace, Packer, SAMPLE};
-use coil::store::{META_MAGIC, put_segment};
+use coil::roster::Group;
+use coil::rosterfile::gathered;
 use coil::wal::{self, Wal};
 use coil::BlockInfo;
+use record::manifest::{self, Manifest};
 use sys::numbers::{AT_FDCWD, EINVAL, O_CLOEXEC, O_CREAT, O_DIRECT, O_RDWR, O_TRUNC};
 
 const CHECKPOINT_SEQ: u64 = 1;
 const WAL_FIRST: u64 = 1;
+pub const LSN: u64 = 1;
 
 pub enum Pagefile {
     Fresh,
@@ -75,39 +75,7 @@ impl CodeLog {
     }
 }
 
-pub fn allocator_for(next_page: u64, spare: &[(u64, u64)]) -> Option<Allocator> {
-    let mut allocator = Allocator::new();
-    allocator.next_page = next_page;
-    for &(mut base, mut pages) in spare.iter() {
-        while pages > 0 {
-            let mut order = 0u8;
-            while order < 40 && (2u64 << order) <= pages {
-                order += 1;
-            }
-            allocator.free(base, order)?;
-            base += 1u64 << order;
-            pages -= 1u64 << order;
-        }
-    }
-    allocator.release_all()?;
-    Some(allocator)
-}
-
-pub fn finalize(
-    prefix: &[u8],
-    pages: &Pages,
-    plan: &Plan,
-    head: &BlockInfo,
-    lsn: u64,
-    account_bytes: u64,
-    small_bytes: u64,
-    code_len: u64,
-    next_page: u64,
-    spare: &[(u64, u64)],
-) -> Result<(), Error> {
-    if next_page < plan.dynamic_base() {
-        return Err(Error::Plan);
-    }
+pub fn finalize(prefix: &[u8], pages: &Pages, head: &BlockInfo, mut groups: Vec<(u32, Group)>, code_len: u64) -> Result<(), Error> {
     from_coil(io(sys::file::fsync(pages.fd)))?;
     let mut stale = WAL_FIRST;
     while wal::remove_segment(prefix, stale) {
@@ -115,23 +83,14 @@ pub fn finalize(
     }
     let log = from_coil(Wal::create(prefix, WAL_FIRST, 1 << 20))?;
     drop(log);
-    let accounts = plan.accounts();
-    let small = plan.small();
-    let mut blob = Vec::new();
-    push_u64(&mut blob, META_MAGIC);
-    push_u64(&mut blob, CHECKPOINT_SEQ);
-    push_u64(&mut blob, lsn);
-    push_u64(&mut blob, head.number);
-    blob.extend_from_slice(head.hash.as_slice());
-    blob.extend_from_slice(head.parent_hash.as_slice());
-    put_segment(&mut blob, &accounts, account_bytes);
-    put_segment(&mut blob, &small, small_bytes);
-    push_u64(&mut blob, code_len);
-    push_u64(&mut blob, WAL_FIRST);
-    allocator_for(next_page, spare).ok_or(Error::Plan)?.encode(&mut blob).ok_or(Error::Plan)?;
+    groups.sort_unstable_by_key(|(storage, group)| (*storage, group.start()));
+    let roster = from_coil(gathered(groups.as_slice()))?;
+    drop(groups);
+    let mut meta = Vec::new();
+    manifest::encode(&mut meta, CHECKPOINT_SEQ, LSN, &Manifest { head: *head, code_len, wal_first: WAL_FIRST });
     let id = map::fresh_id();
-    from_coil(map::first_table(prefix, id, pages.live(), 0))?;
-    from_coil(map::first_record(prefix, id, lsn, pages.slots(), pagemap::record::WHOLE, blob.as_slice()))?;
+    from_coil(map::first_table(prefix, id, &Layout { live: pages.live(), roster: &roster }, 0))?;
+    from_coil(map::first_record(prefix, id, LSN, pages.slots(), pagemap::record::WHOLE, meta.as_slice()))?;
     from_coil(sync_directory(prefix))?;
     let bytes = map::encode_meta(id);
     let meta = truncate_file(prefix, b".meta".as_slice())?;

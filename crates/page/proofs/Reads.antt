@@ -1,0 +1,131 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some, take_next
+from Rattle.page.crate.proofs.Layout use
+    counts, each-back, key_lengths, long_page, mass-append, size-is, size-one, size-two, skips, sorts, split_at, stores, value-is, weight-is
+from Rattle.page.specs use
+    Each, Entry, Formed, Head, Holds, LaidOut, Valid, Trimmed, coded, count, digits, key_length, kind, mass, number, pack, size, sizes_at, skip, sort,
+    span, start, stored, stored_length, taken, used, value_length, weight, width
+from Rattle.page.specs.Lemmas.Shapes use pack-right
+from native.Bool use eqb
+from native.List use drop, get_elem?, length, take
+from native.Nat use mul-le-mul_left, mul-le-mul_right
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (page : List ℕ) (head : Head) (es : List Entry) (holds : Holds page head es) where
+
+  pub used-is : used page ≡ weight (sort head) es
+  used-is =
+      let n = length es in
+      let c = counts page head es holds in
+      let w : width (kind page) ≡ width (sort head) = ap width (sorts page head es holds) in
+      ap (λ m. m * (key_length page + width (kind page)) + stored page) c
+        ∙ ap (λ l. n * (l + width (kind page)) + stored page) (key_lengths page head es holds)
+        ∙ ap (λ l. n * (32 - head.skip + l) + stored page) w
+        ∙ ap (λ l. n * (32 - head.skip + width (sort head)) + l) (stores page head es holds)
+        ∙ omega (weight-is head es holds.each)
+
+  pub laid_out : LaidOut page
+  laid_out = (long_page page head es holds, omega (skips page head es holds, holds.prefix), omega (used-is, holds.room))
+
+  mod _ (i : ℕ) (it : Entry) (is : get_elem? es i ≡ some it) where
+
+    behind : List Entry
+    behind = drop (suc i) es
+
+    pub valid-is : Valid (sort head) it.1
+    valid-is =
+        let all = subst (Each head) (split_at es i is) holds.each in
+        (each-back head (take i es) (it ∷ drop (suc i) es) all).1
+
+    pub mass-part : mass (sort head) (take i es) + length (coded (sort head) it.1).1 ≤ 4056
+    mass-part = omega (ap (mass (sort head)) (split_at es i is), mass-append (sort head) (take i es) (it ∷ drop (suc i) es),
+        weight-is head es holds.each, holds.room)
+
+    places : sizes_at page ≡ 40 + length es * (32 - head.skip)
+    places = ap (λ n. 40 + n * key_length page) (counts page head es holds)
+        ∙ ap (λ l. 40 + length es * l) (key_lengths page head es holds)
+
+    size-of : (w : ℕ) → width (sort head) ≡ w → size page i ≡ number page (40 + length es * (32 - head.skip) + i * w) w
+    size-of w w_is =
+        let wide : width (kind page) ≡ w = ap width (sorts page head es holds) ∙ w_is in
+        ap (λ n. number page (sizes_at page + i * n) n) wide ∙ ap (λ a. number page (a + i * w) w) places
+
+    bytes-of : (w : ℕ) → width (sort head) ≡ w
+        → span page (40 + length es * (32 - head.skip) + i * w) w ≡ digits w (coded (sort head) it.1).0
+    bytes-of w w_is =
+        size-is page head es holds i it is (40 + length es * (32 - head.skip) + i * w) w
+            (ap (λ n. 40 + length es * (32 - head.skip) + i * n) (sym w_is)) (sym w_is)
+          ∙ ap (λ n. digits n (coded (sort head) it.1).0) w_is
+
+    length-of : value_length page i ≡ cond (eqb (sort head) 3) (stored_length (size page i)) (size page i)
+    length-of = ap (λ k. cond (eqb k 3) (stored_length (size page i)) (size page i)) (sorts page head es holds)
+
+    pub read-size : (size page i ≡ (coded (sort head) it.1).0) × (value_length page i ≡ length (coded (sort head) it.1).1)
+    read-size = by_kind (eqb (sort head) 3) refl
+      where
+        by_kind : (b : Bool) → eqb (sort head) 3 ≡ b
+            → (size page i ≡ (coded (sort head) it.1).0) × (value_length page i ≡ length (coded (sort head) it.1).1)
+        by_kind true b_is =
+            let one : width (sort head) ≡ 1 = ap (λ b. cond b 1 2) b_is in
+            let code : coded (sort head) it.1 ≡ pack it.1 = ap (λ b. cond b (pack it.1) (length it.1, it.1)) b_is in
+            let slot : sort head ≡ 3 = grind only b_is in
+            let right = pack-right it.1 (valid-is slot) in
+            let small : (coded (sort head) it.1).0 < 256 = omega (ap (λ c. c.0) code, right.0) in
+            let read : size page i ≡ (coded (sort head) it.1).0 =
+                  size-of 1 one ∙ size-one page (40 + length es * (32 - head.skip) + i * 1) (coded (sort head) it.1).0 (bytes-of 1 one) small in
+            (read, length-of ∙ ap (λ b. cond b (stored_length (size page i)) (size page i)) b_is ∙ ap stored_length (read ∙ ap (λ c. c.0) code)
+              ∙ sym right.1 ∙ ap (λ c. length c.1) (sym code))
+        by_kind false b_is =
+            let two : width (sort head) ≡ 2 = ap (λ b. cond b 1 2) b_is in
+            let code : coded (sort head) it.1 ≡ (length it.1, it.1) = ap (λ b. cond b (pack it.1) (length it.1, it.1)) b_is in
+            let same : (coded (sort head) it.1).0 ≡ length (coded (sort head) it.1).1 =
+                  ap (λ c. c.0) code ∙ ap (λ c. length c.1) (sym code) in
+            let small : (coded (sort head) it.1).0 < 65536 = omega (same, mass-part) in
+            let read : size page i ≡ (coded (sort head) it.1).0 =
+                  size-of 2 two ∙ size-two page (40 + length es * (32 - head.skip) + i * 2) (coded (sort head) it.1).0 (bytes-of 2 two) small in
+            (read, length-of ∙ ap (λ b. cond b (stored_length (size page i)) (size page i)) b_is ∙ read ∙ same)
+
+  -- What the values before one take.
+  pub taken-is : (i : ℕ) → i ≤ length es → taken page i ≡ mass (sort head) (take i es)
+  taken-is zero _ = refl
+  taken-is (suc i) fits =
+      let (it, is) = has_some es i (omega fits) in
+      let next : take (suc i) es ≡ take i es ++ (it ∷ []) =
+            (let one : i + 1 ≡ suc i = omega in ap (λ n. take n es) (sym one)) ∙ take_next es i is in
+      omega (taken-is i (omega fits), (read-size i it is).1, ap (mass (sort head)) next,
+        mass-append (sort head) (take i es) (it ∷ []))
+
+-- A value's bytes, given the place where it ends.
+pub stored-is : (page : List ℕ) (head : Head) (es : List Entry) → Holds page head es → (i : ℕ) (it : Entry)
+    → get_elem? es i ≡ some it → (taken page i + value_length page i ≤ 4056)
+      × ((at many : ℕ) → many ≡ value_length page i → at + many + taken page i ≡ 4096
+        → span page at many ≡ (coded (sort head) it.1).1)
+stored-is page head es holds i it is =
+    let before = taken-is page head es holds i (omega (at_bound es i is)) in
+    let long = (read-size page head es holds i it is).1 in
+    (omega (before, long, mass-part page head es holds i it is),
+     λ at many many_is ends. value-is page head es holds i it is at many (omega (ends, before)) (many_is ∙ long))
+
+pub reached : (page : List ℕ) (i : ℕ) → Formed page → i < count page
+    → LaidOut page × (taken page i + value_length page i ≤ 4056)
+reached page i (head, es, holds) below =
+    let (it, is) = has_some es i (omega (below, counts page head es holds)) in
+    (laid_out page head es holds, (stored-is page head es holds i it is).0)
+
+-- Where the keys and the sizes of a page are.
+pub inside_page : (page : List ℕ) (i : ℕ) → LaidOut page → i < count page
+    → (27 ≤ key_length page) × (start page i + key_length page ≤ sizes_at page) × (sizes_at page ≤ 4096)
+      × (sizes_at page + i * width (kind page) + width (kind page) ≤ 4096) × (i < 4096)
+inside_page page i laid below =
+    let n = count page in
+    let w = width (kind page) in
+    let k = key_length page in
+    let long : 27 ≤ k = omega laid.1 in
+    let keys_ : suc i * k ≤ n * k = mul-le-mul_right k below in
+    let sizes_ : suc i * w ≤ n * w = mul-le-mul_right w below in
+    let most : n * 27 ≤ n * k = mul-le-mul_left n long in
+    (long, omega keys_, omega laid.2, omega (laid.2, sizes_), omega (laid.2, most, below))

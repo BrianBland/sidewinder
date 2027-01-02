@@ -35,4 +35,4 @@ pub use reseal::{forget_account, reseal_changes, retreat_changes};
 pub use scrub::{ScrubFinding, Scrubber};
 pub use tail::{AccountProof, BlockChanges, Fault, Layer, SlotProof, Tail, TailReader, UndoneChanges, View};
 pub use warmth::{root_touches, Touch, Warmth};
-pub use verify::{verify_storage_roots, RelaidCheck, StorageMismatch};
+pub use verify::{verify_storage_roots, StorageMismatch};

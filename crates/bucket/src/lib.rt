@@ -1,8 +1,0 @@
-#![dialect(Rust)]
-#![never_panics]
-
-pub mod size;
-#[cfg(test)]
-mod tests;
-#[cfg(test)]
-mod vectors;

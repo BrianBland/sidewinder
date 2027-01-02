@@ -1,0 +1,171 @@
+#![dialect(Rust)]
+
+use crate::bytes::{get_u64, put_u64, write};
+use crate::leaf::{KIND_FILTER, PAGE_SIZE, count, head_at, init, key_at, skip};
+
+const AT_LIMIT: usize = 40;
+const FIRST: usize = 64;
+const BLOCKS: usize = 64;
+const BLOCK_BYTES: usize = 63;
+const FIRST_BIT: usize = 512;
+const BLOCK_BITS: usize = 504;
+const HALF_LIT: u64 = 16_128;
+
+fn block_of(depth: u32, head: u64) -> usize
+    ensures { (result ≡ specs.block_of depth head) × (result < 64) }
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+{
+    if depth >= 64 { 0 } else { ((head << depth) >> 58) as usize }
+}
+
+pub fn word(key: &[u8]) -> u64
+    ensures { result ≡ specs.last_word key.now }
+    total_if { ⊤ }
+    panics_only_if { length key.now < 8 }
+{
+    get_u64(key, key.len() - 8)
+}
+
+fn spot(block: usize, piece: u64) -> usize
+    ensures { result ≡ specs.spot block piece }
+    total_if { ⊤ }
+    panics_only_if { 64 ≤ block }
+{
+    FIRST_BIT + BLOCK_BITS * block + ((piece % 65536) as usize * BLOCK_BITS) / 65536
+}
+
+fn lit(page: &[u8], bit: usize) -> bool
+    ensures { result ≡ specs.lit page.now bit }
+    total_if { ⊤ }
+    panics_only_if { 8 * length page.now ≤ bit }
+{
+    page[bit / 8] & (1u8 << (bit % 8)) != 0
+}
+
+fn light(page: &mut [u8], bit: usize)
+    ensures size { length page.new ≡ length page.old }
+    ensures set { specs.lit page.new bit ≡ true }
+    ensures rest { (other : ℕ) → other ≢ bit → specs.lit page.new other ≡ specs.lit page.old other }
+    total_if { ⊤ }
+    panics_only_if { 8 * length page.old ≤ bit }
+{
+    let held = page[bit / 8];
+    page[bit / 8] = held | (1u8 << (bit % 8));
+}
+
+pub fn blank(page: &mut [u8], id: u64)
+    ensures size { length page.new ≡ length page.old }
+    total_if { ⊤ }
+    panics_only_if { length page.old < 32 }
+{
+    init(page, KIND_FILTER, 0, id);
+}
+
+pub fn holds(page: &[u8], depth: u32, head: u64, word: u64) -> bool
+    ensures {
+        (result ≡ true → specs.Knows page.now (specs.block_of depth head) word)
+        × (specs.Knows page.now (specs.block_of depth head) word → result ≡ true)
+    }
+    total_if { ⊤ }
+    panics_only_if { length page.now < 4096 }
+{
+    let block = block_of(depth, head);
+    lit(page, spot(block, word)) && lit(page, spot(block, word >> 16)) && lit(page, spot(block, word >> 32)) && lit(page, spot(block, word >> 48))
+}
+
+pub fn admit(page: &mut [u8], depth: u32, head: u64, word: u64)
+    ensures size { length page.new ≡ length page.old }
+    ensures held { specs.Knows page.new (specs.block_of depth head) word }
+    ensures kept { (bit : ℕ) → specs.lit page.old bit ≡ true → specs.lit page.new bit ≡ true }
+    total_if { ⊤ }
+    panics_only_if { length page.old < 4096 }
+{
+    let block = block_of(depth, head);
+    light(page, spot(block, word));
+    light(page, spot(block, word >> 16));
+    light(page, spot(block, word >> 32));
+    light(page, spot(block, word >> 48));
+}
+
+pub fn half(page: &mut [u8], whole: &[u8], high: usize, id: u64)
+    ensures size { length page.new ≡ length page.old }
+    ensures kept {
+        (depth head word : ℕ) → depth < 64 → head < 2 ^ 64 → specs.side_of depth head ≡ high
+        → specs.Knows whole.now (specs.block_of depth head) word → specs.Knows page.new (specs.block_of (depth + 1) head) word
+    }
+    total_if { ⊤ }
+    panics_only_if { length page.old < 4096 ⊎ length whole.now < 4096 ⊎ 2 ≤ high }
+{
+    init(page, KIND_FILTER, 0, id);
+    put_u64(page, AT_LIMIT, HALF_LIT);
+    let mut block = 0usize;
+    'blocks: while block < BLOCKS {
+        let from = FIRST + BLOCK_BYTES * (high * (BLOCKS / 2) + block / 2);
+        write(page, FIRST + BLOCK_BYTES * block, &whole[from..from + BLOCK_BYTES]);
+        block += 1;
+    }
+}
+
+fn whole_head(data: &[u8], index: usize, lower: u64) -> u64
+    ensures { result ≡ specs.head_of data.now index lower }
+    total_if { ⊤ }
+    panics_only_if { ¬ (specs.LaidOut data.now × index < specs.count data.now) }
+{
+    let own = head_at(data, index);
+    let skipped = 8 * skip(data) as u32;
+    if skipped == 0 {
+        return own;
+    }
+    let rest = 1u64 << (64 - skipped);
+    lower / rest * rest + (own >> skipped)
+}
+
+pub fn take_in(page: &mut [u8], depth: u32, data: &[u8], lower: u64)
+    ensures size { length page.new ≡ length page.old }
+    ensures all {
+        (index : ℕ) → index < specs.count data.now
+        → specs.Knows page.new (specs.block_of depth (specs.head_of data.now index lower)) (specs.last_word (specs.key data.now index))
+    }
+    ensures kept { (bit : ℕ) → specs.lit page.old bit ≡ true → specs.lit page.new bit ≡ true }
+    total_if { ⊤ }
+    panics_only_if { length page.old < 4096 ⊎ ¬ (specs.LaidOut data.now) }
+{
+    let keys = count(data);
+    let mut index = 0usize;
+    'keys: while index < keys {
+        admit(page, depth, whole_head(data, index, lower), word(key_at(data, index)));
+        index += 1;
+    }
+}
+
+pub fn lit_bits(page: &[u8]) -> u64
+    total_if { ⊤ }
+    panics_only_if { length page.now < 4096 }
+{
+    let mut total = 0u64;
+    let mut at = FIRST;
+    'words: while at < PAGE_SIZE {
+        total = total.wrapping_add(get_u64(page, at).count_ones() as u64);
+        at += 8;
+    }
+    total
+}
+
+pub fn is_crowded(page: &[u8]) -> bool
+    total_if { ⊤ }
+    panics_only_if { length page.now < 4096 }
+{
+    lit_bits(page) > get_u64(page, AT_LIMIT)
+}
+
+pub fn finish(page: &mut [u8])
+    ensures size { length page.new ≡ length page.old }
+    ensures kept { (block word : ℕ) → specs.Knows page.old block word → specs.Knows page.new block word }
+    total_if { ⊤ }
+    panics_only_if { length page.old < 4096 }
+{
+    let bits = lit_bits(page) % 65536;
+    let limit = bits + bits / 4;
+    put_u64(page, AT_LIMIT, if limit < HALF_LIT { HALF_LIT } else { limit });
+}

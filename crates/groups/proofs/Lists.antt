@@ -1,0 +1,223 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    List, Some, [], drop, inl, inr, length, refl, take, ℕ, ◌+◌, ◌++◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.groups.specs use
+    Ascending, Climbs, Encodes, Holds, IsRun, Part, Parts, Running, Under, border, border_of, borders, depth, head_of, heads, highs, joined, lows,
+    many, page, pages, reach, weight
+from Rattle.groups.types use cuts-Entry as Entry, words-Leaf as Leaf
+from native.List use drop-drop, drop_of_length-le, elements, get_elem?, get_or, get_or-append, get_or-append_right,
+    length-append, length-drop, length-take_of_le, lengths, take-append-drop
+from std.List use append-nil
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub reach-next : (entries : List Entry) (i : ℕ) (entry : Entry) → get_elem? entries i ≡ Some entry
+    → reach entries (i + 1) ≡ reach entries i + entry.bytes
+reach-next [] _ _ found = grind
+reach-next (x ∷ xs) zero entry found = grind
+reach-next (x ∷ xs) (suc i) entry found = grind (reach-next xs i entry found)
+
+pub head-at : (entries : List Entry) (i : ℕ) (entry : Entry) → get_elem? entries i ≡ Some entry
+    → head_of entries i ≡ entry.head
+head-at [] _ _ found = grind
+head-at (x ∷ xs) zero entry found = grind
+head-at (x ∷ xs) (suc i) entry found = grind (head-at xs i entry found)
+
+pub border-at : (leaves : List Leaf) (i : ℕ) (leaf : Leaf) → get_elem? leaves i ≡ Some leaf
+    → border_of leaves i ≡ leaf.border
+border-at [] _ _ found = grind
+border-at (x ∷ xs) zero leaf found = grind
+border-at (x ∷ xs) (suc i) leaf found = grind (border-at xs i leaf found)
+
+pub border-take : (leaves : List Leaf) (i j : ℕ) → j < i → border_of (take i leaves) j ≡ border_of leaves j
+border-take [] i j lt = grind
+border-take (x ∷ xs) zero j lt = grind
+border-take (x ∷ xs) (suc i) zero lt = grind
+border-take (x ∷ xs) (suc i) (suc j) lt = grind (border-take xs i j (omega only (lt)))
+
+-- Parts that follow one another and reach the end are the whole list.
+pub joined-whole : (entries : List Entry) (from : ℕ) (ends : List ℕ) → 1 ≤ length ends
+    → get_or ends (length ends - 1) 0 ≡ length entries
+    → ((k : ℕ) → k < length ends → get_or (from ∷ ends) k 0 ≤ get_or ends k 0)
+    → joined entries from ends ≡ drop from entries
+joined-whole entries from [] some _ _ = absurd (omega only (some))
+joined-whole entries from (end ∷ []) _ last order =
+  let first : from ≤ end = order 0 omega in
+  let much : length (drop from entries) ≤ end - from = grind only (length-drop from entries, last) in
+  let gone : drop (end - from) (drop from entries) ≡ [] = drop_of_length-le (drop from entries) much in
+  ap (λ tail. take (end - from) (drop from entries) ++ tail) (sym gone) ∙ take-append-drop (end - from) (drop from entries)
+joined-whole entries from (end ∷ next ∷ rest) _ last order =
+  let first : from ≤ end = order 0 omega in
+  let index : suc (length rest) ≡ length (end ∷ next ∷ rest) - 1 = omega in
+  let outer : get_or (next ∷ rest) (length rest) 0 ≡ length entries = ap (λ m. get_or (end ∷ next ∷ rest) m 0) index ∙ last in
+  let short : length (next ∷ rest) - 1 ≡ length rest = omega in
+  let inner = joined-whole entries end (next ∷ rest) omega (ap (λ m. get_or (next ∷ rest) m 0) short ∙ outer) (λ k lt. order (suc k) (omega only (lt))) in
+  let sum : from + (end - from) ≡ end = omega only (first) in
+  let again : drop (end - from) (drop from entries) ≡ drop end entries =
+        drop-drop (end - from) from entries ∙ ap (λ n. drop n entries) sum in
+  ap (λ tail. take (end - from) (drop from entries) ++ tail) (inner ∙ sym again)
+    ∙ take-append-drop (end - from) (drop from entries)
+
+-- The words of a list of pages.
+pub high-of : (leaves : List Leaf) (i : ℕ) → get_or (highs leaves) i 0 ≡ border_of leaves i / 4294967296 % 4294967296
+high-of [] _ = grind
+high-of (x ∷ xs) zero = grind
+high-of (x ∷ xs) (suc i) = grind (high-of xs i)
+
+pub low-of : (leaves : List Leaf) (i : ℕ) → get_or (lows leaves) i 0 ≡ border_of leaves i % 4294967296
+low-of [] _ = grind
+low-of (x ∷ xs) zero = grind
+low-of (x ∷ xs) (suc i) = grind (low-of xs i)
+
+pub length-highs : (leaves : List Leaf) → length (highs leaves) ≡ length leaves
+length-highs [] = refl
+length-highs (x ∷ xs) = ap suc (length-highs xs)
+
+pub length-lows : (leaves : List Leaf) → length (lows leaves) ≡ length leaves
+length-lows [] = refl
+length-lows (x ∷ xs) = ap suc (length-lows xs)
+
+pub length-pages : (leaves : List Leaf) → length (pages leaves) ≡ length leaves
+length-pages [] = refl
+length-pages (x ∷ xs) = ap suc (length-pages xs)
+
+pub border-small : (leaves : List Leaf) (i : ℕ)
+    → ((index : ℕ) (leaf : Leaf) → get_elem? leaves index ≡ Some leaf → leaf.border < 2 ^ 64)
+    → border_of leaves i < 2 ^ 64
+border-small [] _ _ = grind
+border-small (x ∷ xs) zero small = small 0 x refl
+border-small (x ∷ xs) (suc i) small = border-small xs i (λ index leaf found. small (suc index) leaf found)
+
+pub encoded : (deep own : ℕ) (leaves : List Leaf) (tail words : List ℕ) → deep ≤ 64 → 1 ≤ length leaves → length leaves ≤ 65535
+    → ((index : ℕ) (leaf : Leaf) → get_elem? leaves index ≡ Some leaf → leaf.border < 2 ^ 64)
+    → Climbs leaves → ((i : ℕ) → get_or tail i 0 ≡ get_or (lows leaves) i 0)
+    → words ≡ (deep * 65536 + length leaves) ∷ own ∷ (highs leaves ++ (pages leaves ++ tail)) → Encodes deep own leaves words
+encoded deep own leaves tail words low some most small climbs rest same =
+  let count : many words ≡ length leaves = grind only (same, most) in
+  let level : depth words ≡ deep = grind only (same, most) in
+  let high : (i : ℕ) → i < length leaves → get_or words (2 + i) 0 ≡ get_or (highs leaves) i 0 =
+        λ i lt. grind only (same, lt, length-highs leaves, get_or-append (highs leaves) (pages leaves ++ tail) 0 i) in
+  let after : (i : ℕ) → get_or words (2 + length leaves + i) 0 ≡ get_or (pages leaves ++ tail) i 0 =
+        λ i. grind only (same, length-highs leaves, get_or-append_right (highs leaves) (pages leaves ++ tail) 0 (length leaves + i)) in
+  let page_is : (i : ℕ) → i < length leaves → page words i ≡ get_or (pages leaves) i 0 =
+        λ i lt. grind only (after i, count, lt, length-pages leaves, get_or-append (pages leaves) tail 0 i) in
+  let low_is : (i : ℕ) → get_or words (2 + 2 * length leaves + i) 0 ≡ border_of leaves i % 4294967296 =
+        λ i. grind only (after (length leaves + i), length-pages leaves, rest i, low-of leaves i,
+          get_or-append_right (pages leaves) tail 0 (length leaves + i)) in
+  let border_is : (i : ℕ) → i < length leaves → border words i ≡ border_of leaves i =
+        λ i lt. grind only (high i lt, high-of leaves i, low_is i, count, border-small leaves i small) in
+  ( count, omega only (count, some), level, grind only (same)
+  , (λ i lt. grind only (border_is i (omega only (lt, count)), border_is (i + 1) (omega only (lt, count)), climbs i (omega only (lt, count))))
+  , (λ i lt. (border_is i lt, page_is i lt)) )
+
+-- One more part at the end.
+pub start-kept : (ends : List ℕ) (from at k : ℕ) → k ≤ length ends
+    → get_or (from ∷ (ends ++ [ at ])) k 0 ≡ get_or (from ∷ ends) k 0
+start-kept ends from at zero le = refl
+start-kept ends from at (suc k) le = get_or-append ends [ at ] 0 k le
+
+pub end-kept : (ends : List ℕ) (at k : ℕ) → k < length ends → get_or (ends ++ [ at ]) k 0 ≡ get_or ends k 0
+end-kept ends at k lt = get_or-append ends [ at ] 0 k lt
+
+pub end-new : (ends : List ℕ) (at : ℕ) → get_or (ends ++ [ at ]) (length ends) 0 ≡ at
+end-new ends at = grind (get_or-append_right ends [ at ] 0 (length ends))
+
+pub parts-more : (entries : List Entry) (limit at : ℕ) (ends : List ℕ)
+    → ((k : ℕ) → k < length ends → Part entries limit (get_or (0 ∷ ends) k 0) (get_or ends k 0))
+    → Part entries limit (get_or (0 ∷ ends) (length ends) 0) at
+    → (k : ℕ) → k < length (ends ++ [ at ])
+    → Part entries limit (get_or (0 ∷ (ends ++ [ at ])) k 0) (get_or (ends ++ [ at ]) k 0)
+parts-more entries limit at ends before new k lt =
+  let size : length (ends ++ [ at ]) ≡ length ends + 1 = length-append ends [ at ] in
+  let cases : (k < length ends) ⊎ (k ≡ length ends) = omega only (lt, size) in
+  elim cases [
+    inl old ↦ subst (λ e. Part entries limit (get_or (0 ∷ (ends ++ [ at ])) k 0) e) (sym (end-kept ends at k old))
+      (subst (λ s. Part entries limit s (get_or ends k 0)) (sym (start-kept ends 0 at k (omega only (old)))) (before k old))
+  | inr last ↦ subst (λ n. Part entries limit (get_or (0 ∷ (ends ++ [ at ])) n 0) (get_or (ends ++ [ at ]) n 0)) (sym last)
+      (subst (λ e. Part entries limit (get_or (0 ∷ (ends ++ [ at ])) (length ends) 0) e) (sym (end-new ends at))
+        (subst (λ s. Part entries limit s at) (sym (start-kept ends 0 at (length ends) omega)) new))
+  ]
+
+pub closes : (entries : List Entry) (limit : ℕ) (ends : List ℕ) (at used : ℕ) → Running entries limit ends at used
+    → 0 < at → Part entries limit (get_or (0 ∷ ends) (length ends) 0) at
+closes entries limit ends at used (inside, light, whole, past, sum, _) some =
+  let begun : get_or (0 ∷ ends) (length ends) 0 < at = elim past [ inl none ↦ absurd (omega only (none.0, some)) | inr it ↦ it ] in
+  (begun, inside, omega only (sum, light), whole)
+
+pub parts-closed : (entries : List Entry) (limit : ℕ) (ends : List ℕ) (at used : ℕ) → Running entries limit ends at used
+    → 0 < length entries → length entries ≤ at → Parts entries limit (ends ++ [ at ])
+parts-closed entries limit ends at used running some past =
+  let size : length (ends ++ [ at ]) ≡ length ends + 1 = length-append ends [ at ] in
+  let last : length (ends ++ [ at ]) - 1 ≡ length ends = omega only (size) in
+  ( omega only (size)
+  , ap (λ n. get_or (ends ++ [ at ]) n 0) last ∙ end-new ends at ∙ omega only (past, running.0)
+  , parts-more entries limit at ends running.5 (closes entries limit ends at used running (omega only (some, past))) )
+
+pub runs-on : (entries : List Entry) (limit : ℕ) (ends : List ℕ) (at used end bytes : ℕ)
+    → Running entries limit ends at used → IsRun entries at limit end bytes → bytes ≤ limit - used
+    → Running entries limit ends end (used + bytes)
+runs-on entries limit ends at used end bytes (inside, light, _, past, sum, each) (on, room, _, more, whole) fits =
+  let begun : get_or (0 ∷ ends) (length ends) 0 < end =
+        elim past [
+          inl none ↦ subst (λ n. get_or (0 ∷ ends) n 0 < end) (sym none.1) (omega only (on))
+        | inr it ↦ omega only (it, on)
+        ] in
+  (room, omega only (fits, light), whole, inr begun, omega only (sum, more), each)
+
+pub runs-anew : (entries : List Entry) (limit : ℕ) (ends : List ℕ) (at used end bytes : ℕ)
+    → Running entries limit ends at used → IsRun entries at limit end bytes → limit - used < bytes
+    → Running entries limit (ends ++ [ at ]) end (0 + bytes)
+runs-anew entries limit ends at used end bytes running (on, room, under, more, whole) over =
+  let some : 0 < at =
+        elim running.3 [
+          inl none ↦ absurd (omega only (running.4, none.0, over, under, ap (reach entries) none.0))
+        | inr it ↦ omega only (it)
+        ] in
+  let size : length (ends ++ [ at ]) ≡ length ends + 1 = length-append ends [ at ] in
+  let last : get_or (0 ∷ (ends ++ [ at ])) (length (ends ++ [ at ])) 0 ≡ at =
+        ap (λ n. get_or (0 ∷ (ends ++ [ at ])) n 0) {y = suc (length ends)} (omega only (size)) ∙ end-new ends at in
+  ( room, omega only (under), whole, inr (subst (λ n. n < end) (sym last) on)
+  , subst (λ n. reach entries end ≡ reach entries n + (0 + bytes)) (sym last) (omega only (more))
+  , parts-more entries limit at ends running.5 (closes entries limit ends at used running some) )
+
+pub parts-whole : (entries : List Entry) (limit : ℕ) (ends : List ℕ) → Parts entries limit ends → joined entries 0 ends ≡ entries
+parts-whole entries limit ends (some, last, each) = joined-whole entries 0 ends some last (λ k lt. omega only ((each k lt).0))
+
+-- Borders that ascend: a head lies in one page only.
+pub climb : (f : ℕ → ℕ) (n : ℕ) → ((i : ℕ) → i + 1 < n → f i < f (i + 1)) → (i k : ℕ) → i + suc k < n → f i < f (i + suc k)
+climb f n up i zero lt = up i lt
+climb f n up i (suc k) lt =
+  let before = climb f n up i k (omega only (lt)) in
+  let next : f (i + suc k) < f (i + suc k + 1) = up (i + suc k) (omega only (lt)) in
+  let same : i + suc k + 1 ≡ i + suc (suc k) = omega in
+  omega only (before, subst (λ m. f (i + suc k) < f m) same next)
+
+pub before-not : (words : List ℕ) (head i j : ℕ) → Ascending words → Holds words head i → Holds words head j → ¬ (i < j)
+before-not words head i j up (_, _, above) (inside, reached, _) lt =
+  let next : head < border words (i + 1) = elim above [ inl last ↦ absurd (omega only (last, inside, lt)) | inr it ↦ it ] in
+  let under : border words j ≤ head = elim reached [ inl none ↦ absurd (omega only (none, lt)) | inr it ↦ it ] in
+  let cases : (i + 1 ≡ j) ⊎ (i + 1 < j) = omega only (lt) in
+  elim cases [
+    inl same ↦ omega only (next, subst (λ m. border words m ≤ head) (sym same) under)
+  | inr far ↦
+      let split : i + 1 + suc (j - (i + 2)) ≡ j = omega only (far) in
+      let less = climb (border words) (many words) up (i + 1) (j - (i + 2)) (omega only (split, inside)) in
+      omega only (next, under, subst (λ m. border words (i + 1) < border words m) split less)
+  ]
+
+pub holds-once : (words : List ℕ) (head i j : ℕ) → Ascending words → Holds words head i → Holds words head j → i ≡ j
+holds-once words head i j up at other =
+  let left = before-not words head i j up at other in
+  let right = before-not words head j i up other at in
+  let cases : (i < j) ⊎ (j < i) ⊎ (i ≡ j) = omega in
+  elim cases [ inl lt ↦ absurd (left lt) | inr more ↦ elim more [ inl gt ↦ absurd (right gt) | inr same ↦ same ] ]
+
+pub under-next : (leaves : List Leaf) (head at : ℕ) → at < length leaves → Under head (take at leaves) → border_of leaves at < head
+    → Under head (take (at + 1) leaves)
+under-next leaves head at lt before here i below =
+  let size : length (take (at + 1) leaves) ≡ at + 1 = length-take_of_le (at + 1) leaves (omega only (lt)) in
+  let small : length (take at leaves) ≡ at = length-take_of_le at leaves (omega only (lt)) in
+  let cases : (i < at) ⊎ (i ≡ at) = omega only (below, size) in
+  elim cases [
+    inl old ↦ rw (border-take leaves (at + 1) i (omega only (old))) (rw (border-take leaves at i old) at (before i (omega only (old, small))))
+  | inr same ↦ rw (border-take leaves (at + 1) i (omega only (same))) (subst (λ n. border_of leaves n < head) (sym same) here)
+  ]

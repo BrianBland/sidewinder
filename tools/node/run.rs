@@ -100,9 +100,6 @@ pub fn report_engine() {
 
 pub const STOP_SIGNALS: [u32; 2] = [sysraw::signal::SIGINT, sysraw::signal::SIGTERM];
 
-const ACCOUNTS_IN_A_BUCKET: usize = 16;
-const FEWEST_BITS: u8 = 4;
-
 pub const CODE_CACHE: usize = 512 << 20;
 
 pub const MERGE_BREATH: std::time::Duration = std::time::Duration::from_millis(1);
@@ -165,7 +162,6 @@ pub struct CoilRun {
     pub beside: Option<Arc<follow::Beside>>,
     pub idle_roots: Option<rootd::RootState>,
 
-    pub relaid: follow::RelaidCheck,
     pub scrubber: Option<follow::Scrubber>,
     pub committed_at: u64,
     pub reads_repeated: u64,
@@ -256,8 +252,6 @@ pub fn plant(datadir: &str, accounts: &[genesis::Account], hash: &B256, timestam
         clear_unfinished(datadir);
         let mut config = coil::Config::new();
         config.pool_pages = 1 << 14;
-        let buckets = (accounts.len() / ACCOUNTS_IN_A_BUCKET).next_power_of_two().ilog2() as u8;
-        config.account_bits = buckets.clamp(FEWEST_BITS, config.account_bits);
         config.backing = sysraw::PageBacking::Transparent;
         let mut store = coil::Store::create(base.as_bytes(), config).or_stop("genesis store");
         let mut changes = coil::ChangeSet::new();
@@ -324,7 +318,6 @@ pub fn coil_open(files: &Planted, persist: &str, anchor: Anchor, shared: &Shared
         coil::Error::OldStoreSyncOrImportAgain => halt::stop(&format!("the store at {} is in a format this version does not read: sync again, or import again", files.base)),
         other => halt::stop(&format!("coil overlay cannot be opened: {:?}", other)),
     });
-    store.record_relaid(true);
     let opened = now_ns();
     let resumed = !persist.is_empty() && rootd::RootState::persisted_block(persist.as_bytes()).or_stop("rootd persisted state").is_some();
     let roots = load_roots(&mut store, if resumed { persist } else { &files.roots }, roots_config(&shared.sizes));
@@ -391,7 +384,6 @@ impl CoilRun {
             crew: sched::Crew::new(parked),
             beside: None,
             idle_roots: None,
-            relaid: follow::RelaidCheck::new(),
             scrubber: None,
             committed_at: 0,
             reads_repeated: 0,
@@ -399,7 +391,6 @@ impl CoilRun {
     }
 
     pub fn save(&mut self, pace: Pace) {
-        relaid_settle(self);
         self.saver.save(&self.store, &mut self.roots, &self.recent, pace, self.behind);
     }
 
@@ -419,10 +410,7 @@ impl CoilRun {
 
     pub fn idle(&mut self) -> bool {
         self.save_step();
-        if self.relaid.waiting() > 0 {
-            relaid_step(self, RELAID_IDLE_SLOTS);
-            return true;
-        }
+        self.store.filter_step().or_stop("building a filter");
         scrub_step(self)
     }
 
@@ -495,7 +483,6 @@ pub fn rewind_to(run: &mut CoilRun, raw: &[u8], mut undone: Option<&mut follow::
     }
     run.recent.recall(target, hash, Some(header.timestamp));
     run.keep(target, raw, None);
-    relaid_settle(run);
     let (mut changes, mut record) = (coil::ChangeSet::new(), Vec::new());
     while run.store.head().number > target {
         let head = run.store.head().number;
@@ -587,23 +574,6 @@ pub fn scrub_confirm(run: &mut CoilRun, findings: Vec<follow::ScrubFinding>) {
     }
 }
 
-pub fn relaid_step(run: &mut CoilRun, slots: u64) {
-    if let Some(mismatch) = run.relaid.step(&mut run.store, slots).or_stop("relaid check") {
-        corrupt(&mismatch);
-    }
-}
-
-fn relaid_settle(run: &mut CoilRun) {
-    while run.relaid.waiting() > 0 {
-        relaid_step(run, u64::MAX);
-    }
-}
-
-pub const RELAID_IDLE_SLOTS: u64 = 512;
-pub const RELAID_BEHIND_SLOTS: u64 = 4096;
-pub const RELAID_CEILING: usize = 256;
-pub const RELAID_ONE_IN: u64 = 8;
-
 pub fn finish_reads(source: follow::CoilSource) -> u64 {
     if let Some(error) = source.failure {
         halt::stop(&format!("store read failed {:?}", error));
@@ -669,11 +639,6 @@ pub fn coil_store(run: &mut CoilRun, header: &ExecHeader, hash: &B256, matched: 
         run.store.commit_stride(&matched.info, &mut run.changes).or_stop("commit");
     }
     run.committed_at = now_ns();
-    let (keys, _) = run.store.take_relaid();
-    run.relaid.add(keys.as_slice(), if earlier.is_empty() { 1 } else { RELAID_ONE_IN });
-    if run.relaid.waiting() > RELAID_CEILING {
-        relaid_step(run, RELAID_BEHIND_SLOTS);
-    }
     run.phase.commit = now_ns() - began;
     let saved = run.saver.whole();
     for block in earlier {

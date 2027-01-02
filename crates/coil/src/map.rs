@@ -2,18 +2,23 @@ use crate::codec::{PAGE_SIZE, get_u64, push_u64};
 use crate::io::{CORRUPT_BASE, CORRUPT_META, Error, Fault, File, READ, bits, io, locked, read_full, write_all};
 use crate::hands::share;
 use crate::page;
+use crate::roster::Roster;
+use crate::rosterfile::{self, Claims};
+use ::record::manifest;
 use pagemap::free::FreeMap;
 use pagemap::number::{in_base, own_slot, slot_of};
 use pagemap::record::{Body, HEAD, Head, decode_head};
 use pagemap::table::{GRANULE, GRANULE_BYTES, GROUP, MOST_GRANULES, TableHead, decode_table_head, dir_entry, dir_sound, encode_table_head, sum_of};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use sysraw::Mapping;
 use sysraw::numbers::{MADV_NOHUGEPAGE, MAP_NORESERVE};
 
 pub const PAGE_NUMBERS: u64 = 4_294_967_296;
 const TABLE_BYTES: usize = 17_179_869_184;
+const FILL_BYTES: usize = 4_294_967_296;
+pub const FILL_UNIT: usize = 16;
 const VIEWS_KEPT: usize = 3;
 const CHECK_HANDS: usize = 32;
 const GROUP_BYTES: usize = GROUP as usize * GRANULE_BYTES;
@@ -22,6 +27,7 @@ pub use ::record::manifest::{FORMAT, MAGIC, Pin, decode_meta, decode_pin, encode
 
 pub struct Live {
     words: Mapping,
+    fills: Mapping,
     touched: Vec<AtomicU64>,
     fault: Fault,
 }
@@ -29,9 +35,12 @@ pub struct Live {
 impl Live {
     pub fn new() -> Result<Live, Error> {
         let words = io(Mapping::anonymous(TABLE_BYTES, MAP_NORESERVE))?;
-        let _ = words.advise(MADV_NOHUGEPAGE);
+        let fills = io(Mapping::anonymous(FILL_BYTES, MAP_NORESERVE))?;
+        for room in [&words, &fills] {
+            let _ = room.advise(MADV_NOHUGEPAGE);
+        }
         let touched = (0..MOST_GRANULES / 64).map(|_| AtomicU64::new(0)).collect();
-        Ok(Live { words, touched, fault: Fault::new() })
+        Ok(Live { words, fills, touched, fault: Fault::new() })
     }
 
     pub fn fault(&self) -> Fault {
@@ -59,6 +68,29 @@ impl Live {
             return 0;
         }
         self.word(page).load(Ordering::Acquire)
+    }
+
+    fn fill_of(&self, page: u64) -> Option<&AtomicU8> {
+        (page < PAGE_NUMBERS).then(|| unsafe { &*(self.fills.as_ptr() as *const AtomicU8).add(page as usize) })
+    }
+
+    pub fn fill(&self, page: u64) -> usize {
+        self.fill_of(page).map_or(0, |fill| fill.load(Ordering::Relaxed) as usize * FILL_UNIT)
+    }
+
+    pub fn units(&self, page: u64) -> u8 {
+        (self.fill(page) / FILL_UNIT) as u8
+    }
+
+    pub fn set_fill(&self, page: u64, units: u8) {
+        if let Some(fill) = self.fill_of(page) {
+            fill.store(units, Ordering::Relaxed);
+        }
+    }
+
+    pub fn fills(&self, first: u64, count: usize, out: &mut Vec<u8>) {
+        out.clear();
+        out.extend((first..first + count as u64).filter_map(|page| self.fill_of(page)).map(|fill| fill.load(Ordering::Relaxed)));
     }
 
     fn touch(&self, granule: u64) {
@@ -105,10 +137,6 @@ impl Live {
                 }
             }
         }
-    }
-
-    pub fn clear(&self, first: u64, count: u64) {
-        self.each_word(first, count, |page, _| self.word(page).store(0, Ordering::Release));
     }
 
     fn copy_granule(&self, granule: u64, mark: u32, out: &mut Vec<u8>) -> bool {
@@ -269,7 +297,14 @@ pub fn table_file(epoch: u64) -> &'static [u8] {
     if epoch % 2 == 0 { b".tab0" } else { b".tab1" }
 }
 
-pub fn write_table(fd: &File, live: &Live, store: u64, epoch: u64, seq: u64, lsn: u64, mark: u32) -> Result<u64, Error> {
+pub struct Layout<'a> {
+    pub live: &'a Live,
+    pub roster: &'a Roster,
+}
+
+pub fn write_table(fd: &File, layout: &Layout<'_>, store: u64, mark: &Mark, bit: u32) -> Result<u64, Error> {
+    let Layout { live, roster } = *layout;
+    let Mark { epoch, seq, lsn, .. } = *mark;
     live.check_fault()?;
     fd.cut(0)?;
     let granules = live.granules();
@@ -282,7 +317,7 @@ pub fn write_table(fd: &File, live: &Live, store: u64, epoch: u64, seq: u64, lsn
     loop {
         let granule = left.next();
         if let Some(granule) = granule {
-            if live.copy_granule(granule, mark, &mut group) {
+            if live.copy_granule(granule, bit, &mut group) {
                 head.chunks += 1;
                 pagemap::number::put_u32(dir.as_mut_slice(), granule as usize * 4, head.chunks as u32);
             }
@@ -303,11 +338,12 @@ pub fn write_table(fd: &File, live: &Live, store: u64, epoch: u64, seq: u64, lsn
     write_all(fd.0, dir.as_slice(), head.dir_at())?;
     write_all(fd.0, sums.as_slice(), head.sums_at())?;
     fd.cut(head.end())?;
+    let end = rosterfile::write(fd, head.end(), roster, live)?;
     let mut block = vec![0u8; pagemap::number::BLOCK as usize];
     encode_table_head(&head, block.as_mut_slice());
     write_all(fd.0, block.as_slice(), 0)?;
     fd.sync()?;
-    Ok(head.end())
+    Ok(end)
 }
 
 fn read_exact(fd: i32, at: u64, len: usize) -> Result<Option<Vec<u8>>, Error> {
@@ -326,6 +362,20 @@ fn table_head(fd: i32, store: u64) -> Result<Option<TableHead>, Error> {
     }
 }
 
+struct Chunks<'a> {
+    granules: &'a [u64],
+    at: u64,
+    sum: u64,
+}
+
+fn load_chunks(fd: i32, chunks: &Chunks<'_>, live: &Live) -> Result<bool, Error> {
+    let bytes = read_exact(fd, chunks.at, chunks.granules.len() * GRANULE_BYTES)?;
+    let Some(bytes) = bytes.filter(|bytes| sum_of(bytes.as_slice()) == chunks.sum) else { return Ok(false) };
+    let pages = chunks.granules.iter().flat_map(|granule| granule * GRANULE..(granule + 1) * GRANULE);
+    pages.zip(bytes.chunks_exact(4)).for_each(|(page, word)| live.store(page, pagemap::number::get_u32(word, 0)));
+    Ok(true)
+}
+
 fn load_table(fd: i32, head: &TableHead, live: &Live) -> Result<bool, Error> {
     let Some(dir) = read_exact(fd, head.dir_at(), head.granules as usize * 4)? else { return Ok(false) };
     if !dir_sound(dir.as_slice(), head) {
@@ -335,31 +385,16 @@ fn load_table(fd: i32, head: &TableHead, live: &Live) -> Result<bool, Error> {
     if sum_of(sums.as_slice()) != head.sums_sum {
         return Ok(false);
     }
-    let table = unsafe { live.table() };
-    let mut group = vec![0u8; GROUP_BYTES];
-    let mut granule = 0usize;
-    let mut number = 0u64;
-    while number < head.groups() {
-        let count = (head.chunks - number * GROUP).min(GROUP) as usize;
-        let Some(bytes) = group.get_mut(0..count * GRANULE_BYTES) else { return Ok(false) };
-        if read_full(fd, bytes, head.chunks_at() + number * GROUP_BYTES as u64)? != bytes.len() || sum_of(bytes) != get_u64(sums.as_slice(), number as usize * 8) {
+    let granules: Vec<u64> = (0..head.granules).filter(|granule| dir_entry(dir.as_slice(), *granule as usize) != 0).collect();
+    let places = (head.chunks_at()..).step_by(GROUP_BYTES).zip(sums.chunks_exact(8));
+    let chunks = granules.chunks(GROUP as usize).zip(places).map(|(granules, (at, sum))| Chunks { granules, at, sum: get_u64(sum, 0) }).collect();
+    for whole in share(CHECK_HANDS, chunks, |chunks| load_chunks(fd, &chunks, live))? {
+        if !whole? {
             return Ok(false);
         }
-        for words in bytes.chunks_exact(GRANULE_BYTES) {
-            while dir_entry(dir.as_slice(), granule) == 0 {
-                granule += 1;
-            }
-            let first = granule * GRANULE as usize;
-            let Some(dst) = table.get_mut(first..first + GRANULE as usize) else { return Ok(false) };
-            for (index, slot) in dst.iter_mut().enumerate() {
-                *slot = pagemap::number::get_u32(words, index * 4);
-            }
-            live.touch(granule as u64);
-            granule += 1;
-        }
-        number += 1;
     }
     let Some(fixes) = read_exact(fd, head.fixes_at(), head.fixes as usize * pagemap::table::FIX)? else { return Ok(false) };
+    let table = unsafe { live.table() };
     if sum_of(fixes.as_slice()) != head.fixes_sum || !pagemap::replay::fix(table, fixes.as_slice(), head.fixes as usize) {
         return Ok(false);
     }
@@ -420,7 +455,8 @@ pub fn fold_due(generation_bytes: u64, table_bytes: u64, limit: u64, records: u6
 
 struct Loaded {
     live: Live,
-    table: TableHead,
+    roster: Roster,
+    table_bytes: u64,
     records: Vec<(u64, Head)>,
     last: Option<(Head, Vec<u8>)>,
     gone: Vec<u32>,
@@ -437,7 +473,11 @@ fn load_epoch(prefix: &[u8], store: u64, epoch: u64, most: usize) -> Result<Opti
     if !load_table(table_fd.0, &head, &live)? {
         return Ok(None);
     }
-    let mut loaded = Loaded { live, table: head, records: Vec::new(), last: None, gone: Vec::new(), end: 0 };
+    let (roster, table_bytes) = match rosterfile::load(table_fd.0, head.end(), &live) {
+        Err(Error::Corrupt(_)) => return Ok(None),
+        loaded => loaded?,
+    };
+    let mut loaded = Loaded { live, roster, table_bytes, records: Vec::new(), last: None, gone: Vec::new(), end: 0 };
     let Some(fd) = File::open(prefix, generation_file(epoch), READ)? else { return Ok(Some(loaded)) };
     let table = unsafe { loaded.live.table() };
     let mut at = 0u64;
@@ -454,11 +494,15 @@ fn load_epoch(prefix: &[u8], store: u64, epoch: u64, most: usize) -> Result<Opti
         };
         let Some(body) = Body::of(&record, bytes.as_slice()) else { break };
         loaded.gone.clear();
+        let shape = manifest::shape(body.meta()).filter(|shape| shape.fills.len() == body.pairs).ok_or(Error::Corrupt(CORRUPT_META))?;
         if !pagemap::replay::clear_dropped(table, &body) || !pagemap::replay::apply(table, &body, record.slots, &mut loaded.gone) {
             return Err(Error::Corrupt(CORRUPT_META));
         }
-        for index in 0..body.pairs {
-            loaded.live.touch(body.pair(index).0 as u64 / GRANULE);
+        loaded.roster.replay(shape.groups).ok_or(Error::Corrupt(CORRUPT_META))?;
+        for (index, fill) in shape.fills.iter().enumerate() {
+            let page = body.pair(index).0 as u64;
+            loaded.live.touch(page / GRANULE);
+            loaded.live.set_fill(page, *fill);
         }
         for index in 0..body.runs {
             let (page, _, count, _) = body.run(index);
@@ -525,6 +569,8 @@ pub struct Mark {
 
 pub struct Recovered {
     pub shared: Shared,
+    pub roster: Roster,
+    pub claims: Claims,
     pub mark: Mark,
     pub meta: Vec<u8>,
     pub kept_from: Option<Vec<u8>>,
@@ -641,10 +687,12 @@ pub fn recover(prefix: &[u8], store: u64, pages: i32, base: i32, read_only: bool
                 File::made(prefix, file)?.cut(*length)?;
             }
         }
-        let mark = Mark { epoch, seq: record.seq, lsn: record.lsn, end: loaded.end, records: loaded.records.len() as u64, table_bytes: loaded.table.end(), sum: record.body_sum };
-        let Loaded { live, gone, .. } = loaded;
+        let mark = Mark { epoch, seq: record.seq, lsn: record.lsn, end: loaded.end, records: loaded.records.len() as u64, table_bytes: loaded.table_bytes, sum: record.body_sum };
+        let Loaded { live, roster, gone, .. } = loaded;
         return Ok(Recovered {
+            claims: rosterfile::claims(&roster, &live)?,
             shared: Shared::new(live, free, gone, pages, base),
+            roster,
             mark,
             meta,
             kept_from,
@@ -653,20 +701,20 @@ pub fn recover(prefix: &[u8], store: u64, pages: i32, base: i32, read_only: bool
     }
 }
 
-pub fn first_table(prefix: &[u8], store: u64, live: &Live, mark: u32) -> Result<u64, Error> {
+pub fn first_table(prefix: &[u8], store: u64, layout: &Layout<'_>, bit: u32) -> Result<u64, Error> {
     for file in [b".gen0".as_slice(), b".gen1".as_slice(), b".tab1".as_slice()] {
         File::made(prefix, file)?.cut(0)?;
     }
     let fd = File::made(prefix, b".tab0")?;
-    write_table(&fd, live, store, 0, 0, 0, mark)
+    write_table(&fd, layout, store, &Mark::default(), bit)
 }
 
 pub fn create(prefix: &[u8], store: u64, pages: i32, base: i32) -> Result<Recovered, Error> {
-    let live = Live::new()?;
-    let mark = Mark { table_bytes: first_table(prefix, store, &live, 0)?, ..Mark::default() };
+    let (live, roster) = (Live::new()?, Roster::new());
+    let mark = Mark { table_bytes: first_table(prefix, store, &Layout { live: &live, roster: &roster }, 0)?, ..Mark::default() };
     let mut free = FreeMap::new();
     free.extend(1);
-    Ok(Recovered { shared: Shared::new(live, free, Vec::new(), pages, base), mark, meta: Vec::new(), kept_from: None, fell_back: false })
+    Ok(Recovered { claims: rosterfile::claims(&roster, &live)?, shared: Shared::new(live, free, Vec::new(), pages, base), roster, mark, meta: Vec::new(), kept_from: None, fell_back: false })
 }
 
 pub fn fresh_id() -> u64 {

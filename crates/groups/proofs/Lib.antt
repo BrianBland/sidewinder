@@ -1,0 +1,136 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_powers
+from Rattle.groups.crate.needs use
+    cuts-cut-returns-clause-parts-goal, cuts-cut-returns-clause-whole-goal, cuts-cut-runs-preserved-goal, cuts-even-returns-clause-whole-goal,
+    range-below-below-preserved-goal, range-span-returns-goal, words-encode-returns-goal,
+    words-find-returns-clause-only-goal
+from Rattle.groups.crate.proofs.Lists use
+    border-at, border-take, encoded, head-at, holds-once, parts-closed, parts-whole, reach-next, runs-anew, runs-on,
+    under-next
+from Rattle.groups.crate.proofs.Spans use apart, is-span, part-of-16
+from Rattle.groups.specs use IsSpan, Parts, Running, Under, border_of, highs, lows, pages, slot
+from RattleGenerated.Prelude use Some, [], inl, inr, length, refl, take, ℕ, ◌≡◌, ◌<◌, ◌≤◌, ◌+◌, ◌++◌, ◌^◌, ◌∷◌, ◌-◌, ◌*◌, ◌%◌
+from native.Bits use digit_laws
+from native.List use elements, lengths
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub mod Lists
+pub mod Spans
+
+pub ruleset default_tactic = (auto, with_elements, with_powers, digit_laws, elements, lengths, append-nil, append_assoc, reach-next, head-at, border-at, border-take)
+
+pub words-find-returns-clause-only {𝓁} : words-find-returns-clause-only-goal {𝓁}
+words-find-returns-clause-only known up other held =
+  let some : 1 ≤ known.many-many.result = omega only (held.0, known.many-many.ensures.value) in
+  let inside : known.down.at < known.many-many.result =
+        elim known.down.invariant.0 [ inl lt ↦ lt | inr none ↦ omega only (none, some) ] in
+  holds-once known.args.words.now known.args.head other known.down.at up held
+    ( omega only (inside, known.many-many.ensures.value)
+    , elim known.not-then-at-gt0.branch [
+        inl way ↦ inl (omega only (way.if-at-gt0.is))
+      | inr way ↦ inr (grind only (way.if-not-reaches.is, way.reaches-then-at-gt0.ensures.value known.many-many.ensures.value))
+      ]
+    , elim known.down.invariant.2 [
+        inl last ↦ inl (omega only (last, inside, known.many-many.ensures.value))
+      | inr above ↦ inr above
+      ] )
+
+pub cuts-cut-runs-preserved {𝓁} : cuts-cut-runs-preserved-goal {𝓁}
+cuts-cut-runs-preserved known =
+  let found = known.run_of.ensures.value known.in-Some.field-0 known.in-Some.is in
+  let run = known.in-Some.field-0 in
+  elim known.if-bytes-sub.branch [
+    inl way ↦
+      let ends_are = way.ends-is ∙ way.push.ensures.value in
+      let sum : known.used.result ≡ 0 + run.bytes = omega only (known.used.is, way.used-is) in
+      let next = runs-anew known.args.entries.now known.args.limit known.runs.ends known.runs.at known.runs.used run.end
+            run.bytes known.runs.invariant found way.if-bytes-sub.is in
+      subst (λ ends. Running known.args.entries.now known.args.limit ends run.end known.used.result) (sym ends_are)
+        (subst (λ used. Running known.args.entries.now known.args.limit (known.runs.ends ++ [ known.runs.at ]) run.end used)
+          (sym sum) next)
+  | inr way ↦
+      let sum : known.used.result ≡ known.runs.used + run.bytes = omega only (known.used.is, way.used-is) in
+      let next = runs-on known.args.entries.now known.args.limit known.runs.ends known.runs.at known.runs.used run.end
+            run.bytes known.runs.invariant found way.if-bytes-sub.is in
+      subst (λ ends. Running known.args.entries.now known.args.limit ends run.end known.used.result) (sym way.ends-is)
+        (subst (λ used. Running known.args.entries.now known.args.limit known.runs.ends run.end used) (sym sum) next)
+  ]
+
+pub cuts-cut-returns-clause-parts {𝓁} : cuts-cut-returns-clause-parts-goal {𝓁}
+cuts-cut-returns-clause-parts known ends same =
+  let new : known.runs.ends ++ [ known.runs.at ] ≡ ends = cc only (same, known.push-2.ensures.value) in
+  let some : 0 < length known.args.entries.now = grind only (known.if-is_empty.is, known.is_empty.ensures.value) in
+  subst (Parts known.args.entries.now known.args.limit) new
+    (parts-closed known.args.entries.now known.args.limit known.runs.ends known.runs.at known.runs.used known.runs.invariant
+      some (omega only (known.runs-test.is, known.len.ensures.value)))
+
+pub cuts-cut-returns-clause-whole {𝓁} : cuts-cut-returns-clause-whole-goal {𝓁}
+cuts-cut-returns-clause-whole known ends same =
+  let new : known.runs.ends ++ [ known.runs.at ] ≡ ends = cc only (same, known.push-2.ensures.value) in
+  let some : 0 < length known.args.entries.now = grind only (known.if-is_empty.is, known.is_empty.ensures.value) in
+  parts-whole known.args.entries.now known.args.limit ends
+    (subst (Parts known.args.entries.now known.args.limit) new
+      (parts-closed known.args.entries.now known.args.limit known.runs.ends known.runs.at known.runs.used known.runs.invariant
+        some (omega only (known.runs-test.is, known.len.ensures.value))))
+
+pub cuts-even-returns-clause-whole {𝓁} : cuts-even-returns-clause-whole-goal {𝓁}
+cuts-even-returns-clause-whole known ends same =
+  let new : known.halve.best ≡ ends = cc only (same) in
+  parts-whole known.args.entries.now known.args.limit ends
+    (subst (Parts known.args.entries.now known.args.limit) new known.halve.invariant.2)
+
+pub range-below-below-preserved {𝓁} : range-below-below-preserved-goal {𝓁}
+range-below-below-preserved known =
+  let here : border_of known.args.leaves.now known.below.at < known.args.head =
+        omega only (border-at known.args.leaves.now known.below.at known.element-leaves.value known.element-leaves.is, known.if-border-head.is) in
+  let inside : known.below.at < length known.args.leaves.now = omega only (known.if-at-len.is, known.len.ensures.value) in
+  ( omega only (inside, known.at.is)
+  , subst (λ n. Under known.args.head (take n known.args.leaves.now)) (sym known.at.is)
+      (under-next known.args.leaves.now known.args.head known.below.at inside known.below.invariant.1 here) )
+
+pub range-span-returns {𝓁} : range-span-returns-goal {𝓁}
+range-span-returns known span same =
+  elim known.if-rem-eq0.branch [
+    inl way ↦
+      let level = known.args.level in
+      let k = 4 * (level + 1) - known.args.depth in
+      let first : known.slot-first.result ≡ slot known.args.start level = known.slot-first.ensures.value known.if-level-ge16.is in
+      let size : known.many.result ≡ 2 ^ k =
+            known.many.is ∙ part-of-16 (known.args.depth - 4 * level) k (omega only (known.if-level-ge16.is, known.if-depth-mul.is, known.if-depth-mul-else-depth-mul.is)) in
+      let aligned : slot known.args.start level % 2 ^ k ≡ 0 = subst (λ p. slot known.args.start level % p ≡ 0) size (subst (λ f. f % known.many.result ≡ 0) first way.if-rem-eq0.is) in
+      let whole = is-span known.args.start known.args.depth level k known.if-level-ge16.is
+            (omega only (known.if-depth-mul.is, known.if-depth-mul-else-depth-mul.is)) (omega only (known.if-depth-mul.is)) aligned in
+      let found : record { first = known.slot-first.result; many = known.many.result } ≡ span = cc only (way.value-is, same) in
+      subst (λ s. IsSpan known.args.start known.args.depth level s.first s.many) found
+        (subst (λ f. IsSpan known.args.start known.args.depth level f known.many.result) (sym first)
+          (subst (λ m. IsSpan known.args.start known.args.depth level (slot known.args.start level) m) (sym size) whole))
+  | inr way ↦ absurd (grind only (way.value-is, same))
+  ]
+
+pub words-encode-returns {𝓁} : words-encode-returns-goal {𝓁}
+words-encode-returns known words same =
+  let leaves = known.args.leaves.now in
+  let some : 1 ≤ length leaves = grind only (known.if-is_empty.is, known.is_empty.ensures.value) in
+  let few : length leaves ≤ 65535 = omega only (known.if-len-gt65535.is, known.len.ensures.value) in
+  let climbs = known.ascending.ensures.value known.if-not-ascending.is in
+  let first : (known.args.depth * 65536) + (known.len-3.result % (2 ^ 32)) ≡ known.args.depth * 65536 + length leaves =
+        omega only (known.len-3.ensures.value, few) in
+  let base : known.borrow-push_pages.new ≡ (known.args.depth * 65536 + length leaves) ∷ known.args.filter ∷ (highs leaves ++ pages leaves) =
+        grind only (known.with_capacity-words.ensures.value, known.push.ensures.value, known.push-2.ensures.value,
+          known.push_highs.ensures.value, known.push_pages.ensures.value, first) in
+  elim known.if-not-narrow.branch [
+    inl way ↦
+      let whole : words ≡ (known.args.depth * 65536 + length leaves) ∷ known.args.filter ∷ (highs leaves ++ (pages leaves ++ lows leaves)) =
+            grind only (same, way.words-is, way.push_lows.ensures.value, base, append_assoc (highs leaves) (pages leaves) (lows leaves)) in
+      encoded known.args.depth known.args.filter leaves (lows leaves) words known.if-depth-gt64.is some few
+        known.ranges.leaves-items-border climbs (λ _. refl) whole
+  | inr way ↦
+      let zeros = known.narrow.ensures.value way.if-not-narrow.is in
+      let whole : words ≡ (known.args.depth * 65536 + length leaves) ∷ known.args.filter ∷ (highs leaves ++ (pages leaves ++ [])) =
+            grind only (same, way.words-is, base, append-nil (pages leaves)) in
+      encoded known.args.depth known.args.filter leaves [] words known.if-depth-gt64.is some few
+        known.ranges.leaves-items-border climbs (λ i. sym (zeros i)) whole
+  ]

@@ -2,10 +2,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::changes::ChangeSet;
-use crate::codec::{AccountValue, Locator, compare};
+use crate::codec::{AccountValue, Home, compare};
 use crate::io::{CORRUPT_PAGE, CORRUPT_SEGMENT, Error, locked};
 use crate::lens::Lens;
-use crate::view::{Cursor, Miss, READAHEAD, Reach, StoreRead};
+use crate::view::{Answer, Cursor, Miss, READAHEAD, Reach, StoreRead};
 use u256::U256;
 
 const ZERO_KEY: [u8; 32] = [0u8; 32];
@@ -27,7 +27,7 @@ pub trait Leaves {
     }
 
     fn storage_hashed(&mut self, account_key: &[u8; 32], slot_key: &[u8; 32]) -> Result<U256, Error> {
-        settle(self, |reader| reader.slot_hashed(account_key, slot_key))
+        settle(self, |reader| reader.slot_hashed(account_key, slot_key)).map(Answer::value)
     }
 
     fn scan_accounts(&mut self, start: &[u8; 32], end: Option<&[u8; 32]>, visit: &mut dyn FnMut(&[u8; 32], &AccountValue) -> bool) -> Result<(), Error> {
@@ -46,8 +46,7 @@ pub trait Leaves {
         })?;
         match found {
             Ok(()) => Ok((gaps, true)),
-            Err(Miss::Need(page)) => Ok((vec![page], false)),
-            Err(Miss::Corrupt) => Err(Error::Corrupt(CORRUPT_SEGMENT)),
+            Err(miss) => Ok((vec![miss.pages().ok_or(Error::Corrupt(CORRUPT_SEGMENT))?.page], false)),
         }
     }
 
@@ -73,13 +72,13 @@ pub trait Leaves {
             }
             let (mut pages, mut corrupt) = (Vec::new(), false);
             self.read(&mut |reader| {
-                left.retain(|index| match look(reader, *index) {
+                left.retain(|index| match look(reader, *index).map_err(Miss::pages) {
                     Ok(()) => false,
-                    Err(Miss::Need(page)) => {
-                        pages.push(page);
+                    Err(Some(away)) => {
+                        pages.extend(away.both());
                         true
                     }
-                    Err(Miss::Corrupt) => {
+                    Err(None) => {
                         corrupt = true;
                         true
                     }
@@ -95,19 +94,19 @@ pub trait Leaves {
 
     fn bring_changes(&mut self, changes: &mut ChangeSet) -> Result<(), Error> {
         changes.seal().ok_or(Error::InvalidChange)?;
-        let mut holder: Option<([u8; 32], Locator)> = None;
+        let mut holder: Option<([u8; 32], Home)> = None;
         self.bring_each(changes.accounts.len() + changes.slots.len(), &mut |reader, index| {
             let Some(slot) = index.checked_sub(changes.accounts.len()) else {
                 let change = changes.accounts.get(index).ok_or(Miss::Corrupt)?;
                 return reader.account(&change.key).map(|_| ());
             };
             let change = changes.slots.get(slot).ok_or(Miss::Corrupt)?;
-            let locator = match holder {
-                Some((key, locator)) if key == change.account_key => locator,
-                Some(_) | None => reader.located(&change.account_key)?,
+            let home = match holder {
+                Some((key, home)) if key == change.account_key => home,
+                Some(_) | None => reader.home(&change.account_key)?,
             };
-            holder = Some((change.account_key, locator));
-            reader.slot(&locator, &change.account_key, &change.slot_key).map(|_| ())
+            holder = Some((change.account_key, home));
+            reader.slot_to_change(home, &change.account_key, &change.slot_key).map(|_| ())
         })
     }
 
@@ -145,8 +144,11 @@ pub(crate) fn settle<L: Leaves + ?Sized, T>(leaves: &mut L, mut look: impl FnMut
         leaves.read(&mut |reader| found = look(reader))?;
         match found {
             Ok(value) => return Ok(value),
-            Err(Miss::Need(page)) => leaves.bring(&[page])?,
-            Err(Miss::Corrupt) => return Err(Error::Corrupt(CORRUPT_SEGMENT)),
+            Err(miss) => {
+                let away = miss.pages().ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
+                leaves.ask(away.filter.as_slice())?;
+                leaves.bring(&[away.page])?;
+            }
         }
     }
 }
@@ -158,13 +160,13 @@ fn scan<L: Leaves + ?Sized>(leaves: &mut L, account_key: Option<&[u8; 32]>, star
         leaves.read(&mut |reader| found = look(reader, &mut cursor))?;
         match found {
             Ok(()) => return Ok(()),
-            Err(Miss::Need(page)) => {
+            Err(miss) => {
+                let page = miss.pages().ok_or(Error::Corrupt(CORRUPT_SEGMENT))?.page;
                 let (mut ahead, _) = leaves.range_gaps(account_key, &cursor.from, end, READAHEAD)?;
                 ahead.retain(|gap| *gap != page);
                 leaves.ask(&ahead)?;
                 leaves.bring(&[page])?;
             }
-            Err(Miss::Corrupt) => return Err(Error::Corrupt(CORRUPT_SEGMENT)),
         }
     }
 }

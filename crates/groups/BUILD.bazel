@@ -1,14 +1,14 @@
 load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
-    name = "bucket",
-    unproved_tests = ["tests", "vectors"],
+    name = "groups",
+    unproved_tests = ["tests"],
     deps = ["@rattle//library/std"],
 )
 
 rattle_test(
-    name = "bucket_test",
+    name = "groups_test",
     size = "small",
-    crate = ":bucket",
+    crate = ":groups",
     proved = False,
 )

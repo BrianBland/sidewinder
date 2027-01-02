@@ -1,246 +1,455 @@
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
-from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
-from Rattle.page.specs.Lemmas.Bytes use length-span, number-pair, span-span, span-whole
-from Rattle.page.crate.proofs.Changes use keeps
-from Rattle.page.crate.proofs.Layout use at_entries, entry_lengths, outside, same_number
-from Rattle.page.crate.proofs.Tables use length-table, same_table, weight-least, weight-rest, weight-take
+from RattleGenerated.Prelude use ThisTarget
+mod Packing ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_at
+from Rattle.page.crate.needs use
+    bytes-same-returns-goal, word-longest_zeros-add-zeros-allowed-goal, word-longest_zeros-loop-at-preserved-goal,
+    word-pack-add-2-allowed-goal, word-pack-add-allowed-goal, word-pack-checked_subslice-2-allowed-goal,
+    word-pack-checked_subslice-allowed-goal, word-pack-returns-clause-packs-goal,
+    word-pack-returns-in-Some-clause-packs-goal, word-pack-returns-then-run-lt2-clause-packs-goal,
+    word-pack-sub-kept-allowed-goal, word-pack-write-2-allowed-goal, word-unpack-returns-goal,
+    word-unpack-returns-then-add-gt32-goal, word-unpack-returns-then-len-truncating_cast-goal,
+    word-unpack-returns-then-shape-le32-goal, word-unpack-returns-then-shape-lt128-goal, word-whole-returns-goal
+from Rattle.page.crate.proofs.Pages use roomy
+from Rattle.page.crate.proofs.Pieces use picked, picked_first, set_one, span-join
 from Rattle.page.specs use
-    Entry, Formed, SameHead, count, entries, entry, garbage, heap, key, key_length, number, pair, size, skip, span,
-    splice, start, table, value, value_length, weight
-from native.List use length, length-take_of_le, take, take_of_length-le
-from std.List use List, [], ◌++◌, ◌∷◌
+    Trimmed, cut, digits, lead, little, longest, number, opened, pack, packed_at, place_of, span, splice, stored_length, unpack,
+    whole, whole_constants, zeros
+from Rattle.page.specs.Lemmas.Bytes use Small, length-span, small-span, span-all
+from Rattle.page.specs.Lemmas.Shapes use lead-least, length-zeros, longest-fits, place-is, zeros-more, zeros-none
+from Rattle.page.types use word-Packed as Packed
+from native.Bool use eqb, leb, ltb
+from native.List use
+    drop, drop-drop, drop-replicate, drop_left, get_elem?, length, length-append, length-drop, length-take, replicate, set, take, take_left
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Option use Option, none, some, some_inj
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
--- An entry is the same wherever its bytes are.
-pub moved_entry : (p q : List ℕ) (i j : ℕ) → key_length q ≡ key_length p
-    → span q (start q j) (size p i) ≡ span p (start p i) (size p i)
-    → (entry q j ≡ entry p i) × (size q j ≡ size p i)
-moved_entry p q i j keys bytes =
-    let k = key_length p in
-    let s = start p i in
-    let t = start q j in
-    let all = size p i in
-    let part = λ (from many : ℕ) (fits : from + many ≤ all).
-          sym (span-span q t all from many fits) ∙ ap (λ l. span l from many) bytes ∙ span-span p s all from many fits in
-    let none : t + 0 ≡ t = omega in
-    let none' : s + 0 ≡ s = omega in
-    let one : key q j ≡ key p i =
-          ap (span q t) keys ∙ ap (λ n. span q n k) (sym none) ∙ part 0 k omega ∙ ap (λ n. span p n k) none' in
-    let long : value_length q j ≡ value_length p i =
-          ap (λ n. number q (t + n) 2) keys ∙ same_number p q (t + k) (s + k) 2 (part k 2 omega) in
-    let there : t + (k + 2) ≡ t + k + 2 = omega in
-    let there' : s + (k + 2) ≡ s + k + 2 = omega in
-    let two : value q j ≡ value p i =
-          ap (λ n. span q (t + n + 2) (value_length q j)) keys ∙ ap (span q (t + k + 2)) long
-            ∙ ap (λ n. span q n (value_length p i)) (sym there) ∙ part (k + 2) (value_length p i) omega
-            ∙ ap (λ n. span p n (value_length p i)) there' in
-    (ap (λ x. (x, value q j)) one ∙ ap (λ x. (key p i, x)) two, omega (keys, long))
+-- Bytes are known by the number that they are.
+little-only : (l r : List ℕ) → length l ≡ length r → Small l → Small r → little l ≡ little r → l ≡ r
+little-only [] [] _ _ _ _ = refl
+little-only [] (y ∷ r) size _ _ _ = absurd omega
+little-only (x ∷ l) [] size _ _ _ = absurd omega
+little-only (x ∷ l) (y ∷ r) size smalls smallr is =
+    let one : x < 256 = smalls 0 x refl in
+    let two : y < 256 = smallr 0 y refl in
+    let first : x ≡ y = omega (is, one, two) in
+    let rest : little l ≡ little r = omega (is, one, two) in
+    ap (λ a. a ∷ l) first
+      ∙ ap (λ t. y ∷ t) (little-only l r omega (λ i z here. smalls (suc i) z here) (λ i z here. smallr (suc i) z here) rest)
 
--- The first `i` entries of `p` lie packed in `q` from `h` on, and `q` has the header of `p`.
-pub record Packed (p q : List ℕ) (i h : ℕ) : Type 0 where
-  pub whole : length q ≡ 4096
-  pub header : (from many : ℕ) → from + many ≤ 40 → span q from many ≡ span p from many
-  pub within : i ≤ count p
-  pub sum : h + weight (take i (entries p)) ≡ 4096 + 2 * i
-  pub above : (j : ℕ) → j < i → h ≤ start q j
-  pub inside : (j : ℕ) → j < i → start q j + size p j ≤ 4096
-  pub apart : (a b : ℕ) → a < i → b < i → a ≢ b
-      → (start q a + size p a ≤ start q b) ⊎ (start q b + size p b ≤ start q a)
-  pub bytes : (j : ℕ) → j < i → span q (start q j) (size p j) ≡ span p (start p j) (size p j)
+word-only : (l r : List ℕ) (at : ℕ) → length l ≡ 32 → length r ≡ 32 → at + 8 ≤ 32 → Small l → Small r
+    → number l at 8 ≡ number r at 8 → span l at 8 ≡ span r at 8
+unfolding number
+word-only l r at one two fits smalls smallr is =
+    little-only (span l at 8) (span r at 8)
+      (length-span l at 8 (omega (one, fits)) ∙ sym (length-span r at 8 (omega (two, fits))))
+      (small-span l at 8 smalls) (small-span r at 8 smallr) is
 
-pub packed-start : (p : List ℕ) → Formed p → Packed p p 0 4096
-packed-start p formed = record {
-    whole = formed.whole;
-    header = λ from many _. refl;
-    within = omega;
-    sum = refl;
-    above = λ j below. absurd omega;
-    inside = λ j below. absurd omega;
-    apart = λ a b below _ _. absurd omega;
-    bytes = λ j below. absurd omega;
-  }
+four : (l : List ℕ) → length l ≡ 32 → l ≡ span l 0 8 ++ (span l 8 8 ++ (span l 16 8 ++ span l 24 8))
+four l size =
+    sym (span-all l) ∙ ap (span l 0) size ∙ span-join l 0 8 24
+      ∙ ap (λ t. span l 0 8 ++ t) (span-join l 8 8 16 ∙ ap (λ t. span l 8 8 ++ t) (span-join l 16 8 8))
 
-length-entries : (p : List ℕ) → length (entries p) ≡ count p
-unfolding entries
-length-entries p = length-table (count p) (entry p)
+same-words : (l r : List ℕ) → length l ≡ 32 → length r ≡ 32 → Small l → Small r
+    → number l 0 8 ≡ number r 0 8 → number l 8 8 ≡ number r 8 8 → number l 16 8 ≡ number r 16 8 → number l 24 8 ≡ number r 24 8
+    → l ≡ r
+same-words l r one two smalls smallr a b c d =
+    four l one ∙ ap (λ t. t ++ (span l 8 8 ++ (span l 16 8 ++ span l 24 8))) (word-only l r 0 one two omega smalls smallr a)
+      ∙ ap (λ t. span r 0 8 ++ (t ++ (span l 16 8 ++ span l 24 8))) (word-only l r 8 one two omega smalls smallr b)
+      ∙ ap (λ t. span r 0 8 ++ (span r 8 8 ++ (t ++ span l 24 8))) (word-only l r 16 one two omega smalls smallr c)
+      ∙ ap (λ t. span r 0 8 ++ (span r 8 8 ++ (span r 16 8 ++ t))) (word-only l r 24 one two omega smalls smallr d)
+      ∙ sym (four r two)
 
-pub packed-room : (p q : List ℕ) (i h : ℕ) → Formed p → Packed p q i h → i < count p
-    → 40 + 2 * count p + size p i ≤ h
-packed-room p q i h formed packed below =
-    let lengths = entry_lengths p i formed below in
-    let next = weight-take i (entry p i) (entries p) (at_entries p i below) in
-    let long = length-entries p in
-    let rest = weight-rest (suc i) (entries p) (omega (long, below)) in
-    omega (lengths, next, rest, long, packed.sum, formed.counted, formed.directory)
+pub bytes-same-returns {𝓁} : bytes-same-returns-goal {𝓁}
+bytes-same-returns known =
+    let l = known.args.left.now in let r = known.args.right.now in
+    let low = known.get_u64.ensures.value in let low_r = known.get_u64-2.ensures.value in
+    elim known.after-if-get_u64-get_u64.branch [
+      | inl way ↦ inl (way.value-is, same-words l r known.ranges.left-length known.ranges.right-length
+          (λ i x is. known.ranges.left-items i x is) (λ i x is. known.ranges.right-items i x is)
+          (sym low ∙ way.if-get_u64-get_u64.is ∙ low_r)
+          (sym way.get_u64-then-get_u64-get_u64.ensures.value ∙ way.if-get_u64-get_u64-then-get_u64-get_u64.is
+            ∙ way.get_u64-then-get_u64-get_u64-2.ensures.value)
+          (sym way.get_u64-then-get_u64-get_u64-3.ensures.value ∙ way.if-get_u64-get_u64-then-get_u64-get_u64-2.is
+            ∙ way.get_u64-then-get_u64-get_u64-4.ensures.value)
+          (sym way.get_u64-then-get_u64-get_u64-5.ensures.value ∙ way.if-get_u64-get_u64-then-get_u64-get_u64-3.is
+            ∙ way.get_u64-then-get_u64-get_u64-6.ensures.value))
+      | inr way ↦ inr (way.value-is, λ equal. elim way.not-then-get_u64-get_u64.branch [
+          | inl a ↦ a.if-get_u64-get_u64.is (low ∙ ap (λ b. number b 0 8) equal ∙ sym low_r)
+          | inr (inl b) ↦ b.if-get_u64-get_u64-then-get_u64-get_u64.is
+              (b.get_u64-then-get_u64-get_u64.ensures.value ∙ ap (λ b. number b 8 8) equal ∙ sym b.get_u64-then-get_u64-get_u64-2.ensures.value)
+          | inr (inr (inl c)) ↦ c.if-get_u64-get_u64-then-get_u64-get_u64-2.is
+              (c.get_u64-then-get_u64-get_u64-3.ensures.value ∙ ap (λ b. number b 16 8) equal ∙ sym c.get_u64-then-get_u64-get_u64-4.ensures.value)
+          | inr (inr (inr d)) ↦ d.if-get_u64-get_u64-then-get_u64-get_u64-3.is
+              (d.get_u64-then-get_u64-get_u64-5.ensures.value ∙ ap (λ b. number b 24 8) equal ∙ sym d.get_u64-then-get_u64-get_u64-6.ensures.value)
+        ])
+    ]
 
-mod _ (p q q1 q2 : List ℕ) (i h h' : ℕ) (formed : Formed p) (packed : Packed p q i h) (below : i < count p)
-    (heap_is : h ≡ h' + size p i) (e1 : q1 ≡ splice q h' (span p (start p i) (size p i)))
-    (e2 : q2 ≡ splice q1 (40 + 2 * i) (pair h')) where
+-- A piece that is written behind `a` takes the place of as many bytes of what stands there.
+put-after : (a z piece : List ℕ) (at : ℕ) → at ≡ length a → splice (a ++ z) at piece ≡ (a ++ piece) ++ drop (length piece) z
+unfolding splice
+put-after a z piece at is =
+    ap (λ n. take n (a ++ z) ++ (piece ++ drop (n + length piece) (a ++ z))) is
+      ∙ ap (λ l. l ++ (piece ++ drop (length a + length piece) (a ++ z))) (take_left a z)
+      ∙ ap (λ l. a ++ (piece ++ l)) (sym (drop-drop (length piece) (length a) (a ++ z)) ∙ ap (drop (length piece)) (drop_left a z))
+      ∙ sym (append_assoc a piece (drop (length piece) z))
 
-  moved : List ℕ
-  moved = span p (start p i) (size p i)
+drop-zeros : (many n : ℕ) → drop many (zeros n) ≡ zeros (n - many)
+unfolding zeros
+drop-zeros many n = drop-replicate many n 0
 
-  long_moved : length moved ≡ size p i
-  unfolding moved
-  long_moved = length-span p (start p i) (size p i) (omega (formed.inside i below, formed.whole))
+no-zeros : (n : ℕ) → n ≡ 0 → zeros n ≡ []
+no-zeros n is = ap zeros is ∙ zeros-none
 
-  is1 : q1 ≡ splice q h' moved
-  unfolding moved
-  is1 = e1
+whole-is : (v now : List ℕ) → length v ≤ 32 → now ≡ splice (zeros 32) (32 - length v) v → now ≡ whole v
+whole-is v now fits is =
+    let parts : 32 ≡ 32 - length v + length v = omega fits in
+    is ∙ ap (λ l. splice l (32 - length v) v) (ap zeros parts ∙ sym (zeros-more (32 - length v) (length v)))
+      ∙ put-after (zeros (32 - length v)) (zeros (length v)) v (32 - length v) (sym (length-zeros (32 - length v)))
+      ∙ ap (λ l. whole v ++ l) (drop-zeros (length v) (length v) ∙ no-zeros (length v - length v) omega) ∙ append-nil (whole v)
 
-  room : 40 + 2 * count p ≤ h'
-  room = omega (packed-room p q i h formed packed below, heap_is)
+pub word-whole-returns {𝓁} : word-whole-returns-goal {𝓁}
+unfolding zeros
+word-whole-returns known =
+    let v = known.args.value.now in
+    let long = known.len.ensures.value in
+    whole-is v known.borrow-write.new (omega (long, known.sub.passed))
+      (known.write.ensures.value ∙ ap (λ n. splice (replicate 32 0) (32 - n) v) long)
 
-  most : h ≤ 4096
-  most =
-      let long : length (take i (entries p)) ≡ i = length-take_of_le i (entries p) (omega (length-entries p, below)) in
-      omega (packed.sum, weight-least (take i (entries p)), long)
+pub word-longest_zeros-add-zeros-allowed {𝓁} : word-longest_zeros-add-zeros-allowed-goal {𝓁}
+word-longest_zeros-add-zeros-allowed known over =
+    let v = known.args.value.now in let at = known.loop-at.at in
+    omega (over, known.loop-at.invariant.1, lead-least (drop at v), length-drop at v, known.ranges.value-length, known.loop-at-test.is,
+      known.loop-at.invariant.0, roomy known.target.pointer_size)
 
-  n1 : length q1 ≡ 4096
-  n1 = keeps q q1 h' moved is1 packed.whole (omega (long_moved, heap_is, most))
-  n2 : length q2 ≡ 4096
-  n2 = keeps q1 q2 (40 + 2 * i) (pair h') e2 n1 (omega (below, room, heap_is, most))
+-- One more byte in front of a list.
+lead-more : (x : ℕ) (l : List ℕ) → (x ≡ 0 → lead (x ∷ l) ≡ lead l + 1) × (x ≢ 0 → lead (x ∷ l) ≡ 0)
+lead-more x l = (λ is. grind, λ differs. grind)
 
-  Far : ℕ → ℕ → Type 0
-  Far from many = (from + many ≤ 40 + 2 * i) ⊎ (h ≤ from)
+longest-more : (x : ℕ) (l : List ℕ) → ((longest l).1 ≤ lead (x ∷ l) → longest (x ∷ l) ≡ (0, lead (x ∷ l)))
+    × (lead (x ∷ l) < (longest l).1 → longest (x ∷ l) ≡ (suc (longest l).0, (longest l).1))
+longest-more x l = (λ less_. grind, λ more. grind)
 
-  rest : (from many : ℕ) → Far from many → span q2 from many ≡ span q from many
-  unfolding Far
-  rest from many (inl low) =
-      outside q1 q2 (40 + 2 * i) (pair h') from many e2 (omega (n1, below, room, heap_is, most)) (inl low)
-        ∙ outside q q1 h' moved from many is1 (omega (packed.whole, heap_is, most)) (inl (omega (low, below, room)))
-  rest from many (inr high) =
-      outside q1 q2 (40 + 2 * i) (pair h') from many e2 (omega (n1, below, room, heap_is, most)) (inr (omega (high, below, room, heap_is)))
-        ∙ outside q q1 h' moved from many is1 (omega (packed.whole, heap_is, most)) (inr (omega (high, long_moved, heap_is)))
+pub word-longest_zeros-loop-at-preserved {𝓁} : word-longest_zeros-loop-at-preserved-goal {𝓁}
+word-longest_zeros-loop-at-preserved known =
+    let v = known.args.value.now in let was = known.loop-at.invariant in let at = known.at.result in
+    let x = known.element-value.value in let z = known.if-value-eq0.value in
+    let next : suc at ≡ known.loop-at.at = omega (known.at.is, known.loop-at-test.is) in
+    let rest = drop known.loop-at.at v in
+    let here : drop at v ≡ x ∷ rest = drop_at v at known.element-value.is ∙ ap (λ n. x ∷ drop n v) next in
+    let zeros_ : z ≡ lead (x ∷ rest) = elim known.if-value-eq0.branch [
+          | inl way ↦ omega (way.value-is, was.1, (lead-more x rest).0 way.if-value-eq0.is)
+          | inr way ↦ way.value-is ∙ sym ((lead-more x rest).1 way.if-value-eq0.is)
+        ] in
+    let more = longest-more x rest in
+    let both : (known.if-zeros-run.run ≡ (longest (drop at v)).1) × (known.if-zeros-run.place ≡ at + (longest (drop at v)).0) =
+                elim known.if-zeros-run.branch [
+                  | inl way ↦
+                let top = more.0 (omega (way.if-zeros-run.is, zeros_, was.2)) in
+                (way.run-is ∙ zeros_ ∙ ap (λ p. p.1) (sym top) ∙ ap (λ l. (longest l).1) (sym here),
+                 omega (way.place-is, ap (λ p. p.0) top, ap (λ l. (longest l).0) here))
+                  | inr way ↦
+                let top = more.1 (omega (way.if-zeros-run.is, zeros_, was.2)) in
+                (way.run-is ∙ was.2 ∙ ap (λ p. p.1) (sym top) ∙ ap (λ l. (longest l).1) (sym here),
+                 omega (way.place-is, was.3, next, ap (λ p. p.0) top, ap (λ l. (longest l).0) here))
+          ] in
+    (omega (known.at.is, was.0), zeros_ ∙ ap lead (sym here), both.0, both.1)
 
-  start_now : start q2 i ≡ h'
-  start_now = ap (λ l. number l (40 + 2 * i) 2) e2
-      ∙ number-pair q1 (40 + 2 * i) h' (omega (heap_is, most)) (omega (n1, below, room, heap_is, most))
+-- What the two tests at the start of `pack` leave.
+left_trimmed : (v : List ℕ) → length v ≤ 32 → (length v ≤ 0) ⊎ ((x : ℕ) × (get_elem? v 0 ≡ some x) × (x ≢ 0)) → Trimmed v
+left_trimmed v fits (inl none_) = (fits, λ is. absurd (omega (at_bound v 0 is, none_)))
+left_trimmed v fits (inr (x, is, differs)) = (fits, λ first. differs (some_inj.0 (sym is ∙ first)))
 
-  start_was : (j : ℕ) → j < i → start q2 j ≡ start q j
-  unfolding Far
-  start_was j lt = same_number q q2 (40 + 2 * j) (40 + 2 * j) 2 (rest (40 + 2 * j) 2 (inl omega))
+abbrev Packs : List ℕ → Packed → Type 0
+Packs v packed = Trimmed v × (packed.len ≤ 32) × ((packed.shape, take packed.len packed.bytes) ≡ pack v)
 
-  bytes_now : span q2 (start q2 i) (size p i) ≡ span p (start p i) (size p i)
-  unfolding moved
-  bytes_now = ap (λ n. span q2 n (size p i)) start_now
-      ∙ outside q1 q2 (40 + 2 * i) (pair h') h' (size p i) e2 (omega (n1, below, room, heap_is, most)) (inr (omega (below, room)))
-      ∙ ap (λ l. span l h' (size p i)) e1
-      ∙ span-whole q h' (span p (start p i) (size p i)) (size p i) (sym long_moved) (omega (packed.whole, heap_is, most))
+small-place : (v : List ℕ) (i : ℕ) → place_of whole_constants (whole v) ≡ some i → i < 31
+small-place v i is = at_bound whole_constants i (place-is whole_constants (whole v) i is)
 
-  bytes_was : (j : ℕ) → j < i → span q2 (start q2 j) (size p j) ≡ span p (start p j) (size p j)
-  unfolding Far
-  bytes_was j lt = ap (λ n. span q2 n (size p j)) (start_was j lt)
-      ∙ rest (start q j) (size p j) (inr (packed.above j lt)) ∙ packed.bytes j lt
+packed-none : (v : List ℕ) → place_of whole_constants (whole v) ≡ none → pack v ≡ cut v (longest v).0 (longest v).1
+unfolding pack
+packed-none v is = ap (λ o. packed_at o v) is
 
-  one_or_other : (j : ℕ) → j < suc i → (j < i) ⊎ (j ≡ i)
-  one_or_other j lt = omega
+packed-some : (v : List ℕ) (i : ℕ) → place_of whole_constants (whole v) ≡ some i → pack v ≡ (33 + i, [])
+unfolding pack
+packed-some v i is = ap (λ o. packed_at o v) is
 
-  apart_next : (a b : ℕ) → (a < i) ⊎ (a ≡ i) → (b < i) ⊎ (b ≡ i) → a ≢ b
-      → (start q2 a + size p a ≤ start q2 b) ⊎ (start q2 b + size p b ≤ start q2 a)
-  apart_next a b (inl one) (inl two) differ = elim (packed.apart a b one two differ) [
-    | inl under ↦ inl (omega (under, start_was a one, start_was b two))
-    | inr over ↦ inr (omega (over, start_was a one, start_was b two))
-  ]
-  apart_next a b (inl one) (inr two) _ =
-      inr (omega (ap (start q2) two, ap (size p) two, start_now, start_was a one, packed.above a one, heap_is))
-  apart_next a b (inr one) (inl two) _ =
-      inl (omega (ap (start q2) one, ap (size p) one, start_now, start_was b two, packed.above b two, heap_is))
-  apart_next a b (inr one) (inr two) differ = absurd (differ (one ∙ sym two))
+pub word-pack-add-allowed {𝓁} : word-pack-add-allowed-goal {𝓁}
+word-pack-add-allowed known over =
+    let v = known.args.value.now in
+    let word : Trimmed v = left_trimmed v (omega (known.len-len.ensures.value, known.if-len-gt32.is)) (elim known.not-then-len-gt0.branch [
+          | inl way ↦ inl (omega (way.if-len-gt0.is, known.len-len.ensures.value))
+          | inr way ↦ inr (way.element-value.value, way.element-value.is, way.if-value-eq0.is)
+        ]) in
+    omega (over, roomy known.target.pointer_size,
+      small-place v known.in-Some.field-0 (sym (known.place_of.ensures.value word) ∙ known.in-Some.is))
 
-  pub packed-next : Packed p q2 (suc i) h'
-  unfolding Far
-  packed-next = record {
-      whole = n2;
-      header = λ from many under. rest from many (inl (omega under)) ∙ packed.header from many under;
-      within = below;
-      sum =
-        (let lengths = entry_lengths p i formed below in
-        let next = weight-take i (entry p i) (entries p) (at_entries p i below) in
-        omega (lengths, next, packed.sum, heap_is));
-      above = λ j lt. elim (one_or_other j lt) [
-        | inl old ↦ omega (start_was j old, packed.above j old, heap_is)
-        | inr new ↦ omega (ap (start q2) new, start_now)
-      ];
-      inside = λ j lt. elim (one_or_other j lt) [
-        | inl old ↦ omega (start_was j old, packed.inside j old)
-        | inr new ↦ omega (ap (start q2) new, ap (size p) new, start_now, heap_is, most)
-      ];
-      apart = λ a b a_lt b_lt. apart_next a b (one_or_other a a_lt) (one_or_other b b_lt);
-      bytes = λ j lt. elim (one_or_other j lt) [
-        | inl old ↦ bytes_was j old
-        | inr new ↦ ap (λ n. span q2 (start q2 n) (size p n)) new ∙ bytes_now
-            ∙ ap (λ n. span p (start p n) (size p n)) (sym new)
-      ];
-    }
+pub word-pack-returns-in-Some-clause-packs {𝓁} : word-pack-returns-in-Some-clause-packs-goal {𝓁}
+word-pack-returns-in-Some-clause-packs known packed is =
+    let v = known.args.value.now in
+    let word : Trimmed v = left_trimmed v (omega (known.len-len.ensures.value, known.if-len-gt32.is)) (elim known.not-then-len-gt0.branch [
+          | inl way ↦ inl (omega (way.if-len-gt0.is, known.len-len.ensures.value))
+          | inr way ↦ inr (way.element-value.value, way.element-value.is, way.if-value-eq0.is)
+        ]) in
+    let found = sym (known.place_of.ensures.value word) ∙ known.in-Some.is in
+    let small : (33 + known.in-Some.field-0) % 256 ≡ 33 + known.in-Some.field-0 = omega (small-place v known.in-Some.field-0 found) in
+    subst (Packs v) (some_inj.0 is) (word, omega, ap (λ n. (n, [])) small ∙ sym (packed-some v known.in-Some.field-0 found))
 
-mod _ (p q q1 q2 : List ℕ) (h : ℕ) (formed : Formed p) (packed : Packed p q (count p) h) (small : h ≤ 4096)
-    (e1 : q1 ≡ splice q 4 (pair h)) (e2 : q2 ≡ splice q1 6 (pair 0)) where
+pub word-pack-returns-then-run-lt2-clause-packs {𝓁} : word-pack-returns-then-run-lt2-clause-packs-goal {𝓁}
+word-pack-returns-then-run-lt2-clause-packs known packed is =
+    let v = known.args.value.now in
+    let word : Trimmed v = left_trimmed v (omega (known.len-len.ensures.value, known.if-len-gt32.is)) (elim known.not-then-len-gt0.branch [
+          | inl way ↦ inl (omega (way.if-len-gt0.is, known.len-len.ensures.value))
+          | inr way ↦ inr (way.element-value.value, way.element-value.is, way.if-value-eq0.is)
+        ]) in
+    let n = known.len-len.result in let long = known.len-len.ensures.value in
+    let run_is : known.longest_zeros-place.result.1 ≡ (longest v).1 = ap (λ p. p.1) known.longest_zeros-place.ensures.value in
+    let code = packed-none v (sym (known.place_of.ensures.value word) ∙ known.in-None.is) in
+    let few : ltb (longest v).1 2 ≡ true = grind (run_is, known.if-run-lt2.is) in
+    let same : n % 256 ≡ length v = omega (long, word.0) in
+    let bytes : take n known.borrow-write.new ≡ v =
+          ap (take n) known.write.ensures.value ∙ ap (λ k. take k (splice (replicate 32 0) 0 v)) long ∙ front v in
+    subst (Packs v) (some_inj.0 is) (word, omega known.if-len-gt32.is,
+      ap (λ k. (k, take n known.borrow-write.new)) same ∙ ap (λ l. (length v, l)) bytes
+        ∙ sym (code ∙ ap (λ b. cond b (length v, v) (128 + ((longest v).1 - 1) / 8 * 32 + (length v - (longest v).1),
+          (((longest v).1 - 1) % 8 * 32 + (longest v).0) ∷ (take (longest v).0 v ++ drop ((longest v).0 + (longest v).1) v))) few))
+  where
+    front : (v : List ℕ) → take (length v) (splice (replicate 32 0) 0 v) ≡ v
+    front v = ap (take (length v)) (put-after [] (replicate 32 0) v 0 refl) ∙ take_left v (drop (length v) (replicate 32 0))
 
-  k1 : length q1 ≡ 4096
-  k1 = keeps q q1 4 (pair h) e1 packed.whole omega
-  k2 : length q2 ≡ 4096
-  k2 = keeps q1 q2 6 (pair 0) e2 k1 omega
+pub word-pack-sub-kept-allowed {𝓁} : word-pack-sub-kept-allowed-goal {𝓁}
+word-pack-sub-kept-allowed known over =
+    omega (over, ap (λ p. p.1) known.longest_zeros-place.ensures.value, longest-fits known.args.value.now, known.len-len.ensures.value)
 
-  away : (from many : ℕ) → (from + many ≤ 4) ⊎ (8 ≤ from) → span q2 from many ≡ span q from many
-  away from many (inl low) = outside q1 q2 6 (pair 0) from many e2 (omega k1) (inl omega)
-      ∙ outside q q1 4 (pair h) from many e1 (omega packed.whole) (inl low)
-  away from many (inr high) = outside q1 q2 6 (pair 0) from many e2 (omega k1) (inr high)
-      ∙ outside q q1 4 (pair h) from many e1 (omega packed.whole) (inr omega)
+pub word-pack-add-2-allowed {𝓁} : word-pack-add-2-allowed-goal {𝓁}
+word-pack-add-2-allowed known over =
+    omega (over, roomy known.target.pointer_size, ap (λ p. p.0) known.longest_zeros-place.ensures.value,
+      longest-fits known.args.value.now, known.len-len.ensures.value, known.if-len-gt32.is)
 
-  heap_now : heap q2 ≡ h
-  heap_now = same_number q1 q2 4 4 2 (outside q1 q2 6 (pair 0) 4 2 e2 (omega k1) (inl omega))
-      ∙ ap (λ l. number l 4 2) e1 ∙ number-pair q 4 h omega (omega packed.whole)
+pub word-pack-checked_subslice-allowed {𝓁} : word-pack-checked_subslice-allowed-goal {𝓁}
+word-pack-checked_subslice-allowed known lift bad =
+    elim bad [
+      | inl nofit ↦ nofit (omega (ap (λ p. p.0) known.longest_zeros-place.ensures.value, longest-fits known.args.value.now))
+      | inr panic ↦ lift panic
+    ]
 
-  garbage_now : garbage q2 ≡ 0
-  garbage_now = ap (λ l. number l 6 2) e2 ∙ number-pair q1 6 0 omega (omega k1)
+pub word-pack-write-2-allowed {𝓁} : word-pack-write-2-allowed-goal {𝓁}
+unfolding replicate
+word-pack-write-2-allowed known bad =
+    let v = known.args.value.now in let place = known.longest_zeros-place.result.0 in
+    omega (bad, room (((known.longest_zeros-place.result.1 - 1) % 8 * 32 + place) % 256), ap length known.checked_subslice.ensures.picks, length-take place v,
+      ap (λ p. p.0) known.longest_zeros-place.ensures.value, ap (λ p. p.1) known.longest_zeros-place.ensures.value, longest-fits v,
+      known.len-len.ensures.value, known.if-len-gt32.is, known.if-run-lt2.is)
+  where
+    room : (x : ℕ) → length (set (replicate 32 0) 0 x) ≡ 32
+    room x = refl
 
-  counts : count q2 ≡ count p
-  counts = same_number p q2 2 2 2 (away 2 2 (inl omega) ∙ packed.header 2 2 omega)
+pub word-pack-checked_subslice-2-allowed {𝓁} : word-pack-checked_subslice-2-allowed-goal {𝓁}
+word-pack-checked_subslice-2-allowed known lift bad =
+    elim bad [
+      | inl nofit ↦ nofit (omega (ap (λ p. p.0) known.longest_zeros-place.ensures.value, ap (λ p. p.1) known.longest_zeros-place.ensures.value,
+          longest-fits known.args.value.now))
+      | inr panic ↦ lift panic
+    ]
 
-  skips : skip q2 ≡ skip p
-  skips = same_number p q2 1 1 1 (away 1 1 (inl omega) ∙ packed.header 1 1 omega)
+-- The first stored byte and the two pieces of a word stand one after the other.
+three_pieces : (b place kept : ℕ) (x y one two : List ℕ) → length x ≡ place → place + length y ≡ kept
+    → one ≡ splice (set (replicate 32 0) 0 b) 1 x → two ≡ splice one (1 + place) y → take (1 + kept) two ≡ b ∷ (x ++ y)
+unfolding replicate
+three_pieces b place kept x y one two long all one_is two_is =
+    let left = drop place (replicate 31 0) in
+    let first : one ≡ (b ∷ x) ++ left = one_is ∙ put-after (b ∷ []) (replicate 31 0) x 1 refl ∙ ap (λ n. (b ∷ x) ++ drop n (replicate 31 0)) long in
+    let second : two ≡ (b ∷ (x ++ y)) ++ drop (length y) left =
+          two_is ∙ ap (λ l. splice l (1 + place) y) first ∙ put-after (b ∷ x) left y (1 + place) (omega long) in
+    let size : 1 + kept ≡ length (b ∷ (x ++ y)) = omega (length-append x y, long, all) in
+    ap (take (1 + kept)) second ∙ ap (λ n. take n ((b ∷ (x ++ y)) ++ drop (length y) left)) size
+      ∙ take_left (b ∷ (x ++ y)) (drop (length y) left)
 
-  starts : (j : ℕ) → start q2 j ≡ start q j
-  starts j = same_number q q2 (40 + 2 * j) (40 + 2 * j) 2 (away (40 + 2 * j) 2 (inr omega))
+pub word-pack-returns-clause-packs {𝓁} : word-pack-returns-clause-packs-goal {𝓁}
+word-pack-returns-clause-packs known packed is =
+    let v = known.args.value.now in
+    let word : Trimmed v = left_trimmed v (omega (known.len-len.ensures.value, known.if-len-gt32.is)) (elim known.not-then-len-gt0.branch [
+          | inl way ↦ inl (omega (way.if-len-gt0.is, known.len-len.ensures.value))
+          | inr way ↦ inr (way.element-value.value, way.element-value.is, way.if-value-eq0.is)
+        ]) in
+    let place = known.longest_zeros-place.result.0 in let run = known.longest_zeros-place.result.1 in
+    let both = known.longest_zeros-place.ensures.value in
+    let long = known.len-len.ensures.value in
+    let fits : place + run ≤ length v = omega (ap (λ p. p.0) both, ap (λ p. p.1) both, longest-fits v) in
+    let kept_is : known.kept.result ≡ length v - run = omega (known.kept.is, long) in
+    let many : ltb run 2 ≡ false = grind known.if-run-lt2.is in
+    let code : pack v ≡ cut v place run =
+          packed-none v (sym (known.place_of.ensures.value word) ∙ known.in-None.is) ∙ ap (λ p. cut v p.0 p.1) (sym both) in
+    let x = take place v in let y = drop (place + run) v in
+    let byte = (run - 1) % 8 * 32 + place in
+    let byte_is : byte % 256 ≡ byte = omega (fits, word.0, known.if-run-lt2.is) in
+    let shape_is : (128 + (run - 1) / 8 * 32 + known.kept.result) % 256 ≡ 128 + (run - 1) / 8 * 32 + (length v - run) =
+          omega (fits, word.0, known.if-run-lt2.is, kept_is) in
+    let bytes : take (1 + known.kept.result) known.borrow-write-3.new ≡ byte ∷ (x ++ y) =
+          three_pieces (byte % 256) place known.kept.result x y known.borrow-write-2.new known.borrow-write-3.new
+              (omega (length-take place v, fits)) (omega (length-drop (place + run) v, fits, kept_is))
+              (known.write-2.ensures.value ∙ ap (splice (set (replicate 32 0) 0 (byte % 256)) 1) known.checked_subslice.ensures.picks)
+              (known.write-3.ensures.value ∙ ap (splice known.borrow-write-2.new (1 + place)) known.checked_subslice-2.ensures.picks)
+            ∙ ap (λ b. b ∷ (x ++ y)) byte_is in
+    subst (Packs v) (some_inj.0 is) (word, omega (kept_is, fits, word.0, known.if-run-lt2.is),
+      ap (λ k. (k, take (1 + known.kept.result) known.borrow-write-3.new)) shape_is
+        ∙ ap (λ l. (128 + (run - 1) / 8 * 32 + (length v - run), l)) bytes
+        ∙ sym (code ∙ ap (λ b. cond b (length v, v) (128 + (run - 1) / 8 * 32 + (length v - run), byte ∷ (x ++ y))) many))
 
-  all_of_it : h + weight (entries p) ≡ 4096 + 2 * count p
-  all_of_it = ap (λ l. h + weight l) (sym (take_all (entries p) (count p) (length-entries p))) ∙ packed.sum
-    where
-      take_all : (l : List Entry) (n : ℕ) → length l ≡ n → take n l ≡ l
-      take_all l n long = take_of_length-le l (omega long)
+-- The cases of `unpack`.
+unpack-odd : (shape : ℕ) (bytes : List ℕ) → length bytes ≢ stored_length shape → unpack shape bytes ≡ none
+unfolding unpack
+unpack-odd shape bytes differs =
+    let b : eqb (length bytes) (stored_length shape) ≡ false = grind differs in
+    ap (λ b. cond b (cond (leb shape 32) (some (zeros (32 - shape) ++ bytes))
+      (cond (ltb shape 128) (get_elem? whole_constants (shape - 33)) (opened shape bytes))) none) b
 
-  same : (j : ℕ) → j < count p → (entry q2 j ≡ entry p j) × (size q2 j ≡ size p j)
-  same j below = moved_entry p q2 j j (ap (λ n. 32 - n) skips)
-      (ap (λ n. span q2 n (size p j)) (starts j)
-        ∙ away (start q j) (size p j) (inr (omega (packed.above j below, all_of_it, formed.counted, formed.directory)))
-        ∙ packed.bytes j below)
+unpack-even : (shape : ℕ) (bytes : List ℕ) → length bytes ≡ stored_length shape
+    → unpack shape bytes ≡ cond (leb shape 32) (some (zeros (32 - shape) ++ bytes))
+        (cond (ltb shape 128) (get_elem? whole_constants (shape - 33)) (opened shape bytes))
+unfolding unpack
+unpack-even shape bytes same =
+    let b : eqb (length bytes) (stored_length shape) ≡ true = grind same in
+    ap (λ b. cond b (cond (leb shape 32) (some (zeros (32 - shape) ++ bytes))
+      (cond (ltb shape 128) (get_elem? whole_constants (shape - 33)) (opened shape bytes))) none) b
 
-  same_entries : entries q2 ≡ entries p
-  unfolding entries
-  same_entries = ap (λ n. table n (entry q2)) counts
-      ∙ same_table (count p) (entry q2) (entry p) (λ j below. (same j below).0)
+unpack-cut : (shape : ℕ) (bytes : List ℕ) → length bytes ≡ stored_length shape → 128 ≤ shape → unpack shape bytes ≡ opened shape bytes
+unpack-cut shape bytes same high =
+    let one : leb shape 32 ≡ false = grind high in
+    let two : ltb shape 128 ≡ false = grind high in
+    unpack-even shape bytes same
+      ∙ ap (λ b. cond b (some (zeros (32 - shape) ++ bytes)) (cond (ltb shape 128) (get_elem? whole_constants (shape - 33)) (opened shape bytes))) one
+      ∙ ap (λ b. cond b (get_elem? whole_constants (shape - 33)) (opened shape bytes)) two
 
-  pub packed-end : Formed q2 × (entries q2 ≡ entries p) × (garbage q2 ≡ 0) × (count q2 ≡ count p) × SameHead q2 p
-  packed-end =
-      (record {
-        whole = k2;
-        prefix = omega (skips, formed.prefix);
-        directory = omega (counts, heap_now, all_of_it, formed.counted, formed.directory);
-        room = omega (heap_now, small);
-        above = λ j lt. (let r : j < count p = omega (lt, counts) in omega (heap_now, starts j, packed.above j r));
-        inside = λ j lt. (let r : j < count p = omega (lt, counts) in omega (starts j, (same j r).1, packed.inside j r));
-        apart = λ a b a_lt b_lt differ.
-          (let a_in : a < count p = omega (a_lt, counts) in
-          let b_in : b < count p = omega (b_lt, counts) in
-          elim (packed.apart a b a_in b_in differ) [
-            | inl under ↦ inl (omega (under, starts a, starts b, (same a a_in).1))
-            | inr over ↦ inr (omega (over, starts a, starts b, (same b b_in).1))
-          ]);
-        counted = omega (heap_now, garbage_now, counts, ap weight same_entries, all_of_it);
-      }, same_entries, garbage_now, counts,
-        (away 0 2 (inl omega) ∙ packed.header 0 2 omega, away_header))
-    where
-      away_header : span q2 8 32 ≡ span p 8 32
-      away_header = away 8 32 (inr omega) ∙ packed.header 8 32 omega
+read_length : (shape now result : ℕ) → shape < 256 → now ≡ shape → result ≡ stored_length (now % 256) → result ≡ stored_length shape
+read_length shape now result small now_is is =
+    let same : now % 256 ≡ shape = omega (small, now_is) in
+    is ∙ ap stored_length same
+
+span-is : (b : List ℕ) (from many : ℕ) → span b from many ≡ take many (drop from b)
+unfolding span
+span-is b from many = refl
+
+pub word-unpack-returns-then-len-truncating_cast {𝓁} : word-unpack-returns-then-len-truncating_cast-goal {𝓁}
+word-unpack-returns-then-len-truncating_cast known =
+    let a = known.args in
+    sym (unpack-odd a.shape a.stored.now (λ same. known.if-len-truncating_cast.is
+      (known.len.ensures.value ∙ same ∙ sym (read_length a.shape known.shape.result known.stored_length.result known.ranges.shape
+        known.shape.is known.stored_length.ensures.value))))
+
+pub word-unpack-returns-then-shape-le32 {𝓁} : word-unpack-returns-then-shape-le32-goal {𝓁}
+word-unpack-returns-then-shape-le32 known =
+    let a = known.args in
+    let same : length a.stored.now ≡ stored_length a.shape =
+          sym known.len.ensures.value ∙ known.if-len-truncating_cast.is
+            ∙ read_length a.shape known.shape.result known.stored_length.result known.ranges.shape known.shape.is known.stored_length.ensures.value in
+    let low : leb a.shape 32 ≡ true = grind (known.if-shape-le32.is, known.shape.is) in
+    let long : length a.stored.now ≡ a.shape = same ∙ ap (λ b. cond b a.shape (cond (ltb a.shape 128) 0 (a.shape % 32 + 1))) low in
+    ap some (known.whole.ensures.value ∙ ap (λ n. zeros (32 - n) ++ a.stored.now) long)
+      ∙ sym (unpack-even a.shape a.stored.now same
+        ∙ ap (λ b. cond b (some (zeros (32 - a.shape) ++ a.stored.now))
+            (cond (ltb a.shape 128) (get_elem? whole_constants (a.shape - 33)) (opened a.shape a.stored.now))) low)
+
+pub word-unpack-returns-then-shape-lt128 {𝓁} : word-unpack-returns-then-shape-lt128-goal {𝓁}
+word-unpack-returns-then-shape-lt128 known =
+    let a = known.args in
+    let same : length a.stored.now ≡ stored_length a.shape =
+          sym known.len.ensures.value ∙ known.if-len-truncating_cast.is
+            ∙ read_length a.shape known.shape.result known.stored_length.result known.ranges.shape known.shape.is known.stored_length.ensures.value in
+    let one : leb a.shape 32 ≡ false = grind (known.if-shape-le32.is, known.shape.is) in
+    let two : ltb a.shape 128 ≡ true = grind (known.if-shape-lt128.is, known.shape.is) in
+    known.constant.ensures.value ∙ ap (λ n. get_elem? whole_constants (n - 33)) known.shape.is
+      ∙ sym (unpack-even a.shape a.stored.now same
+        ∙ ap (λ b. cond b (some (zeros (32 - a.shape) ++ a.stored.now))
+            (cond (ltb a.shape 128) (get_elem? whole_constants (a.shape - 33)) (opened a.shape a.stored.now))) one
+        ∙ ap (λ b. cond b (get_elem? whole_constants (a.shape - 33)) (opened a.shape a.stored.now)) two)
+
+opened-odd : (shape byte : ℕ) (rest : List ℕ)
+    → (shape % 32 < byte % 32) ⊎ (32 < shape % 32 + (shape / 32 % 4 * 8 + byte / 32 + 1)) → opened shape (byte ∷ rest) ≡ none
+opened-odd shape byte rest bad =
+    let b : (ltb (shape % 32) (byte % 32) || ltb 32 (shape % 32 + (shape / 32 % 4 * 8 + byte / 32 + 1))) ≡ true =
+          elim bad [ inl far ↦ grind far | inr long ↦ grind long ] in
+    ap (λ b. cond b none (some (zeros (32 - shape % 32 - (shape / 32 % 4 * 8 + byte / 32 + 1))
+      ++ (take (byte % 32) rest ++ (zeros (shape / 32 % 4 * 8 + byte / 32 + 1) ++ drop (byte % 32) rest))))) b
+
+opened-even : (shape byte : ℕ) (rest : List ℕ) → byte % 32 ≤ shape % 32 → shape % 32 + (shape / 32 % 4 * 8 + byte / 32 + 1) ≤ 32
+    → opened shape (byte ∷ rest) ≡ some (zeros (32 - shape % 32 - (shape / 32 % 4 * 8 + byte / 32 + 1))
+      ++ (take (byte % 32) rest ++ (zeros (shape / 32 % 4 * 8 + byte / 32 + 1) ++ drop (byte % 32) rest)))
+opened-even shape byte rest near short =
+    let b : (ltb (shape % 32) (byte % 32) || ltb 32 (shape % 32 + (shape / 32 % 4 * 8 + byte / 32 + 1))) ≡ false =
+          grind only (near, short) in
+    ap (λ b. cond b none (some (zeros (32 - shape % 32 - (shape / 32 % 4 * 8 + byte / 32 + 1))
+      ++ (take (byte % 32) rest ++ (zeros (shape / 32 % 4 * 8 + byte / 32 + 1) ++ drop (byte % 32) rest))))) b
+
+pub word-unpack-returns-then-add-gt32 {𝓁} : word-unpack-returns-then-add-gt32-goal {𝓁}
+word-unpack-returns-then-add-gt32 known =
+    let a = known.args in let byte = known.element-stored.value in let rest = drop 1 a.stored.now in
+    let same : length a.stored.now ≡ stored_length a.shape =
+          sym known.len.ensures.value ∙ known.if-len-truncating_cast.is
+            ∙ read_length a.shape known.shape.result known.stored_length.result known.ranges.shape known.shape.is known.stored_length.ensures.value in
+    let high : 128 ≤ a.shape = omega (known.if-shape-lt128.is, known.shape.is) in
+    let bad : (a.shape % 32 < byte % 32) ⊎ (32 < a.shape % 32 + (a.shape / 32 % 4 * 8 + byte / 32 + 1)) =
+          elim known.after-if-place-kept-2.branch [
+            | inl way ↦ inl (omega (way.if-place-kept.is, known.second.is, known.shape.is))
+            | inr way ↦ inr (omega (way.if-add-gt32.is, known.run.is, known.second.is, known.shape.is))
+          ] in
+    sym (unpack-cut a.shape a.stored.now same high ∙ ap (opened a.shape) (drop_at a.stored.now 0 known.element-stored.is)
+      ∙ opened-odd a.shape byte rest bad)
+
+-- Two pieces that are written into zeros, with a run of zeros between them.
+two_pieces : (kept run place : ℕ) (x y one two : List ℕ) → kept + run ≤ 32 → length x ≡ place → place + length y ≡ kept
+    → one ≡ splice (zeros 32) (32 - kept - run) x → two ≡ splice one (32 - kept + place) y
+    → two ≡ zeros (32 - kept - run) ++ (x ++ (zeros run ++ y))
+two_pieces kept run place x y one two fits long all one_is two_is =
+    let front = 32 - kept - run in
+    let parts : 32 ≡ front + (kept + run) = omega fits in
+    let more : kept + run - length x ≡ run + length y = omega (long, all) in
+    let first : one ≡ ((zeros front ++ x) ++ zeros run) ++ zeros (length y) =
+          one_is ∙ ap (λ l. splice l front x) (ap zeros parts ∙ sym (zeros-more front (kept + run)))
+            ∙ put-after (zeros front) (zeros (kept + run)) x front (sym (length-zeros front))
+            ∙ ap (λ l. (zeros front ++ x) ++ l) (drop-zeros (length x) (kept + run) ∙ ap zeros more ∙ sym (zeros-more run (length y)))
+            ∙ sym (append_assoc (zeros front ++ x) (zeros run) (zeros (length y))) in
+    let here : 32 - kept + place ≡ length ((zeros front ++ x) ++ zeros run) =
+          omega (length-append (zeros front ++ x) (zeros run), length-append (zeros front) x, length-zeros front, length-zeros run, long, fits) in
+    let none_ : drop (length y) (zeros (length y)) ≡ [] = drop-zeros (length y) (length y) ∙ no-zeros (length y - length y) omega in
+    two_is ∙ ap (λ l. splice l (32 - kept + place) y) first
+      ∙ put-after ((zeros front ++ x) ++ zeros run) (zeros (length y)) y (32 - kept + place) here
+      ∙ ap (λ l. (((zeros front ++ x) ++ zeros run) ++ y) ++ l) none_ ∙ simp (append_assoc, append-nil)
+
+pub word-unpack-returns {𝓁} : word-unpack-returns-goal {𝓁}
+unfolding zeros
+word-unpack-returns known =
+    let a = known.args in let byte = known.element-stored.value in let rest = drop 1 a.stored.now in
+    let same : length a.stored.now ≡ stored_length a.shape =
+          sym known.len.ensures.value ∙ known.if-len-truncating_cast.is
+            ∙ read_length a.shape known.shape.result known.stored_length.result known.ranges.shape known.shape.is known.stored_length.ensures.value in
+    let high : 128 ≤ a.shape = omega (known.if-shape-lt128.is, known.shape.is) in
+    let one : leb a.shape 32 ≡ false = grind high in
+    let two : ltb a.shape 128 ≡ false = grind high in
+    let long : length a.stored.now ≡ a.shape % 32 + 1 =
+          same ∙ ap (λ b. cond b a.shape (cond (ltb a.shape 128) 0 (a.shape % 32 + 1))) one
+            ∙ ap (λ b. cond b 0 (a.shape % 32 + 1)) two in
+    let kept = known.shape.result % 32 in let place = known.second.result % 32 in let run = known.run.result in
+    let kept_is : kept ≡ a.shape % 32 = ap (λ n. n % 32) known.shape.is in
+    let place_is : place ≡ byte % 32 = ap (λ n. n % 32) known.second.is in
+    let run_is : run ≡ a.shape / 32 % 4 * 8 + byte / 32 + 1 = omega (known.run.is, known.shape.is, known.second.is) in
+    let near = known.if-place-kept.is in let short = known.if-add-gt32.is in
+    let x_is : known.checked_subslice.result.now ≡ take place rest =
+          known.checked_subslice.ensures.picks ∙ picked a.stored.now 1 place ∙ span-is a.stored.now 1 place in
+    let y_is : known.checked_subslice-2.result.now ≡ drop place rest =
+          known.checked_subslice-2.ensures.picks ∙ (let sum : 1 + place ≡ 1 + place = refl in sym (drop-drop place 1 a.stored.now)) in
+    let size : length rest ≡ kept = omega (length-drop 1 a.stored.now, long, kept_is) in
+    let made : known.borrow-write-2.new ≡ zeros (32 - kept - run) ++ (take place rest ++ (zeros run ++ drop place rest)) =
+          two_pieces kept run place (take place rest) (drop place rest) known.borrow-write.new known.borrow-write-2.new short
+            (omega (length-take place rest, size, near)) (omega (length-drop place rest, size, near))
+            (known.write.ensures.value ∙ ap (splice (replicate 32 0) (32 - kept - run)) x_is)
+            (known.write-2.ensures.value ∙ ap (splice known.borrow-write.new (32 - kept + place)) y_is) in
+    ap some (made ∙ ap (λ k. zeros (32 - k - run) ++ (take place rest ++ (zeros run ++ drop place rest))) kept_is
+        ∙ ap (λ k. zeros (32 - a.shape % 32 - run) ++ (take k rest ++ (zeros run ++ drop k rest))) place_is
+        ∙ ap (λ k. zeros (32 - a.shape % 32 - k) ++ (take (byte % 32) rest ++ (zeros k ++ drop (byte % 32) rest))) run_is)
+      ∙ sym (unpack-cut a.shape a.stored.now same high ∙ ap (opened a.shape) (drop_at a.stored.now 0 known.element-stored.is)
+        ∙ opened-even a.shape byte rest (omega (near, kept_is, place_is)) (omega (short, kept_is, run_is)))

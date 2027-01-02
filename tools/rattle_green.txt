@@ -14,7 +14,6 @@ blake2f
 bls12_381
 bn254
 brotli
-bucket
 builder
 chacha20poly1305
 chainspec
@@ -40,6 +39,7 @@ genesis
 gossiprules
 gossipsub
 granary
+groups
 hashtree
 hex
 hmac

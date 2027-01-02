@@ -1,0 +1,207 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Searches ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use big_endian, little_endian
+from Rattle.core.specs.Traits.Cmp use greatest, least, nat_cmp
+from Rattle.page.crate.needs use
+    leaf-search-loop-low-init-goal,
+    leaf-search-returns-then-order-eq0-goal,
+    leaf-search-returns-goal,
+    leaf-search-loop-low-preserved-goal,
+    leaf-head_at-returns-goal,
+    leaf-search_near-heads-preserved-goal,
+    leaf-search_near-glance-preserved-goal,
+    leaf-search_near-walk-init-goal,
+    leaf-search_near-returns-then-order-ge0-goal,
+    leaf-search_near-walk-preserved-goal,
+    leaf-search_near-returns-goal
+from Rattle.page.crate.proofs.Places use
+    absent, found, heads-less, heads-more, larger_from, none_larger, none_smaller, smaller_past, walk_from
+from Rattle.page.crate.proofs.Words use read_back
+from Rattle.page.specs use count, key, less, span, start
+from std.Bool use false, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub leaf-search-loop-low-init {𝓁} : leaf-search-loop-low-init-goal {𝓁}
+leaf-search-loop-low-init known =
+    (omega, omega known.count-high.ensures.value, λ head es holds sorted.
+      (none_smaller es known.args.suffix.now,
+       λ j it from_here is. none_larger known.args.page.now head es holds sorted known.args.suffix.now j it
+         (omega (from_here, known.count-high.ensures.value)) is))
+
+pub leaf-search-returns-then-order-eq0 {𝓁} : leaf-search-returns-then-order-eq0-goal {𝓁}
+leaf-search-returns-then-order-eq0 known head es holds sorted =
+    let p = known.args.page.now in
+    let is : key p known.middle.result ≡ known.args.suffix.now = elim known.compare-order.ensures.value [
+      | inl under ↦ absurd (grind (under.0, known.if-order-eq0.is))
+      | inr (inl same) ↦ sym known.key_at.ensures.value ∙ same.1
+      | inr (inr over) ↦ absurd (grind (over.0, known.if-order-eq0.is))
+    ] in
+    let below : known.middle.result < count p =
+          omega (known.middle.is, known.loop-low-test.is, known.loop-low.invariant.1) in
+    sym (found p head es holds sorted known.args.suffix.now known.middle.result below is)
+
+pub leaf-search-returns {𝓁} : leaf-search-returns-goal {𝓁}
+leaf-search-returns known head es holds sorted =
+    let p = known.args.page.now in let w = known.args.suffix.now in
+    let sides = known.loop-low.invariant.2 head es holds sorted in
+    sym (absent p head es holds sorted w known.loop-low.low (omega (known.loop-low.invariant.0, known.loop-low.invariant.1)) sides.0
+      (λ j it from_here is. sides.1 j it (omega (from_here, known.loop-low-test.is)) is))
+
+pub leaf-search-loop-low-preserved {𝓁} : leaf-search-loop-low-preserved-goal {𝓁}
+leaf-search-loop-low-preserved known =
+    let p = known.args.page.now in let w = known.args.suffix.now in let m = known.middle.result in
+    let halves : (known.loop-low.low ≤ m) × (m < known.loop-low.high) =
+          (omega (known.middle.is, known.loop-low-test.is), omega (known.middle.is, known.loop-low-test.is)) in
+    let below : m < count p = omega (halves.1, known.loop-low.invariant.1) in
+    elim known.if-order-lt0.branch [
+      | inl way ↦ (omega (way.low-is, way.high-is, halves), omega (way.high-is, known.loop-low.invariant.1),
+          λ head es holds sorted.
+            let under : less (key p m) w ≡ true = elim known.compare-order.ensures.value [
+              | inl one ↦ ap (λ k. less k w) (sym known.key_at.ensures.value) ∙ one.1
+              | inr (inl same) ↦ absurd (grind (same.0, way.if-order-lt0.is))
+              | inr (inr over) ↦ absurd (grind (over.0, way.if-order-lt0.is))
+            ] in
+            (λ j it lt is. smaller_past p head es holds sorted w m below under j it (omega (lt, way.low-is)) is,
+             λ j it from_here is. (known.loop-low.invariant.2 head es holds sorted).1 j it (omega (from_here, way.high-is)) is))
+      | inr way ↦ (omega (way.low-is, way.high-is, halves), omega (way.high-is, below),
+          λ head es holds sorted.
+            let over : less w (key p m) ≡ true = elim known.compare-order.ensures.value [
+              | inl one ↦ absurd (grind (one.0, way.if-order-lt0.is))
+              | inr (inl same) ↦ absurd (known.if-order-eq0.is same.0)
+              | inr (inr more) ↦ ap (less w) (sym known.key_at.ensures.value) ∙ more.1
+            ] in
+            (λ j it lt is. (known.loop-low.invariant.2 head es holds sorted).0 j it (omega (lt, way.low-is)) is,
+             λ j it from_here is. larger_from p head es holds sorted w m below over j it (omega (from_here, way.high-is)) is))
+    ]
+
+pub leaf-head_at-returns {𝓁} : leaf-head_at-returns-goal {𝓁}
+leaf-head_at-returns known =
+    let p = known.args.page.now in
+    let at : 40 + known.args.index * known.key_len.result ≡ start p known.args.index =
+          ap (λ n. 40 + known.args.index * n) known.key_len.ensures.value.0 in
+    read_back p (40 + known.args.index * known.key_len.result) known.swap_bytes.result (λ j x is. known.ranges.page-items j x is)
+      known.get_u64.ensures.fits (known.swap_bytes.ensures.value.1 ∙ ap (little_endian 8) known.get_u64.ensures.value)
+      ∙ ap (λ n. span p n 8) at
+
+pub leaf-search_near-heads-preserved {𝓁} : leaf-search_near-heads-preserved-goal {𝓁}
+leaf-search_near-heads-preserved known =
+    let p = known.args.page.now in let w = known.args.suffix.now in
+    let h = known.head_at.result in let want = known.swap_bytes-want.result in
+    let below = known.heads.below in let step = known.heads.step in let low = known.glance.low in
+    let wanted : big_endian 8 want ≡ span w 0 8 =
+          read_back w 0 want (λ j x is. known.ranges.suffix-items j x is) known.get_u64.ensures.fits
+            (known.swap_bytes-want.ensures.value.1 ∙ ap (little_endian 8) known.get_u64.ensures.value) in
+    let fits : low + step < count p =
+          omega (known.glance.invariant.0, known.last.is, known.sub-last.passed, known.heads-test.is,
+            known.count-entries.ensures.value) in
+    let cases : (h < want) ⊎ (want ≤ h) = omega in
+    elim cases [
+      | inl under ↦
+          let counted : known.below.result ≡ suc below = grind (known.below.is, under) in
+          (omega (known.step.is, known.heads-test.is), omega (counted, known.step.is, known.heads.invariant.1),
+            λ head es holds sorted.
+              let next = heads-less p head es holds sorted w low below step want h fits known.heads.invariant.1
+                    (known.heads.invariant.2 head es holds sorted) known.head_at.ensures.value known.head_at.range
+                    known.swap_bytes-want.range wanted under in
+              grind (next, counted, known.step.is))
+      | inr over ↦
+          let counted : known.below.result ≡ below = grind (known.below.is, over) in
+          (omega (known.step.is, known.heads-test.is), omega (counted, known.step.is, known.heads.invariant.1),
+            λ head es holds sorted.
+              let next = heads-more p head es holds sorted w low below step want h fits known.heads.invariant.1
+                    (known.heads.invariant.2 head es holds sorted) known.head_at.ensures.value known.head_at.range
+                    known.swap_bytes-want.range wanted over in
+              grind (next, counted, known.step.is))
+    ]
+
+least_is : (x y : ℕ) → (least nat_cmp x y ≡ x × x ≤ y) ⊎ (least nat_cmp x y ≡ y × y ≤ x)
+least_is x y =
+    let cases : (x ≤ y) ⊎ (y < x) = omega in
+    elim cases [ inl a ↦ inl (grind a, a) | inr a ↦ inr (grind a, omega a) ]
+
+most_is : (x y : ℕ) → (greatest nat_cmp x y ≡ x × y ≤ x) ⊎ (greatest nat_cmp x y ≡ y × x ≤ y)
+most_is x y =
+    let cases : (y < x) ⊎ (x ≤ y) = omega in
+    elim cases [ inl a ↦ inl (grind a, omega a) | inr a ↦ inr (grind a, a) ]
+
+pub leaf-search_near-glance-preserved {𝓁} : leaf-search_near-glance-preserved-goal {𝓁}
+leaf-search_near-glance-preserved known =
+    let p = known.args.page.now in let w = known.args.suffix.now in
+    let before = known.glance.invariant in
+    elim known.after-if-below-eq8.branch [
+      | inl way ↦
+          let least : (known.after-if-below-eq8.low ≡ known.glance.low + 8 × known.glance.low + 8 ≤ known.last.result)
+                ⊎ (known.after-if-below-eq8.low ≡ known.last.result × known.last.result ≤ known.glance.low + 8) =
+                elim (least_is (known.glance.low + 8) known.last.result) [
+                  | inl a ↦ inl (way.low-is ∙ way.min-low-then-add-larger.ensures.value ∙ a.0, a.1)
+                  | inr a ↦ inr (way.low-is ∙ way.min-low-then-add-larger.ensures.value ∙ a.0, a.1)
+                ] in
+          (omega least, omega (least, way.larger-is, way.if-add-larger.is), omega (way.larger-is, before.2),
+            elim least [ inl a ↦ inl (omega (a.0, way.smaller-is)) | inr a ↦ inr a.0 ],
+            λ head es holds sorted j it lt is.
+              smaller_past p head es holds sorted w (known.glance.low + 7)
+                (omega (before.0, known.last.is, known.sub-last.passed, known.count-entries.ensures.value))
+                ((known.heads.invariant.2 head es holds sorted).0 7 (omega way.if-below-eq8.is)) j it (omega (lt, way.smaller-is)) is)
+      | inr way ↦
+          let most : (known.glance.smaller ≤ known.after-if-below-eq8.low) × (known.after-if-below-eq8.low < known.glance.low) =
+                let is = way.low-is ∙ way.max-low.ensures.value in
+                let was = way.saturating_sub-then-low-smaller-1.ensures.value in
+                elim (most_is way.saturating_sub-then-low-smaller-1.result known.glance.smaller) [
+                  | inl a ↦ (omega (is, a), omega (is, a, was, way.if-low-smaller-1.is))
+                  | inr a ↦ (omega (is, a), omega (is, a, way.if-low-smaller-1.is))
+                ] in
+          (omega (most, before.0), omega (most, way.larger-is), omega (way.larger-is, before.1, before.2),
+            inl (omega (most.0, way.smaller-is)),
+            λ head es holds sorted j it lt is. before.4 head es holds sorted j it (omega (lt, way.smaller-is)) is)
+    ]
+
+pub leaf-search_near-walk-init {𝓁} : leaf-search_near-walk-init-goal {𝓁}
+leaf-search_near-walk-init known =
+    let p = known.args.page.now in let w = known.args.suffix.now in
+    let glance = known.glance.invariant in let heads = known.heads.invariant in
+    let fits : known.glance.low + known.heads.below ≤ known.count-entries.result =
+          omega (glance.0, heads.0, heads.1, known.last.is, known.sub-last.passed) in
+    let start_at : (0 < known.heads.below) ⊎ (known.glance.low ≤ known.glance.smaller) =
+          elim known.not-then-below-eq0.branch [
+            | inl way ↦ inl (omega way.if-below-eq0.is)
+            | inr way ↦ inr way.if-low-smaller-1.is
+          ] in
+    (omega (known.index.is, fits), λ head es holds sorted j it lt is.
+      walk_from p head es holds sorted w known.glance.low known.heads.below known.glance.smaller
+        (omega (fits, known.count-entries.ensures.value)) (heads.2 head es holds sorted).0 (glance.4 head es holds sorted) start_at
+        j it (omega (lt, known.index.is)) is)
+
+pub leaf-search_near-returns-then-order-ge0 {𝓁} : leaf-search_near-returns-then-order-ge0-goal {𝓁}
+leaf-search_near-returns-then-order-ge0 known head es holds sorted =
+    let p = known.args.page.now in let w = known.args.suffix.now in let i = known.walk.index in
+    let fits : i < count p = omega (known.walk-test.is, known.count-entries.ensures.value) in
+    elim known.compare-order.ensures.value [
+      | inl under ↦ absurd (grind (under.0, known.if-order-ge0.is))
+      | inr (inl same) ↦ grind (same.0, found p head es holds sorted w i fits (sym known.key_at.ensures.value ∙ same.1))
+      | inr (inr over) ↦
+          let more : less w (key p i) ≡ true = ap (less w) (sym known.key_at.ensures.value) ∙ over.1 in
+          grind (over.0, absent p head es holds sorted w i (omega fits) (known.walk.invariant.1 head es holds sorted) (larger_from p head es holds sorted w i fits more))
+    ]
+
+pub leaf-search_near-walk-preserved {𝓁} : leaf-search_near-walk-preserved-goal {𝓁}
+leaf-search_near-walk-preserved known =
+    let p = known.args.page.now in let w = known.args.suffix.now in let i = known.walk.index in
+    let fits : i < count p = omega (known.walk-test.is, known.count-entries.ensures.value) in
+    (omega (known.index-2.is, known.walk-test.is), λ head es holds sorted j it lt is.
+      let under : less (key p i) w ≡ true = elim known.compare-order.ensures.value [
+        | inl one ↦ ap (λ k. less k w) (sym known.key_at.ensures.value) ∙ one.1
+        | inr (inl same) ↦ absurd (grind (same.0, known.if-order-ge0.is))
+        | inr (inr over) ↦ absurd (grind (over.0, known.if-order-ge0.is))
+      ] in
+      smaller_past p head es holds sorted w i fits under j it (omega (lt, known.index-2.is)) is)
+
+pub leaf-search_near-returns {𝓁} : leaf-search_near-returns-goal {𝓁}
+leaf-search_near-returns known head es holds sorted =
+    let p = known.args.page.now in let w = known.args.suffix.now in let i = known.walk.index in
+    let counts = known.count-entries.ensures.value in
+    sym (absent p head es holds sorted w i (omega (known.walk.invariant.0, counts)) (known.walk.invariant.1 head es holds sorted)
+      (λ j it from_here is. none_larger p head es holds sorted w j it (omega (from_here, known.walk-test.is, counts)) is))

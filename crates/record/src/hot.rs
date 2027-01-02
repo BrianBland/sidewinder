@@ -1,8 +1,8 @@
-use crate::codec::{AccountValue, Locator};
+use crate::codec::{AccountValue, Home};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct HotAccount {
     pub key: [u8; 32],
     pub value: Option<AccountValue>,
-    pub locator: Option<Locator>,
+    pub home: Option<Home>,
 }

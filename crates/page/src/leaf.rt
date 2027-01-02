@@ -1,10 +1,12 @@
 #![dialect(Rust)]
 
-ghost { from native.List use set };
+ghost { from native.List use drop, get_elem?, set, take };
 ghost { from Rattle.core.specs.Numbers.Bits use big_endian };
+ghost { from Rattle.page.types use Whole, Word };
 
 use crate::bytes::{compare, get_u16, get_u64, put_u16, put_u64, write};
 use crate::sum::{checksum, wide_sum};
+use crate::word::{Packed, pack, stored_length, unpack};
 
 pub const PAGE_SIZE: usize = 4096;
 pub const HEADER: usize = 40;
@@ -13,13 +15,15 @@ pub const KIND_BLANK: u8 = 0;
 pub const KIND_ACCOUNT: u8 = 1;
 pub const KIND_SMALL: u8 = 2;
 pub const KIND_SLOT: u8 = 3;
+pub const KIND_FILTER: u8 = 4;
 pub const GLANCE: usize = 8;
+const WINDOW: usize = 64;
 
 const AT_KIND: usize = 0;
 const AT_SKIP: usize = 1;
 const AT_COUNT: usize = 2;
-const AT_HEAP: usize = 4;
-const AT_GARBAGE: usize = 6;
+const AT_HELD: usize = 4;
+const AT_ZERO: usize = 6;
 const AT_NEXT: usize = 8;
 const AT_LSN: usize = 16;
 const AT_ID: usize = 24;
@@ -30,9 +34,8 @@ const WIDE_SEALED: u8 = 0x80;
 pub fn init(page: &mut [u8], kind: u8, skip: usize, id: u64)
     ensures {
         length page.old ≡ 4096 → skip ≤ 5
-        → specs.Formed page.new × (specs.entries page.new ≡ []) × (specs.kind page.new ≡ kind % 128)
-            × (specs.skip page.new ≡ skip) × (specs.number page.new 24 8 ≡ id) × (specs.number page.new 8 8 ≡ 0)
-            × (specs.number page.new 16 8 ≡ 0)
+        → specs.Holds page.new
+            record { sign = kind; skip = skip; rest = specs.zeros 16 ++ (specs.digits 8 id ++ specs.zeros 8) } []
     }
     total_if { ⊤ }
     panics_only_if { length page.old < 32 }
@@ -40,7 +43,6 @@ pub fn init(page: &mut [u8], kind: u8, skip: usize, id: u64)
     page.fill(0);
     page[AT_KIND] = kind;
     page[AT_SKIP] = skip as u8;
-    put_u16(page, AT_HEAP, PAGE_SIZE as u16);
     put_u64(page, AT_ID, id);
 }
 
@@ -64,7 +66,8 @@ pub fn skip(page: &[u8]) -> usize
 
 #[inline]
 pub fn count(page: &[u8]) -> usize
-    ensures { result ≡ specs.count page.now }
+    ensures value { result ≡ specs.count page.now }
+    ensures small { result < 65536 }
     total_if { ⊤ }
     panics_only_if { length page.now < 4 }
 {
@@ -83,7 +86,10 @@ pub fn next(page: &[u8]) -> u64
 #[inline]
 pub fn set_next(page: &mut [u8], next: u64)
     ensures value { page.new ≡ specs.splice page.old 8 (specs.digits 8 next) }
-    ensures leaves { specs.Formed page.old → specs.Formed page.new × (specs.entries page.new ≡ specs.entries page.old) }
+    ensures leaves {
+        (head : _) (es : _) → specs.Holds page.old head es
+        → specs.Holds page.new (specs.with_rest head 0 (specs.digits 8 next)) es
+    }
     total_if { ⊤ }
     panics_only_if { length page.old < 16 }
 {
@@ -102,7 +108,10 @@ pub fn lsn(page: &[u8]) -> u64
 #[inline]
 pub fn set_lsn(page: &mut [u8], lsn: u64)
     ensures value { page.new ≡ specs.splice page.old 16 (specs.digits 8 lsn) }
-    ensures leaves { specs.Formed page.old → specs.Formed page.new × (specs.entries page.new ≡ specs.entries page.old) }
+    ensures leaves {
+        (head : _) (es : _) → specs.Holds page.old head es
+        → specs.Holds page.new (specs.with_rest head 8 (specs.digits 8 lsn)) es
+    }
     total_if { ⊤ }
     panics_only_if { length page.old < 24 }
 {
@@ -121,7 +130,10 @@ pub fn id(page: &[u8]) -> u64
 #[inline]
 pub fn set_id(page: &mut [u8], id: u64)
     ensures value { page.new ≡ specs.splice page.old 24 (specs.digits 8 id) }
-    ensures leaves { specs.Formed page.old → specs.Formed page.new × (specs.entries page.new ≡ specs.entries page.old) }
+    ensures leaves {
+        (head : _) (es : _) → specs.Holds page.old head es
+        → specs.Holds page.new (specs.with_rest head 16 (specs.digits 8 id)) es
+    }
     total_if { ⊤ }
     panics_only_if { length page.old < 32 }
 {
@@ -147,57 +159,193 @@ fn key_len(page: &[u8]) -> usize
 }
 
 #[inline]
-pub fn entry_start(page: &[u8], index: usize) -> usize
-    ensures { result ≡ specs.start page.now index }
+pub fn held(page: &[u8]) -> usize
+    ensures value { result ≡ specs.stored page.now }
+    ensures small { result < 65536 }
     total_if { ⊤ }
-    panics_only_if { length page.now < 40 + 2 * index + 2 }
+    panics_only_if { length page.now < 6 }
 {
-    get_u16(page, HEADER + 2 * index) as usize
+    get_u16(page, AT_HELD) as usize
+}
+
+#[inline]
+pub fn size_width(kind: u8) -> usize
+    ensures value { result ≡ specs.width kind }
+    ensures small { result ≤ 2 }
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+{
+    if kind == KIND_SLOT { 1 } else { 2 }
+}
+
+#[inline]
+pub fn sizes_start(page: &[u8]) -> usize
+    ensures value { result ≡ specs.sizes_at page.now × (specs.skip page.now ≤ 32) }
+    ensures small { result ≤ 2097160 }
+    total_if { ⊤ }
+    panics_only_if { length page.now < 4 ⊎ 32 < specs.skip page.now }
+{
+    HEADER + count(page) * key_len(page)
+}
+
+#[inline]
+pub fn size_at(page: &[u8], index: usize) -> usize
+    ensures value { result ≡ specs.size page.now index }
+    ensures small { result < 65536 }
+    total_if { ⊤ }
+    panics_only_if { ¬ (specs.LaidOut page.now × index < specs.count page.now) }
+{
+    let start = sizes_start(page);
+    if kind(page) == KIND_SLOT { page[start + index] as usize } else { get_u16(page, start + 2 * index) as usize }
+}
+
+#[inline]
+pub fn length_at(page: &[u8], index: usize) -> usize
+    ensures value { result ≡ specs.value_length page.now index }
+    ensures small { result < 65536 }
+    total_if { ⊤ }
+    panics_only_if { ¬ (specs.LaidOut page.now × index < specs.count page.now) }
+{
+    let size = size_at(page, index);
+    if kind(page) == KIND_SLOT { stored_length(size as u8) as usize } else { size }
+}
+
+#[inline(always)]
+fn window_total(window: &[u8], spare: usize) -> u16
+    ensures { length window.now ≡ 64 → spare ≤ 64 → result ≡ specs.shapes_total (drop spare window.now) }
+    total_if { ⊤ }
+    panics_only_if { length window.now < 64 }
+{
+    let mut total = 0u16;
+    let mut lane = 0usize;
+    while lane < WINDOW {
+        let length = stored_length(window[lane]) as u16;
+        total = total.wrapping_add(if lane < spare { 0 } else { length });
+        lane += 1;
+    }
+    total
+}
+
+#[inline(always)]
+fn shapes_total(page: &[u8], start: usize, many: usize) -> usize
+    ensures { result ≡ specs.shapes_total (specs.span page.now start many) }
+    total_if { ⊤ }
+    panics_only_if { 4096 < length page.now ⊎ length page.now < start + many ⊎ (start < 64 × 0 < many) }
+{
+    let mut total = 0usize;
+    let mut left = many;
+    while left > 0 {
+        let end = start + left;
+        total += window_total(&page[end - WINDOW..end], WINDOW.saturating_sub(left)) as usize;
+        left = left.saturating_sub(WINDOW);
+    }
+    total
+}
+
+#[inline(always)]
+fn lengths_total(page: &[u8], start: usize, many: usize) -> usize
+    ensures { result ≡ specs.lengths_total page.now start many }
+    total_if { ⊤ }
+    panics_only_if { 4096 < length page.now ⊎ length page.now < start + 2 * many }
+{
+    let mut total = 0usize;
+    let mut index = 0usize;
+    while index < many {
+        total += get_u16(page, start + 2 * index) as usize;
+        index += 1;
+    }
+    total
+}
+
+#[inline]
+fn held_before(page: &[u8], index: usize) -> usize
+    ensures { specs.LaidOut page.now → index ≤ specs.count page.now → result ≡ specs.taken page.now index }
+    total_if { ⊤ }
+    panics_only_if { ¬ (specs.LaidOut page.now × index ≤ specs.count page.now) }
+{
+    let start = sizes_start(page);
+    if kind(page) == KIND_SLOT { shapes_total(page, start, index) } else { lengths_total(page, start, index) }
 }
 
 pub fn key_at(page: &[u8], index: usize) -> &[u8]
     ensures { result.now ≡ specs.key page.now index }
     total_if { ⊤ }
-    panics_only_if { ¬ (specs.Formed page.now × index < specs.count page.now) }
+    panics_only_if { ¬ (specs.LaidOut page.now × index < specs.count page.now) }
 {
-    let at = entry_start(page, index);
-    &page[at..at + key_len(page)]
+    let len = key_len(page);
+    let start = HEADER + index * len;
+    &page[start..start + len]
 }
 
+#[inline]
 pub fn value_at(page: &[u8], index: usize) -> &[u8]
-    ensures { result.now ≡ specs.value page.now index }
+    ensures {
+        (head : _) (es : _) (it : _) → specs.Holds page.now head es → get_elem? es index ≡ Some it
+        → result.now ≡ (specs.coded (specs.sort head) it.1).1
+    }
     total_if { ⊤ }
     panics_only_if { ¬ (specs.Formed page.now × index < specs.count page.now) }
 {
-    let at = entry_start(page, index) + key_len(page);
-    let len = get_u16(page, at) as usize;
-    &page[at + 2..at + 2 + len]
+    let end = PAGE_SIZE - held_before(page, index);
+    &page[end - length_at(page, index)..end]
+}
+
+#[inline]
+fn is_laid_out(page: &[u8]) -> bool
+    ensures { (result ≡ true → specs.LaidOut page.now) × (specs.LaidOut page.now → result ≡ true) }
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+{
+    page.len() == PAGE_SIZE && skip(page) <= 5 && sizes_start(page) + count(page) * size_width(kind(page)) + held(page) <= PAGE_SIZE
+}
+
+#[inline]
+pub fn slot_at(page: &[u8], index: usize) -> Option<[u8; 32]>
+    ensures {
+        (head : _) (es : _) (it : _) → specs.Holds page.now head es → specs.sort head ≡ 3
+        → get_elem? es index ≡ Some it → result ≡ Some (specs.whole it.1)
+    }
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+{
+    if !is_laid_out(page) || kind(page) != KIND_SLOT || index >= count(page) {
+        return None;
+    }
+    let end = PAGE_SIZE.checked_sub(shapes_total(page, sizes_start(page), index))?;
+    let shape = page[sizes_start(page) + index];
+    let start = end.checked_sub(stored_length(shape) as usize)?;
+    unpack(shape, &page[start..end])
 }
 
 #[inline]
 pub fn entry_bytes(page: &[u8], index: usize) -> usize
-    ensures { result ≡ specs.size page.now index + 2 }
+    ensures {
+        result ≡ specs.key_length page.now + specs.width (specs.kind page.now) + specs.value_length page.now index
+    }
     total_if { ⊤ }
-    panics_only_if { ¬ (specs.Formed page.now × index < specs.count page.now) }
+    panics_only_if { ¬ (specs.LaidOut page.now × index < specs.count page.now) }
 {
-    let at = entry_start(page, index) + key_len(page);
-    key_len(page) + 4 + get_u16(page, at) as usize
+    key_len(page) + size_width(kind(page)) + length_at(page, index)
 }
 
 #[inline]
 pub fn used_bytes(page: &[u8]) -> usize
-    ensures { specs.Formed page.now → result ≡ specs.weight (specs.entries page.now) }
+    ensures takes { result ≡ specs.used page.now }
+    ensures weighs { (head : _) (es : _) → specs.Holds page.now head es → result ≡ specs.weight (specs.sort head) es }
     total_if { ⊤ }
-    panics_only_if { ¬ (specs.Formed page.now) }
+    panics_only_if { ¬ (specs.LaidOut page.now) }
 {
-    PAGE_SIZE - get_u16(page, AT_HEAP) as usize - get_u16(page, AT_GARBAGE) as usize + 2 * count(page)
+    count(page) * (key_len(page) + size_width(kind(page))) + held(page)
 }
 
 #[inline]
 pub fn free_bytes(page: &[u8]) -> usize
-    ensures { specs.Formed page.now → result + specs.weight (specs.entries page.now) ≡ 4056 }
+    ensures leaves { result + specs.used page.now ≡ 4056 }
+    ensures weighs {
+        (head : _) (es : _) → specs.Holds page.now head es → result + specs.weight (specs.sort head) es ≡ 4056
+    }
     total_if { ⊤ }
-    panics_only_if { ¬ (specs.Formed page.now) }
+    panics_only_if { ¬ (specs.LaidOut page.now) }
 {
     CAPACITY - used_bytes(page)
 }
@@ -205,11 +353,11 @@ pub fn free_bytes(page: &[u8]) -> usize
 #[inline]
 pub fn search(page: &[u8], suffix: &[u8]) -> (bool, usize)
     ensures {
-        specs.Formed page.now → specs.Ascending (specs.entries page.now)
-        → result ≡ specs.seek (specs.entries page.now) suffix.now
+        (head : _) (es : _) → specs.Holds page.now head es → specs.Ascending es
+        → result ≡ specs.seek es suffix.now
     }
     total_if { ⊤ }
-    panics_only_if { ¬ (specs.Formed page.now) }
+    panics_only_if { ¬ (specs.LaidOut page.now) }
 {
     let mut low = 0usize;
     let mut high = count(page);
@@ -229,21 +377,21 @@ pub fn search(page: &[u8], suffix: &[u8]) -> (bool, usize)
 }
 
 #[inline]
-fn head_at(page: &[u8], index: usize) -> u64
+pub fn head_at(page: &[u8], index: usize) -> u64
     ensures { big_endian 8 result ≡ specs.span page.now (specs.start page.now index) 8 }
     total_if { ⊤ }
-    panics_only_if { ¬ (specs.Formed page.now × index < specs.count page.now) }
+    panics_only_if { ¬ (specs.LaidOut page.now × index < specs.count page.now) }
 {
-    get_u64(page, entry_start(page, index)).swap_bytes()
+    get_u64(page, HEADER + index * key_len(page)).swap_bytes()
 }
 
 pub fn search_near(page: &[u8], suffix: &[u8], fraction: u64) -> (bool, usize)
     ensures {
-        specs.Formed page.now → specs.Ascending (specs.entries page.now)
-        → result ≡ specs.seek (specs.entries page.now) suffix.now
+        (head : _) (es : _) → specs.Holds page.now head es → specs.Ascending es
+        → result ≡ specs.seek es suffix.now
     }
     total_if { ⊤ }
-    panics_only_if { ¬ (specs.Formed page.now) ⊎ length suffix.now < 8 }
+    panics_only_if { ¬ (specs.LaidOut page.now) ⊎ length suffix.now < 8 }
 {
     let entries = count(page);
     if entries < GLANCE {
@@ -282,118 +430,207 @@ pub fn search_near(page: &[u8], suffix: &[u8], fraction: u64) -> (bool, usize)
     (false, index)
 }
 
-fn compact(page: &mut [u8])
+#[inline(always)]
+fn refit_low(page: &mut [u8], at: usize, old: usize, piece: &[u8], end: usize)
+    ensures { specs.RefitLow page.old page.new at old piece.now end }
+    total_if { ⊤ }
+    panics_only_if { end < at + old ⊎ length page.old < end + (length piece.now - old) }
+{
+    let new = piece.len();
+    if new != old {
+        page.copy_within(at + old..end, at + new);
+        if new < old {
+            page[end - (old - new)..end].fill(0);
+        }
+    }
+    write(page, at, piece);
+}
+
+#[inline(always)]
+fn refit_high(page: &mut [u8], start: usize, old: usize, piece: &[u8], end: usize)
+    ensures { specs.RefitHigh page.old page.new start old piece.now end }
+    total_if { ⊤ }
+    panics_only_if { end < start + old ⊎ length page.old < end ⊎ start < length piece.now - old }
+{
+    let new = piece.len();
+    if new != old {
+        page.copy_within(start..end - old, start + old - new);
+        if new < old {
+            page[start..start + (old - new)].fill(0);
+        }
+    }
+    write(page, end - new, piece);
+}
+
+pub fn insert_stored(page: &mut [u8], index: usize, suffix: &[u8], size: usize, stored: &[u8]) -> bool
     ensures {
-        specs.Formed page.old
-        → specs.Formed page.new × (specs.entries page.new ≡ specs.entries page.old)
-            × (specs.garbage page.new ≡ 0) × (specs.count page.new ≡ specs.count page.old)
-            × specs.SameHead page.new page.old
+        (head : _) (es : _) (value : _) → specs.Holds page.old head es → specs.Valid (specs.sort head) value
+        → specs.coded (specs.sort head) value ≡ (size, stored.now)
+        → ((result ≡ true) × specs.Fits head es index suffix.now value
+            × specs.Holds page.new head (specs.insert_at index (suffix.now, value) es))
+        ⊎ ((result ≡ false) × ¬ (specs.Fits head es index suffix.now value) × (page.new ≡ page.old))
     }
     total_if { ⊤ }
     panics_only_if { ¬ (specs.Formed page.old) }
 {
-    let mut copy = [0u8; PAGE_SIZE];
-    copy.copy_from_slice(&page[0..PAGE_SIZE]);
-    let entries = count(page);
-    let key_len = key_len(page);
-    let mut heap = PAGE_SIZE;
-    let mut index = 0usize;
-    while index < entries {
-        let at = get_u16(copy.as_slice(), HEADER + 2 * index) as usize;
-        let len = key_len + 2 + get_u16(copy.as_slice(), at + key_len) as usize;
-        heap -= len;
-        write(page, heap, &copy[at..at + len]);
-        put_u16(page, HEADER + 2 * index, heap as u16);
-        index += 1;
+    let (entries, key_len, width, held) = (count(page), key_len(page), size_width(kind(page)), held(page));
+    let need = key_len + width + stored.len();
+    if suffix.len() != key_len || index > entries || free_bytes(page) < need {
+        return false;
     }
-    put_u16(page, AT_HEAP, heap as u16);
-    put_u16(page, AT_GARBAGE, 0);
+    let end = PAGE_SIZE - held_before(page, index);
+    refit_high(page, PAGE_SIZE - held, 0, stored, end);
+    let sizes = HEADER + entries * key_len;
+    let sizes_end = sizes + entries * width;
+    refit_low(page, sizes + index * width, 0, &(size as u16).to_le_bytes()[..width], sizes_end);
+    refit_low(page, HEADER + index * key_len, 0, suffix, sizes_end + width);
+    put_u16(page, AT_COUNT, (entries + 1) as u16);
+    put_u16(page, AT_HELD, (held + stored.len()) as u16);
+    true
+}
+
+pub fn lay(page: &mut [u8], entries: usize, keys: &[u8], sizes: &[u8], values: &[u8]) -> bool
+    ensures {
+        (head : _) (es : _) → specs.Holds page.old head [] → specs.Each head es → entries ≡ length es
+        → keys.now ≡ specs.keys es → sizes.now ≡ specs.sizes (specs.sort head) es → values.now ≡ specs.values (specs.sort head) es
+        → ((result ≡ true) × specs.Holds page.new head es)
+        ⊎ ((result ≡ false) × (4056 < specs.weight (specs.sort head) es) × (page.new ≡ page.old))
+    }
+    total_if { ⊤ }
+    panics_only_if { length page.old < 4096 }
+{
+    let behind = keys.len() + sizes.len();
+    if behind > CAPACITY || values.len() > CAPACITY - behind {
+        return false;
+    }
+    put_u16(page, AT_COUNT, entries as u16);
+    put_u16(page, AT_HELD, values.len() as u16);
+    write(page, HEADER, keys);
+    write(page, HEADER + keys.len(), sizes);
+    write(page, PAGE_SIZE - values.len(), values);
+    true
+}
+
+pub enum Coded<'a> {
+    Whole(&'a [u8]),
+    Word(Packed),
+}
+
+impl<'a> Coded<'a> {
+    #[inline]
+    pub fn of(kind: u8, value: &'a [u8]) -> Option<Coded<'a>>
+        ensures codes {
+            (coded : _) → result ≡ Some coded → specs.Valid kind value.now × (elim coded [
+              | Whole stored ↦ (length stored.now, stored.now)
+              | Word packed ↦ (packed.shape, take packed.len packed.bytes)
+            ] ≡ specs.coded kind value.now)
+        }
+        ensures short { (packed : _) → result ≡ Some (Word packed) → packed.len ≤ 32 }
+        ensures refuses { result ≡ None → ¬ (specs.Valid kind value.now) }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
+        if kind == KIND_SLOT { Some(Coded::Word(pack(value)?)) } else { Some(Coded::Whole(value)) }
+    }
+
+    #[inline]
+    pub fn size(&self) -> usize
+        ensures { result ≡ elim self.now [ Whole value ↦ length value.now | Word packed ↦ packed.shape ] }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
+        match self {
+            Coded::Whole(value) => value.len(),
+            Coded::Word(packed) => packed.shape as usize,
+        }
+    }
+
+    #[inline]
+    pub fn stored(&self) -> &[u8]
+        ensures { result.now ≡ elim self.now [ Whole value ↦ value.now | Word packed ↦ take packed.len packed.bytes ] }
+        total_if { ⊤ }
+        panics_only_if { elim self.now [ Whole _ ↦ ⊥ | Word packed ↦ 32 < packed.len ] }
+    {
+        match self {
+            Coded::Whole(value) => value,
+            Coded::Word(packed) => packed.stored(),
+        }
+    }
 }
 
 pub fn insert(page: &mut [u8], index: usize, suffix: &[u8], value: &[u8]) -> bool
     ensures {
-        specs.Formed page.old
-        → ((result ≡ true) × specs.Fits page.old index suffix.now value.now × specs.Formed page.new
-            × (specs.entries page.new ≡ specs.insert_at index (suffix.now, value.now) (specs.entries page.old))
-            × specs.SameHead page.new page.old)
-        ⊎ ((result ≡ false) × ¬ (specs.Fits page.old index suffix.now value.now) × (page.new ≡ page.old))
+        (head : _) (es : _) → specs.Holds page.old head es
+        → ((result ≡ true) × specs.Fits head es index suffix.now value.now
+            × specs.Holds page.new head (specs.insert_at index (suffix.now, value.now) es))
+        ⊎ ((result ≡ false) × ¬ (specs.Fits head es index suffix.now value.now) × (page.new ≡ page.old))
     }
     total_if { ⊤ }
     panics_only_if { ¬ (specs.Formed page.old) }
 {
-    let entries = count(page);
-    let key_len = key_len(page);
-    let need = key_len + 2 + value.len();
-    if suffix.len() != key_len || index > entries || free_bytes(page) < need + 2 {
-        return false;
+    match Coded::of(kind(page), value) {
+        Some(coded) => insert_stored(page, index, suffix, coded.size(), coded.stored()),
+        None => false,
     }
-    let directory_end = HEADER + 2 * (entries + 1);
-    if (get_u16(page, AT_HEAP) as usize) < directory_end + need {
-        compact(page);
-    }
-    let heap = get_u16(page, AT_HEAP) as usize - need;
-    write(page, heap, suffix);
-    put_u16(page, heap + key_len, value.len() as u16);
-    write(page, heap + key_len + 2, value);
-    let from = HEADER + 2 * index;
-    let to = HEADER + 2 * entries;
-    page.copy_within(from..to, from + 2);
-    put_u16(page, from, heap as u16);
-    put_u16(page, AT_HEAP, heap as u16);
-    put_u16(page, AT_COUNT, (entries + 1) as u16);
-    true
 }
 
 pub fn remove(page: &mut [u8], index: usize)
     ensures {
-        specs.Formed page.old → index < specs.count page.old
-        → specs.Formed page.new × (specs.entries page.new ≡ specs.remove_at index (specs.entries page.old))
-            × specs.SameHead page.new page.old
+        (head : _) (es : _) → specs.Holds page.old head es → index < length es
+        → specs.Holds page.new head (specs.remove_at index es)
     }
     total_if { ⊤ }
     panics_only_if { ¬ (specs.Formed page.old × index < specs.count page.old) }
 {
-    let entries = count(page);
-    let freed = entry_bytes(page, index) - 2;
-    let from = HEADER + 2 * (index + 1);
-    let to = HEADER + 2 * entries;
-    page.copy_within(from..to, from - 2);
+    let (entries, key_len, width, held) = (count(page), key_len(page), size_width(kind(page)), held(page));
+    let old = length_at(page, index);
+    let end = PAGE_SIZE - held_before(page, index);
+    refit_high(page, PAGE_SIZE - held, old, &[], end);
+    let sizes = HEADER + entries * key_len;
+    let sizes_end = sizes + entries * width;
+    refit_low(page, sizes + index * width, width, &[], sizes_end);
+    refit_low(page, HEADER + index * key_len, key_len, &[], sizes_end - width);
     put_u16(page, AT_COUNT, (entries - 1) as u16);
-    if entries == 1 {
-        put_u16(page, AT_HEAP, PAGE_SIZE as u16);
-        put_u16(page, AT_GARBAGE, 0);
-    } else {
-        let garbage = get_u16(page, AT_GARBAGE) as usize + freed;
-        put_u16(page, AT_GARBAGE, garbage as u16);
+    put_u16(page, AT_HELD, (held - old) as u16);
+}
+
+fn replace_stored(page: &mut [u8], index: usize, size: usize, stored: &[u8]) -> bool
+    ensures {
+        (head : _) (es : _) (it : _) (value : _) → specs.Holds page.old head es → get_elem? es index ≡ Some it
+        → specs.Valid (specs.sort head) value → specs.coded (specs.sort head) value ≡ (size, stored.now)
+        → ((result ≡ true) × specs.Refits head es index it.0 value × specs.Holds page.new head (set es index (it.0, value)))
+        ⊎ ((result ≡ false) × ¬ (specs.Refits head es index it.0 value) × (page.new ≡ page.old))
     }
+    total_if { ⊤ }
+    panics_only_if { ¬ (specs.Formed page.old × index < specs.count page.old) }
+{
+    let (width, held) = (size_width(kind(page)), held(page));
+    let old = length_at(page, index);
+    if free_bytes(page) + old < stored.len() {
+        return false;
+    }
+    let end = PAGE_SIZE - held_before(page, index);
+    let sizes = sizes_start(page);
+    refit_high(page, PAGE_SIZE - held, old, stored, end);
+    write(page, sizes + index * width, &(size as u16).to_le_bytes()[..width]);
+    put_u16(page, AT_HELD, (held - old + stored.len()) as u16);
+    true
 }
 
 pub fn replace(page: &mut [u8], index: usize, value: &[u8]) -> bool
     ensures {
-        specs.Formed page.old → index < specs.count page.old
-        → ((result ≡ true) × specs.Refits page.old index value.now × specs.Formed page.new
-            × (specs.entries page.new
-                ≡ set (specs.entries page.old) index (specs.key page.old index, value.now))
-            × specs.SameHead page.new page.old)
-        ⊎ ((result ≡ false) × ¬ (specs.Refits page.old index value.now) × (page.new ≡ page.old))
+        (head : _) (es : _) (it : _) → specs.Holds page.old head es → get_elem? es index ≡ Some it
+        → ((result ≡ true) × specs.Refits head es index it.0 value.now
+            × specs.Holds page.new head (set es index (it.0, value.now)))
+        ⊎ ((result ≡ false) × ¬ (specs.Refits head es index it.0 value.now) × (page.new ≡ page.old))
     }
     total_if { ⊤ }
     panics_only_if { ¬ (specs.Formed page.old × index < specs.count page.old) }
 {
-    let key_len = key_len(page);
-    let at = entry_start(page, index);
-    let old_len = get_u16(page, at + key_len) as usize;
-    if old_len == value.len() {
-        write(page, at + key_len + 2, value);
-        return true;
+    match Coded::of(kind(page), value) {
+        Some(coded) => replace_stored(page, index, coded.size(), coded.stored()),
+        None => false,
     }
-    if free_bytes(page) + old_len < value.len() {
-        return false;
-    }
-    let mut key = [0u8; 32];
-    key[0..key_len].copy_from_slice(&page[at..at + key_len]);
-    remove(page, index);
-    insert(page, index, &key[0..key_len], value)
 }
 
 fn compute_checksum(page: &[u8]) -> u64
@@ -414,10 +651,11 @@ pub fn seal(page: &mut [u8])
     }
     ensures leaves {
         length page.old ≡ 4096 → (specs.kind page.new ≡ specs.kind page.old)
-            × (specs.Formed page.old → specs.Formed page.new × (specs.entries page.new ≡ specs.entries page.old))
+            × ((head : _) (es : _) → specs.Holds page.old head es
+                → specs.Holds page.new (specs.sealed head (specs.checksum (specs.marked page.old))) es)
     }
     ensures accepted {
-        specs.Formed page.old → 1 ≤ specs.kind page.old → specs.kind page.old ≤ 3
+        specs.LaidOut page.old → 1 ≤ specs.kind page.old → specs.kind page.old ≤ 4
         → specs.Accepted page.new (specs.number page.old 24 8)
     }
     total_if { ⊤ }
@@ -434,71 +672,51 @@ pub fn verify(page: &[u8], id: u64) -> bool
     panics_only_if { length page.now < 4096 }
 {
     let kind = kind(page);
-    if kind == KIND_BLANK || kind > KIND_SLOT || page[AT_SKIP] > 5 {
+    if kind == KIND_BLANK || kind > KIND_FILTER || !is_laid_out(page) {
         return false;
     }
-    if get_u64(page, AT_ID) != id || get_u64(page, AT_CHECKSUM) != compute_checksum(page) {
-        return false;
-    }
-    let count = count(page);
-    let heap = get_u16(page, AT_HEAP) as usize;
-    heap <= PAGE_SIZE && HEADER + 2 * count <= heap
+    get_u64(page, AT_ID) == id && get_u64(page, AT_CHECKSUM) == compute_checksum(page)
 }
 
-fn occupy(used: &mut [u64; PAGE_SIZE / 64], start: usize, end: usize) -> Option<()> {
-    let last = end.checked_sub(1)?;
-    let first_word = start / 64;
-    let last_word = last / 64;
-    let words = used.get_mut(first_word..last_word + 1)?;
-    let mut low = u64::MAX << (start % 64);
-    let high = u64::MAX >> (63 - last % 64);
-    let (last, rest) = words.split_last_mut()?;
-    for word in rest.iter_mut() {
-        if *word & low != 0 {
-            return None;
-        }
-        *word |= low;
-        low = u64::MAX;
+fn is_zero(bytes: &[u8]) -> bool {
+    let mut any = 0u8;
+    for byte in bytes {
+        any |= *byte;
     }
-    let mask = low & high;
-    if *last & mask != 0 {
-        return None;
+    any == 0
+}
+
+fn is_shortest(shape: u8, stored: &[u8]) -> Option<bool> {
+    let word = unpack(shape, stored)?;
+    let mut start = 0usize;
+    while start < 32 && word[start] == 0 {
+        start += 1;
     }
-    *last |= mask;
-    Some(())
+    let packed = pack(&word[start..])?;
+    Some(packed.shape == shape && compare(packed.stored(), stored) == 0)
 }
 
 pub fn check_entries(page: &[u8]) -> Option<()> {
-    if page.len() != PAGE_SIZE || skip(page) > 5 {
+    if !is_laid_out(page) || get_u16(page, AT_ZERO) != 0 {
         return None;
     }
-    let key_len = key_len(page);
-    let heap = get_u16(page, AT_HEAP) as usize;
-    let end = HEADER + 2 * get_u16(page, AT_COUNT) as usize;
-    if end > heap {
+    if kind(page) == KIND_FILTER {
+        return (is_zero(&page[AT_SKIP..AT_LSN]) && is_zero(&page[HEADER + 8..HEADER + 24])).then_some(());
+    }
+    let low = PAGE_SIZE - held(page);
+    if !is_zero(&page[sizes_start(page) + count(page) * size_width(kind(page))..low]) {
         return None;
     }
-    let mut remaining = PAGE_SIZE.checked_sub(heap)?.checked_sub(get_u16(page, AT_GARBAGE) as usize)?;
-    let mut used = [0u64; PAGE_SIZE / 64];
-    let mut previous: Option<&[u8]> = None;
-    for raw in page.get(HEADER..end)?.as_chunks::<2>().0 {
-        let start = u16::from_le_bytes(*raw) as usize;
-        if start < heap {
+    let mut end = PAGE_SIZE;
+    for index in 0..count(page) {
+        if index > 0 && compare(key_at(page, index - 1), key_at(page, index)) >= 0 {
             return None;
         }
-        let key_end = start.checked_add(key_len)?;
-        let key = page.get(start..key_end)?;
-        if previous.is_some_and(|earlier| compare(earlier, key) >= 0) {
+        let start = end.checked_sub(length_at(page, index))?;
+        if start < low || (kind(page) == KIND_SLOT && !is_shortest(size_at(page, index) as u8, &page[start..end])?) {
             return None;
         }
-        previous = Some(key);
-        let len = u16::from_le_bytes(*page.get(key_end..)?.first_chunk::<2>()?) as usize;
-        let end = key_end.checked_add(2 + len)?;
-        if end > PAGE_SIZE {
-            return None;
-        }
-        occupy(&mut used, start, end)?;
-        remaining = remaining.checked_sub(end.checked_sub(start)?)?;
+        end = start;
     }
-    (remaining == 0).then_some(())
+    (end == low).then_some(())
 }

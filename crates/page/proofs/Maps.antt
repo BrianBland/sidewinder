@@ -1,15 +1,14 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
-from Rattle.page.crate.proofs.Layout use at_entries
+from Rattle.core.specs.Lemmas.Unsafe.Elements use has_some
 from Rattle.page.specs.Lemmas.Order use ascending-rest, below_head, less-itself, less-not_back, less-trans, neither_less
-from Rattle.page.crate.proofs.Tables use length-table
 from Rattle.page.specs use
-    Ascending, Entry, Gone, Put, count, entries, entry, held, insert_at, key, less, remove_at, seek, value
+    Ascending, Entry, Gone, Put, held, insert_at, less, remove_at, seek
 from native.List use get_elem?, length, set
 from std.Bool use false, true
 from std.List use List, [], ◌∷◌
 from std.Logic use ◌≢◌
 from std.Option use none, some
-from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 abbrev pub Under : List ℕ → List Entry → Type 0
 Under k es = (j : ℕ) (it : Entry) → get_elem? es j ≡ some it → less k it.0 ≡ true
@@ -171,37 +170,29 @@ replaced-others (e ∷ es) zero it v w is other =
 replaced-others (e ∷ es) (suc i) it v w is other = grind only (replaced-others es i it v w is other)
 
 -- The contracts of `insert`, `replace` and `remove`, read as changes of a sorted map.
-pub insert-puts : (p q k v : List ℕ) (i : ℕ) → Ascending (entries p) → seek (entries p) k ≡ (false, i)
-    → entries q ≡ insert_at i (k, v) (entries p) → Put (entries p) (entries q) k v
-insert-puts p q k v i sorted at is = subst (λ es. Put (entries p) es k v) (sym is)
-    (inserted-ascending (entries p) k v i sorted at, inserted-here (entries p) k v i at,
-      λ w other. inserted-others (entries p) k v w i other)
+pub insert-puts : (es : List Entry) (k v : List ℕ) (i : ℕ) → Ascending es → seek es k ≡ (false, i)
+    → Put es (insert_at i (k, v) es) k v
+insert-puts es k v i sorted at =
+    (inserted-ascending es k v i sorted at, inserted-here es k v i at, λ w other. inserted-others es k v w i other)
 
-pub replace-puts : (p q v : List ℕ) (i : ℕ) → Ascending (entries p) → i < count p
-    → entries q ≡ set (entries p) i (key p i, v) → Put (entries p) (entries q) (key p i) v
-replace-puts p q v i sorted below is = subst (λ es. Put (entries p) es (key p i) v) (sym is)
-    (replaced-ascending (entries p) i (key p i, v) (entry p i) (at_entries p i below) refl sorted,
-      replaced-here (entries p) i (entry p i) v sorted (at_entries p i below),
-      λ w other. replaced-others (entries p) i (entry p i) v w (at_entries p i below) other)
+pub replace-puts : (es : List Entry) (v : List ℕ) (i : ℕ) (it : Entry) → Ascending es → get_elem? es i ≡ some it
+    → Put es (set es i (it.0, v)) it.0 v
+replace-puts es v i it sorted is =
+    (replaced-ascending es i (it.0, v) it is refl sorted, replaced-here es i it v sorted is,
+      λ w other. replaced-others es i it v w is other)
 
-pub remove-takes : (p q : List ℕ) (i : ℕ) → Ascending (entries p) → i < count p
-    → entries q ≡ remove_at i (entries p) → Gone (entries p) (entries q) (key p i)
-remove-takes p q i sorted below is = subst (λ es. Gone (entries p) es (key p i)) (sym is)
-    (removed-ascending (entries p) i sorted, removed-here (entries p) i (entry p i) sorted (at_entries p i below),
-      λ w other. removed-others (entries p) i (entry p i) w (at_entries p i below) other)
-
-counted : (p : List ℕ) → length (entries p) ≡ count p
-unfolding entries
-counted p = length-table (count p) (entry p)
+pub remove-takes : (es : List Entry) (i : ℕ) (it : Entry) → Ascending es → get_elem? es i ≡ some it
+    → Gone es (remove_at i es) it.0
+remove-takes es i it sorted is =
+    (removed-ascending es i sorted, removed-here es i it sorted is, λ w other. removed-others es i it w is other)
 
 -- What `search` answers, read the same way.
-pub search-finds : (p k : List ℕ) (i : ℕ) → seek (entries p) k ≡ (true, i)
-    → (i < count p) × (key p i ≡ k) × (held (entries p) k ≡ some (value p i))
-search-finds p k i at =
-    let inside : i < count p = omega (seek-inside (entries p) k i at, counted p) in
-    let it = seek-held (entries p) k i (entry p i) at (at_entries p i inside) in
-    (inside, it.0, it.1)
+pub search-finds : (es : List Entry) (k : List ℕ) (i : ℕ) → seek es k ≡ (true, i)
+    → (it : Entry) × (get_elem? es i ≡ some it) × (it.0 ≡ k) × (held es k ≡ some it.1)
+search-finds es k i at =
+    let (it, is) = has_some es i (seek-inside es k i at) in
+    let found = seek-held es k i it at is in
+    (it, is, found.0, found.1)
 
-pub search-misses : (p k : List ℕ) (i : ℕ) → Ascending (entries p) → seek (entries p) k ≡ (false, i)
-    → held (entries p) k ≡ none
-search-misses p k i sorted at = seek-none (entries p) k i sorted at
+pub search-misses : (es : List Entry) (k : List ℕ) (i : ℕ) → Ascending es → seek es k ≡ (false, i) → held es k ≡ none
+search-misses es k i sorted at = seek-none es k i sorted at

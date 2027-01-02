@@ -1,5 +1,6 @@
 #![dialect(Rust)]
 
+#[inline(always)]
 pub fn get_u16(bytes: &[u8], at: usize) -> u16
     ensures fits { at + 2 ≤ length bytes.now }
     ensures value { result ≡ specs.number bytes.now at 2 }
@@ -20,19 +21,15 @@ pub fn put_u16(bytes: &mut [u8], at: usize, value: u16)
     bytes[at + 1] = encoded[1];
 }
 
+#[inline(always)]
 pub fn get_u64(bytes: &[u8], at: usize) -> u64
     ensures fits { at + 8 ≤ length bytes.now }
     ensures value { result ≡ specs.number bytes.now at 8 }
     total_if { ⊤ }
     panics_only_if { length bytes.now < at + 8 }
 {
-    let mut value = 0u64;
-    let mut i = 8;
-    while i > 0 {
-        i -= 1;
-        value = (value << 8) | bytes[at + i] as u64;
-    }
-    value
+    let piece = &bytes[at..at + 8];
+    u64::from_le_bytes([piece[0], piece[1], piece[2], piece[3], piece[4], piece[5], piece[6], piece[7]])
 }
 
 pub fn put_u64(bytes: &mut [u8], at: usize, value: u64)
@@ -56,6 +53,18 @@ pub fn write(bytes: &mut [u8], at: usize, piece: &[u8])
     panics_only_if { length bytes.old < at + length piece.now }
 {
     bytes[at..at + piece.len()].copy_from_slice(piece);
+}
+
+#[inline(always)]
+pub fn same(left: &[u8; 32], right: &[u8; 32]) -> bool
+    ensures { (result ≡ true × left.now ≡ right.now) ⊎ (result ≡ false × ¬ (left.now ≡ right.now)) }
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+{
+    get_u64(left, 0) == get_u64(right, 0)
+        && get_u64(left, 8) == get_u64(right, 8)
+        && get_u64(left, 16) == get_u64(right, 16)
+        && get_u64(left, 24) == get_u64(right, 24)
 }
 
 pub fn compare(left: &[u8], right: &[u8]) -> i32

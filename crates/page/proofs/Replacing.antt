@@ -1,0 +1,213 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Replacing ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some
+from Rattle.page.crate.needs use
+    leaf-insert-kind-allowed-goal, leaf-insert-returns-goal, leaf-replace-kind-allowed-goal,
+    leaf-replace-returns-goal, leaf-replace_stored-free_bytes-allowed-goal, leaf-replace_stored-held-allowed-goal,
+    leaf-replace_stored-held_before-allowed-goal, leaf-replace_stored-kind-allowed-goal,
+    leaf-replace_stored-length_at-old-allowed-goal, leaf-replace_stored-refit_high-allowed-goal,
+    leaf-replace_stored-returns-goal, leaf-replace_stored-returns-then-add-len-goal,
+    leaf-replace_stored-sizes_start-sizes-allowed-goal, leaf-replace_stored-sub-2-allowed-goal,
+    leaf-replace_stored-sub-end-allowed-goal, leaf-replace_stored-write-allowed-goal
+from Rattle.page.crate.proofs.Bounds use between, inside, mass-under, seen, set_at, size_bytes, with
+from Rattle.page.crate.proofs.Changes use replaced
+from Rattle.page.crate.proofs.Layout use counts, long_page, some_width, sorts, split_at
+from Rattle.page.crate.proofs.Reads use laid_out, read-size
+from Rattle.page.specs use
+    Entry, Holds, RefitHigh, Valid, coded, count, digits, insert_at, key_length, mass, pair, sort, splice, taken, weight, width
+from Rattle.page.types use Whole, Word, leaf-Coded as Coded
+from native.List use drop, get_elem?, length, length-take, set, take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The size and the bytes of a coded value are the two parts of what it says.
+sized : (c : Coded) (size : ℕ) (bytes : List ℕ) → size ≡ elim c [ Whole value ↦ length value.now | Word packed ↦ packed.shape ]
+    → bytes ≡ elim c [ Whole value ↦ value.now | Word packed ↦ take packed.len packed.bytes ]
+    → ◌≡◌ {A = ℕ × List ℕ} (size, bytes) (elim c [ Whole value ↦ (length value.now, value.now) | Word packed ↦ (packed.shape, take packed.len packed.bytes) ])
+sized (Whole value) size bytes one two = ap (λ n. (n, bytes)) one ∙ ap (λ b. (length value.now, b)) two
+sized (Word packed) size bytes one two = ap (λ n. (n, bytes)) one ∙ ap (λ b. (packed.shape, b)) two
+
+pub leaf-replace_stored-kind-allowed {𝓁} : leaf-replace_stored-kind-allowed-goal {𝓁}
+leaf-replace_stored-kind-allowed known bad ((head, es, holds), below) =
+    omega (bad, laid_out known.args.page.old head es holds)
+
+pub leaf-replace_stored-held-allowed {𝓁} : leaf-replace_stored-held-allowed-goal {𝓁}
+leaf-replace_stored-held-allowed known bad ((head, es, holds), below) =
+    omega (bad, laid_out known.args.page.old head es holds)
+
+pub leaf-replace_stored-sizes_start-sizes-allowed {𝓁} : leaf-replace_stored-sizes_start-sizes-allowed-goal {𝓁}
+leaf-replace_stored-sizes_start-sizes-allowed known bad ((head, es, holds), below) =
+    omega (bad, laid_out known.args.page.old head es holds)
+
+pub leaf-replace_stored-length_at-old-allowed {𝓁} : leaf-replace_stored-length_at-old-allowed-goal {𝓁}
+leaf-replace_stored-length_at-old-allowed known bad ((head, es, holds), below) =
+    bad (laid_out known.args.page.old head es holds, below)
+
+pub leaf-replace_stored-free_bytes-allowed {𝓁} : leaf-replace_stored-free_bytes-allowed-goal {𝓁}
+leaf-replace_stored-free_bytes-allowed known bad ((head, es, holds), below) =
+    bad (laid_out known.args.page.old head es holds)
+
+pub leaf-replace_stored-held_before-allowed {𝓁} : leaf-replace_stored-held_before-allowed-goal {𝓁}
+leaf-replace_stored-held_before-allowed known bad ((head, es, holds), below) =
+    bad (laid_out known.args.page.old head es holds, omega below)
+
+pub leaf-replace_stored-sub-end-allowed {𝓁} : leaf-replace_stored-sub-end-allowed-goal {𝓁}
+leaf-replace_stored-sub-end-allowed known over ((head, es, holds), below) =
+    let s = seen known.args.page.old head es holds (count known.args.page.old) (key_length known.args.page.old) known.size_width.result known.held.result
+          refl refl (known.size_width.ensures.value ∙ ap width known.kind.ensures.value)
+          known.held.ensures.value in
+    let at = between known.args.page.old head es holds (count known.args.page.old) (key_length known.args.page.old) known.size_width.result known.held.result s known.args.index (omega below) in
+    let one = inside known.args.page.old head es holds (count known.args.page.old) (key_length known.args.page.old) known.size_width.result known.held.result s known.args.index below in
+    let before : known.held_before.result ≡ taken known.args.page.old known.args.index =
+          known.held_before.ensures.value (laid_out known.args.page.old head es holds) (omega below) in
+    omega (over, before, at.2, s.room)
+
+pub leaf-replace_stored-refit_high-allowed {𝓁} : leaf-replace_stored-refit_high-allowed-goal {𝓁}
+leaf-replace_stored-refit_high-allowed known bad ((head, es, holds), below) =
+    let s = seen known.args.page.old head es holds (count known.args.page.old) (key_length known.args.page.old) known.size_width.result known.held.result
+          refl refl (known.size_width.ensures.value ∙ ap width known.kind.ensures.value)
+          known.held.ensures.value in
+    let at = between known.args.page.old head es holds (count known.args.page.old) (key_length known.args.page.old) known.size_width.result known.held.result s known.args.index (omega below) in
+    let one = inside known.args.page.old head es holds (count known.args.page.old) (key_length known.args.page.old) known.size_width.result known.held.result s known.args.index below in
+    let before : known.held_before.result ≡ taken known.args.page.old known.args.index =
+          known.held_before.ensures.value (laid_out known.args.page.old head es holds) (omega below) in
+    let free = known.free_bytes.ensures.weighs head es holds in
+    omega (bad, before, one.2, s.room, s.page, known.end.is, known.length_at-old.ensures.value, free, known.if-add-len.is,
+      known.len.ensures.value, s.weighs)
+
+pub leaf-replace_stored-write-allowed {𝓁} : leaf-replace_stored-write-allowed-goal {𝓁}
+leaf-replace_stored-write-allowed known bad ((head, es, holds), below) =
+    let s = seen known.args.page.old head es holds (count known.args.page.old) (key_length known.args.page.old) known.size_width.result known.held.result
+          refl refl (known.size_width.ensures.value ∙ ap width known.kind.ensures.value)
+          known.held.ensures.value in
+    let at = between known.args.page.old head es holds (count known.args.page.old) (key_length known.args.page.old) known.size_width.result known.held.result s known.args.index (omega below) in
+    let one = inside known.args.page.old head es holds (count known.args.page.old) (key_length known.args.page.old) known.size_width.result known.held.result s known.args.index below in
+    let long : length known.checked_subslice.result.now ≡ known.size_width.result =
+          ap length known.checked_subslice.ensures.picks ∙ omega (length-take known.size_width.result known.to_le_bytes.result,
+            known.to_le_bytes.range-length, s.sizes) in
+    omega (bad, one.1, s.room, s.page, known.borrow-refit_high.length, known.sizes_start-sizes.ensures.value.0, long)
+
+pub leaf-replace_stored-sub-2-allowed {𝓁} : leaf-replace_stored-sub-2-allowed-goal {𝓁}
+leaf-replace_stored-sub-2-allowed known over ((head, es, holds), below) =
+    let s = seen known.args.page.old head es holds (count known.args.page.old) (key_length known.args.page.old) known.size_width.result known.held.result
+          refl refl (known.size_width.ensures.value ∙ ap width known.kind.ensures.value)
+          known.held.ensures.value in
+    let at = between known.args.page.old head es holds (count known.args.page.old) (key_length known.args.page.old) known.size_width.result known.held.result s known.args.index (omega below) in
+    let one = inside known.args.page.old head es holds (count known.args.page.old) (key_length known.args.page.old) known.size_width.result known.held.result s known.args.index below in
+    omega (over, one.2, known.length_at-old.ensures.value)
+
+pub leaf-replace_stored-returns-then-add-len {𝓁} : leaf-replace_stored-returns-then-add-len-goal {𝓁}
+leaf-replace_stored-returns-then-add-len known head es it value holds is valid code =
+    let i = known.args.index in
+    let within : i < length es = at_bound es i is in
+    let below : i < count known.args.page.old = omega (within, counts known.args.page.old head es holds) in
+    let size : length (coded (sort head) value).1 ≡ length known.args.stored.now = ap (λ c. length c.1) code in
+    let free = known.free_bytes.ensures.weighs head es holds in
+    let changed = with (sort head) i it es is value in
+    let old = known.length_at-old.ensures.value ∙ (read-size known.args.page.old head es holds i it is).1 in
+    inr (refl, λ fits. omega (fits.1, ap (weight (sort head)) (set_at i (it.0, value) es within), changed.1, old, free, size,
+      known.if-add-len.is, known.len.ensures.value), known.end-page)
+
+pub leaf-replace_stored-returns {𝓁} : leaf-replace_stored-returns-goal {𝓁}
+leaf-replace_stored-returns known head es it value holds is valid code =
+    let i = known.args.index in
+    let within : i < length es = at_bound es i is in
+    let below : i < count known.args.page.old = omega (within, counts known.args.page.old head es holds) in
+    let s = seen known.args.page.old head es holds (count known.args.page.old) (key_length known.args.page.old) known.size_width.result known.held.result
+          refl refl (known.size_width.ensures.value ∙ ap width known.kind.ensures.value)
+          known.held.ensures.value in
+    let at = between known.args.page.old head es holds (count known.args.page.old) (key_length known.args.page.old) known.size_width.result known.held.result s known.args.index (omega below) in
+    let one = inside known.args.page.old head es holds (count known.args.page.old) (key_length known.args.page.old) known.size_width.result known.held.result s known.args.index below in
+    let before : known.held_before.result ≡ taken known.args.page.old known.args.index =
+          known.held_before.ensures.value (laid_out known.args.page.old head es holds) (omega below) in
+    let free = known.free_bytes.ensures.weighs head es holds in
+    let size : length (coded (sort head) value).1 ≡ length known.args.stored.now = ap (λ c. length c.1) code in
+    let whole : take i es ++ (it ∷ drop (suc i) es) ≡ es = sym (split_at es i is) in
+    let all : (count known.args.page.old) * (key_length known.args.page.old) ≡ length (take i es ++ (it ∷ drop (suc i) es)) * (32 - head.skip) =
+          ap (λ a. a * (key_length known.args.page.old)) (s.many ∙ sym (ap length whole)) ∙ ap (λ a. length (take i es ++ (it ∷ drop (suc i) es)) * a) s.long in
+    let ends : (count known.args.page.old) * known.size_width.result ≡ length (take i es ++ (it ∷ drop (suc i) es)) * width (sort head) =
+          ap (λ a. a * known.size_width.result) (s.many ∙ sym (ap length whole)) ∙ ap (λ a. length (take i es ++ (it ∷ drop (suc i) es)) * a) s.wide in
+    let keys_ : i * (key_length known.args.page.old) ≡ length (take i es) * (32 - head.skip) =
+          ap (λ a. a * (key_length known.args.page.old)) (sym at.4) ∙ ap (λ a. length (take i es) * a) s.long in
+    let sizes_ : i * known.size_width.result ≡ length (take i es) * width (sort head) =
+          ap (λ a. a * known.size_width.result) (sym at.4) ∙ ap (λ a. length (take i es) * a) s.wide in
+    let old : known.length_at-old.result ≡ length (coded (sort head) it.1).1 =
+          known.length_at-old.ensures.value ∙ (read-size known.args.page.old head es holds i it is).1 in
+    let x : Entry = (it.0, value) in
+    let changed = with (sort head) i it es is value in
+    let same : set es i x ≡ take i es ++ (x ∷ drop (suc i) es) = set_at i x es within in
+    let fits : weight (sort head) (take i es ++ (x ∷ drop (suc i) es)) ≤ 4056 =
+          omega (changed.1, old, free, size, known.if-add-len.is, known.len.ensures.value) in
+    let piece : known.checked_subslice.result.now ≡ digits (width (sort head)) (coded (sort head) value).0 =
+          size_bytes (width (sort head)) (coded (sort head) value).0 known.to_le_bytes.result known.checked_subslice.result.now
+            (some_width (sort head))
+            (known.to_le_bytes.ensures.value ∙ ap (λ c. c.0 % 65536 % 256 ∷ (c.0 % 65536 / 256 % 256 ∷ [])) (sym code))
+            (known.checked_subslice.ensures.picks ∙ ap (λ m. take m known.to_le_bytes.result) s.wide) in
+    let mass_now = known.held.result - known.length_at-old.result + known.len-2.result in
+    let massed : mass_now % 65536 ≡ mass (sort head) (take i es ++ (x ∷ drop (suc i) es)) =
+          omega (changed.0, s.full, old, size, known.len-2.ensures.value, fits, mass-under (sort head) (take i es ++ (x ∷ drop (suc i) es)),
+            known.sub-2.passed) in
+    let sizes_at_ = known.sizes_start-sizes.result + i * known.size_width.result in
+    inl (refl, (valid, omega (ap (weight (sort head)) same, fits)),
+      subst (Holds known.args.page.new head) (sym same)
+        (replaced head (take i es) (drop (suc i) es) it.0 it.1 known.args.page.old known.borrow-refit_high.new (subst (Holds known.args.page.old head) (sym whole) holds)
+          value known.borrow-write.new known.args.page.new (4096 - known.held.result) known.end.result sizes_at_ valid fits
+          (omega (ap (mass (sort head)) whole, s.full, s.room)) (omega (known.end.is, before, at.3, at.2, s.room))
+          (omega (known.sizes_start-sizes.ensures.value.0, all, sizes_))
+          (subst (λ b. RefitHigh known.args.page.old known.borrow-refit_high.new (4096 - known.held.result) (length (coded (sort head) it.1).1) b
+            known.end.result) (sym (ap (λ c. c.1) code))
+            (subst (λ b. RefitHigh known.args.page.old known.borrow-refit_high.new (4096 - known.held.result) b known.args.stored.now known.end.result) old
+              known.refit_high.ensures.value))
+          (known.write.ensures.value ∙ ap (splice known.borrow-refit_high.new sizes_at_) piece)
+          (known.end-page ∙ known.put_u16.ensures.value ∙ ap (λ a. splice known.borrow-write.new 4 (pair a)) massed)))
+
+pub leaf-insert-kind-allowed {𝓁} : leaf-insert-kind-allowed-goal {𝓁}
+leaf-insert-kind-allowed known bad (head, es, holds) =
+    omega (bad, long_page known.args.page.old head es holds)
+
+pub leaf-replace-kind-allowed {𝓁} : leaf-replace-kind-allowed-goal {𝓁}
+leaf-replace-kind-allowed known bad ((head, es, holds), below) =
+    omega (bad, long_page known.args.page.old head es holds)
+
+pub leaf-insert-returns {𝓁} : leaf-insert-returns-goal {𝓁}
+leaf-insert-returns known head es holds =
+    let value = known.args.value.now in
+    let kinds : known.kind.result ≡ sort head = known.kind.ensures.value ∙ sorts known.args.page.old head es holds in
+    elim known.match-of.branch [
+      | inl way ↦
+          let codes = known.of.ensures.codes way.in-Some.field-0 way.in-Some.is in
+          let code : coded (sort head) value ≡ (way.size.result, way.stored.result.now) =
+                sym (sized way.in-Some.field-0 way.size.result way.stored.result.now way.size.ensures.value way.stored.ensures.value ∙ codes.1
+                  ∙ ap (λ k. coded k value) kinds) in
+          let valid : Valid (sort head) value = subst (λ k. Valid k value) kinds codes.0 in
+          let pages : known.args.page.new ≡ way.borrow-insert_stored.new = known.end-page ∙ way.page-is in
+          elim (way.insert_stored.ensures.value head es value holds valid code) [
+            | inl done ↦ inl (way.value-2-is ∙ done.0, done.1, subst (λ l. Holds l head (insert_at known.args.index (known.args.suffix.now, value) es)) (sym pages) done.2)
+            | inr left ↦ inr (way.value-2-is ∙ left.0, left.1, pages ∙ left.2)
+          ]
+      | inr way ↦ inr (way.value-2-is, λ fits. known.of.ensures.refuses way.in-None.is (subst (λ k. Valid k value) (sym kinds) fits.2),
+          known.end-page ∙ way.page-is)
+    ]
+
+pub leaf-replace-returns {𝓁} : leaf-replace-returns-goal {𝓁}
+leaf-replace-returns known head es it holds is =
+    let value = known.args.value.now in
+    let kinds : known.kind.result ≡ sort head = known.kind.ensures.value ∙ sorts known.args.page.old head es holds in
+    elim known.match-of.branch [
+      | inl way ↦
+          let codes = known.of.ensures.codes way.in-Some.field-0 way.in-Some.is in
+          let code : coded (sort head) value ≡ (way.size.result, way.stored.result.now) =
+                sym (sized way.in-Some.field-0 way.size.result way.stored.result.now way.size.ensures.value way.stored.ensures.value ∙ codes.1
+                  ∙ ap (λ k. coded k value) kinds) in
+          let valid : Valid (sort head) value = subst (λ k. Valid k value) kinds codes.0 in
+          let pages : known.args.page.new ≡ way.borrow-replace_stored.new = known.end-page ∙ way.page-is in
+          elim (way.replace_stored.ensures.value head es it value holds is valid code) [
+            | inl done ↦ inl (way.value-2-is ∙ done.0, done.1, subst (λ l. Holds l head (set es known.args.index (it.0, value))) (sym pages) done.2)
+            | inr left ↦ inr (way.value-2-is ∙ left.0, left.1, pages ∙ left.2)
+          ]
+      | inr way ↦ inr (way.value-2-is, λ fits. known.of.ensures.refuses way.in-None.is (subst (λ k. Valid k value) (sym kinds) fits.0),
+          known.end-page ∙ way.page-is)
+    ]

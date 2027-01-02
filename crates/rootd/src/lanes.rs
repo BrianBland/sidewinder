@@ -63,7 +63,7 @@ pub enum Halt {
 impl From<Miss> for Halt {
     fn from(miss: Miss) -> Halt {
         match miss {
-            Miss::Need(_) => Halt::Away,
+            Miss::Need(_) | Miss::Either { .. } | Miss::Passed { .. } => Halt::Away,
             Miss::Corrupt => Halt::Failed(Error::Corrupt),
         }
     }

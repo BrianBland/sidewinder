@@ -1,7 +1,6 @@
 pub mod arena;
 pub mod finish;
 pub mod importer;
-pub mod plan;
 pub mod sync;
 pub mod writer;
 
@@ -13,9 +12,8 @@ mod tests;
 pub use crate::arena::{Arena, Chunk, Pages, Run};
 pub use crate::finish::{CodeLog, Pagefile, finalize, open_pages};
 pub use crate::importer::{Importer, Totals};
-pub use crate::plan::{Plan, SLOT_MEAN_BYTES};
 pub use crate::sync::{Hand, Planted, Shared};
-pub use crate::writer::RangeWriter;
+pub use crate::writer::{Range, Sizes};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Error {
@@ -23,7 +21,6 @@ pub enum Error {
     Order,
     Range,
     State,
-    Plan,
     Value,
     Manifest,
     Cells,

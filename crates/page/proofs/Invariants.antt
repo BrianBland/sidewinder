@@ -2,26 +2,20 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.page.crate.given use bytes-compare-given, bytes-get_u64-given, bytes-put_u64-given, leaf-compact-given, leaf-search-given, leaf-search_near-given,
-    sum-absorb-given, sum-checksum-given, sum-wide_sum-given
+from Rattle.page.crate.given use
+    bytes-compare-given, bytes-put_u64-given, filter-half-given, filter-lit_bits-given, filter-take_in-given, leaf-lengths_total-given, leaf-search-given, leaf-search_near-given,
+    leaf-check_entries-given, leaf-is_shortest-given, leaf-shapes_total-given, leaf-window_total-given, sum-absorb-given, sum-checksum-given,
+    sum-wide_sum-given, word-longest_zeros-given
 from Rattle.page.specs use
-    Ascending, Formed, after, count, digits, entries, folded, key, lane, lanes_after, less, number, seed, span, splice,
-    start
+    Ascending, Entry, Head, Holds, Knows, after, block_of, count, digits, folded, head_of, key, lane, lanes_after,
+    last_word, lead, lengths_total, less, lit, longest, number, seed, shapes_total, span, splice, start
 from Rattle.core.specs.Numbers.Bits use big_endian
 from Rattle.page.specs.Lemmas.Order use Larger, Smaller
-from Rattle.page.crate.proofs.Packing use Packed
-from native.List use drop, get_elem?, length, take
+from native.List use drop, get_elem?, get_or, length, take
 from std.Bool use false, true
 from std.List use List
 from std.Logic use ◌⊎◌
 from std.Path use ◌≡◌
-
-abbrev pub bytes-get_u64 {𝓁} : bytes-get_u64-given {𝓁, _}
-bytes-get_u64 = record {
-  loop-i = λ now. (now.i ≤ 8) × ((now.i ≡ 8) ⊎ (now.at + 8 ≤ length now.bytes.now))
-      × (now.value ≡ number now.bytes.now (now.at + now.i) (8 - now.i));
-  loop-i-measure = λ now. now.i;
-}
 
 abbrev pub bytes-put_u64 {𝓁} : bytes-put_u64-given {𝓁, _}
 bytes-put_u64 = record {
@@ -42,11 +36,46 @@ bytes-compare = record {
   tail-measure = λ now. now.shared - now.i;
 }
 
+abbrev pub word-longest_zeros {𝓁} : word-longest_zeros-given {𝓁, _}
+word-longest_zeros = record {
+  loop-at = λ now. (now.at ≤ length now.value.now) × (now.zeros ≡ lead (drop now.at now.value.now))
+      × (now.run ≡ (longest (drop now.at now.value.now)).1)
+      × (now.place ≡ now.at + (longest (drop now.at now.value.now)).0);
+  loop-at-measure = λ now. now.at;
+}
+
+abbrev pub leaf-window_total {𝓁} : leaf-window_total-given {𝓁, _}
+leaf-window_total = record {
+  loop-lane = λ now. (now.lane ≤ 64) × (now.total ≤ 33 * now.lane)
+      × (now.total ≡ shapes_total (drop now.spare (take now.lane now.window.now)));
+  loop-lane-measure = λ now. 64 - now.lane;
+}
+
+abbrev pub leaf-shapes_total {𝓁} : leaf-shapes_total-given {𝓁, _}
+leaf-shapes_total = record {
+  loop-left = λ now. (now.left ≤ now.many)
+      × (now.total ≡ shapes_total (span now.page.now (now.start + now.left) (now.many - now.left)));
+  loop-left-measure = λ now. now.left;
+}
+
+abbrev pub leaf-lengths_total {𝓁} : leaf-lengths_total-given {𝓁, _}
+leaf-lengths_total = record {
+  loop-index = λ now. (now.index ≤ now.many) × (now.total ≤ 65535 * now.index)
+      × (now.total ≡ lengths_total now.page.now now.start now.index);
+  loop-index-measure = λ now. now.many - now.index;
+}
+
+abbrev pub leaf-is_shortest {𝓁} : leaf-is_shortest-given {𝓁, _}
+leaf-is_shortest = record { loop-start = λ now. now.start ≤ 32; }
+
+abbrev pub leaf-check_entries {𝓁} : leaf-check_entries-given {𝓁, _}
+leaf-check_entries = record { loop-index = λ now. now.end ≤ 4096; }
+
 abbrev pub leaf-search {𝓁} : leaf-search-given {𝓁, _}
 leaf-search = record {
   loop-low = λ now. (now.low ≤ now.high) × (now.high ≤ count now.page.now)
-      × (Formed now.page.now → Ascending (entries now.page.now)
-        → Smaller (entries now.page.now) now.suffix.now now.low × Larger (entries now.page.now) now.suffix.now now.high);
+      × ((head : Head) (es : List Entry) → Holds now.page.now head es → Ascending es
+        → Smaller es now.suffix.now now.low × Larger es now.suffix.now now.high);
   loop-low-measure = λ now. now.high - now.low;
 }
 
@@ -54,27 +83,20 @@ abbrev pub leaf-search_near {𝓁} : leaf-search_near-given {𝓁, _}
 leaf-search_near = record {
   glance = λ now. (now.low ≤ now.last) × (now.low < now.larger) × (now.larger ≤ now.entries)
       × ((now.smaller ≤ now.low) ⊎ (now.low ≡ now.last))
-      × (Formed now.page.now → Ascending (entries now.page.now)
-        → Smaller (entries now.page.now) now.suffix.now now.smaller);
+      × ((head : Head) (es : List Entry) → Holds now.page.now head es → Ascending es
+        → Smaller es now.suffix.now now.smaller);
   glance-measure = λ now. now.larger - now.smaller;
   heads = λ now. (now.step ≤ 8) × (now.below ≤ now.step)
-      × (Formed now.page.now → Ascending (entries now.page.now)
+      × ((head : Head) (es : List Entry) → Holds now.page.now head es → Ascending es
         → ((s : ℕ) → s < now.below → less (key now.page.now (now.low + s)) now.suffix.now ≡ true)
           × (now.below < now.step
             → (m : ℕ) × (m < 2 ^ 64) × (now.want ≤ m)
               × (big_endian 8 m ≡ span now.page.now (start now.page.now (now.low + now.below)) 8)));
   heads-measure = λ now. 8 - now.step;
   walk = λ now. (now.index ≤ now.entries)
-      × (Formed now.page.now → Ascending (entries now.page.now)
-        → Smaller (entries now.page.now) now.suffix.now now.index);
+      × ((head : Head) (es : List Entry) → Holds now.page.now head es → Ascending es
+        → Smaller es now.suffix.now now.index);
   walk-measure = λ now. now.entries - now.index;
-}
-
-abbrev pub leaf-compact {𝓁} : leaf-compact-given {𝓁, _}
-leaf-compact = record {
-  loop-index = λ now. (now.heap ≤ 4096) × (now.index ≤ now.entries)
-      × (Formed now.args.page.old → Packed now.args.page.old now.page.old now.index now.heap);
-  loop-index-measure = λ now. now.entries - now.index;
 }
 
 abbrev pub sum-checksum {𝓁} : sum-checksum-given {𝓁, _}
@@ -113,4 +135,27 @@ sum-wide_sum = record {
       × (now.state ≡ folded (λ i. number now.bytes.now (64 * (length now.bytes.now / 64) + 8 * i) 8) now.state-initial
           ((now.at - 64 * (length now.bytes.now / 64) + 7) / 8));
   rest-measure = λ now. length now.bytes - now.at;
+}
+
+abbrev pub filter-half {𝓁} : filter-half-given {𝓁, _}
+filter-half = record {
+  blocks = λ now. (now.block ≤ 64)
+      × ((b i : ℕ) → b < now.block → i < 63
+        → get_or now.page.old (64 + 63 * b + i) 0 ≡ get_or now.whole.now (64 + 63 * (now.high * 32 + b / 2) + i) 0);
+  blocks-measure = λ now. 64 - now.block;
+}
+
+abbrev pub filter-take_in {𝓁} : filter-take_in-given {𝓁, _}
+filter-take_in = record {
+  keys = λ now. (now.index ≤ now.keys)
+      × ((i : ℕ) → i < now.index
+        → Knows now.page.old (block_of now.depth (head_of now.data.now i now.lower)) (last_word (key now.data.now i)))
+      × ((bit : ℕ) → lit now.args.page.old bit ≡ true → lit now.page.old bit ≡ true);
+  keys-measure = λ now. now.keys - now.index;
+}
+
+abbrev pub filter-lit_bits {𝓁} : filter-lit_bits-given {𝓁, _}
+filter-lit_bits = record {
+  words = λ now. (now.at ≤ 4096) × (now.at % 8 ≡ 0);
+  words-measure = λ now. 4096 - now.at;
 }

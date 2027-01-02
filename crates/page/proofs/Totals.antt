@@ -1,0 +1,90 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some, take_next
+from Rattle.page.crate.proofs.Pieces use span-join
+from Rattle.page.crate.proofs.Reads use inside_page
+from Rattle.page.specs use
+    LaidOut, count, kind, lengths_total, little, number, shapes_total, size, sizes_at, span, stored_length, taken, value_length, width
+from Rattle.page.specs.Lemmas.Bytes use number-none, number-step, span-span
+from native.Bool use eqb
+from native.List use
+    drop, drop_of_length-le, get_elem?, length, length-append, length-drop, length-take, take, take-length, take_of_length-le
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub short : (shape : ℕ) → shape < 256 → stored_length shape ≤ 32
+short shape small = grind
+
+pub shapes-append : (s t : List ℕ) → shapes_total (s ++ t) ≡ shapes_total s + shapes_total t
+shapes-append [] t = omega
+shapes-append (x ∷ s) t = omega (shapes-append s t)
+
+-- One more shape of a window of which the first `spare` don't count.
+pub window_step : (w : List ℕ) (spare lane x : ℕ) → get_elem? w lane ≡ some x
+    → (lane < spare → shapes_total (drop spare (take (lane + 1) w)) ≡ shapes_total (drop spare (take lane w)))
+      × (spare ≤ lane → shapes_total (drop spare (take (lane + 1) w)) ≡ shapes_total (drop spare (take lane w)) + stored_length x)
+window_step w spare lane x is =
+    let next : take (lane + 1) w ≡ take lane w ++ (x ∷ []) = take_next w lane is in
+    let inside : lane < length w = at_bound w lane is in
+    (λ before.
+      let one : drop spare (take (lane + 1) w) ≡ [] = drop_of_length-le (take (lane + 1) w) (omega (length-take (lane + 1) w, before)) in
+      let two : drop spare (take lane w) ≡ [] = drop_of_length-le (take lane w) (omega (length-take lane w, before)) in
+      ap shapes_total (one ∙ sym two),
+     λ from_here.
+      let long : length (take lane w) ≡ lane = omega (length-take lane w, inside) in
+      ap (λ l. shapes_total (drop spare l)) next ∙ ap shapes_total (drop-front spare (take lane w) (x ∷ []) (omega (long, from_here)))
+        ∙ shapes-append (drop spare (take lane w)) (x ∷ []) ∙ omega)
+  where
+    drop-front : (n : ℕ) (s t : List ℕ) → n ≤ length s → drop n (s ++ t) ≡ drop n s ++ t
+    drop-front zero s t _ = refl
+    drop-front (suc n) [] t fits = absurd omega
+    drop-front (suc n) (y ∷ s) t fits = drop-front n s t omega
+
+pub shapes-most : (l : List ℕ) → ((i x : ℕ) → get_elem? l i ≡ some x → x < 256) → shapes_total l ≤ 32 * length l
+shapes-most [] _ = omega
+shapes-most (x ∷ l) all = omega (short x (all 0 x refl), shapes-most l (λ i y is. all (suc i) y is))
+
+pub span-one : (page : List ℕ) (at : ℕ) → at < length page → shapes_total (span page at 1) ≡ stored_length (number page at 1)
+unfolding number span
+span-one page at inside =
+    let (x, is) = has_some page at inside in
+    let sum : x + 256 * 0 ≡ x = omega in
+    ap shapes_total (one page at x is) ∙ (let same : stored_length x + 0 ≡ stored_length x = omega in same)
+      ∙ ap stored_length (sym sum) ∙ sym (ap (λ l. stored_length (little l)) (one page at x is))
+  where
+    one : (l : List ℕ) (at x : ℕ) → get_elem? l at ≡ some x → take 1 (drop at l) ≡ x ∷ []
+    one [] at x is = absurd grind
+    one (y ∷ l) zero x is = grind
+    one (y ∷ l) (suc at) x is = one l at x is
+
+-- The values before one take what their shapes or their lengths say.
+mod _ (page : List ℕ) (laid : LaidOut page) where
+
+  pub shapes-taken : kind page ≡ 3 → (i : ℕ) → i ≤ count page → shapes_total (span page (sizes_at page) i) ≡ taken page i
+  unfolding span
+  shapes-taken slot zero _ = refl
+  shapes-taken slot (suc i) below =
+      let b : eqb (kind page) 3 ≡ true = grind slot in
+      let w : width (kind page) ≡ 1 = ap (λ b. cond b 1 2) b in
+      let fits : sizes_at page + i * width (kind page) + width (kind page) ≤ 4096 = (inside_page page i laid (omega below)).3 in
+      let inside : sizes_at page + i < length page = omega (ap (λ n. i * n) w, w, fits, laid.0) in
+      let last : value_length page i ≡ stored_length (number page (sizes_at page + i) 1) =
+            ap (λ b. cond b (stored_length (size page i)) (size page i)) b
+              ∙ ap (λ n. stored_length (number page (sizes_at page + i * n) n)) w
+              ∙ (let same : sizes_at page + i * 1 ≡ sizes_at page + i = omega in ap (λ n. stored_length (number page n 1)) same) in
+      let more : i + 1 ≡ suc i = omega in
+      ap (λ n. shapes_total (span page (sizes_at page) n)) (sym more) ∙ ap shapes_total (span-join page (sizes_at page) i 1)
+        ∙ shapes-append (span page (sizes_at page) i) (span page (sizes_at page + i) 1)
+        ∙ omega (shapes-taken slot i (omega below), span-one page (sizes_at page + i) inside, last)
+
+  pub lengths-taken : (eqb (kind page) 3 ≡ false) → (i : ℕ) → lengths_total page (sizes_at page) i ≡ taken page i
+  lengths-taken other zero = refl
+  lengths-taken other (suc i) =
+      let w : width (kind page) ≡ 2 = ap (λ b. cond b 1 2) other in
+      let last : value_length page i ≡ number page (sizes_at page + 2 * i) 2 =
+            ap (λ b. cond b (stored_length (size page i)) (size page i)) other
+              ∙ ap (λ n. number page (sizes_at page + i * n) n) w
+              ∙ (let same : sizes_at page + i * 2 ≡ sizes_at page + 2 * i = omega in ap (λ n. number page n 2) same) in
+      omega (lengths-taken other i, last)

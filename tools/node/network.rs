@@ -107,9 +107,17 @@ impl EthereumNetwork {
 
     pub fn tops_after_the_first_sync(self) -> u64 {
         match self {
-            EthereumNetwork::Mainnet => 6000 << 20,
-            EthereumNetwork::Sepolia => 2500 << 20,
+            EthereumNetwork::Mainnet => 4000 << 20,
+            EthereumNetwork::Sepolia => 1900 << 20,
             EthereumNetwork::Hoodi => 900 << 20,
+        }
+    }
+
+    pub fn pages_after_the_first_sync(self) -> u64 {
+        match self {
+            EthereumNetwork::Mainnet => 32_000_000,
+            EthereumNetwork::Sepolia => 15_000_000,
+            EthereumNetwork::Hoodi => 3_000_000,
         }
     }
 

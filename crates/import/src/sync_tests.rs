@@ -4,7 +4,7 @@ use crate::arena::Pages;
 use crate::finish::CodeLog;
 use coil::code::CodeStore;
 use crate::sync::{Hand, Shared};
-use crate::plan::Plan;
+use coil::codec::Home;
 use coil::wal;
 use coil::{AccountValue, EMPTY_CODE_HASH, Leaves, Store};
 use executor::{AccountWrite, SlotWrite};
@@ -41,8 +41,8 @@ fn store_config() -> coil::Config {
     config.pool_pages = 8192;
     config.ring_entries = 32;
     config.backing = PageBacking::Base;
-    config.account_bits = 1;
-    config.small_bits = 0;
+    config.group_pages = 4;
+    config.filter_pages = 2;
     config.hot_account_sets = 16;
     config.hot_slot_sets = 16;
     config.undo_blocks = 4;
@@ -293,31 +293,18 @@ fn sync(tag: u32, seed: u64, mode: u8) {
     assert!(std::fs::metadata(std::str::from_utf8(&index[..index.len() - 1]).unwrap()).unwrap().len() > 0);
     let mut store = Store::open(prefix.as_slice(), store_config()).unwrap();
     assert!(store.head().number == first.number && store.head().hash == first.hash);
-    let mut corrected = 0usize;
-    for address in homes.mediums.iter().chain(homes.larges.iter()) {
-        let key = keccak::keccak256_20(address);
-        let locator = match shared.locator_of(&key).unwrap() {
-            Some(locator) => locator,
-            None => continue,
-        };
-        let skip = coil::segment::skip(locator.size);
-        let mut bytes = 0u64;
-        let mut count = 0usize;
-        store
-            .scan_storage(&key, &[0u8; 32], None, &mut |_, value| {
-                let word = value.to_be_bytes();
-                let zeros = word.iter().take_while(|byte| **byte == 0).count();
-                bytes += (32 - skip + 4 + 32 - zeros) as u64;
-                count += 1;
-                true
-            })
-            .unwrap();
-        if count >= 3000 {
-            assert!(locator.bytes == bytes, "{} {}", locator.bytes, bytes);
-            corrected += 1;
-        }
+    let large = homes.mediums.iter().chain(homes.larges.iter()).filter(|address| matches!(store.storage_home(&keccak::keccak256_20(address)), Ok(Home::Stored(_)))).count();
+    assert!(large >= 1);
+    let held: u64 = store.roster().each_storage().map(|(storage, _)| store.roster().groups(storage).map(|group| group.pages().count() as u64).sum::<u64>()).sum();
+    let filters = store.roster().each_storage().flat_map(|(storage, _)| store.roster().groups(storage)).filter(|group| group.filter() != 0).count();
+    assert!(filters > 0);
+    while store.scrub_passes() == 0 {
+        store.scrub_step(64, 64, |_, _, _, _| {}).unwrap();
     }
-    assert!(corrected >= 1);
+    store.checkpoint().unwrap();
+    store.checkpoint().unwrap();
+    store.checkpoint().unwrap();
+    assert_eq!(store.allocated_pages(), held);
     let mut room = root_config();
     if mode == LITTLE_ROOM {
         room.arena_bytes = LITTLE_ARENA;
@@ -450,15 +437,15 @@ fn recorded_runs_lay_every_page_back_where_it_was_written() {
     remove_files(prefix.as_slice());
     let mut pages = buffered(prefix.as_slice(), b".pages");
     pages.keep_runs();
-    pages.write(10, filled(1, 1).as_slice()).unwrap();
-    assert!(pages.write(coil::map::PAGE_NUMBERS, filled(9, 1).as_slice()).is_err());
-    pages.write(11, filled(2, 1).as_slice()).unwrap();
-    let mut two = filled(3, 1);
-    two.extend_from_slice(filled(4, 1).as_slice());
-    pages.write(12, two.as_slice()).unwrap();
-    pages.write(10, filled(5, 1).as_slice()).unwrap();
+    pages.write(&[10], filled(1, 1).as_slice()).unwrap();
+    pages.write(&[11], filled(2, 1).as_slice()).unwrap();
+    let mut three = filled(3, 1);
+    three.extend_from_slice(filled(4, 1).as_slice());
+    three.extend_from_slice(filled(8, 1).as_slice());
+    pages.write(&[12, 13, 20], three.as_slice()).unwrap();
+    pages.write(&[10], filled(5, 1).as_slice()).unwrap();
     let runs = pages.take_runs();
-    assert!(runs == vec![Run { first: 10, slot: 1, count: 1 }, Run { first: 11, slot: 3, count: 3 }, Run { first: 10, slot: 6, count: 1 }], "{:?}", runs);
+    assert!(runs == vec![Run { first: 10, slot: 1, count: 4 }, Run { first: 20, slot: 5, count: 1 }, Run { first: 10, slot: 6, count: 1 }], "{:?}", runs);
     assert!(pages.take_runs().is_empty());
     assert!(pages.slots() == 7);
     sys::file::close(pages.fd).unwrap();
@@ -470,14 +457,15 @@ fn recorded_runs_lay_every_page_back_where_it_was_written() {
     assert!(again.slots() == 7);
     assert!(again.lay(&Run { first: 1, slot: 0, count: 1 }).is_err());
     assert!(again.lay(&Run { first: coil::map::PAGE_NUMBERS - 1, slot: 1, count: 2 }).is_err());
-    again.write(14, filled(6, 1).as_slice()).unwrap();
+    again.write(&[14], filled(6, 1).as_slice()).unwrap();
     assert!(again.take_runs() == vec![Run { first: 14, slot: 7, count: 1 }]);
     let mut buffer = filled(0, 1);
-    for (number, fill) in [(10u64, 5u8), (11, 2), (12, 3), (13, 4), (14, 6)] {
-        assert!(again.read(number, buffer.as_mut_slice()).unwrap());
+    for (number, fill) in [(10u64, 5u8), (11, 2), (12, 3), (13, 4), (20, 8), (14, 6)] {
+        let slot = again.live().load(number) as u64;
+        assert!(coil::io::read_full(again.fd, buffer.as_mut_slice(), slot * coil::PAGE_SIZE as u64) == Ok(coil::PAGE_SIZE));
         assert!(buffer.iter().all(|byte| *byte == fill), "{} {}", number, buffer[0]);
     }
-    assert!(!again.read(15, buffer.as_mut_slice()).unwrap());
+    assert!(again.live().load(15) == 0);
     sys::file::close(again.fd).unwrap();
     remove_files(prefix.as_slice());
 }
@@ -523,20 +511,23 @@ fn a_shard_sealed_while_another_thread_syncs_its_pages_waits_for_their_record() 
     let mut log = vec![0u8; 1 << 20];
     let len = coil::io::read_full(fd, log.as_mut_slice(), 0).unwrap();
     sys::file::close(fd).unwrap();
-    let mut plan: Option<Plan> = None;
     let mut recorded: HashSet<u64> = HashSet::default();
     let (mut at, mut seals) = (0, 0);
     while at < len {
         let size = u32::from_le_bytes(log[at..at + 4].try_into().unwrap()) as usize;
-        let body = &log[at + 21..at + 12 + size];
+        let body = &log[at + 25..at + 12 + size];
         match log[at + 12] {
-            1 => plan = Plan::new(body[50], body[51], body[49]),
+            1 => {}
             2 => {
-                let (accounts, range) = (plan.unwrap().accounts(), plan.unwrap().account_range(0));
-                assert!(range.1 - range.0 > 8);
-                for bucket in range.0..range.1 {
-                    assert!(recorded.contains(&(accounts.base + bucket)), "sealed before the record of page {}", accounts.base + bucket);
-                }
+                let (from, len) = (word(body, 48), word(body, 56));
+                let cells = opened(prefix.as_slice(), b".cells");
+                let mut groups = vec![0u8; len as usize];
+                coil::io::read_full(cells, groups.as_mut_slice(), from).unwrap();
+                sys::file::close(cells).unwrap();
+                let (_, group, fills) = coil::roster::read_group(groups.as_slice()).unwrap();
+                let pages: Vec<u32> = group.unwrap().pages().collect();
+                assert!(!pages.is_empty() && fills.len() == pages.len());
+                assert!(pages.iter().all(|page| recorded.contains(&(*page as u64))), "sealed before the record of its pages");
                 seals += 1;
             }
             6 => {

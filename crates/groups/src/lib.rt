@@ -1,0 +1,9 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+#![never_panics]
+
+pub mod cuts;
+pub mod range;
+#[cfg(test)]
+mod tests;
+pub mod words;

@@ -40,12 +40,12 @@ The other side: `tools/node/serve.rs` answers `GetAccountRange`, `GetStorageRang
 | File | Holds |
 |---|---|
 | `PREFIX.pages`, `.code` | the store: final pages written once, appended in the order they arrive |
-| `PREFIX.sync` | the manifest: one checksummed record per plan, large contract, finished part and sealed shard, each after the runs of pages (page number, place in the file, count) written since the last one |
-| `PREFIX.cells` | the cells of sealed shards and finished parts |
+| `PREFIX.sync` | the manifest: one checksummed record per large contract, finished part and sealed shard, each after the runs of pages (page number, place in the file, count) written since the last one, and with the page and storage numbers given out so far |
+| `PREFIX.cells` | the cells of sealed shards and finished parts, and the groups of their pages |
 | `PREFIX.chain` | headers and lists from the first pivot on |
 | `PREFIX.blocks` | header, body and receipts of the last blocks, one after the other |
 
-A kill costs the shards and parts not yet sealed; the next start reads the manifest, lays the recorded runs back into the page table and goes on (`import::Shared::open`). The table itself (`.tab0`, `.gen0`, `.meta`) and the index of the code file (`.cidx`) are written once, by `finish`; the codes are appended to `.code` as coil's records without coil's table in memory. A kill during replay, or after the root was proved and before the last checkpoint, costs a scan of the accounts. The store layout is the one `coil` has: a contract fetched in parts gets an extent sized from an estimate and `finish` writes its true byte count into the locator, on a new copy of the account's page.
+A kill costs the shards and parts not yet sealed; the next start reads the manifest, lays the recorded runs back into the page table and goes on (`import::Shared::open`). The table itself (`.tab0`, `.gen0`, `.meta`) and the index of the code file (`.cidx`) are written once, by `finish`; the codes are appended to `.code` as coil's records without coil's table in memory. A kill during replay, or after the root was proved and before the last checkpoint, costs a scan of the accounts. The store layout is the one `coil` has: a contract fetched in parts gets the number of a storage when its first part comes, each part makes the groups of its own range, and the account names the number. Pages of a shard or part that was cut off belong to no group and are free after the store's first checkpoint.
 
 ## Measured
 

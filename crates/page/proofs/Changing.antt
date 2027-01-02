@@ -1,0 +1,109 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Changing ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_copies
+from Rattle.core.specs.Sequences.Slice.Bound use Excluded, Included, Picks, end_index, first_index
+from Rattle.page.crate.needs use
+    leaf-refit_high-returns-goal, leaf-refit_low-returns-goal
+from Rattle.page.crate.proofs.Pieces use copied
+from Rattle.page.crate.proofs.Refits use high-longer, high-same, high-shorter, low-longer, low-same, low-shorter
+from Rattle.page.specs use RefitHigh, RefitLow, span, splice, zeros
+from Rattle.page.specs.Lemmas.Bytes use splice-between
+from Rattle.page.specs.Lemmas.Shapes use length-zeros
+from native.List use drop, length, length-append, length-drop, length-take, replicate, take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A part of a slice that is filled with zeros.
+filled : (b c old new : List ℕ) (start end many : ℕ) → start + many ≡ end → end ≤ length b → old ≡ drop start (take end b)
+    → new ≡ replicate (length old) 0 → c ≡ (take start (take end b) ++ new) ++ drop end b → c ≡ splice b start (zeros many)
+unfolding zeros
+filled b c old new start end many is fits old_is new_is c_is =
+    let long : length old ≡ many = ap length old_is ∙ omega (length-drop start (take end b), length-take end b, is, fits) in
+    c_is ∙ ap (λ l. (take start (take end b) ++ l) ++ drop end b) (new_is ∙ ap (λ n. replicate n 0) long)
+      ∙ splice-between b start end (zeros many) omega (omega (length-zeros many, is))
+
+-- What `copy_within` does, as one piece that is written over another.
+slid : (b c : List ℕ) (start end target : ℕ)
+    → Picks (λ it. it ≡ Included start) (λ it. it ≡ Excluded end) (length b) (λ s e. target + (e - s) ≤ length b
+        × (c ≡ take target b ++ (take (e - s) (drop s b) ++ drop (target + (e - s)) b)))
+    → start ≤ end → end ≤ length b → c ≡ splice b target (span b start (end - start))
+slid b c start end target (first, last, starts, ends, _, _, holds) ordered fits =
+    let P : ℕ → ℕ → Type 0 = λ s e. target + (e - s) ≤ length b
+          × (c ≡ take target b ++ (take (e - s) (drop s b) ++ drop (target + (e - s)) b)) in
+    let here : P start end =
+          subst (λ it. P start (end_index (length b) it)) ends (subst (λ it. P (first_index it) (end_index (length b) last)) starts holds) in
+    here.1 ∙ copied b start end target (end - start) refl (omega (ordered, fits))
+
+pub leaf-refit_low-returns {𝓁} : leaf-refit_low-returns-goal {𝓁}
+leaf-refit_low-returns known a o t z r is la lo lt lz =
+    let p = known.args.page.old in let piece = known.args.piece.now in
+    let at = known.args.at in let old = known.args.old in let end = known.args.end in
+    let n = length piece in let m = known.len-new.result in
+    let n_is : m ≡ n = known.len-new.ensures.value in
+    let inside : end ≤ length p = omega (ap length is, length-append a (o ++ (t ++ (z ++ r))), length-append o (t ++ (z ++ r)),
+          length-append t (z ++ r), la, lo, lt) in
+    let last = known.end-page ∙ known.write.ensures.value in
+    elim known.if-new-old.branch [
+      | inl way ↦
+          let q = way.borrow-copy_within.new in
+          let q_is : q ≡ splice p (at + n) (span p (at + old) (end - (at + old))) =
+                slid p q (at + old) end (at + m) way.copy_within.ensures.value (omega lt) inside
+                  ∙ ap (λ k. splice p (at + k) (span p (at + old) (end - (at + old)))) n_is in
+          elim way.if-new-old-then-new-old.branch [
+            | inl less_ ↦
+                let c = less_.borrow-checked_subslice.new in
+                let gap : old - m ≡ old - n = ap (λ k. old - k) n_is in
+                let c_is : c ≡ splice q (end - (old - m)) (zeros (old - m)) =
+                      filled q c less_.checked_subslice.result.old less_.checked_subslice.result.new (end - (old - m)) end (old - m)
+                        (omega less_.sub-then-new-old.passed) (omega (inside, way.borrow-copy_within.length)) less_.checked_subslice.ensures.picks.0
+                        (equal_copies (replicate (length less_.checked_subslice.result.old) 0) less_.checked_subslice.result.new less_.fill.ensures.value)
+                        less_.checked_subslice.ensures.picks.1 in
+                low-shorter p known.args.page.new a o t z r piece at old end is la lo lt lz q c
+                  (omega (less_.if-new-old-then-new-old.is, n_is)) q_is (c_is ∙ ap (λ k. splice q (end - k) (zeros k)) gap)
+                  (last ∙ ap (λ l. splice l at piece) (way.page-is ∙ less_.page-is))
+            | inr more ↦
+                low-longer p known.args.page.new a o t z r piece at old end is la lo lt lz q
+                  (omega (more.if-new-old-then-new-old.is, way.if-new-old.is, n_is)) q_is
+                  (last ∙ ap (λ l. splice l at piece) (way.page-is ∙ more.page-is))
+          ]
+      | inr way ↦ low-same p known.args.page.new a o t z r piece at old end is la lo lt lz (sym n_is ∙ way.if-new-old.is)
+          (last ∙ ap (λ l. splice l at piece) way.page-is)
+    ]
+
+pub leaf-refit_high-returns {𝓁} : leaf-refit_high-returns-goal {𝓁}
+leaf-refit_high-returns known a z t o r is la lz lo lt =
+    let p = known.args.page.old in let piece = known.args.piece.now in
+    let start = known.args.start in let old = known.args.old in let end = known.args.end in
+    let n = length piece in let m = known.len-new.result in
+    let n_is : m ≡ n = known.len-new.ensures.value in
+    let inside : end ≤ length p = omega (ap length is, length-append a (z ++ (t ++ (o ++ r))), length-append z (t ++ (o ++ r)),
+          length-append t (o ++ r), length-append o r, la, lo, lt) in
+    let last = known.end-page ∙ known.write.ensures.value ∙ ap (λ k. splice known.if-new-old.page (end - k) piece) n_is in
+    elim known.if-new-old.branch [
+      | inl way ↦
+          let q = way.borrow-copy_within.new in
+          let q_is : q ≡ splice p (start + old - n) (span p start (end - old - start)) =
+                slid p q start (end - old) (start + old - m) way.copy_within.ensures.value (omega lt) (omega inside)
+                  ∙ ap (λ k. splice p (start + old - k) (span p start (end - old - start))) n_is in
+          elim way.if-new-old-then-new-old.branch [
+            | inl less_ ↦
+                let c = less_.borrow-checked_subslice.new in
+                let c_is : c ≡ splice q start (zeros (old - m)) =
+                      filled q c less_.checked_subslice.result.old less_.checked_subslice.result.new start (start + (old - m)) (old - m)
+                        refl (omega (inside, lt, way.borrow-copy_within.length)) less_.checked_subslice.ensures.picks.0
+                        (equal_copies (replicate (length less_.checked_subslice.result.old) 0) less_.checked_subslice.result.new less_.fill.ensures.value)
+                        less_.checked_subslice.ensures.picks.1 in
+                high-shorter p known.args.page.new a z t o r piece start old end is la lz lo lt q c
+                  (omega (less_.if-new-old-then-new-old.is, n_is)) q_is (c_is ∙ ap (λ k. splice q start (zeros (old - k))) n_is)
+                  (last ∙ ap (λ l. splice l (end - n) piece) (way.page-is ∙ less_.page-is))
+            | inr more ↦
+                high-longer p known.args.page.new a z t o r piece start old end is la lz lo lt q
+                  (omega (more.if-new-old-then-new-old.is, way.if-new-old.is, n_is)) q_is
+                  (last ∙ ap (λ l. splice l (end - n) piece) (way.page-is ∙ more.page-is))
+          ]
+      | inr way ↦ high-same p known.args.page.new a z t o r piece start old end is la lz lo lt (sym n_is ∙ way.if-new-old.is)
+          (last ∙ ap (λ l. splice l (end - n) piece) way.page-is)
+    ]

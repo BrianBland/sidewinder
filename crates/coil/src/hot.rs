@@ -6,7 +6,7 @@ use u256::U256;
 
 pub use ::record::hot::HotAccount;
 use crate::hands::share;
-use crate::codec::{AccountValue, Locator};
+use crate::codec::{AccountValue, Home};
 use crate::io::Error;
 use crate::lens::Find;
 
@@ -175,15 +175,15 @@ impl HotCache {
 
     pub(crate) fn seeded(account_sets: usize, slot_sets: usize, seed: [u64; 2]) -> HotCache {
         HotCache {
-            accounts: Table::new(account_sets, [0u8; 20], HotAccount { key: [0u8; 32], value: None, locator: None }),
+            accounts: Table::new(account_sets, [0u8; 20], HotAccount { key: [0u8; 32], value: None, home: None }),
             slots: Table::new(slot_sets, ([0u8; 20], [0u8; 32]), U256::ZERO),
             seed,
             keyed: Keyed::from_seed(seed[0], seed[1]),
         }
     }
 
-    pub(crate) fn accounts(&self) -> impl Iterator<Item = (&[u8; 20], &[u8; 32], Option<(AccountValue, Locator)>)> {
-        self.accounts.held().filter_map(|(address, account)| account.locator.map(|locator| (address, &account.key, account.value.map(|value| (value, locator)))))
+    pub(crate) fn accounts(&self) -> impl Iterator<Item = (&[u8; 20], &[u8; 32], Option<(AccountValue, Home)>)> {
+        self.accounts.held().filter_map(|(address, account)| account.home.map(|home| (address, &account.key, account.value.map(|value| (value, home)))))
     }
 
     pub(crate) fn slots(&self) -> impl Iterator<Item = &(SlotKey, U256)> {
@@ -214,7 +214,7 @@ impl HotCache {
     pub(crate) fn put_find(&mut self, find: &Find) {
         match find {
             Find::Account { address, account } => self.put_account(address, *account),
-            Find::Slot { address, slot, value } => self.put_slot(address, slot, *value),
+            Find::Slot { address, slot, answer } => self.put_slot(address, slot, answer.value()),
         }
     }
 
@@ -228,7 +228,7 @@ impl HotCache {
             for find in finds {
                 match find {
                     Find::Account { address, account } => accounts.iter_mut().for_each(|part| part.put(account_hash(keyed, address), address, *account)),
-                    Find::Slot { address, slot, value } => slots.iter_mut().for_each(|part| part.put(slot_hash(keyed, address, slot), &(*address, *slot), *value)),
+                    Find::Slot { address, slot, answer } => slots.iter_mut().for_each(|part| part.put(slot_hash(keyed, address, slot), &(*address, *slot), answer.value())),
                 }
             }
         });

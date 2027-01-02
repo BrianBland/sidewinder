@@ -1,68 +1,53 @@
 use crate::{Error, from_coil};
 use coil::PAGE_SIZE;
-use coil::io::{read_full, write_all};
+use coil::io::write_all;
 use coil::io::locked;
 use coil::map::{Live, PAGE_NUMBERS};
 use pagemap::number::MOST_SLOTS;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub struct Arena {
-    next: AtomicU64,
+    pages: AtomicU64,
+    storages: AtomicU32,
 }
 
 impl Arena {
-    pub fn new(first_page: u64) -> Arena {
-        Arena { next: AtomicU64::new(first_page) }
+    pub fn new(pages: u64, storages: u32) -> Arena {
+        Arena { pages: AtomicU64::new(pages.max(1)), storages: AtomicU32::new(storages.max(1)) }
     }
 
-    pub fn start(&self, first_page: u64) {
-        self.next.store(first_page, Ordering::SeqCst);
+    fn grant(&self, pages: u64) -> u64 {
+        self.pages.fetch_add(pages, Ordering::SeqCst)
     }
 
-    pub fn grant(&self, pages: u64) -> u64 {
-        self.next.fetch_add(pages, Ordering::SeqCst)
+    pub fn storage(&self) -> u32 {
+        self.storages.fetch_add(1, Ordering::SeqCst)
     }
 
-    pub fn end(&self) -> u64 {
-        self.next.load(Ordering::SeqCst)
+    pub fn ends(&self) -> (u64, u32) {
+        (self.pages.load(Ordering::SeqCst), self.storages.load(Ordering::SeqCst))
     }
 }
 
 pub struct Chunk {
     next: u64,
     end: u64,
-    chunk_pages: u64,
-    pub spare: Vec<(u64, u64)>,
+    pages: u64,
 }
 
 impl Chunk {
-    pub fn new(chunk_pages: u64) -> Chunk {
-        Chunk { next: 0, end: 0, chunk_pages: if chunk_pages == 0 { 1 } else { chunk_pages }, spare: Vec::new() }
+    pub fn new(pages: u64) -> Chunk {
+        Chunk { next: 0, end: 0, pages: pages.max(1) }
     }
 
-    pub fn take(&mut self, arena: &Arena, pages: u64) -> u64 {
-        if self.end - self.next >= pages {
-            let base = self.next;
-            self.next += pages;
-            return base;
+    pub fn take(&mut self, arena: &Arena) -> Result<u32, Error> {
+        if self.next == self.end {
+            self.next = arena.grant(self.pages);
+            self.end = self.next + self.pages;
         }
-        if pages > self.chunk_pages / 4 {
-            return arena.grant(pages);
-        }
-        self.close();
-        let base = arena.grant(self.chunk_pages);
-        self.next = base + pages;
-        self.end = base + self.chunk_pages;
-        base
-    }
-
-    pub fn close(&mut self) {
-        if self.end > self.next {
-            self.spare.push((self.next, self.end - self.next));
-        }
-        self.next = 0;
-        self.end = 0;
+        self.next += 1;
+        u32::try_from(self.next - 1).ok().ok_or(Error::Coil(coil::Error::Full))
     }
 }
 
@@ -90,33 +75,23 @@ impl Pages {
         self.keep = true;
     }
 
-    pub fn write(&self, first: u64, bytes: &[u8]) -> Result<(), Error> {
-        let count = (bytes.len() / PAGE_SIZE) as u64;
+    pub fn write(&self, numbers: &[u32], bytes: &[u8]) -> Result<(), Error> {
+        let count = numbers.len() as u64;
         let slot = self.slots.fetch_add(count, Ordering::SeqCst);
-        if first + count > PAGE_NUMBERS || slot + count > MOST_SLOTS {
+        if slot + count > MOST_SLOTS {
             return Err(Error::Coil(coil::Error::TooLarge));
         }
-        from_coil(write_all(self.fd, bytes, slot * PAGE_SIZE as u64))?;
-        let mut step = 0u64;
-        while step < count {
-            self.live.store(first + step, (slot + step) as u32);
-            step += 1;
-        }
-        if self.keep && count > 0 {
+        from_coil(write_all(self.fd, bytes.get(..numbers.len() * PAGE_SIZE).ok_or(Error::State)?, slot * PAGE_SIZE as u64))?;
+        let laid = (slot..).zip(numbers);
+        laid.clone().for_each(|(slot, page)| self.live.store(*page as u64, slot as u32));
+        if self.keep {
             let mut runs = locked(self.runs.lock());
-            let joined = match runs.last_mut() {
-                Some(last) => {
-                    if last.first + last.count == first && last.slot + last.count == slot {
-                        last.count += count;
-                        true
-                    } else {
-                        false
-                    }
+            for (slot, page) in laid {
+                let first = *page as u64;
+                match runs.last_mut() {
+                    Some(last) if last.first + last.count == first && last.slot + last.count == slot => last.count += 1,
+                    _ => runs.push(Run { first, slot, count: 1 }),
                 }
-                None => false,
-            };
-            if !joined {
-                runs.push(Run { first, slot, count });
             }
         }
         Ok(())
@@ -139,14 +114,6 @@ impl Pages {
         }
         self.slots.fetch_max(run.slot + run.count, Ordering::SeqCst);
         Ok(())
-    }
-
-    pub fn read(&self, page: u64, buffer: &mut [u8]) -> Result<bool, Error> {
-        let slot = self.live.load(page) as u64;
-        if slot == 0 || slot >= MOST_SLOTS || buffer.len() != PAGE_SIZE {
-            return Ok(false);
-        }
-        Ok(from_coil(read_full(self.fd, buffer, slot * PAGE_SIZE as u64))? == PAGE_SIZE)
     }
 
     pub fn slots(&self) -> u64 {

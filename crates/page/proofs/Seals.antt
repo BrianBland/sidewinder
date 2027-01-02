@@ -1,17 +1,18 @@
 from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.core.specs.Numbers.Bits use rotate_left
-from Rattle.page.specs.Lemmas.Bytes use number-byte, number-digits
-from Rattle.page.crate.proofs.Changes use keeps, same_page
-from Rattle.page.crate.proofs.Layout use outside, same_number
+from Rattle.page.crate.proofs.Headers use written-field, written-sign
+from Rattle.page.crate.proofs.Layout use sorts
+from Rattle.page.crate.proofs.Pieces use keeps, outside, same_number
 from Rattle.page.specs use
-    Accepted, Formed, checksum, count, digits, entries, heap, kind, marked, narrow_sum, number, skip, span, splice,
-    wide_sum
+    Accepted, Entry, Head, Holds, LaidOut, checksum, count, digits, kind, marked, narrow_sum, number, sealed, skip,
+    sort, span, splice, stored, used, wide_sum, width
+from Rattle.page.specs.Lemmas.Bytes use number-byte, number-digits
 from native.Bool use eqb, ltb
 from native.List use length
 from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 abbrev every : ℕ → (ℕ → Bool) → Bool
 every zero f = true
@@ -61,20 +62,30 @@ mod _ (p m q : List ℕ) (c : ℕ) (long : length p ≡ 4096) (e1 : m ≡ marked
   pub kept_kind : kind q ≡ kind p
   kept_kind = omega first
 
-  pub sealed-formed : Formed p → Formed q × (entries q ≡ entries p)
-  sealed-formed formed =
-      same_page p q formed (keeps m q 32 (digits 8 c) e2 long_m omega) (field 1 1 omega (inl omega))
-        (field 2 2 omega (inl omega)) (field 4 2 omega (inl omega)) (field 6 2 omega (inl omega))
-        (λ from many over. far from many (omega over) (inr over))
+  pub sealed-holds : (head : Head) (es : List Entry) → Holds p head es → Holds q (sealed head c) es
+  sealed-holds head es holds =
+      let sorts_ = sorts p head es holds in
+      let head_ : Head = record { sign = sort head + 128; skip = head.skip; rest = head.rest } in
+      let marks_ : Holds m head_ es =
+            subst (λ l. Holds l head_ es) (ap (λ k. splice p 0 [ k + 128 ]) (sym sorts_) ∙ sym e1)
+              (written-sign p head es (sort head + 128) holds omega) in
+      subst (λ l. Holds l (sealed head c) es) (sym e2) (written-field m head_ es 24 (digits 8 c) marks_ omega)
 
-  pub sealed-accepted : Formed p → 1 ≤ kind p → kind p ≤ 3 → Accepted q (number p 24 8)
-  sealed-accepted formed some_ known =
+  pub sealed-accepted : LaidOut p → 1 ≤ kind p → kind p ≤ 4 → Accepted q (number p 24 8)
+  sealed-accepted laid some_ known =
       let sums : checksum q ≡ checksum m =
             same_checksum m q (outside m q 32 (digits 8 c) 0 32 e2 (omega long_m) (inl omega))
               (outside m q 32 (digits 8 c) 40 4056 e2 (omega long_m) (inr omega))
               (same_number m q 0 0 1 (outside m q 32 (digits 8 c) 0 1 e2 (omega long_m) (inl omega))) in
-      (omega (kept_kind, some_), omega (kept_kind, known), omega (field 1 1 omega (inl omega), formed.prefix),
+      let skips_ : skip q ≡ skip p = field 1 1 omega (inl omega) in
+      let counts_ : count q ≡ count p = field 2 2 omega (inl omega) in
+      let stores_ : stored q ≡ stored p = field 4 2 omega (inl omega) in
+      let uses : used q ≡ used p =
+            ap (λ n. n * (32 - skip q + width (kind q)) + stored q) counts_
+              ∙ ap (λ n. count p * (32 - n + width (kind q)) + stored q) skips_
+              ∙ ap (λ n. count p * (32 - skip p + width n) + stored q) kept_kind
+              ∙ ap (λ n. count p * (32 - skip p + width (kind p)) + n) stores_ in
+      (omega (kept_kind, some_), omega (kept_kind, known),
+        (keeps m q 32 (digits 8 c) e2 long_m omega, omega (skips_, laid.1), omega (uses, laid.2)),
         field 24 8 omega (inl omega),
-        ap (λ l. number l 32 8) e2 ∙ number-digits m 32 c few (omega long_m) ∙ c_is ∙ sym sums,
-        omega (field 4 2 omega (inl omega), formed.room),
-        omega (field 4 2 omega (inl omega), field 2 2 omega (inl omega), formed.directory))
+        ap (λ l. number l 32 8) e2 ∙ number-digits m 32 c few (omega long_m) ∙ c_is ∙ sym sums)

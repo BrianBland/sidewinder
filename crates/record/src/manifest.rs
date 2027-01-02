@@ -1,9 +1,6 @@
-use crate::alloc::Allocator;
-use crate::codec::{INLINE_MAX, LOCATOR_EXTENT, LOCATOR_INLINE, LOCATOR_NONE, LOCATOR_SMALL, PAGE_SIZE, get_u64, key32, push_u64, put_u64};
-use crate::segment::{self, Segment};
-use page::leaf::{KIND_ACCOUNT, KIND_SMALL};
+use crate::codec::{PAGE_SIZE, get_u64, key32, push_u64, put_u64};
 
-pub const MAGIC: u64 = 0x3441_5445_4d4c_4f43;
+pub const MAGIC: u64 = 0x3541_5445_4d4c_4f43;
 pub const FORMAT: u64 = 1;
 const PIN_MAGIC: u64 = 0x0031_4e49_504c_4f43;
 
@@ -55,15 +52,12 @@ pub fn decode_pin(bytes: &[u8]) -> Option<Pin> {
     Some(Pin { store: get_u64(bytes, 8), epoch: get_u64(bytes, 16), seq: get_u64(bytes, 24), lsn: get_u64(bytes, 32), end: get_u64(bytes, 40), sum: get_u64(bytes, 48) })
 }
 
-pub const SMALL_MAX_SLOTS: usize = 64;
-pub const SMALL_MAX_BYTES: usize = 1536;
-pub const MAX_BITS: u8 = 32;
-const META_BEFORE: [u64; 3] = [0x3141_5445_4d4c_4f43, 0x3241_5445_4d4c_4f43, 0x3341_5445_4d4c_4f43];
-pub const META_FIXED: usize = 224;
-const META_ACCOUNTS: usize = 96;
-const META_SMALL: usize = 152;
-const META_CODE: usize = 208;
-const META_WAL: usize = 216;
+const META_BEFORE: [u64; 4] = [0x3141_5445_4d4c_4f43, 0x3241_5445_4d4c_4f43, 0x3341_5445_4d4c_4f43, 0x3441_5445_4d4c_4f43];
+pub const META_FIXED: usize = 128;
+const META_CODE: usize = 96;
+const META_WAL: usize = 104;
+const META_GROUPS: usize = 112;
+const META_FILLS: usize = 120;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct BlockInfo {
@@ -76,77 +70,15 @@ pub fn old_format(bytes: &[u8]) -> bool {
     bytes.len() >= 8 && (META_BEFORE.contains(&get_u64(bytes, 0)) || (get_u64(bytes, 0) == MAGIC && bytes.len() != 40))
 }
 
-pub fn put_segment(out: &mut Vec<u8>, segment: &Segment, bytes: u64) {
-    push_u64(out, segment.base);
-    push_u64(out, segment.size as u64);
-    push_u64(out, bytes);
-    push_u64(out, segment.room as u64);
-    push_u64(out, segment.front);
-    push_u64(out, segment.from_base);
-    push_u64(out, segment.from_size as u64 | (segment.from_room as u64) << 8);
-}
-
-fn get_segment(bytes: &[u8], at: usize, kind: u8) -> Option<(Segment, u64)> {
-    let bytes = bytes.get(at..)?.first_chunk::<56>()?;
-    let at = 0;
-    let from = get_u64(bytes, at + 48);
-    let segment = Segment {
-        base: get_u64(bytes, at),
-        front: get_u64(bytes, at + 32),
-        from_base: get_u64(bytes, at + 40),
-        size: get_u64(bytes, at + 8) as u8,
-        kind,
-        room: get_u64(bytes, at + 24) as u8,
-        from_size: from as u8,
-        from_room: (from >> 8) as u8,
-    };
-    let sound = segment.base != 0
-        && segment.base.checked_add(segment.buckets())? <= 1u64 << 32
-        && segment.from_base.checked_add(segment::pages(segment.from_size))? <= 1u64 << 32
-        && get_u64(bytes, at + 8) <= segment::LARGEST as u64
-        && get_u64(bytes, at + 24) <= MAX_BITS as u64
-        && segment.buckets() <= 1u64 << segment.room
-        && segment.front <= segment.buckets()
-        && from >> 16 == 0
-        && (segment.front == 0) == (segment.from_base == 0)
-        && segment.from_size <= segment::LARGEST
-        && segment.from_room <= MAX_BITS
-        && (segment.front == 0 || segment::pages(segment.from_size) <= 1u64 << segment.from_room);
-    if sound { Some((segment, get_u64(bytes, at + 16))) } else { None }
-}
-
-#[inline]
-pub fn blob_home(count: usize, coded: usize) -> u8 {
-    if count == 0 {
-        LOCATOR_NONE
-    } else if coded <= INLINE_MAX {
-        LOCATOR_INLINE
-    } else if count <= SMALL_MAX_SLOTS && coded <= SMALL_MAX_BYTES {
-        LOCATOR_SMALL
-    } else {
-        LOCATOR_EXTENT
-    }
-}
-
 pub struct Manifest {
     pub head: BlockInfo,
-    pub accounts: (Segment, u64),
-    pub small: (Segment, u64),
     pub code_len: u64,
     pub wal_first: u64,
-    pub alloc: Allocator,
 }
 
 impl Manifest {
     pub fn empty() -> Manifest {
-        Manifest {
-            head: BlockInfo { number: 0, hash: [0u8; 32], parent_hash: [0u8; 32] },
-            accounts: (Segment::new(0, 0, KIND_ACCOUNT), 0),
-            small: (Segment::new(0, 0, KIND_SMALL), 0),
-            code_len: 0,
-            wal_first: 1,
-            alloc: Allocator::new(),
-        }
+        Manifest { head: BlockInfo { number: 0, hash: [0u8; 32], parent_hash: [0u8; 32] }, code_len: 0, wal_first: 1 }
     }
 }
 
@@ -158,9 +90,12 @@ pub fn wal_first(bytes: &[u8]) -> Option<u64> {
     Some(get_u64(bytes.first_chunk::<META_FIXED>()?, META_WAL))
 }
 
-pub fn overlay(bytes: &mut [u8]) -> Option<u64> {
+pub fn overlay(bytes: &mut Vec<u8>) -> Option<u64> {
+    bytes.truncate(META_FIXED);
     let header = bytes.first_chunk_mut::<META_FIXED>()?;
     put_u64(header, 8, 1);
+    put_u64(header, META_GROUPS, 0);
+    put_u64(header, META_FILLS, 0);
     wal_first(header)
 }
 
@@ -169,32 +104,47 @@ pub fn decode(bytes: &[u8], seq: u64, lsn: u64) -> Option<Manifest> {
         return None;
     }
     let head = BlockInfo { number: get_u64(bytes, 24), hash: key32(&bytes[32..64]), parent_hash: key32(&bytes[64..96]) };
-    let accounts = get_segment(bytes, META_ACCOUNTS, KIND_ACCOUNT)?;
-    let small = get_segment(bytes, META_SMALL, KIND_SMALL)?;
-    let code_len = get_u64(bytes, META_CODE);
     let wal_first = get_u64(bytes, META_WAL);
-    let alloc = Allocator::decode(&bytes[META_FIXED..])?;
-    if wal_first == 0 || alloc.next_page > 1u64 << 32 {
+    if wal_first == 0 {
         return None;
     }
-    Some(Manifest { head, accounts, small, code_len, wal_first, alloc })
+    Some(Manifest { head, code_len: get_u64(bytes, META_CODE), wal_first })
 }
 
-pub fn encode(out: &mut Vec<u8>, seq: u64, lsn: u64, head: &BlockInfo, accounts: (&Segment, u64), small: (&Segment, u64), code_len: u64, wal_first: u64, alloc: &Allocator) -> Option<()> {
-    let start = out.len();
-    push_u64(out, MAGIC);
-    push_u64(out, seq);
-    push_u64(out, lsn);
-    push_u64(out, head.number);
-    out.extend_from_slice(head.hash.as_slice());
-    out.extend_from_slice(head.parent_hash.as_slice());
-    put_segment(out, accounts.0, accounts.1);
-    put_segment(out, small.0, small.1);
-    push_u64(out, code_len);
-    push_u64(out, wal_first);
-    if alloc.encode(out).is_none() {
-        out.truncate(start);
+pub fn encode(out: &mut Vec<u8>, seq: u64, lsn: u64, saved: &Manifest) {
+    for value in [MAGIC, seq, lsn, saved.head.number] {
+        push_u64(out, value);
+    }
+    out.extend_from_slice(saved.head.hash.as_slice());
+    out.extend_from_slice(saved.head.parent_hash.as_slice());
+    for value in [saved.code_len, saved.wal_first, 0, 0] {
+        push_u64(out, value);
+    }
+}
+
+pub struct Shape<'a> {
+    pub groups: &'a [u8],
+    pub fills: &'a [u8],
+}
+
+pub fn attach(meta: &mut Vec<u8>, shape: &Shape<'_>) -> Option<()> {
+    if meta.len() != META_FIXED {
         return None;
     }
+    let header = meta.first_chunk_mut::<META_FIXED>()?;
+    put_u64(header, META_GROUPS, shape.groups.len() as u64);
+    put_u64(header, META_FILLS, shape.fills.len() as u64);
+    meta.extend_from_slice(shape.groups);
+    meta.extend_from_slice(shape.fills);
     Some(())
+}
+
+pub fn shape(meta: &[u8]) -> Option<Shape<'_>> {
+    let (header, rest) = meta.split_first_chunk::<META_FIXED>()?;
+    let (groups, fills) = (get_u64(header, META_GROUPS), get_u64(header, META_FILLS));
+    if get_u64(header, 0) != MAGIC || groups.checked_add(fills)? != rest.len() as u64 {
+        return None;
+    }
+    let (groups, fills) = rest.split_at_checked(groups as usize)?;
+    Some(Shape { groups, fills })
 }

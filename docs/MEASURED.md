@@ -29,7 +29,7 @@ Measurements of our own code, with their method, moved out of the status page on
 - A prefix range read from the store is hashed in a strip (`rootd::strip`): the leaves of all ranges of a lane lie in flat arrays, every leaf node is written with its path and value ending and starting at a fixed column of its row, padded in place, and all leaves, then all branches of each depth, are hashed in batches of eight. 131 -> 73 ns per leaf on one core (`rootd` against the per-leaf cells, 89 leaves per range). Reading a storage leaf out of a resident page: 31 -> 17 ns.
 - A range is kept in memory from the second time it is read (`Seen`, a table of 65,536 marks). In a sync from genesis most ranges are read once.
 - Lanes on a persistent pool (rootdN threads): storage tries and first-nibble account subtrees fold and propagate in parallel. The owner only groups the changed keys by cell. A lane looks its cells up itself, first in the memo of leaves (`memo::Shelf`, shards behind locks, shared by all lanes), then through a borrowed store view (`StoreRead`), and puts the new leaves back. If a page is not in memory the lane gives the task back; the owner starts the reads for every missing page together, waits, and runs those tasks again. The owner joins the tops and applies the writes.
-- Reading ahead of the lanes follows a bucket into the pages behind it when it is full (`StoreRead::range_gaps`), at most 512 cells at a time, and a task whose pages still are not all there is run again up to three times. Until December 2026 only the first page was asked for. A stride touches more than 100,000 cells, so nearly every large contract met one such page and fell back to one thread that read and hashed alone: nine cells in ten of a sync from genesis, two thirds of its time. A lane hashes 16,384 leaves at a time, and the memo keeps its budget inside a stride too, not only after the root.
+- Reading ahead of the lanes asks for all pages of a range (`StoreRead::range_gaps`), at most 512 cells at a time, and a task whose pages still are not all there is run again up to three times. Until December 2026 only the first page was asked for. A stride touches more than 100,000 cells, so nearly every large contract met one such page and fell back to one thread that read and hashed alone: nine cells in ten of a sync from genesis, two thirds of its time. A lane hashes 16,384 leaves at a time, and the memo keeps its budget inside a stride too, not only after the root.
 - An account whose storage did not change does not wait for a storage root. Such cells are hashed beside the storage tries (`lanes::run_early`); a top-nibble subtree with none but such cells is finished there. The rest follows in a second, small run.
 - 500 accounts and 1,100 slots in memory, caches emptied before each block, 8 lanes: 0.62 ms when the owner looked cells up and accounts came after storage, 0.42 to 0.46 ms now; with warm caches 0.28 and 0.23 ms. More than 8 lanes bring nothing.
 - Live tip: root p50 0.90 / p99 5.5 ms.
@@ -39,7 +39,7 @@ Measurements of our own code, with their method, moved out of the status page on
 
 ## Store (`coil`, docs/STORE.md)
 
-- Density is 2-3x over the design target; synchronous segment doubling; no-steal checkpoints bounded by pool; single writer.
+- No-steal checkpoints bounded by pool; single writer.
 - The checkpoint start fsyncs (log, code) run on the writer thread before the page writes; the writes are spread over the time to the next checkpoint (STORE.md).
 - Checkpoints are copy-on-write: each changed page is written once, to a free slot, and the last two checkpoints stay on disk (STORE.md, Checkpoints).
 - Checkpoints run in the background: the main thread freezes the dirty frames and snapshots meta (free list + pending at snapshot); a thread copies and seals each page and writes it once, then the record, over its own io_uring while commits continue. A commit that changes a frozen page before its write copies that frame aside.
@@ -47,6 +47,9 @@ Measurements of our own code, with their method, moved out of the status page on
 - Backpressure joins at min(2x dirty threshold, pool/2).
 - A 65K-page checkpoint went from 1.75 s of commit stall to ~0 (2000 cold blocks: wall 22.6 -> 20.5 s).
 - Cold miss mix (2000 blocks): zero slots 36% of keys needing IO.
+- Base mainnet at block 78.35 million (January 2027): 738 million accounts and 8.78 billion slots take 415 GB of pages, 43.6 bytes an entry with everything around it, 10 GB of filters and 14 GB of code. The layout before, in which the place of a page followed from arithmetic, took 621 GB of pages.
+- The two layouts on equal stores with empty value caches, 5,500 blocks of mainnet in both orders, one block at a time, the first 1,000 left out: execution takes as long (2.24 against 2.11 ms and 2.07 against 2.30 ms in the mean, by hundreds of blocks 0.98 and 1.00), so does the state root, and a block reads 5 % fewer pages.
+- Filters, the same way, with a pool of 1.8 GB for 104 million pages: execution takes 4 to 9 % less in the median of hundreds of blocks (1.76 to 1.59 ms and 1.61 to 1.51 ms in the median block), but not in the mean (2.61 to 2.45 and 2.32 to 2.41 ms), and the state root 5 to 7 % more. Of 15 cold reads of absent slots in a block 9 stay, because the filter itself is seldom in memory with so small a pool and is then read beside the page. Filters are worth their place when they stay in memory: 10 GB for this state.
 
 ## Sync from genesis
 

@@ -2,11 +2,13 @@ use crate::code::IndexUpdate;
 use crate::codec::PAGE_SIZE;
 use crate::io::{CORRUPT_META, Error, File, READ, io, locked, write_all};
 use crate::lull::Lull;
-use crate::map::{Mark, Pairs, Shared, encode_record, fold_due, generation_file, table_file, write_table, PAGE_NUMBERS};
+use crate::map::{FILL_UNIT, Layout, Mark, PAGE_NUMBERS, Pairs, Shared, encode_record, fold_due, generation_file, table_file, write_table};
 use crate::page;
 use crate::pool::Frozen;
+use crate::roster::Roster;
 use crate::snapshot::{CheckpointEvent, CheckpointHook, CheckpointState};
 use crate::wal;
+use ::record::manifest::{self, Shape};
 use pagemap::number::own_slot;
 use pagemap::record::Head;
 use std::sync::Arc;
@@ -40,7 +42,9 @@ pub struct Job {
     pub fold_bytes: u64,
     pub spare_bytes: u64,
     pub frozen: Arc<Frozen>,
-    pub drops: Vec<(u64, u8)>,
+    pub drops: Vec<u32>,
+    pub before: Roster,
+    pub roster: Roster,
     pub meta: Vec<u8>,
     pub fault: u8,
     pub wal_seq: u64,
@@ -61,6 +65,12 @@ pub struct Tally {
     pub reused: u64,
     pub appended: u64,
     pub folds: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Seal {
+    sum: u64,
+    fill: u8,
 }
 
 pub struct Written {
@@ -103,7 +113,7 @@ impl Job {
         }
     }
 
-    fn write_pages(&self, ring: &mut Ring, set: &[(u64, u32)], slots: &[u32], count: usize, sums: &mut [u64]) -> Result<(), Error> {
+    fn write_pages(&self, ring: &mut Ring, set: &[(u64, u32)], slots: &[u32], count: usize, seals: &mut [Seal]) -> Result<(), Error> {
         self.shared.check_fault()?;
         let mut order: Vec<(u32, usize)> = slots.iter().copied().zip(0..count).collect();
         order.sort_unstable();
@@ -118,7 +128,8 @@ impl Job {
                 let bytes = unsafe { std::slice::from_raw_parts_mut(room.as_ptr().add(at * PAGE_SIZE), PAGE_SIZE) };
                 self.frozen.copy(frozen_at, bytes)?;
                 page::seal(bytes);
-                *sums.get_mut(index).ok_or(Error::Corrupt(CORRUPT_META))? = page::stored_checksum(bytes);
+                let fill = page::used_bytes(bytes).div_ceil(FILL_UNIT) as u8;
+                *seals.get_mut(index).ok_or(Error::Corrupt(CORRUPT_META))? = Seal { sum: page::stored_checksum(bytes), fill };
             }
             self.write_batch(ring, &room, batch)?;
             done += batch.len();
@@ -158,14 +169,15 @@ impl Job {
         let next = self.mark.epoch + 1;
         File::made(self.prefix.as_slice(), generation_file(next))?.cut(0)?;
         let table = File::made(self.prefix.as_slice(), table_file(next))?;
-        let bytes = write_table(&table, &self.shared.live, self.store, next, self.mark.seq, self.mark.lsn, 0)?;
+        let mark = Mark { epoch: next, end: 0, records: 0, ..self.mark };
+        let bytes = write_table(&table, &Layout { live: &self.shared.live, roster: &self.before }, self.store, &mark, 0)?;
         if self.fault == FAULT_TABLE {
             write_all(table.0, &[0u8; 64], 0)?;
             return Err(Error::Injected);
         }
         tally.syncs += 4;
         tally.folds += 1;
-        self.mark = Mark { epoch: next, end: 0, records: 0, table_bytes: bytes, ..self.mark };
+        self.mark = Mark { table_bytes: bytes, ..mark };
         Ok(())
     }
 
@@ -214,34 +226,31 @@ impl Job {
             tally.appended += placed.appended;
             total = space.free.slots();
         }
-        let mut drops: Vec<(u32, u32)> = Vec::with_capacity(self.drops.len());
-        for (base, order) in self.drops.iter() {
-            if *base + (1u64 << *order) > PAGE_NUMBERS {
-                return Err(Error::Corrupt(CORRUPT_META));
-            }
-            drops.push((*base as u32, *order as u32));
-        }
+        let drops: Vec<(u32, u32)> = self.drops.iter().map(|page| (*page, 0)).collect();
+        let groups = self.roster.changed_since(&self.before).ok_or(Error::Corrupt(CORRUPT_META))?;
         let room = io(sysraw::file::free_bytes(self.shared.pages))?;
-        let most = (pagemap::record::HEAD + count * pagemap::record::PAIR + drops.len() * pagemap::record::DROP + self.meta.len()) as u64;
+        let most = (pagemap::record::HEAD + count * pagemap::record::PAIR + drops.len() * pagemap::record::DROP + self.meta.len() + groups.len() + count) as u64;
         if room < (tally.appended * PAGE_SIZE as u64 + most).saturating_add(self.spare_bytes) {
             return Err(Error::Io(ENOSPC));
         }
         let mut ring = io(Ring::new(WRITER_RING))?;
         let _ = ring.most_workers(1, 0);
         let written = if fault == FAULT_PAGES { count / 2 } else { count };
-        let mut sums = vec![0u64; count];
-        self.write_pages(&mut ring, set.as_slice(), slots.as_slice(), written, sums.as_mut_slice())?;
+        let mut seals = vec![Seal::default(); count];
+        self.write_pages(&mut ring, set.as_slice(), slots.as_slice(), written, seals.as_mut_slice())?;
         if fault == FAULT_PAGES || fault == FAULT_UNSYNCED {
             return Err(Error::Injected);
         }
-        if pages.len() != count || slots.len() != count || sums.len() != count || set.len() != count {
+        if pages.len() != count || slots.len() != count || seals.len() != count || set.len() != count {
             return Err(Error::Corrupt(CORRUPT_META));
         }
         self.shared.check_fault()?;
         let mut pairs: Vec<(u32, u32, u64)> = Vec::with_capacity(count);
-        for ((&page, &slot), &sum) in pages.iter().zip(slots.iter()).zip(sums.iter()) {
-            pairs.push((page, slot, sum));
+        for ((&page, &slot), seal) in pages.iter().zip(slots.iter()).zip(seals.iter()) {
+            pairs.push((page, slot, seal.sum));
         }
+        let fills: Vec<u8> = seals.iter().map(|seal| seal.fill).collect();
+        manifest::attach(&mut self.meta, &Shape { groups: groups.as_slice(), fills: fills.as_slice() }).ok_or(Error::Corrupt(CORRUPT_META))?;
         let seq = self.mark.seq + 1;
         let mut head = Head { store: self.store, epoch: self.mark.epoch, seq, lsn: self.lsn, pairs: 0, runs: 0, drops: 0, flags: 0, meta_len: 0, slots: total, body_len: 0, body_sum: 0 };
         let record = encode_record(&mut head, pairs.as_slice(), drops.as_slice(), self.meta.as_slice());
@@ -285,21 +294,18 @@ impl Job {
             for word in leaving.iter() {
                 sound &= space.free.release(own_slot(*word));
             }
-            for (base, order) in self.drops.iter() {
-                self.shared.live.each_word(*base, 1u64 << *order, |_, word| {
-                    let slot = own_slot(word);
-                    if slot != 0 {
-                        sound &= space.free.release(slot);
-                    }
-                });
-                self.shared.live.clear(*base, 1u64 << *order);
+            for page in self.drops.iter() {
+                let slot = own_slot(self.shared.live.load(*page as u64));
+                sound &= slot == 0 || space.free.release(slot);
+                self.shared.live.store(*page as u64, 0);
             }
             space.quarantine = gone;
         }
         self.shared.check_fault()?;
         self.shared.publish(Arc::new(Pairs { seq, lsn: self.lsn, entries }));
-        for (&(id, _), &slot) in set.iter().zip(slots.iter()) {
+        for ((&(id, _), &slot), &fill) in set.iter().zip(slots.iter()).zip(fills.iter()) {
             self.shared.live.store(id, slot);
+            self.shared.live.set_fill(id, fill);
         }
         self.shared.check_fault()?;
         if !sound {

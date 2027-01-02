@@ -56,6 +56,10 @@ scrape_configs:
 | `sidewinder_store_page_misses_total` | counter | lookups | page lookups that had to read the disk |
 | `sidewinder_store_values_restored_total` | counter | values | hot values taken over from the last clean stop, 0 after a kill |
 | `sidewinder_store_values_refused_total` | counter | files | files of hot values that were damaged or of another state |
+| `sidewinder_store_filter_denials_total` | counter | slots | reads of absent slots answered by a filter page, without their data page |
+| `sidewinder_store_filter_wasted_total` | counter | pages | data pages read for a slot that a filter page let through and that was absent |
+| `sidewinder_store_filter_reads_total` | counter | pages | filter pages read from disk |
+| `sidewinder_store_filter_builds_total` | counter | pages | filter pages built anew from the data pages of their group |
 | `sidewinder_store_wal_bytes_total` | counter | bytes | bytes appended to the write-ahead log |
 | `sidewinder_store_checkpoints_total` | counter | checkpoints | background checkpoints finished |
 | `sidewinder_store_checkpoint_seconds_total` | counter | seconds | time the checkpoint thread spent writing them, pacing included |

@@ -52,13 +52,6 @@ impl Locator {
     {
         Locator { kind: LOCATOR_NONE, bits: 0, base: 0, count: 0 }
     }
-
-    #[total]
-    pub fn moved(&self, from: &Locator) -> bool
-        ensures { result ≡ not (eqb self.now.kind from.now.kind) || (eqb self.now.kind 2 && not (specs.same_place self.now from.now)) }
-    {
-        self.kind != from.kind || (self.kind == LOCATOR_EXTENT && (self.base != from.base || self.bits != from.bits))
-    }
 }
 
 #[total]

@@ -106,8 +106,7 @@ fn store_config() -> coil::Config {
     config.pool_pages = 8192;
     config.ring_entries = 32;
     config.backing = PageBacking::Base;
-    config.account_bits = 1;
-    config.small_bits = 0;
+    config.group_pages = 4;
     config.hot_account_sets = 16;
     config.hot_slot_sets = 16;
     config.undo_blocks = 16;
@@ -2681,9 +2680,9 @@ fn sparse_saves_resume_across_torn_frames_and_compaction() {
 
 #[test]
 fn fault_on_unknown_trie_and_short_keeper_stops_rootd_root_commit_save_and_read() {
-    let mut harness = Harness::new(91, 0x51de_0910, 1, 1);
-    let saved = prefix(92);
-    let untouched = prefix(93);
+    let mut harness = Harness::new(9100, 0x51de_0910, 1, 1);
+    let saved = prefix(9101);
+    let untouched = prefix(9102);
     remove_files(&saved);
     remove_files(&untouched);
     harness.block(200, 0, 0, 0, 20, 0);
@@ -3112,6 +3111,39 @@ fn building_roots_survives_small_pool_and_misses() {
 }
 
 #[test]
+fn a_block_that_needs_more_pages_than_the_pool_holds_gets_its_root_or_an_error() {
+    let (mut right, mut full) = (0u32, 0u32);
+    for (lanes, pool_pages) in [(1usize, 64usize), (1, 256), (4, 64), (4, 256)] {
+        let mut config = root_config(1, 4);
+        config.root_lanes = lanes;
+        let mut harness = Harness::with_config(3600, 0x51de_3560 + lanes as u64, config);
+        for _ in 0..5 {
+            harness.block(2500, 4, 0, 300, 500, 0);
+        }
+        harness.store.checkpoint().unwrap();
+        harness.store = Store::open(harness.prefix.as_slice(), coil::Config { checkpoint_dirty_pages: 0, checkpoint_blocks: 0, ..tight_store_config(pool_pages) }).unwrap();
+        for _ in 0..12 {
+            let mut changes = harness.changes(2, 20, 0, 60, 20, 4);
+            harness.block += 1;
+            let info = BlockInfo { number: harness.block, hash: [harness.block as u8; 32], parent_hash: [0u8; 32] };
+            let root = harness.state.apply(&mut harness.store, &mut changes, harness.block);
+            match root.and_then(|root| harness.store.commit(&info, &mut changes).map_err(Error::Store).map(|_| root)) {
+                Ok(root) => {
+                    assert!(root == oracle_root(&harness.model).0);
+                    right += 1;
+                }
+                Err(error) => {
+                    assert_eq!(error, Error::Store(coil::Error::PoolFull));
+                    full += 1;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(right >= 5 && full >= 1, "{} right, {} full", right, full);
+}
+
+#[test]
 fn reverts_under_page_misses_return_to_the_prior_root() {
     let mut revert_storage = 0u64;
     let mut revert_accounts = 0u64;
@@ -3121,8 +3153,8 @@ fn reverts_under_page_misses_return_to_the_prior_root() {
         config.root_lanes = lanes;
         let mut harness = Harness::with_config(3560 + offset, 0x51de_3560 + lanes as u64, config);
         let mut dice = Rng(0xb11d_0400 ^ lanes as u64);
-        for _ in 0..4 {
-            harness.block(80, 4, 0, 300, 500, 0);
+        for _ in 0..5 {
+            harness.block(1500, 4, 0, 300, 500, 0);
         }
         assert!(harness.state.account_trie().depth >= 2);
         for round in 0..6u64 {

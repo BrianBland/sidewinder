@@ -265,8 +265,7 @@ fn small_config() -> coil::Config {
     config.pool_pages = 2048;
     config.ring_entries = 32;
     config.backing = PageBacking::Base;
-    config.account_bits = 1;
-    config.small_bits = 0;
+    config.group_pages = 4;
     config.hot_account_sets = 16;
     config.hot_slot_sets = 16;
     config.undo_blocks = 64;

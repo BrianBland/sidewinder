@@ -6,20 +6,19 @@ use crate::codec::{AccountValue, PAGE_SIZE};
 use crate::io::{CORRUPT_BASE, CORRUPT_PAGE, CORRUPT_SEGMENT, Error, File, READ, locked, read_full};
 use crate::map::Shared;
 use crate::page;
-use crate::segment::Segment;
-use crate::view::{Cursor, Held, LONGEST_CHAIN, Miss, StoreRead};
+use crate::roster::Roster;
+use crate::view::{Answer, Cursor, Held, Miss, StoreRead};
 use pagemap::number::{in_base, slot_of};
 use u256::U256;
 
-const MOST_HELD: usize = 2 * LONGEST_CHAIN + 2;
+const MOST_HELD: usize = 2050;
 
 #[derive(Clone)]
 pub struct CheckpointState {
     pub lsn: u64,
     pub code_len: u64,
     pub(crate) seq: u64,
-    pub(crate) accounts: Segment,
-    pub(crate) small: Segment,
+    pub(crate) roster: Roster,
 }
 
 pub enum CheckpointEvent {
@@ -80,16 +79,16 @@ impl Visit<'_> {
     fn settle<T>(&mut self, mut look: impl FnMut(&StoreRead<'_, Held>) -> Result<T, Miss>) -> Result<T, Error> {
         loop {
             self.snapshot.shared.check_fault()?;
-            match look(&StoreRead::new(&self.held, self.state.accounts, self.state.small)) {
+            match look(&StoreRead::new(&self.held, &self.state.roster)) {
                 Ok(value) => return Ok(value),
-                Err(Miss::Need(id)) => {
+                Err(miss) => {
+                    let id = miss.pages().ok_or(Error::Corrupt(CORRUPT_SEGMENT))?.page;
                     let bytes = self.load(id)?;
                     if self.held.0.len() >= MOST_HELD {
                         self.held.0.clear();
                     }
                     self.held.0.insert(id, bytes);
                 }
-                Err(Miss::Corrupt) => return Err(Error::Corrupt(CORRUPT_SEGMENT)),
             }
         }
     }
@@ -156,6 +155,6 @@ impl Snapshot {
     }
 
     pub fn slot_hashed(&self, state: &CheckpointState, account_key: &[u8; 32], slot_key: &[u8; 32]) -> Result<U256, Error> {
-        self.visit(state).settle(|reader| reader.slot_hashed(account_key, slot_key))
+        self.visit(state).settle(|reader| reader.slot_hashed(account_key, slot_key).map(Answer::value))
     }
 }

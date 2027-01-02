@@ -2,11 +2,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::io::locked;
-use crate::codec::{AccountValue, Locator};
+use crate::codec::{AccountValue, Home};
 use crate::hot::{HotAccount, HotCache};
 use crate::pool::Index;
-use crate::segment::Segment;
-use crate::view::{Miss, StoreRead};
+use crate::roster::Roster;
+use crate::view::{Answer, Miss, StoreRead};
 use u256::U256;
 
 pub const STRIPES: usize = 64;
@@ -14,7 +14,7 @@ pub const STRIPES: usize = 64;
 #[derive(Clone, Copy)]
 pub(crate) enum Find {
     Account { address: [u8; 20], account: HotAccount },
-    Slot { address: [u8; 20], slot: [u8; 32], value: U256 },
+    Slot { address: [u8; 20], slot: [u8; 32], answer: Answer },
 }
 
 #[derive(Clone, Copy)]
@@ -30,8 +30,8 @@ impl Sight<'_> {
             return Ok((account.value, None));
         }
         let key = keccak::keccak256_20(address);
-        let (value, locator) = self.reader.account(&key)?.map_or((None, Locator::none()), |(value, locator)| (Some(value), locator));
-        Ok((value, Some(Find::Account { address: *address, account: HotAccount { key, value, locator: Some(locator) } })))
+        let (value, home) = self.reader.account(&key)?.map_or((None, Home::Empty), |(value, home)| (Some(value), home));
+        Ok((value, Some(Find::Account { address: *address, account: HotAccount { key, value, home: Some(home) } })))
     }
 
     pub fn slot(&self, address: &[u8; 20], slot: &[u8; 32]) -> Result<(U256, Option<Find>), Miss> {
@@ -39,13 +39,13 @@ impl Sight<'_> {
         if let Some(value) = self.hot.slot(address, slot) {
             return Ok((value, None));
         }
-        let (account_key, locator) = self.hot.account(address).map_or_else(|| (keccak::keccak256_20(address), None), |account| (account.key, account.locator));
+        let (account_key, home) = self.hot.account(address).map_or_else(|| (keccak::keccak256_20(address), None), |account| (account.key, account.home));
         let slot_key = keccak::keccak256_32(slot);
-        let value = match locator {
-            Some(locator) => self.reader.slot(&locator, &account_key, &slot_key)?,
+        let answer = match home {
+            Some(home) => self.reader.slot(home, &account_key, &slot_key)?,
             None => self.reader.slot_hashed(&account_key, &slot_key)?,
         };
-        Ok((value, Some(Find::Slot { address: *address, slot: *slot, value })))
+        Ok((answer.value(), Some(Find::Slot { address: *address, slot: *slot, answer })))
     }
 }
 
@@ -64,8 +64,7 @@ pub(crate) struct Tally {
 pub struct Lens {
     pub(crate) index: Arc<Index>,
     pub(crate) hot: HotCache,
-    pub(crate) accounts: Segment,
-    pub(crate) small: Segment,
+    pub(crate) roster: Roster,
     pub(crate) stripes: Vec<Stripe>,
     pub(crate) stirred: AtomicU64,
 }
@@ -80,7 +79,7 @@ pub(crate) fn stripes() -> Vec<Stripe> {
 
 impl Lens {
     pub fn reader(&self) -> StoreRead<'_> {
-        StoreRead::new(&self.index, self.accounts, self.small)
+        StoreRead::new(&self.index, &self.roster)
     }
 
     pub(crate) fn sight(&self) -> Sight<'_> {

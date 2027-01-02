@@ -80,7 +80,7 @@ impl Config {
             pending_bytes: 268_435_456,
             keep_peers: 3,
             first_id: 0,
-            rules: Rules { account_leaves: 1, storage_leaves: 8, deepest: 8, least_large: 1024, part_slots: 600_000 },
+            rules: Rules { account_leaves: 16, storage_leaves: 8, deepest: 8, least_large: 1024, part_slots: 600_000 },
         }
     }
 }

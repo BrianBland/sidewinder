@@ -39,10 +39,10 @@ keeps in memory, as DIR/state.fpages and DIR/state.fstate. The snapshot is not c
   --out P        where to write; the node takes the same P as --roots
   --expected R   the state root the result must have (default: the line in the snapshot's .READY file)
   --threads N    worker threads (default: every core)
-  --arena-gb G   address space for the trie while it is built (default 48; Base mainnet in late 2026 fills 19)
+  --arena-gb G   address space for the trie while it is built (default 48; Base mainnet in late 2026 fills 11)
 
 It ends with "frontier root equals header state root: true" and RESULT ok, or it writes nothing worth keeping.
-Time: tens of minutes to an hour on many cores and NVMe. Memory: what the arena fills, about 20 GB for Base mainnet."""
+Time: about a quarter of an hour on many cores and NVMe. Memory: what the arena fills and as much again for the pages, about 22 GB for Base mainnet."""
 
 
 def frontier_plan(arguments):

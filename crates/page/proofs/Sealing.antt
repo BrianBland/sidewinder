@@ -1,0 +1,88 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Sealing ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use rotate_left
+from Rattle.page.crate.needs use
+    leaf-compute_checksum-returns-goal, leaf-compute_checksum-returns-then-page-ne0-goal, leaf-seal-returns-goal,
+    leaf-seal-returns-clause-accepted-goal, leaf-seal-returns-clause-leaves-goal
+from Rattle.page.specs.Lemmas.Bytes use number-none, number-one, number-step, number-under, shifted_in
+from Rattle.page.crate.proofs.Pieces use picked, picked_first, set_one
+from Rattle.page.crate.proofs.Seals use kept_kind, mark_of, marked_byte, sealed-accepted, sealed-holds
+from Rattle.page.specs use
+    Accepted, Holds, LaidOut, absorbed, after, checksum, count, digits, folded, kind, lane, lanes_after, little,
+    marked, mix, narrow_sum, number, sealed, seed, skip, span, splice, wide_keys, wide_sum
+from RattleLanguage.Target use PointerSize, bits32, bits64
+from native.Bool use ltb
+from native.List use drop, get_elem?, length, length-set, replicate, set, take
+from std.Bool use cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub leaf-compute_checksum-returns-then-page-ne0 {𝓁} : leaf-compute_checksum-returns-then-page-ne0-goal {𝓁}
+unfolding checksum
+leaf-compute_checksum-returns-then-page-ne0 known =
+    let p = known.args.page.now in let x = known.element-page.value in
+    let first = number-one p 0 known.element-page.is in
+    let high : ltb (number p 0 1) 128 ≡ false =
+          grind (first, mark_of x known.ranges-page.value, known.if-page-ne0.is) in
+    let one : known.wide_sum.result ≡ wide_sum (span p 0 32) =
+          known.wide_sum.ensures.value ∙ ap wide_sum (known.checked_subslice.ensures.picks ∙ picked p 0 32) in
+    let two : known.wide_sum-then-page-ne0.result ≡ wide_sum (span p 40 4056) =
+          known.wide_sum-then-page-ne0.ensures.value
+            ∙ ap wide_sum (known.checked_subslice-then-page-ne0.ensures.picks ∙ picked p 40 4056) in
+    ap (λ n. bit_xor n known.rotate_left.result) one
+      ∙ ap (bit_xor (wide_sum (span p 0 32))) (known.rotate_left.ensures.value ∙ ap (λ n. rotate_left 64 n 1) two)
+      ∙ ap (λ c. cond c (bit_xor (narrow_sum (span p 0 32)) (rotate_left 64 (narrow_sum (span p 40 4056)) 1))
+          (bit_xor (wide_sum (span p 0 32)) (rotate_left 64 (wide_sum (span p 40 4056)) 1))) (sym high)
+
+pub leaf-compute_checksum-returns {𝓁} : leaf-compute_checksum-returns-goal {𝓁}
+unfolding checksum
+leaf-compute_checksum-returns known =
+    let p = known.args.page.now in let x = known.element-page.value in
+    let first = number-one p 0 known.element-page.is in
+    let zero_mark : x / 128 * 128 ≡ 0 = sym (mark_of x known.ranges-page.value) ∙ known.if-page-ne0.is in
+    let under : number p 0 1 < 128 = omega (first, zero_mark) in
+    let low : ltb (number p 0 1) 128 ≡ true = grind under in
+    let one : known.checksum.result ≡ narrow_sum (span p 0 32) =
+          known.checksum.ensures.value ∙ ap narrow_sum (known.checked_subslice-2.ensures.picks ∙ picked p 0 32) in
+    let two : known.checksum-2.result ≡ narrow_sum (span p 40 4056) =
+          known.checksum-2.ensures.value ∙ ap narrow_sum (known.checked_subslice-3.ensures.picks ∙ picked p 40 4056) in
+    ap (λ n. bit_xor n known.rotate_left-2.result) one
+      ∙ ap (bit_xor (narrow_sum (span p 0 32))) (known.rotate_left-2.ensures.value ∙ ap (λ n. rotate_left 64 n 1) two)
+      ∙ ap (λ c. cond c (bit_xor (narrow_sum (span p 0 32)) (rotate_left 64 (narrow_sum (span p 40 4056)) 1))
+          (bit_xor (wide_sum (span p 0 32)) (rotate_left 64 (wide_sum (span p 40 4056)) 1))) (sym low)
+
+marks : (p : List ℕ) (x : ℕ) → get_elem? p 0 ≡ some x → x < 256 → 0 < length p → set p 0 (bit_or x 128) ≡ marked p
+marks p x is small some_ =
+    let same : bit_or x 128 ≡ kind p + 128 = omega (marked_byte x small, number-one p 0 is) in
+    ap (set p 0) same ∙ set_one p 0 (kind p + 128) some_
+
+pub leaf-seal-returns {𝓁} : leaf-seal-returns-goal {𝓁}
+leaf-seal-returns known =
+    let p = known.args.page.old in
+    let m = marks p known.element-page.value known.element-page.is known.ranges-page.value known.check_bound.ensures.value in
+    known.end-page ∙ known.put_u64.ensures.value
+      ∙ ap (λ c. splice (set p 0 (bit_or known.element-page.value 128)) 32 (digits 8 c)) known.compute_checksum-sum.ensures.value
+      ∙ ap (λ l. splice l 32 (digits 8 (checksum l))) m
+
+pub leaf-seal-returns-clause-leaves {𝓁} : leaf-seal-returns-clause-leaves-goal {𝓁}
+leaf-seal-returns-clause-leaves known long =
+    let p = known.args.page.old in let m = set p 0 (bit_or known.element-page.value 128) in
+    let c = known.compute_checksum-sum.result in
+    let is = marks p known.element-page.value known.element-page.is known.ranges-page.value known.check_bound.ensures.value in
+    let end = known.end-page ∙ known.put_u64.ensures.value in
+    let c_is = known.compute_checksum-sum.ensures.value in let few = known.compute_checksum-sum.range in
+    (kept_kind p m known.args.page.new c long is end c_is few,
+     λ head es holds. subst (λ n. Holds known.args.page.new (sealed head n) es) (c_is ∙ ap checksum is)
+       (sealed-holds p m known.args.page.new c long is end c_is few head es holds))
+
+pub leaf-seal-returns-clause-accepted {𝓁} : leaf-seal-returns-clause-accepted-goal {𝓁}
+leaf-seal-returns-clause-accepted known laid =
+    let p = known.args.page.old in let m = set p 0 (bit_or known.element-page.value 128) in
+    let is = marks p known.element-page.value known.element-page.is known.ranges-page.value known.check_bound.ensures.value in
+    sealed-accepted p m known.args.page.new known.compute_checksum-sum.result laid.0 is
+      (known.end-page ∙ known.put_u64.ensures.value) known.compute_checksum-sum.ensures.value
+      known.compute_checksum-sum.range laid

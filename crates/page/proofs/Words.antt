@@ -119,9 +119,9 @@ bytes-apart l r i {x} {y} one two under =
     ap (less (drop i l)) (drop_next r i two) ∙ ap (λ a. less a (y ∷ drop (i + 1) r)) (drop_next l i one)
       ∙ less-heads x y (drop (i + 1) l) (drop (i + 1) r) under
 
-pub bytes-same : (l r : List ℕ) (i : ℕ) {x y : ℕ} → get_elem? l i ≡ some x → get_elem? r i ≡ some y → x ≡ y
+pub level-bytes : (l r : List ℕ) (i : ℕ) {x y : ℕ} → get_elem? l i ≡ some x → get_elem? r i ≡ some y → x ≡ y
     → less (drop i l) (drop i r) ≡ less (drop (i + 1) l) (drop (i + 1) r)
-bytes-same l r i {x} {y} one two same =
+level-bytes l r i {x} {y} one two same =
     ap (less (drop i l)) (drop_next r i two ∙ ap (λ a. a ∷ drop (i + 1) r) (sym same))
       ∙ ap (λ a. less a (x ∷ drop (i + 1) r)) (drop_next l i one)
       ∙ less-tails x (drop (i + 1) l) (drop (i + 1) r)

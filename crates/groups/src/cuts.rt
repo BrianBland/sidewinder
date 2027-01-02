@@ -1,0 +1,95 @@
+#![dialect(Rust)]
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Entry {
+    pub head: u64,
+    pub bytes: u32,
+}
+
+const CLOSE: u32 = 32;
+
+struct Run {
+    end: usize,
+    bytes: u32,
+}
+
+fn run_of(entries: &[Entry], from: usize, limit: u32) -> Option<Run>
+    ensures { (run : types.cuts-Run) → result ≡ Some run → specs.IsRun entries.now from limit run.end run.bytes }
+{
+    if from >= entries.len() {
+        return None;
+    }
+    let head = entries[from].head;
+    let mut end = from;
+    let mut bytes = 0u32;
+    'run: while end < entries.len() && entries[end].head == head {
+        if entries[end].bytes > limit - bytes {
+            return None;
+        }
+        bytes += entries[end].bytes;
+        end += 1;
+    }
+    Some(Run { end, bytes })
+}
+
+pub fn cut(entries: &[Entry], limit: u32) -> Option<Vec<usize>>
+    ensures parts { (ends : List ℕ) → result ≡ Some ends → specs.Parts entries.now limit ends }
+    ensures whole { (ends : List ℕ) → result ≡ Some ends → specs.joined entries.now 0 ends ≡ entries.now }
+{
+    if entries.is_empty() {
+        return None;
+    }
+    let mut ends = Vec::new();
+    let mut at = 0;
+    let mut used = 0u32;
+    'runs: while at < entries.len() {
+        let run = match run_of(entries, at, limit) {
+            Some(run) => run,
+            None => return None,
+        };
+        if run.bytes > limit - used {
+            ends.push(at);
+            used = 0;
+        }
+        used += run.bytes;
+        at = run.end;
+    }
+    ends.push(at);
+    Some(ends)
+}
+
+fn total(entries: &[Entry]) -> u64 {
+    let mut total = 0u64;
+    for entry in entries {
+        total = total.saturating_add(entry.bytes as u64);
+    }
+    total
+}
+
+pub fn even(entries: &[Entry], parts: usize, limit: u32) -> Option<Vec<usize>>
+    ensures parts { (ends : List ℕ) → result ≡ Some ends → specs.Parts entries.now limit ends }
+    ensures whole { (ends : List ℕ) → result ≡ Some ends → specs.joined entries.now 0 ends ≡ entries.now }
+    ensures few { (ends : List ℕ) → result ≡ Some ends → length ends ≤ parts }
+{
+    let mut best = match cut(entries, limit) {
+        Some(ends) => ends,
+        None => return None,
+    };
+    if best.len() > parts {
+        return None;
+    }
+    let mean = total(entries) / parts as u64;
+    let mut low = if mean < limit as u64 { mean as u32 } else { limit };
+    let mut high = limit;
+    'halve: while high - low > CLOSE {
+        let middle = low + (high - low) / 2;
+        match cut(entries, middle) {
+            Some(ends) if ends.len() <= parts => {
+                best = ends;
+                high = middle;
+            }
+            _ => low = middle,
+        }
+    }
+    Some(best)
+}

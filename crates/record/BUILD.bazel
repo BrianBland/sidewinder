@@ -4,7 +4,7 @@ rattle_library(
     name = "record",
     const_eval = True,
     unproved_tests = ["tests", "vectors"],
-    deps = ["@rattle//library/std", "//crates/bucket", "//crates/keccak", "//crates/page", "//crates/rlp", "//crates/u256"],
+    deps = ["@rattle//library/std", "//crates/keccak", "//crates/page", "//crates/rlp", "//crates/u256"],
 )
 
 rattle_test(

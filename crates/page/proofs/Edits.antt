@@ -1,244 +1,147 @@
-from RattleGenerated.Prelude use ThisTarget
-mod Edits ⦃this_target : ThisTarget⦄ where
-
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.core.specs.Sequences.Slice.Bound use end_index, first_index
-from Rattle.page.crate.needs use
-    leaf-compact-checked_subslice-2-allowed-goal, leaf-compact-get_u16-2-allowed-goal,
-    leaf-compact-loop-index-preserved-goal, leaf-compact-returns-goal, leaf-compact-sub-heap-allowed-goal,
-    leaf-insert-returns-goal, leaf-insert-returns-then-free_bytes-add-goal, leaf-remove-returns-goal,
-    leaf-replace-returns-goal, leaf-replace-returns-then-add-len-goal,
-    leaf-replace-returns-then-old_len-len-goal
-from Rattle.page.specs.Lemmas.Bytes use span-all, span-whole, splice-between
-from Rattle.page.crate.proofs.Layout use entry_lengths
-from Rattle.page.crate.proofs.Packing use Packed, packed-end, packed-next, packed-room
-from Rattle.page.crate.proofs.Places use picked, picked_first
-from Rattle.page.crate.proofs.Steps use
-    cut, insert_all, insert_refused, remove_last, remove_other, replace_other, replace_refused, replace_same, sized,
-    weight_bound
+from Rattle.page.crate.proofs.Layout use
+    each-append, each-back, each-front, few, keys-append, length-digits, length-front, length-keys, length-sizes,
+    length-values, mass-append, sizes-append, some_width, splice-middle, values-append, weight-append, weight-is
 from Rattle.page.specs use
-    Fits, Formed, Refits, SameHead, count, entries, garbage, heap, insert_at, key, key_length, number, pair, remove_at,
-    size, span, splice, start, value_length, weight
-from native.List use drop, get_elem?, length, replicate, set, take
-from std.Bool use false, true
-from std.List use List, [], ◌++◌, ◌∷◌
-from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
-from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+    Each, Entry, Head, Holds, RefitHigh, RefitLow, Valid, coded, digits, front, keys, layout, mass, pair, sizes, sort,
+    splice, values, weight, width, zeros
+from Rattle.page.specs.Lemmas.Shapes use length-zeros, zeros-more, zeros-none
+from native.List use length, length-append
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
--- What `copy_within` leaves, for the range as it was written.
-glide : (old new : List ℕ) (x y from to target : ℕ) → x ≡ from → y ≡ to
-    → new ≡ take target old ++ (take (y - x) (drop x old) ++ drop (target + (y - x)) old)
-    → new ≡ take target old ++ (take (to - from) (drop from old) ++ drop (target + (to - from)) old)
-glide old new x y from to target first last is =
-    is ∙ ap (λ n. take target old ++ (take (y - n) (drop n old) ++ drop (target + (y - n)) old)) first
-      ∙ ap (λ n. take target old ++ (take (n - from) (drop from old) ++ drop (target + (n - from)) old)) last
+no_zeros : (n : ℕ) → zeros (0 - n) ≡ []
+no_zeros n = (let none : 0 - n ≡ 0 = omega in ap zeros none) ∙ zeros-none
 
-pub leaf-compact-get_u16-2-allowed {𝓁} : leaf-compact-get_u16-2-allowed-goal {𝓁}
-leaf-compact-get_u16-2-allowed known over formed =
-    let p = known.args.page.old in let i = known.loop-index.index in
-    let copy : known.as_slice.result.now ≡ p = known.as_slice.ensures.value ∙ known.copy_from_slice.ensures.value
-          ∙ known.checked_subslice.ensures.picks ∙ picked p 0 4096 ∙ ap (span p 0) (sym formed.whole) ∙ span-all p in
-    let copy2 : known.as_slice-2.result.now ≡ known.as_slice.result.now =
-          known.as_slice-2.ensures.value ∙ sym known.as_slice.ensures.value in
-    let at = (sized p known.as_slice.result.now i known.at.result known.key_len-key_len.result
-          (number known.as_slice.result.now (known.at.result + known.key_len-key_len.result) 2) copy
-          known.key_len-key_len.ensures.value.0 (known.at.is ∙ known.get_u16.ensures.value) refl).0 in
-    let below : i < count p = omega (known.loop-index-test.is, known.count-entries.ensures.value) in
-    omega (over, ap length copy2, ap length copy, formed.whole, at, known.key_len-key_len.ensures.value.0, formed.inside i below)
+pub front-changed : (head : Head) (es new : List Entry) (behind : List ℕ)
+    → splice (splice (front head es ++ behind) 2 (pair (length new))) 4 (pair (mass (sort head) new)) ≡ front head new ++ behind
+unfolding front
+front-changed head es new behind =
+    ap (λ p. splice p 4 (pair (mass (sort head) new)))
+        (splice-middle [ head.sign, head.skip ] (pair (length es)) (pair (mass (sort head) es) ++ (0 ∷ (0 ∷ (head.rest ++ behind))))
+          (pair (length new)) 2 refl refl)
+      ∙ splice-middle (head.sign ∷ (head.skip ∷ pair (length new))) (pair (mass (sort head) es)) (0 ∷ (0 ∷ (head.rest ++ behind)))
+          (pair (mass (sort head) new)) 4 refl refl
 
-pub leaf-compact-sub-heap-allowed {𝓁} : leaf-compact-sub-heap-allowed-goal {𝓁}
-leaf-compact-sub-heap-allowed known over formed =
-    let p = known.args.page.old in let i = known.loop-index.index in
-    let copy : known.as_slice.result.now ≡ p = known.as_slice.ensures.value ∙ known.copy_from_slice.ensures.value
-          ∙ known.checked_subslice.ensures.picks ∙ picked p 0 4096 ∙ ap (span p 0) (sym formed.whole) ∙ span-all p in
-    let copy2 : known.as_slice-2.result.now ≡ known.as_slice.result.now =
-          known.as_slice-2.ensures.value ∙ sym known.as_slice.ensures.value in
-    let it = sized p known.as_slice.result.now i known.at.result known.key_len-key_len.result known.get_u16-2.result copy
-          known.key_len-key_len.ensures.value.0 (known.at.is ∙ known.get_u16.ensures.value)
-          (known.get_u16-2.ensures.value ∙ ap (λ l. number l (known.at.result + known.key_len-key_len.result) 2) copy2) in
-    let below : i < count p = omega (known.loop-index-test.is, known.count-entries.ensures.value) in
-    omega (over, known.len.is, it, packed-room p known.loop-index.page i known.loop-index.heap formed
-      (known.loop-index.invariant.2 formed) below)
+pub mass-changed : (head : Head) (es new : List Entry) (behind : List ℕ) → length es ≡ length new
+    → splice (front head es ++ behind) 4 (pair (mass (sort head) new)) ≡ front head new ++ behind
+unfolding front
+mass-changed head es new behind same =
+    splice-middle (head.sign ∷ (head.skip ∷ pair (length es))) (pair (mass (sort head) es)) (0 ∷ (0 ∷ (head.rest ++ behind)))
+        (pair (mass (sort head) new)) 4 refl refl
+      ∙ ap (λ n. head.sign ∷ (head.skip ∷ (pair n ++ (pair (mass (sort head) new) ++ (0 ∷ (0 ∷ (head.rest ++ behind))))))) same
 
-pub leaf-compact-checked_subslice-2-allowed {𝓁} : leaf-compact-checked_subslice-2-allowed-goal {𝓁}
-leaf-compact-checked_subslice-2-allowed known _ over formed =
-    let p = known.args.page.old in let i = known.loop-index.index in
-    let copy : known.as_slice.result.now ≡ p = known.as_slice.ensures.value ∙ known.copy_from_slice.ensures.value
-          ∙ known.checked_subslice.ensures.picks ∙ picked p 0 4096 ∙ ap (span p 0) (sym formed.whole) ∙ span-all p in
-    let copy2 : known.as_slice-2.result.now ≡ known.as_slice.result.now =
-          known.as_slice-2.ensures.value ∙ sym known.as_slice.ensures.value in
-    let it = sized p known.as_slice.result.now i known.at.result known.key_len-key_len.result known.get_u16-2.result copy
-          known.key_len-key_len.ensures.value.0 (known.at.is ∙ known.get_u16.ensures.value)
-          (known.get_u16-2.ensures.value ∙ ap (λ l. number l (known.at.result + known.key_len-key_len.result) 2) copy2) in
-    let below : i < count p = omega (known.loop-index-test.is, known.count-entries.ensures.value) in
-    let ends : known.at.result + known.len.result ≤ length p =
-          omega (known.len.is, it, formed.whole, formed.inside i below) in
-    let long : length known.borrow-copy_from_slice.new ≡ length p =
-          ap length (sym known.as_slice.ensures.value) ∙ ap length copy in
-    elim over [
-      | inl outside_it ↦ outside_it (omega, omega (ends, long))
-      | inr (inl (inl it)) ↦ absurd it.1.1.lower
-      | inr (inl (inr (inl it))) ↦ absurd it.1.1.lower
-      | inr (inl (inr (inr it))) ↦ absurd it.lower
-      | inr (inr it) ↦ absurd it.lower
-    ]
+mod _ (head : Head) (xs ys : List Entry) (k v : List ℕ) (page p1 p2 p3 new : List ℕ) (holds : Holds page head (xs ++ ys))
+    (long : length k ≡ 32 - head.skip) (valid : Valid (sort head) v)
+    (room : weight (sort head) (xs ++ ((k, v) ∷ ys)) ≤ 4056) where
 
-pub leaf-compact-loop-index-preserved {𝓁} : leaf-compact-loop-index-preserved-goal {𝓁}
-leaf-compact-loop-index-preserved known =
-    (omega (known.heap.is, known.loop-index.invariant.0), omega (known.index.is, known.loop-index-test.is), λ formed.
-      let p = known.args.page.old in let i = known.loop-index.index in
-      let copy : known.as_slice.result.now ≡ p = known.as_slice.ensures.value ∙ known.copy_from_slice.ensures.value
-            ∙ known.checked_subslice.ensures.picks ∙ picked p 0 4096 ∙ ap (span p 0) (sym formed.whole) ∙ span-all p in
-      let copy2 : known.as_slice-2.result.now ≡ known.as_slice.result.now =
-            known.as_slice-2.ensures.value ∙ sym known.as_slice.ensures.value in
-      let it = sized p known.as_slice.result.now i known.at.result known.key_len-key_len.result known.get_u16-2.result copy
-            known.key_len-key_len.ensures.value.0 (known.at.is ∙ known.get_u16.ensures.value)
-            (known.get_u16-2.ensures.value ∙ ap (λ l. number l (known.at.result + known.key_len-key_len.result) 2) copy2) in
-      let below : i < count p = omega (known.loop-index-test.is, known.count-entries.ensures.value) in
-      let long : known.len.result ≡ size p i = known.len.is ∙ it.1 in
-      let piece : known.checked_subslice-2.result.now ≡ span p (start p i) (size p i) =
-            known.checked_subslice-2.ensures.picks ∙ picked known.borrow-copy_from_slice.new known.at.result known.len.result
-              ∙ ap (λ l. span l known.at.result known.len.result) (sym known.as_slice.ensures.value ∙ copy)
-              ∙ ap (λ n. span p n known.len.result) it.0 ∙ ap (span p (start p i)) long in
-      let low : known.heap.result < 65536 = omega (known.heap.is, known.loop-index.invariant.0) in
-      let next = packed-next p known.loop-index.page known.borrow-write.new known.borrow-put_u16.new i known.loop-index.heap
-            known.heap.result formed (known.loop-index.invariant.2 formed) below
-            (omega (known.heap.is, known.sub-heap.passed, long))
-            (known.write.ensures.value ∙ ap (splice known.loop-index.page known.heap.result) piece)
-            (known.put_u16.ensures.value ∙ ap (splice known.borrow-write.new (40 + 2 * i)) (cut known.heap.result low)) in
-      let one : suc i ≡ known.index.result = omega known.index.is in
-      subst (λ n. Packed p known.borrow-put_u16.new n known.heap.result) one next)
+  kl : ℕ
+  kl = 32 - head.skip
+  kind : ℕ
+  kind = sort head
+  size : List ℕ
+  size = digits (width (sort head)) (coded (sort head) v).0
+  bytes : List ℕ
+  bytes = (coded (sort head) v).1
+  spare : ℕ
+  spare = 4056 - weight (sort head) (xs ++ ((k, v) ∷ ys))
 
-pub leaf-compact-returns {𝓁} : leaf-compact-returns-goal {𝓁}
-leaf-compact-returns known formed =
-    let p = known.args.page.old in let q = known.loop-index.page in let h = known.loop-index.heap in
-    let packed = known.loop-index.invariant.2 formed in
-    let all : known.loop-index.index ≡ count p =
-          omega (known.loop-index-test.is, known.count-entries.ensures.value, packed.within) in
-    packed-end p q known.borrow-put_u16-2.new known.args.page.new h formed (subst (λ n. Packed p q n h) all packed)
-      known.loop-index.invariant.0
-      (known.put_u16-2.ensures.value ∙ ap (splice q 4) (cut h (omega known.loop-index.invariant.0)))
-      (known.end-page ∙ known.put_u16-3.ensures.value)
+  both : Each head xs × Each head ys
+  both = (each-front head xs ys holds.each, each-back head xs ys holds.each)
 
-pub leaf-insert-returns-then-free_bytes-add {𝓁} : leaf-insert-returns-then-free_bytes-add-goal {𝓁}
-leaf-insert-returns-then-free_bytes-add known formed =
-    let p = known.args.page.old in let k = known.args.suffix.now in let v = known.args.value.now in
-    let i = known.args.index in let kl = known.key_len-key_len.result in let lv = known.len.result in
-    let c = known.count-entries.result in
-    let kl_is = known.key_len-key_len.ensures.value.0 in
-    let refuse : (¬ (Fits p i k v)) = elim known.after-if-len-key_len-2.branch [
-      | inl way ↦ elim way.after-if-len-key_len-3.branch [
-          | inl long ↦ insert_refused p i kl lv c (4056 - weight (entries p)) k v kl_is known.len.ensures.value
-              known.count-entries.ensures.value (omega (weight_bound p formed))
-              (inl (λ e. long.if-len-key_len.is (known.len-2.ensures.value ∙ e)))
-          | inr past ↦ insert_refused p i kl lv c (4056 - weight (entries p)) k v kl_is known.len.ensures.value
-              known.count-entries.ensures.value (omega (weight_bound p formed)) (inr (inl past.if-index-entries.is))
-        ]
-      | inr way ↦ insert_refused p i kl lv c way.free_bytes.result k v kl_is known.len.ensures.value
-          known.count-entries.ensures.value (way.free_bytes.ensures.value formed)
-          (inr (inr (omega (way.if-free_bytes-add.is, known.need.is))))
-    ] in
-    inr (refl, refuse, known.end-page)
+  lengths : (length (front head (xs ++ ys)) ≡ 40) × (length (keys xs) ≡ length xs * (32 - head.skip))
+      × (length (keys ys) ≡ length ys * (32 - head.skip)) × (length (sizes (sort head) xs) ≡ length xs * width (sort head))
+      × (length (sizes (sort head) ys) ≡ length ys * width (sort head)) × (length (values (sort head) xs) ≡ mass (sort head) xs)
+      × (length (values (sort head) ys) ≡ mass (sort head) ys)
+  lengths = (length-front head (xs ++ ys) holds.rest, length-keys head xs both.0, length-keys head ys both.1,
+      length-sizes (sort head) xs, length-sizes (sort head) ys, length-values (sort head) xs, length-values (sort head) ys)
 
-pub leaf-insert-returns {𝓁} : leaf-insert-returns-goal {𝓁}
-leaf-insert-returns known formed =
-    let p = known.args.page.old in let k = known.args.suffix.now in let v = known.args.value.now in
-    let m = known.if-truncating_cast-add.page in
-    let i = known.args.index in let kl = known.key_len-key_len.result in let lv = known.len-3.result in
-    let c = known.count-entries.result in
-    let counts = known.count-entries.ensures.value in
-    let lens : known.len.result ≡ lv = known.len.ensures.value ∙ sym known.len-3.ensures.value in
-    let ready : Formed m × (entries m ≡ entries p) × (count m ≡ count p) × SameHead m p
-          × ((garbage m ≡ 0) ⊎ (40 + 2 * (c + 1) + (kl + 2 + lv) ≤ heap m)) =
-          elim known.if-truncating_cast-add.branch [
-            | inl way ↦
-                let (now, same, clean, many, head) = way.compact.ensures.value formed in
-                let is = way.page-is in
-                (subst Formed (sym is) now, ap entries is ∙ same, ap count is ∙ many,
-                  (ap (λ l. span l 0 2) is ∙ head.0, ap (λ l. span l 8 32) is ∙ head.1), inl (ap garbage is ∙ clean))
-            | inr way ↦
-                let is = way.page-is in
-                (subst Formed (sym is) formed, ap entries is, ap count is,
-                  (ap (λ l. span l 0 2) is, ap (λ l. span l 8 32) is),
-                  inr (omega (way.if-truncating_cast-add.is, known.directory_end.is, known.need.is, lens,
-                    known.get_u16.ensures.value, ap heap is)))
-          ] in
-    let all = insert_all p m known.borrow-write.new known.borrow-put_u16.new known.borrow-write-2.new
-          known.borrow-copy_within.new known.borrow-put_u16-2.new known.borrow-put_u16-3.new known.args.page.new i
-          known.heap.result kl lv c known.from.result known.to.result k v formed ready.0 ready.1 ready.2 ready.3
-          known.if-index-entries.is known.key_len-key_len.ensures.value.0
-          (sym known.len-2.ensures.value ∙ known.if-len-key_len.is) known.len-3.ensures.value counts
-          (omega (known.if-free_bytes-add.is, known.need.is, lens, known.free_bytes.ensures.value formed)) ready.4
-          (omega (known.heap.is, known.sub-heap.passed, known.need.is, lens, known.get_u16-2.ensures.value))
-          known.from.is known.to.is known.write.ensures.value known.put_u16.ensures.value known.write-2.ensures.value
-          (let (first, last, starts, ends, _, _, (_, is)) = known.copy_within.ensures.value in
-            glide known.borrow-write-2.new known.borrow-copy_within.new (first_index first) (end_index (length known.borrow-write-2.new) last) known.from.result
-              known.to.result (known.from.result + 2) (ap first_index starts) (ap (end_index (length known.borrow-write-2.new)) ends) is) known.put_u16-2.ensures.value known.put_u16-3.ensures.value
-          (known.end-page ∙ known.put_u16-4.ensures.value) in
-    inl (refl, all.0, all.1, all.2, all.3)
+  was : page ≡ front head (xs ++ ys) ++ ((keys xs ++ keys ys) ++ ((sizes (sort head) xs ++ sizes (sort head) ys)
+      ++ ((zeros (width (sort head)) ++ (zeros (32 - head.skip) ++ (zeros spare ++ zeros (length bytes))))
+        ++ (values (sort head) ys ++ values (sort head) xs))))
+  unfolding layout spare bytes
+  was =
+      let free : 4056 - weight (sort head) (xs ++ ys) ≡ width (sort head) + (32 - head.skip + (spare + length bytes)) =
+            omega (room, weight-append (sort head) xs ys, weight-append (sort head) xs ((k, v) ∷ ys), long) in
+      holds.bytes
+        ∙ ap (λ l. front head (xs ++ ys) ++ (l ++ (sizes (sort head) (xs ++ ys) ++ (zeros (4056 - weight (sort head) (xs ++ ys)) ++ values (sort head) (xs ++ ys)))))
+            (keys-append xs ys)
+        ∙ ap (λ l. front head (xs ++ ys) ++ ((keys xs ++ keys ys) ++ (l ++ (zeros (4056 - weight (sort head) (xs ++ ys)) ++ values (sort head) (xs ++ ys)))))
+            (sizes-append (sort head) xs ys)
+        ∙ ap (λ l. front head (xs ++ ys) ++ ((keys xs ++ keys ys) ++ ((sizes (sort head) xs ++ sizes (sort head) ys) ++ (zeros (4056 - weight (sort head) (xs ++ ys)) ++ l))))
+            (values-append (sort head) xs ys)
+        ∙ ap (λ l. front head (xs ++ ys) ++ ((keys xs ++ keys ys) ++ ((sizes (sort head) xs ++ sizes (sort head) ys) ++ (l ++ (values (sort head) ys ++ values (sort head) xs)))))
+            (ap zeros free ∙ sym (zeros-more (width (sort head)) (32 - head.skip + (spare + length bytes)))
+              ∙ ap (λ l. zeros (width (sort head)) ++ l) (sym (zeros-more (32 - head.skip) (spare + length bytes))
+                ∙ ap (λ l. zeros (32 - head.skip) ++ l) (sym (zeros-more spare (length bytes)))))
 
-pub leaf-remove-returns {𝓁} : leaf-remove-returns-goal {𝓁}
-leaf-remove-returns known formed below =
-    let p = known.args.page.old in let i = known.args.index in let c = known.count-entries.result in
-    let w1 = known.borrow-copy_within.new in let w2 = known.borrow-put_u16.new in
-    let freed : known.freed.result ≡ size p i = omega (known.freed.is, known.entry_bytes.ensures.value) in
-    elim known.if-entries-eq1.branch [
-      | inl way ↦ remove_last p w1 w2 known.args.page.new i c known.from.result known.to.result known.freed.result formed
-          below known.count-entries.ensures.value known.from.is known.to.is freed (let (first, last, starts, ends, _, _, (_, is)) = known.copy_within.ensures.value in
-            glide p w1 (first_index first) (end_index (length p) last) known.from.result
-              known.to.result (known.from.result - 2) (ap first_index starts) (ap (end_index (length p)) ends) is) known.put_u16.ensures.value
-          way.borrow-put_u16-then-entries-eq1.new way.if-entries-eq1.is way.put_u16-then-entries-eq1.ensures.value
-          (known.end-page ∙ way.page-is ∙ way.put_u16-then-entries-eq1-2.ensures.value)
-      | inr way ↦ remove_other p w1 w2 known.args.page.new i c known.from.result known.to.result known.freed.result formed
-          below known.count-entries.ensures.value known.from.is known.to.is freed (let (first, last, starts, ends, _, _, (_, is)) = known.copy_within.ensures.value in
-            glide p w1 (first_index first) (end_index (length p) last) known.from.result
-              known.to.result (known.from.result - 2) (ap first_index starts) (ap (end_index (length p)) ends) is) known.put_u16.ensures.value
-          way.garbage.result (way.garbage.is ∙ ap (λ n. n + known.freed.result) way.get_u16.ensures.value)
-          (known.end-page ∙ way.page-is ∙ way.put_u16-else-entries-eq1.ensures.value)
-    ]
-
-pub leaf-replace-returns-then-old_len-len {𝓁} : leaf-replace-returns-then-old_len-len-goal {𝓁}
-leaf-replace-returns-then-old_len-len known formed below =
-    let all = replace_same known.args.page.old known.args.index known.key_len-key_len.result known.entry_start-at.result
-          known.old_len.result known.len.result known.args.value.now formed below known.key_len-key_len.ensures.value.0
-          known.entry_start-at.ensures.value (known.old_len.is ∙ known.get_u16.ensures.value) known.len.ensures.value
-          known.args.page.new known.if-old_len-len.is (known.end-page ∙ known.write.ensures.value) in
-    inl (refl, all.0, all.1, all.2, all.3)
-
-pub leaf-replace-returns-then-add-len {𝓁} : leaf-replace-returns-then-add-len-goal {𝓁}
-leaf-replace-returns-then-add-len known formed below =
-    inr (refl, replace_refused known.args.page.old known.args.index known.key_len-key_len.result
-      known.entry_start-at.result known.old_len.result known.len-2.result known.args.value.now formed below
-      known.key_len-key_len.ensures.value.0 known.entry_start-at.ensures.value
-      (known.old_len.is ∙ known.get_u16.ensures.value) known.len-2.ensures.value known.free_bytes.result
-      (known.free_bytes.ensures.value formed) known.if-add-len.is, known.end-page)
-
-pub leaf-replace-returns {𝓁} : leaf-replace-returns-goal {𝓁}
-leaf-replace-returns known formed below =
-    let p = known.args.page.old in let i = known.args.index in let kl = known.key_len-key_len.result in
-    let r = known.borrow-remove.new in let k = known.checked_subslice-3.result.now in let v = known.args.value.now in
-    let (now, gone, head) = known.remove.ensures.value formed below in
-    let source : known.checked_subslice-2.result.now ≡ key p i =
-          known.checked_subslice-2.ensures.picks ∙ picked p known.entry_start-at.result kl
-            ∙ ap (λ n. span p n kl) known.entry_start-at.ensures.value
-            ∙ ap (span p (start p i)) known.key_len-key_len.ensures.value.0 in
-    let long : kl ≡ length (key p i) =
-          known.key_len-key_len.ensures.value.0 ∙ sym (entry_lengths p i formed below).0 in
-    let buffer : known.borrow-checked_subslice.new ≡ splice (replicate 32 0) 0 (key p i) =
-          known.checked_subslice.ensures.picks.1
-            ∙ ap (λ l. (take 0 (take kl (replicate 32 0)) ++ l) ++ drop kl (replicate 32 0))
-                (known.copy_from_slice.ensures.value ∙ source)
-            ∙ splice-between (replicate 32 0) 0 kl (key p i) omega (omega long) in
-    let copied_key : k ≡ key p i =
-          known.checked_subslice-3.ensures.picks ∙ picked_first known.borrow-checked_subslice.new kl
-            ∙ ap (λ l. span l 0 kl) buffer ∙ span-whole (replicate 32 0) 0 (key p i) kl long omega in
-    let all = replace_other p i kl known.entry_start-at.result known.old_len.result known.len-2.result v formed below
-          known.key_len-key_len.ensures.value.0 known.entry_start-at.ensures.value
-          (known.old_len.is ∙ known.get_u16.ensures.value) known.len-2.ensures.value r k known.free_bytes.result
-          (known.free_bytes.ensures.value formed) known.if-add-len.is copied_key gone head in
-    elim (known.insert.ensures.value now) [
-      | inl (taken, _, formed', is, head') ↦
-          inl (taken, all.0, subst Formed (sym known.end-page) formed', ap entries known.end-page ∙ is ∙ all.2,
-            (ap (λ l. span l 0 2) known.end-page ∙ head'.0 ∙ head.0, ap (λ l. span l 8 32) known.end-page ∙ head'.1 ∙ head.1))
-      | inr (_, not_fit, _) ↦ absurd (not_fit all.1)
-    ]
+  pub inserted : (at_values end_values at_size end_sizes at_key end_keys : ℕ)
+      → at_values + mass (sort head) (xs ++ ys) ≡ 4096 → end_values + mass (sort head) xs ≡ 4096
+      → at_size ≡ 40 + length (xs ++ ys) * (32 - head.skip) + length xs * width (sort head)
+      → end_sizes ≡ 40 + length (xs ++ ys) * (32 - head.skip) + length (xs ++ ys) * width (sort head)
+      → at_key ≡ 40 + length xs * (32 - head.skip) → end_keys ≡ end_sizes + width (sort head)
+      → RefitHigh page p1 at_values 0 (coded (sort head) v).1 end_values
+      → RefitLow p1 p2 at_size 0 (digits (width (sort head)) (coded (sort head) v).0) end_sizes
+      → RefitLow p2 p3 at_key 0 k end_keys
+      → new ≡ splice (splice p3 2 (pair (length (xs ++ ((k, v) ∷ ys))))) 4 (pair (mass (sort head) (xs ++ ((k, v) ∷ ys))))
+      → Holds new head (xs ++ ((k, v) ∷ ys))
+  unfolding size bytes spare layout
+  inserted at_values end_values at_size end_sizes at_key end_keys av ev sa se ak ek high low lower last =
+      let F = front head (xs ++ ys) in
+      let w = width (sort head) in
+      let Kx = keys xs in
+      let Ky = keys ys in
+      let Sx = sizes (sort head) xs in
+      let Sy = sizes (sort head) ys in
+      let Vx = values (sort head) xs in
+      let Vy = values (sort head) ys in
+      let zw = zeros w in
+      let zk = zeros (32 - head.skip) in
+      let zf = zeros spare in
+      let counted = length-append xs ys in
+      let by_keys = ap (λ n. n * (32 - head.skip)) counted in
+      let by_sizes = ap (λ n. n * w) counted in
+      let massed = mass-append (sort head) xs ys in
+      let (lf, lkx, lky, lsx, lsy, lvx, lvy) = lengths in
+      let full = weight-is head (xs ++ ys) holds.each in
+      let heavy = weight-append (sort head) xs ys in
+      let heavier = weight-append (sort head) xs ((k, v) ∷ ys) in
+      let a1 = F ++ ((Kx ++ Ky) ++ ((Sx ++ Sy) ++ (zw ++ (zk ++ zf)))) in
+      let la1 : length a1 + length (zeros (length bytes)) ≡ at_values =
+            omega (length-append F ((Kx ++ Ky) ++ ((Sx ++ Sy) ++ (zw ++ (zk ++ zf)))), length-append (Kx ++ Ky) ((Sx ++ Sy) ++ (zw ++ (zk ++ zf))),
+              length-append Kx Ky, length-append (Sx ++ Sy) (zw ++ (zk ++ zf)), length-append Sx Sy, length-append zw (zk ++ zf), length-append zk zf,
+              lf, lkx, lky, lsx, lsy, length-zeros w, length-zeros (32 - head.skip), length-zeros spare, length-zeros (length bytes), av,
+              full, by_keys, by_sizes, massed, room, heavy, heavier, long) in
+      let one : p1 ≡ a1 ++ (zeros (0 - length bytes) ++ (Vy ++ (bytes ++ Vx))) =
+            high a1 (zeros (length bytes)) Vy [] Vx (was ∙ simp append_assoc) la1 (omega (length-zeros (length bytes))) refl (omega (av, ev, lvy, massed)) in
+      let r2 = zk ++ (zf ++ (Vy ++ (bytes ++ Vx))) in
+      let a2 = F ++ ((Kx ++ Ky) ++ Sx) in
+      let one' : p1 ≡ a2 ++ ([] ++ (Sy ++ (zw ++ r2))) =
+            one ∙ ap (λ l. a1 ++ (l ++ (Vy ++ (bytes ++ Vx)))) (no_zeros (length bytes)) ∙ simp append_assoc in
+      let two : p2 ≡ a2 ++ (size ++ (Sy ++ (zeros (0 - length size) ++ r2))) =
+            low a2 [] Sy zw r2 one' (omega (length-append F ((Kx ++ Ky) ++ Sx), length-append (Kx ++ Ky) Sx, length-append Kx Ky, lf, lkx, lky, lsx, sa, by_keys)) refl
+              (omega (lsy, sa, se, by_sizes, counted)) (omega (length-zeros w, length-digits w (coded (sort head) v).0)) in
+      let t3 = Ky ++ (Sx ++ (size ++ Sy)) in
+      let r3 = zf ++ (Vy ++ (bytes ++ Vx)) in
+      let two' : p2 ≡ (F ++ Kx) ++ ([] ++ (t3 ++ (zk ++ r3))) =
+            two ∙ ap (λ l. a2 ++ (size ++ (Sy ++ (l ++ r2)))) (no_zeros (length size)) ∙ simp append_assoc in
+      let lt3 : at_key + 0 + length t3 ≡ end_keys =
+            omega (length-append Ky (Sx ++ (size ++ Sy)), length-append Sx (size ++ Sy), length-append size Sy, lky, lsx, lsy,
+              length-digits w (coded (sort head) v).0, ak, ek, se, by_keys, by_sizes, counted) in
+      let three : p3 ≡ (F ++ Kx) ++ (k ++ (t3 ++ (zeros (0 - length k) ++ r3))) =
+            lower (F ++ Kx) [] t3 zk r3 two' (omega (length-append F Kx, lf, lkx, ak)) refl lt3 (omega (length-zeros (32 - head.skip), long)) in
+      let N = xs ++ ((k, v) ∷ ys) in
+      let parts = keys N ++ (sizes (sort head) N ++ (zeros spare ++ values (sort head) N)) in
+      let parts_are : parts ≡ (Kx ++ (k ++ Ky)) ++ ((Sx ++ (size ++ Sy)) ++ (zf ++ ((Vy ++ bytes) ++ Vx))) =
+            ap (λ l. l ++ (sizes (sort head) N ++ (zeros spare ++ values (sort head) N))) (keys-append xs ((k, v) ∷ ys))
+              ∙ ap (λ l. (Kx ++ (k ++ Ky)) ++ (l ++ (zeros spare ++ values (sort head) N))) (sizes-append (sort head) xs ((k, v) ∷ ys))
+              ∙ ap (λ l. (Kx ++ (k ++ Ky)) ++ ((Sx ++ (size ++ Sy)) ++ (zf ++ l))) (values-append (sort head) xs ((k, v) ∷ ys)) in
+      let three' : p3 ≡ F ++ parts =
+            three ∙ ap (λ l. (F ++ Kx) ++ (k ++ (t3 ++ (l ++ r3)))) (no_zeros (length k)) ∙ simp append_assoc ∙ ap (λ l. F ++ l) (sym parts_are) in
+      record {
+        bytes = last ∙ ap (λ p. splice (splice p 2 (pair (length N))) 4 (pair (mass (sort head) N))) three' ∙ front-changed head (xs ++ ys) N parts;
+        rest = holds.rest;
+        prefix = holds.prefix;
+        room = room;
+        each = each-append head xs ((k, v) ∷ ys) both.0 (long, valid, both.1);
+      }

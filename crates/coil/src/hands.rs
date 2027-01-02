@@ -2,12 +2,14 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::changes::{AccountChange, ChangeSet, SlotChange};
-use crate::codec::{AccountValue, LOCATOR_INLINE, LOCATOR_NONE, Locator};
+use crate::codec::{AccountValue, Home, packs};
+use crate::filter::{self, Mark};
 use crate::io::{CORRUPT_SEGMENT, Error};
+use crate::page;
 use crate::pool::Index;
-use crate::segment::{Placed, Segment, edit};
-use crate::store::{SlotIter, blob_home, merge_blob, pack, unpack};
-use crate::view::{Miss, StoreRead};
+use crate::roster::Roster;
+use crate::store::{SlotIter, merge_blob, pack, unpack};
+use crate::view::{Away, Miss, StoreRead, head, kind_of, seek};
 
 pub(crate) fn share<I: Send, T: Send>(hands: usize, items: Vec<I>, work: impl Fn(I) -> T + Sync) -> Result<Vec<T>, Error> {
     if hands < 2 || items.len() < 2 {
@@ -57,7 +59,7 @@ pub(crate) fn share<I: Send, T: Send>(hands: usize, items: Vec<I>, work: impl Fn
     Ok(done.into_iter().map(|(_, result)| result).collect())
 }
 
-pub(crate) type Stored = Option<(AccountValue, Locator)>;
+pub(crate) type Stored = Option<(AccountValue, Home)>;
 
 pub(crate) struct Part<'a> {
     pub key: [u8; 32],
@@ -96,29 +98,32 @@ pub(crate) struct Order {
 }
 
 impl Order {
-    pub fn locator(&self) -> Locator {
-        self.held.map_or(Locator::none(), |(_, locator)| locator)
+    pub fn home(&self) -> Home {
+        self.held.map_or(Home::Empty, |(_, home)| home)
     }
 }
 
-pub(crate) struct Fold {
-    pub home: u8,
-    pub count: usize,
-    pub merged: Vec<u8>,
-    pub coded: Vec<u8>,
+pub(crate) enum Fold {
+    Empty,
+    Packed(Vec<u8>),
+    Spread(Vec<u8>),
 }
 
 impl Fold {
     pub fn of(merged: Vec<u8>, count: usize) -> Option<Fold> {
         let mut coded = Vec::new();
         pack(merged.as_slice(), &mut coded)?;
-        Some(Fold { home: blob_home(count, coded.len()), count, merged, coded })
+        Some(match count {
+            0 => Fold::Empty,
+            _ if packs(count, coded.len()) => Fold::Packed(coded),
+            _ => Fold::Spread(merged),
+        })
     }
 
-    pub fn read(read: &StoreRead<'_>, account: &[u8; 32], home: u8, slots: &SlotIter<'_>) -> Result<Fold, Miss> {
-        let held = if home == LOCATOR_NONE { &[] } else { read.packed(home, account)? };
+    pub fn read(read: &StoreRead<'_>, account: &[u8; 32], home: Home, slots: &SlotIter<'_>) -> Result<Fold, Miss> {
+        let held = if home == Home::Inline { read.packed(account)? } else { &[] };
         if slots.left == 0 {
-            return Ok(Fold { home: LOCATOR_INLINE, count: 0, merged: Vec::new(), coded: held.to_vec() });
+            return Ok(Fold::Packed(held.to_vec()));
         }
         let (mut blob, mut merged) = (Vec::new(), Vec::new());
         unpack(held, &mut blob).ok_or(Miss::Corrupt)?;
@@ -128,28 +133,92 @@ impl Fold {
     }
 }
 
-pub(crate) struct Target {
-    pub segment: Segment,
-    pub bytes: u64,
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct Edit<'a> {
-    pub target: usize,
+    pub storage: u32,
     pub key: &'a [u8; 32],
     pub value: Option<&'a [u8]>,
+}
+
+pub(crate) enum Placed {
+    Done(usize, Option<usize>),
+    Thin(usize),
+    Absent,
+    Away(Away),
+    Crowded,
+}
+
+fn mark(index: &Index, frame: usize, mark: &Mark, lsn: u64) -> Option<bool> {
+    let bytes = unsafe { index.own(frame) };
+    let fresh = !mark.is_in(filter::whole(bytes)?);
+    if fresh {
+        mark.put(bytes);
+        page::set_lsn(bytes, lsn);
+    }
+    Some(fresh)
+}
+
+pub(crate) fn edit(index: &Index, roster: &Roster, edit: &Edit<'_>, lsn: u64) -> Result<Placed, Error> {
+    index.check_fault()?;
+    let damaged = Error::Corrupt(CORRUPT_SEGMENT);
+    let place = roster.place(edit.storage, head(edit.key)).ok_or(damaged)?;
+    let away = || place.filter().filter(|filter| edit.value.is_some() && index.settled(*filter).is_none());
+    let Some(frame) = index.settled(place.page()) else {
+        index.check_fault()?;
+        return Ok(Placed::Away(Away { page: place.page(), filter: away() }));
+    };
+    let bytes = unsafe { index.own(frame) };
+    if page::kind(bytes) != kind_of(edit.storage) {
+        return Err(damaged);
+    }
+    let suffix = edit.key.get(page::skip(bytes)..).ok_or(damaged)?;
+    let (found, at) = seek(&place, bytes, edit.key).ok_or(damaged)?;
+    let mut filter = None;
+    let thin = match edit.value {
+        None if !found => return Ok(Placed::Absent),
+        None => {
+            page::remove(bytes, at);
+            is_thin(page::used_bytes(bytes))
+        }
+        Some(value) if found => {
+            if !page::replace(bytes, at, value) {
+                return Ok(Placed::Crowded);
+            }
+            false
+        }
+        Some(value) => {
+            if let Some(page) = away() {
+                return Ok(Placed::Away(Away { page, filter: None }));
+            }
+            if !page::insert(bytes, at, suffix, value) {
+                return Ok(Placed::Crowded);
+            }
+            if let Some(page) = place.filter() {
+                let held = index.settled(page).ok_or(damaged)?;
+                filter = mark(index, held, &Mark::of(place.depth(), edit.key), lsn).ok_or(damaged)?.then_some(held);
+            }
+            false
+        }
+    };
+    page::set_lsn(bytes, lsn);
+    Ok(if thin { Placed::Thin(frame) } else { Placed::Done(frame, filter) })
+}
+
+pub(crate) fn is_thin(used: usize) -> bool {
+    used < page::CAPACITY / 4
 }
 
 #[derive(Default)]
 pub(crate) struct Edited<'a> {
     pub frames: Vec<usize>,
-    pub grown: Vec<(usize, i64)>,
-    pub away: Vec<(Edit<'a>, u64)>,
+    pub away: Vec<Edit<'a>>,
+    pub missing: Vec<u64>,
     pub crowded: Vec<Edit<'a>>,
+    pub thin: Vec<Edit<'a>>,
 }
 
-pub(crate) fn runs_of<'e, 'a>(targets: &[Target], edits: &'e [Edit<'a>], least: usize) -> Vec<&'e [Edit<'a>]> {
-    let page = |edit: &Edit<'_>| (edit.target, targets.get(edit.target).and_then(|target| target.segment.page_of(edit.key)));
+pub(crate) fn runs_of<'e, 'a>(roster: &Roster, edits: &'e [Edit<'a>], least: usize) -> Vec<&'e [Edit<'a>]> {
+    let page = |edit: &Edit<'_>| (edit.storage, roster.place(edit.storage, head(edit.key)).and_then(|place| place.filter().or(Some(place.page()))));
     let (mut runs, mut rest) = (Vec::new(), edits);
     while !rest.is_empty() {
         let end = rest.windows(2).skip(least - 1).position(|pair| matches!(pair, [one, next] if page(one) != page(next))).map_or(rest.len(), |at| at + least);
@@ -160,23 +229,31 @@ pub(crate) fn runs_of<'e, 'a>(targets: &[Target], edits: &'e [Edit<'a>], least: 
     runs
 }
 
-pub(crate) fn edit_run<'a>(index: &Index, targets: &[Target], run: &[Edit<'a>], lsn: u64) -> Result<Edited<'a>, Error> {
+pub(crate) fn edit_run<'a>(index: &Index, roster: &Roster, run: &[Edit<'a>], lsn: u64) -> Result<Edited<'a>, Error> {
     let mut done = Edited::default();
     for each in run {
-        let target = targets.get(each.target).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
-        match edit(index, &target.segment, each.key, each.value, lsn)? {
-            Placed::Absent => {}
-            Placed::Away(page) => done.away.push((*each, page)),
-            Placed::Crowded => done.crowded.push(*each),
-            Placed::Done { frame, grown } => {
-                if done.frames.last() != Some(&frame) {
-                    done.frames.push(frame);
-                }
-                match done.grown.last_mut() {
-                    Some((at, sum)) if *at == each.target => *sum += grown,
-                    _ => done.grown.push((each.target, grown)),
-                }
+        let frame = match edit(index, roster, each, lsn)? {
+            Placed::Absent => continue,
+            Placed::Away(away) => {
+                done.away.push(*each);
+                done.missing.extend(away.both());
+                continue;
             }
+            Placed::Crowded => {
+                done.crowded.push(*each);
+                continue;
+            }
+            Placed::Done(frame, filter) => {
+                done.frames.extend(filter);
+                frame
+            }
+            Placed::Thin(frame) => {
+                done.thin.push(*each);
+                frame
+            }
+        };
+        if done.frames.last() != Some(&frame) {
+            done.frames.push(frame);
         }
     }
     Ok(done)

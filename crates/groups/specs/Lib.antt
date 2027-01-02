@@ -1,0 +1,137 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, ltb, take, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌++◌,
+    ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, ◌↔◌
+from native.List use get_or
+from std.List use map
+from Rattle.groups.types use cuts-Entry as Entry, words-Leaf as Leaf
+
+-- A group is a list of 32-bit words. The first one holds the number of pages and, above 16 bits, the depth of the
+-- group; the second one the number of its filter page, 0 for none. Then follow the high halves of the borders, the page numbers and, where one of them is not 0, the low halves.
+abbrev pub many : List ℕ → ℕ
+many words = get_or words 0 0 % 65536
+
+abbrev pub depth : List ℕ → ℕ
+depth words = get_or words 0 0 / 65536
+
+abbrev pub filter : List ℕ → ℕ
+filter words = get_or words 1 0
+
+abbrev pub low : List ℕ → ℕ → ℕ → ℕ
+low words count i = get_or words (2 + 2 * count + i) 0
+
+abbrev pub border : List ℕ → ℕ → ℕ
+border words i = get_or words (2 + i) 0 * 4294967296 + low words (many words) i
+
+abbrev pub page : List ℕ → ℕ → ℕ
+page words i = get_or words (2 + many words + i) 0
+
+-- Page i holds the keys from its border up to the border of the next page; the first page also takes what lies below
+-- its border and the last one all that lies above.
+abbrev pub Holds : List ℕ → ℕ → ℕ → Type 0
+Holds words head i =
+    (i < many words) × ((i ≡ 0) ⊎ (border words i ≤ head)) × ((i + 1 ≡ many words) ⊎ (head < border words (i + 1)))
+
+abbrev pub Ascending : List ℕ → Type 0
+Ascending words = (i : ℕ) → i + 1 < many words → border words i < border words (i + 1)
+
+abbrev pub highs : List Leaf → List ℕ
+highs [] = []
+highs (leaf ∷ rest) = leaf.border / 4294967296 % 4294967296 ∷ highs rest
+
+abbrev pub lows : List Leaf → List ℕ
+lows [] = []
+lows (leaf ∷ rest) = leaf.border % 4294967296 ∷ lows rest
+
+abbrev pub Zeros : List ℕ → Type 0
+Zeros values = (i : ℕ) → get_or values i 0 ≡ 0
+
+abbrev pub pages : List Leaf → List ℕ
+pages [] = []
+pages (leaf ∷ rest) = leaf.page ∷ pages rest
+
+abbrev pub borders : List Leaf → List ℕ
+borders [] = []
+borders (leaf ∷ rest) = leaf.border ∷ borders rest
+
+abbrev pub border_of : List Leaf → ℕ → ℕ
+border_of leaves i = get_or (borders leaves) i 0
+
+abbrev pub Climbs : List Leaf → Type 0
+Climbs leaves = (i : ℕ) → i + 1 < length leaves → border_of leaves i < border_of leaves (i + 1)
+
+abbrev pub Under : ℕ → List Leaf → Type 0
+Under head leaves = (i : ℕ) → i < length leaves → border_of leaves i < head
+
+-- The words of a list of pages: the same borders and the same page numbers, in the same order.
+abbrev pub Encodes : ℕ → ℕ → List Leaf → List ℕ → Type 0
+Encodes deep own leaves words =
+    (many words ≡ length leaves) × (1 ≤ many words) × (depth words ≡ deep) × (filter words ≡ own) × Ascending words
+    × ((i : ℕ) → i < length leaves → (border words i ≡ border_of leaves i) × (page words i ≡ get_or (pages leaves) i 0))
+
+-- A group of depth d that starts at `start` covers the 2 ^ (64 - d) heads from there on.
+abbrev pub Sound : List ℕ → ℕ → ℕ → Type 0
+Sound words start deep =
+    (1 ≤ many words) × (depth words ≡ deep) × (deep ≤ 64) × Ascending words × (border words 0 ≡ start)
+    × (start % 2 ^ (64 - deep) ≡ 0) × (border words (many words - 1) < start + 2 ^ (64 - deep))
+    × ((length words ≡ 2 + 2 * many words) ⊎ (length words ≡ 2 + 3 * many words))
+
+-- A directory of level l tells heads apart by the four bits below the first 4 * l.
+abbrev pub slot : ℕ → ℕ → ℕ
+slot head level = head / 2 ^ (60 - 4 * level) % 16
+
+-- The slots of a group: a head that shares the bits above this directory lies in the group exactly if its slot is one
+-- of them.
+abbrev pub IsSpan : ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+IsSpan start deep level first count =
+    (first + count ≤ 16) × (1 ≤ count)
+    × ((head : ℕ) → head / 2 ^ (64 - 4 * level) ≡ start / 2 ^ (64 - 4 * level)
+        → (head / 2 ^ (64 - deep) ≡ start / 2 ^ (64 - deep)) ↔ ((first ≤ slot head level) × (slot head level < first + count)))
+
+-- Entries of pages: the first eight bytes of the key and the bytes the entry takes.
+abbrev pub weight : List Entry → ℕ
+weight [] = 0
+weight (entry ∷ rest) = entry.bytes + weight rest
+
+abbrev pub reach : List Entry → ℕ → ℕ
+reach entries i = weight (take i entries)
+
+abbrev pub heads : List Entry → List ℕ
+heads [] = []
+heads (entry ∷ rest) = entry.head ∷ heads rest
+
+abbrev pub head_of : List Entry → ℕ → ℕ
+head_of entries i = get_or (heads entries) i 0
+
+-- Two entries with the same head are never parted.
+abbrev pub Apart : List Entry → ℕ → Type 0
+Apart entries i = (i ≡ 0) ⊎ (length entries ≤ i) ⊎ (head_of entries (i - 1) ≢ head_of entries i)
+
+abbrev pub IsRun : List Entry → ℕ → ℕ → ℕ → ℕ → Type 0
+IsRun entries from limit end bytes =
+    (from < end) × (end ≤ length entries) × (bytes ≤ limit) × (reach entries end ≡ reach entries from + bytes)
+    × Apart entries end
+
+abbrev pub Part : List Entry → ℕ → ℕ → ℕ → Type 0
+Part entries limit from end =
+    (from < end) × (end ≤ length entries) × (reach entries end ≤ reach entries from + limit) × Apart entries end
+
+-- `ends` cuts the entries into pages: part k reaches from end k - 1 to end k, none is empty or above the limit, and
+-- the last one reaches the end.
+abbrev pub Parts : List Entry → ℕ → List ℕ → Type 0
+Parts entries limit ends =
+    (1 ≤ length ends) × (get_or ends (length ends - 1) 0 ≡ length entries)
+    × ((k : ℕ) → k < length ends → Part entries limit (get_or (0 ∷ ends) k 0) (get_or ends k 0))
+
+-- All parts one after the other.
+abbrev pub joined : List Entry → ℕ → List ℕ → List Entry
+joined _ _ [] = []
+joined entries from (end ∷ rest) = take (end - from) (drop from entries) ++ joined entries end rest
+
+-- The cutter before entry `at`: `ends` holds the parts that are closed, the open one weighs `used`.
+abbrev pub Running : List Entry → ℕ → List ℕ → ℕ → ℕ → Type 0
+Running entries limit ends at used =
+    (at ≤ length entries) × (used ≤ limit) × Apart entries at
+    × (((at ≡ 0) × (length ends ≡ 0)) ⊎ (get_or (0 ∷ ends) (length ends) 0 < at))
+    × (reach entries at ≡ reach entries (get_or (0 ∷ ends) (length ends) 0) + used)
+    × ((k : ℕ) → k < length ends → Part entries limit (get_or (0 ∷ ends) k 0) (get_or ends k 0))

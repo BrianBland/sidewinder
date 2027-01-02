@@ -1,0 +1,155 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Hashes {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.page.crate.contracts {𝓁} use word-CONSTANTS-value, word-PLACES-value
+from Rattle.page.crate.needs use
+    word-constant-returns-goal, word-place_of-returns-goal, word-place_of-returns-in_err-constant-goal,
+    word-place_of-returns-then-len-eq0-goal
+from Rattle.page.crate.proofs.Layout use splice-middle
+from Rattle.page.specs use Trimmed, lead, place_of, splice, whole, whole_constants
+from Rattle.page.specs.Lemmas.Shapes use place-found, place-is, trim-whole
+from native.Bool use eqb, ltb
+from native.List use drop, get_elem?, get_elem?-eq-get_or, get_or, length, replicate, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append-nil, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some_inj
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Where the look-up of a word that isn't empty goes in `PLACES`.
+abbrev spot : List ℕ → ℕ
+spot v = (get_or v 0 0 * 158 + get_or v (length v / 2) 0 * 12 + length v * 5) % 64
+
+abbrev trimmed : List ℕ → List ℕ
+trimmed word = drop (lead word) word
+
+-- Each word of the list is found there, and none of them is zero.
+abbrev lands : ℕ → Bool
+lands i = eqb (get_or word-PLACES-value (spot (trimmed (get_or whole_constants i []))) 255) i
+    && ltb 0 (length (trimmed (get_or whole_constants i [])))
+
+abbrev all_land : ℕ → Bool
+all_land zero = true
+all_land (suc n) = lands n && all_land n
+
+checked : all_land 31 ≡ true
+checked = refl
+
+both_true : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both_true true b both = (refl, both)
+both_true false b both = absurd (grind both)
+
+lands-below : (n i : ℕ) → all_land n ≡ true → i < n → lands i ≡ true
+lands-below zero _ _ under = absurd (omega under)
+lands-below (suc n) i all under =
+    by_place (lands-below n i (both_true (lands n) (all_land n) all).1) omega
+  where
+    by_place : (i < n → lands i ≡ true) → (i ≡ n) ⊎ (i < n) → lands i ≡ true
+    by_place _ (inl is) = ap lands is ∙ (both_true (lands n) (all_land n) all).0
+    by_place before (inr under) = before under
+
+landed : (v : List ℕ) (i : ℕ) → Trimmed v → get_elem? whole_constants i ≡ some (whole v)
+    → (get_elem? word-PLACES-value (spot v) ≡ some i) × (ltb 0 (length v) ≡ true)
+landed v i word here =
+    let small : i < 31 = at_bound whole_constants i here in
+    let there : get_or whole_constants i [] ≡ whole v = grind (get_elem?-eq-get_or whole_constants [] small, here) in
+    let back : trimmed (get_or whole_constants i []) ≡ v = ap trimmed there ∙ trim-whole v word in
+    let found = both_true _ _ (lands-below 31 i checked small) in
+    let under : spot v < 64 = omega in
+    let at : get_or word-PLACES-value (spot v) 255 ≡ i =
+          ap (λ l. get_or word-PLACES-value (spot l) 255) (sym back) ∙ grind found.0 in
+    (grind (get_elem?-eq-get_or word-PLACES-value 255 under, at),
+      ap (λ l. ltb 0 (length l)) (sym back) ∙ found.1)
+
+-- The two halves of a row of the table are the word.
+abbrev built : List ℕ → List ℕ
+built row = big_endian 16 (get_or row 0 0) ++ big_endian 16 (get_or row 1 0)
+
+same-table : map built word-CONSTANTS-value ≡ whole_constants
+same-table = refl
+
+at-map : (l : List (List ℕ)) (i : ℕ) (x : List ℕ) → get_elem? l i ≡ some x → get_elem? (map built l) i ≡ some (built x)
+at-map [] i x is = absurd grind
+at-map (y ∷ l) zero x is = ap some (ap built (some_inj.0 is))
+at-map (y ∷ l) (suc i) x is = at-map l i x is
+
+two-halves : (high low now last : List ℕ) → length high ≡ 16 → length low ≡ 16 → now ≡ splice (replicate 32 0) 0 high
+    → last ≡ splice now 16 low → last ≡ high ++ low
+unfolding replicate
+two-halves high low now last one two now_is last_is =
+    let first : now ≡ high ++ replicate 16 0 = now_is ∙ splice-middle [] (replicate 16 0) (replicate 16 0) high 0 refl one in
+    last_is ∙ ap (λ l. splice l 16 low) (first ∙ ap (λ l. high ++ l) (sym (append-nil (replicate 16 0))))
+      ∙ splice-middle high (replicate 16 0) [] low 16 (sym one) two ∙ ap (λ l. high ++ l) (append-nil low)
+
+pub word-constant-returns : word-constant-returns-goal {𝓁}
+word-constant-returns known =
+    let row = known.in_ok-high.field-0.now in
+    let found : get_elem? word-CONSTANTS-value known.args.at ≡ some row = grind (known.get-high.ensures.value, known.in_ok-high.is) in
+    let high : get_or row 0 0 ≡ known.element-value.value = grind (get_elem?-eq-get_or row 0 {n = 0} (at_bound row 0 known.element-value.is), known.element-value.is) in
+    let low : get_or row 1 0 ≡ known.element-value-2.value = grind (get_elem?-eq-get_or row 0 {n = 1} (at_bound row 1 known.element-value-2.is), known.element-value-2.is) in
+    let made : known.borrow-write-2.new ≡ built row =
+          two-halves known.to_be_bytes.result known.to_be_bytes-2.result known.borrow-write.new known.borrow-write-2.new
+              known.to_be_bytes.range-length known.to_be_bytes-2.range-length known.write.ensures.value known.write-2.ensures.value
+            ∙ ap (λ l. l ++ known.to_be_bytes-2.result) (known.to_be_bytes.ensures.value ∙ ap (big_endian 16) (sym high))
+            ∙ ap (λ l. big_endian 16 (get_or row 0 0) ++ l) (known.to_be_bytes-2.ensures.value ∙ ap (big_endian 16) (sym low)) in
+    ap some made ∙ sym (at-map word-CONSTANTS-value known.args.at row found) ∙ ap (λ l. get_elem? l known.args.at) same-table
+
+-- A word that is nowhere in the list has no place.
+placeless : (w : List ℕ) → ((i : ℕ) → get_elem? whole_constants i ≡ some w → ⊥) → place_of whole_constants w ≡ none
+placeless w nowhere = by_place (place_of whole_constants w) refl
+  where
+    by_place : (o : Option ℕ) → place_of whole_constants w ≡ o → o ≡ none
+    by_place none _ = refl
+    by_place (some i) is = absurd (nowhere i (place-is whole_constants w i is))
+
+-- What the code reads in `PLACES` is where `spot` says.
+read-spot : (v : List ℕ) (len first middle found : ℕ) → len ≡ length v → get_elem? v 0 ≡ some first
+    → get_elem? v (len / 2) ≡ some middle → get_elem? word-PLACES-value ((first * 158 + middle * 12 + len * 5) % 64) ≡ some found
+    → get_elem? word-PLACES-value (spot v) ≡ some found
+read-spot v len first middle found len_is first_is middle_is is =
+    let one : get_or v 0 0 ≡ first = grind (get_elem?-eq-get_or v 0 {n = 0} (at_bound v 0 first_is), first_is) in
+    let half : get_elem? v (length v / 2) ≡ some middle = ap (λ n. get_elem? v (n / 2)) (sym len_is) ∙ middle_is in
+    let two : get_or v (length v / 2) 0 ≡ middle =
+          grind (get_elem?-eq-get_or v 0 {n = length v / 2} (at_bound v (length v / 2) half), half) in
+    let sum : spot v ≡ (first * 158 + middle * 12 + len * 5) % 64 = omega (one, two, len_is) in
+    ap (get_elem? word-PLACES-value) sum ∙ is
+
+pub word-place_of-returns-then-len-eq0 : word-place_of-returns-then-len-eq0-goal {𝓁}
+word-place_of-returns-then-len-eq0 known word =
+    let v = known.args.value.now in
+    sym (placeless (whole v) (λ i here. absurd (grind only ((landed v i word here).1, known.if-len-eq0.is, known.len-len.ensures.value))))
+
+pub word-place_of-returns-in_err-constant : word-place_of-returns-in_err-constant-goal {𝓁}
+word-place_of-returns-in_err-constant known word =
+    let v = known.args.value.now in
+    let here = read-spot v known.len-len.result known.element-value.value known.element-value-2.value known.element-value-3.value
+          known.len-len.ensures.value known.element-value.is known.element-value-2.is known.element-value-3.is in
+    sym (placeless (whole v) (λ i there.
+      let at : known.at.result ≡ i = known.at.is ∙ some_inj.0 (sym here ∙ (landed v i word there).0) in
+      grind only (known.constant.ensures.value, known.in_err-constant.is, ap (get_elem? whole_constants) at, there)))
+
+pub word-place_of-returns : word-place_of-returns-goal {𝓁}
+word-place_of-returns known word =
+    let v = known.args.value.now in
+    let here = read-spot v known.len-len.result known.element-value.value known.element-value-2.value known.element-value-3.value
+          known.len-len.ensures.value known.element-value.is known.element-value-2.is known.element-value-3.is in
+    let goes : (i : ℕ) → get_elem? whole_constants i ≡ some (whole v) → known.at.result ≡ i =
+          λ i there. known.at.is ∙ some_inj.0 (sym here ∙ (landed v i word there).0) in
+    let held : get_elem? whole_constants known.at.result ≡ some known.in_ok-constant.field-0 =
+          sym known.constant.ensures.value ∙ known.in_ok-constant.is in
+    elim known.same.ensures.value [
+      | inl (yes_, equal) ↦
+          let there : get_elem? whole_constants known.at.result ≡ some (whole v) = held ∙ ap some (equal ∙ known.whole.ensures.value) in
+          let (j, j_is) = place-found whole_constants (whole v) known.at.result there in
+          let at_j : known.at.result ≡ j = goes j (place-is whole_constants (whole v) j j_is) in
+          known.then_some.ensures.value ∙ ap (λ b. elim b [ true ↦ some known.at.result | false ↦ none ]) yes_ ∙ ap some at_j ∙ sym j_is
+      | inr (no_, differs) ↦
+          known.then_some.ensures.value ∙ ap (λ b. elim b [ true ↦ some known.at.result | false ↦ none ]) no_
+            ∙ sym (placeless (whole v) (λ i there.
+                let same_ : some known.in_ok-constant.field-0 ≡ some (whole v) =
+                      sym held ∙ ap (get_elem? whole_constants) (goes i there) ∙ there in
+                differs (some_inj.0 same_ ∙ sym known.whole.ensures.value)))
+    ]

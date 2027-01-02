@@ -1,8 +1,7 @@
-use coil::codec::{encode_account, Locator, ACCOUNT_MAX, LOCATOR_INLINE, LOCATOR_SMALL};
-use coil::segment::{bucket_of, Segment};
-use coil::store::{blob_home, coded_len, SMALL_MAX_BYTES, SMALL_MAX_SLOTS};
+use coil::codec::Home;
+use coil::roster::Group;
 use coil::{AccountValue, BlockInfo, Store, EMPTY_CODE_HASH, EMPTY_STORAGE_ROOT};
-use import::{finalize, open_pages, Arena, CodeLog, Importer, Pagefile, Pages, Plan, Totals, SLOT_MEAN_BYTES};
+use import::{finalize, open_pages, Arena, CodeLog, Importer, Pagefile, Pages, Range, Sizes, Totals};
 use keyed::HashSet;
 use mdbx::cursor::open_table;
 use mdbx::reth::{decode_account, decode_bytecode, decode_stage_checkpoint, decode_storage_entry, BYTECODES, HASHED_ACCOUNTS, HASHED_STORAGES, STAGE_CHECKPOINTS};
@@ -18,13 +17,9 @@ use u256::U256;
 
 const SHARD_BITS: u8 = 8;
 const SHARDS: usize = 256;
-const WINDOW_PAGES: usize = 512;
-const CHUNK_PAGES: u64 = 1 << 14;
-const FIRST_LSN: u64 = 1;
+const SIZES: Sizes = Sizes { window_pages: 512, chunk_pages: 1 << 14, group_pages: 48, filter_pages: coil::store::FILTER_PAGES };
 const PARTS: usize = 256;
 const PART_DEPTH: usize = 2;
-const SAMPLE_BITS: u32 = 10;
-const ENTRY_BYTES: usize = 32 - 3 + 4;
 const HASHING_STAGES: [&[u8]; 2] = [b"AccountHashing", b"StorageHashing"];
 
 #[derive(PartialEq)]
@@ -42,27 +37,25 @@ struct Source<'a> {
 
 struct Target<'a> {
     large: u64,
-    plan: Plan,
     arena: &'a Arena,
     pages: &'a Pages,
 }
 
 struct Done {
     totals: Totals,
-    spare: Vec<(u64, u64)>,
+    groups: Vec<(u32, Group)>,
     codes: HashSet<[u8; 32]>,
     nodes: Vec<(usize, NodeRef)>,
 }
 
 struct Spread {
     nodes: [NodeRef; PARTS],
-    bytes: u64,
     left: usize,
 }
 
 struct Large {
     address: [u8; 32],
-    extent: Segment,
+    storage: u32,
     spread: Mutex<Spread>,
 }
 
@@ -77,6 +70,7 @@ struct Writer<'a> {
     source: &'a Source<'a>,
     work: &'a Work,
     large: u64,
+    arena: &'a Arena,
     importer: Importer<'a>,
     accounts: HashBuilder,
     builder: HashBuilder,
@@ -166,52 +160,13 @@ fn first_key(head: usize) -> [u8; 32] {
     key
 }
 
+fn keys_of(part: usize) -> Result<Range, String> {
+    Range::of(part as u64, SHARD_BITS).ok_or_else(|| "a part outside the keys".into())
+}
+
 fn account_of(bytes: &[u8]) -> Result<AccountValue, String> {
     let account = decode_account(bytes).ok_or("account value")?;
     Ok(AccountValue { nonce: account.nonce, balance: U256::from_be_bytes(&account.balance), code_hash: account.code_hash.unwrap_or(EMPTY_CODE_HASH), storage_root: EMPTY_STORAGE_ROOT })
-}
-
-fn coded_size(storages: &mut Cursor) -> Result<(usize, usize), String> {
-    let (mut count, mut bytes) = (0, 0);
-    loop {
-        let entry = decode_storage_entry(storages.entry().map_err(during("storage"))?.1).ok_or("storage value")?;
-        if let Some(start) = entry.value.iter().position(|byte| *byte != 0) {
-            count += 1;
-            bytes += coded_len(&entry.slot, 32 - start);
-        }
-        if count > SMALL_MAX_SLOTS || bytes > SMALL_MAX_BYTES || !storages.next_dup().map_err(during("storage"))? {
-            return Ok((count, bytes));
-        }
-    }
-}
-
-fn plan_by_sample(source: &Source) -> Result<Plan, String> {
-    let mut accounts = Cursor::new(source.env, &source.snapshot, &source.tables.accounts);
-    let mut storages = Cursor::new(source.env, &source.snapshot, &source.tables.storages);
-    let (mut account_bytes, mut small_bytes) = (0, 0);
-    let mut more = accounts.first().map_err(during("accounts"))?;
-    while more {
-        let (key, value) = accounts.entry().map_err(during("account"))?;
-        let address = key_of(key)?;
-        if coil::segment::head(&address) >> (64 - SAMPLE_BITS) != 0 {
-            break;
-        }
-        let mut value = account_of(value)?;
-        let mut locator = Locator::none();
-        if storages.seek_exact(&address).map_err(during("storages"))? {
-            let (count, bytes) = coded_size(&mut storages)?;
-            value.storage_root = [0; 32];
-            locator.kind = blob_home(count, bytes);
-            match locator.kind {
-                LOCATOR_INLINE => account_bytes += bytes,
-                LOCATOR_SMALL => small_bytes += ENTRY_BYTES + bytes,
-                _ => {}
-            }
-        }
-        account_bytes += ENTRY_BYTES + encode_account(&value, &locator, &mut [0; ACCOUNT_MAX]);
-        more = accounts.next_key().map_err(during("accounts"))?;
-    }
-    Ok(Plan::sized((account_bytes as u64) << SAMPLE_BITS, (small_bytes as u64) << SAMPLE_BITS, SHARD_BITS))
 }
 
 fn branch(children: &[NodeRef]) -> Result<Vec<u8>, String> {
@@ -254,19 +209,16 @@ impl<'a> Writer<'a> {
     }
 
     fn part(&mut self, large: &Large, part: usize) -> Result<(), String> {
-        let extent = &large.extent;
-        let end = if part + 1 == PARTS { extent.buckets() } else { bucket_of(extent.size, &first_key(part + 1)) };
-        self.importer.begin_part(extent, bucket_of(extent.size, &first_key(part)), end).map_err(during("begin part"))?;
+        self.importer.begin_part(large.storage, keys_of(part)?).map_err(during("begin part"))?;
         let mut storages = Cursor::new(self.source.env, &self.source.snapshot, &self.source.tables.storages);
         self.builder.reset();
         if storages.seek_dup(&large.address, &first_key(part)).map_err(during("storage"))? {
             self.slots(&mut storages, Some(part))?;
         }
-        let bytes = self.importer.finish_part().map_err(during("finish part"))?;
+        self.importer.finish_part().map_err(during("finish part"))?;
         let node = self.builder.finish_subtrie(PART_DEPTH).map_err(during("hash part"))?;
         let mut spread = large.spread.lock().map_err(during("large storage"))?;
         spread.nodes[part] = node;
-        spread.bytes += bytes;
         spread.left -= 1;
         Ok(())
     }
@@ -283,15 +235,14 @@ impl<'a> Writer<'a> {
         }
     }
 
-    fn large(&mut self, address: [u8; 32], slots: u64) -> Result<([u8; 32], Locator), String> {
-        let extent = self.importer.allocate_extent(slots * SLOT_MEAN_BYTES);
-        let large = Arc::new(Large { address, extent, spread: Mutex::new(Spread { nodes: [NodeRef::empty(); PARTS], bytes: 0, left: PARTS }) });
+    fn large(&mut self, address: [u8; 32]) -> Result<([u8; 32], Home), String> {
+        let large = Arc::new(Large { address, storage: self.arena.storage(), spread: Mutex::new(Spread { nodes: [NodeRef::empty(); PARTS], left: PARTS }) });
         self.work.parts.lock().map_err(during("parts"))?.extend((0..PARTS).map(|part| (Arc::clone(&large), part)));
         loop {
             {
                 let spread = large.spread.lock().map_err(during("large storage"))?;
                 if spread.left == 0 {
-                    return Ok((root_of(&spread.nodes)?, Locator::extent(&extent, spread.bytes)));
+                    return Ok((root_of(&spread.nodes)?, Home::Stored(large.storage)));
                 }
             }
             self.part_or_rest()?;
@@ -301,7 +252,7 @@ impl<'a> Writer<'a> {
     fn shard(&mut self, shard: usize) -> Result<(), String> {
         let mut accounts = Cursor::new(self.source.env, &self.source.snapshot, &self.source.tables.accounts);
         let mut storages = Cursor::new(self.source.env, &self.source.snapshot, &self.source.tables.storages);
-        self.importer.begin_shard(shard as u64).map_err(during("begin shard"))?;
+        self.importer.begin_shard(keys_of(shard)?).map_err(during("begin shard"))?;
         let mut more = accounts.seek(&first_key(shard)).map_err(during("accounts"))?;
         let mut more_storages = storages.seek(&first_key(shard)).map_err(during("storages"))?;
         let mut leaf: Vec<u8> = Vec::new();
@@ -318,22 +269,21 @@ impl<'a> Writer<'a> {
             while more_storages && storages.key().map_err(during("storage"))? < address.as_slice() {
                 more_storages = storages.next_key().map_err(during("storages"))?;
             }
-            let mut located = None;
+            let mut home = None;
             if more_storages && storages.key().map_err(during("storage"))? == address {
-                let slots = storages.dup_count().map_err(during("storage"))?;
-                if slots >= self.large {
-                    let (root, locator) = self.large(address, slots)?;
+                if storages.dup_count().map_err(during("storage"))? >= self.large {
+                    let (root, stored) = self.large(address)?;
                     value.storage_root = root;
-                    located = Some(locator);
+                    home = Some(stored);
                 } else {
-                    self.importer.begin_storage(slots).map_err(during("begin storage"))?;
+                    self.importer.begin_storage().map_err(during("begin storage"))?;
                     self.slots(&mut storages, None)?;
                     value.storage_root = self.builder.root();
                 }
                 more_storages = storages.next_key().map_err(during("storages"))?;
             }
-            match located {
-                Some(locator) => self.importer.account_located(&address, &value, &locator),
+            match home {
+                Some(home) => self.importer.account_at(&address, &value, home),
                 None => self.importer.account(&address, &value),
             }
             .map_err(during("write account"))?;
@@ -357,14 +307,14 @@ impl<'a> Writer<'a> {
             self.work.unfinished.fetch_sub(1, Ordering::SeqCst);
             println!("shard {shard:02x} done; this thread has written {} accounts and {} slots", self.importer.totals.accounts, self.importer.totals.slots);
         }
-        let spare = self.importer.close().map_err(during("close"))?;
-        Ok(Done { totals: self.importer.totals, spare, codes: self.codes, nodes: self.nodes })
+        let groups = self.importer.take_groups().map_err(during("close"))?;
+        Ok(Done { totals: self.importer.totals, groups, codes: self.codes, nodes: self.nodes })
     }
 }
 
 fn import_shards(source: &Source, target: &Target, work: &Work) -> Result<Done, String> {
-    let importer = Importer::new(&target.plan, target.arena, target.pages, FIRST_LSN, WINDOW_PAGES, CHUNK_PAGES).map_err(during("importer"))?;
-    let done = Writer { source, work, large: target.large, importer, accounts: HashBuilder::new(), builder: HashBuilder::new(), codes: HashSet::default(), nodes: Vec::new() }.run();
+    let importer = Importer::new(target.arena, target.pages, SIZES).map_err(during("importer"))?;
+    let done = Writer { source, work, large: target.large, arena: target.arena, importer, accounts: HashBuilder::new(), builder: HashBuilder::new(), codes: HashSet::default(), nodes: Vec::new() }.run();
     if let Err(error) = &done {
         work.shards.store(SHARDS, Ordering::SeqCst);
         if !work.failed.swap(true, Ordering::SeqCst) {
@@ -379,10 +329,9 @@ fn import_all(order: &Order) -> Result<(), String> {
     let prefix = order.out.as_bytes();
     let env = Env::open(order.db.as_bytes()).map_err(during("open the database"))?;
     let source = source(&env, order.head.number)?;
-    let plan = plan_by_sample(&source)?;
     let pages = open_pages(prefix, Pagefile::Fresh).map_err(during("pages file"))?;
-    let arena = Arena::new(plan.dynamic_base());
-    let target = Target { large: order.large, plan, arena: &arena, pages: &pages };
+    let arena = Arena::new(1, 1);
+    let target = Target { large: order.large, arena: &arena, pages: &pages };
     let work = Work { shards: AtomicUsize::new(0), unfinished: AtomicUsize::new(SHARDS), parts: Mutex::new(VecDeque::new()), failed: AtomicBool::new(false) };
     let (codes, results) = std::thread::scope(|scope| {
         let codes = scope.spawn(|| import_codes(&source, prefix));
@@ -393,14 +342,14 @@ fn import_all(order: &Order) -> Result<(), String> {
     let (codes, code_len) = codes?;
     let mut totals = Totals::default();
     let mut nodes = [NodeRef::empty(); PARTS];
-    let mut spare: Vec<(u64, u64)> = Vec::new();
+    let mut groups = Vec::new();
     for result in results {
         let done = result?;
         if let Some(missing) = done.codes.iter().find(|hash| !codes.contains(*hash)) {
             return Err(format!("code {missing:02x?} is missing"));
         }
         totals.add(&done.totals);
-        spare.extend(done.spare);
+        groups.extend(done.groups);
         for (shard, node) in done.nodes {
             nodes[shard] = node;
         }
@@ -415,9 +364,9 @@ fn import_all(order: &Order) -> Result<(), String> {
     if self::source(&env, order.head.number)?.tables != source.tables {
         return Err("reth changed its tables meanwhile".into());
     }
-    finalize(prefix, &pages, &plan, &order.head, FIRST_LSN, totals.account_bytes, totals.small_bytes, code_len, arena.end(), &spare).map_err(during("finalize"))?;
+    finalize(prefix, &pages, &order.head, groups, code_len).map_err(during("finalize"))?;
     Store::index_code(prefix).map_err(during("index the codes"))?;
-    println!("{} accounts and {} slots in {} bytes, {:.0} s", totals.accounts, totals.slots, arena.end() * coil::PAGE_SIZE as u64, began.elapsed().as_secs_f64());
+    println!("{} accounts and {} slots in {} bytes, {:.0} s", totals.accounts, totals.slots, (pages.slots() - 1) * coil::PAGE_SIZE as u64, began.elapsed().as_secs_f64());
     Ok(())
 }
 

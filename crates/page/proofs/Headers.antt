@@ -1,0 +1,55 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.page.crate.proofs.Pieces use splice-within
+from Rattle.page.specs use
+    Each, Entry, Head, Holds, digits, front, keys, layout, mass, pair, sizes, sort, splice, values, weight, with_rest, zeros
+from Rattle.page.specs.Lemmas.Bytes use length-splice
+from native.List use length, replicate, set
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A field behind the first eight bytes is written, and all else stays.
+pub written-field : (page : List ℕ) (head : Head) (es : List Entry) (at : ℕ) (piece : List ℕ) → Holds page head es
+    → at + length piece ≤ 32 → Holds (splice page (8 + at) piece) (with_rest head at piece) es
+unfolding layout front
+written-field page head es at piece holds fits =
+    let eight = head.sign ∷ (head.skip ∷ (pair (length es) ++ (pair (mass (sort head) es) ++ (0 ∷ (0 ∷ []))))) in
+    let behind = keys es ++ (sizes (sort head) es ++ (zeros (4056 - weight (sort head) es) ++ values (sort head) es)) in
+    record {
+      bytes = ap (λ p. splice p (8 + at) piece) holds.bytes ∙ splice-within eight head.rest behind piece at (omega (fits, holds.rest));
+      rest = length-splice head.rest at piece (omega (fits, holds.rest)) ∙ holds.rest;
+      prefix = holds.prefix;
+      room = holds.room;
+      each = holds.each;
+    }
+
+each-same : (one two : Head) (es : List Entry) → two.skip ≡ one.skip → sort two ≡ sort one → Each one es → Each two es
+each-same one two [] _ _ _ = tt
+each-same one two (x ∷ es) skip_is sort_is all =
+    (all.0 ∙ ap (λ n. 32 - n) (sym skip_is), λ slot. all.1 (sym sort_is ∙ slot), each-same one two es skip_is sort_is all.2)
+
+-- The first byte is written with a number that means the same kind.
+pub written-sign : (page : List ℕ) (head : Head) (es : List Entry) (sign : ℕ) → Holds page head es → sign % 128 ≡ sort head
+    → Holds (splice page 0 [ sign ]) (record { sign = sign; skip = head.skip; rest = head.rest }) es
+unfolding layout front splice
+written-sign page head es sign holds is =
+    let built : ℕ → List ℕ = λ k. sign ∷ (head.skip ∷ (pair (length es) ++ (pair (mass k es) ++ (0 ∷ (0 ∷ head.rest)))))
+          ++ (keys es ++ (sizes k es ++ (zeros (4056 - weight k es) ++ values k es))) in
+    record {
+      bytes = ap (λ p. splice p 0 [ sign ]) holds.bytes ∙ ap built (sym is);
+      rest = holds.rest;
+      prefix = holds.prefix;
+      room = omega (ap (λ k. weight k es) is, holds.room);
+      each = each-same head (record { sign = sign; skip = head.skip; rest = head.rest }) es refl is holds.each;
+    }
+
+-- A page of zeros with the first two bytes and the id written has no entry.
+pub blank : (sign skip id : ℕ) (now : List ℕ) → skip ≤ 5
+    → now ≡ splice (set (set (replicate 4096 0) 0 sign) 1 skip) 24 (digits 8 id)
+    → Holds now (record { sign = sign; skip = skip; rest = zeros 16 ++ (digits 8 id ++ zeros 8) }) []
+unfolding layout front splice zeros replicate
+blank sign skip id now fits is =
+    let head : Head = record { sign = sign; skip = skip; rest = replicate 32 0 } in
+    let empty : Holds (set (set (replicate 4096 0) 0 sign) 1 skip) head [] =
+          record { bytes = refl; rest = refl; prefix = fits; room = omega; each = tt; } in
+    subst (λ p. Holds p (record { sign = sign; skip = skip; rest = zeros 16 ++ (digits 8 id ++ zeros 8) }) []) (sym is)
+      (written-field (set (set (replicate 4096 0) 0 sign) 1 skip) head [] 16 (digits 8 id) empty omega)

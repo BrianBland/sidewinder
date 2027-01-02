@@ -3,11 +3,12 @@ use crate::changes::{ChangeSet, SlotChange};
 use crate::cidx::IndexFile;
 use crate::code::CodeStore;
 use crate::codec::{
-    ACCOUNT_MAX, AccountValue, ENTRY_MAX, LOCATOR_EXTENT, LOCATOR_INLINE, LOCATOR_NONE, LOCATOR_SMALL, Locator, PAGE_SIZE,
-    decode_account, decode_word, encode_account, encode_entry, encode_word, key32, push_u32, put_u32,
+    ACCOUNT_MAX, AccountValue, ENTRY_MAX, Home, PAGE_SIZE, decode_account, decode_word, encode_account, encode_entry, encode_word,
+    key32, push_u32, put_u32,
 };
 use crate::extents::{Extents, Kernel};
-use crate::hands::{Edit, Fold, Order, Stored, Target, edit_run, parts_of, runs_of, share};
+use crate::filter;
+use crate::hands::{Edit, Fold, Order, Stored, edit_run, parts_of, runs_of, share};
 use crate::hot::{HotAccount, HotCache};
 use crate::lens::{Find, Lens, Sight, Stripe, stripes};
 use crate::loan::{Leaves, settle};
@@ -20,16 +21,18 @@ use crate::packer::{self, Code};
 use crate::page;
 use crate::pool::{Pool, lane_token, page_token};
 use crate::record::{self, FLAG_ACCOUNT, FLAG_NEW, FLAG_OLD, KIND_APPLY, KIND_UNWIND, Reader, Section, starts_of};
-use crate::segment::{self, ExtentBuilder, Placed, Segment, Spill, Sweep};
 use crate::job::{self, Job, Written};
-use crate::map::{self, Mark, Pin};
+use crate::map::{self, Layout, Mark, Pin};
+use crate::roster::{ACCOUNTS, FLOOR, Group, MOST_LEAVES, Node, Roster};
+use crate::shape::{Shaper, used};
 use crate::snapshot::{CheckpointHook, CheckpointState, Layer, Snapshot as ReadSnapshot};
 use crate::values;
-use crate::view::{Cursor, Miss, READAHEAD, StoreRead};
+use crate::view::{Answer, Away, Cursor, Miss, StoreRead};
 use crate::wal::{self, SEGMENT_HEADER, Wal};
+use keyed::HashSet;
 use sys::numbers::{EIO, O_DIRECT};
 use pagemap::number::BASE_BIT;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 use sysraw::{HugeArena, PageBacking};
 use u256::U256;
@@ -39,24 +42,19 @@ pub(crate) use ::record::blob::{SlotIter, blob_entry, merge_blob};
 pub use ::record::coded::{code_key, coded_len, coded_push, key_code};
 pub(crate) use ::record::coded::{coded_entry, coded_search, pack, unpack};
 
-pub use ::record::manifest::{BlockInfo, MAX_BITS, SMALL_MAX_BYTES, SMALL_MAX_SLOTS, blob_home, put_segment};
+pub use ::record::manifest::BlockInfo;
 use ::record::manifest::{self, Manifest};
-pub const DEMOTE_BYTES: u64 = 720;
-pub const FILL_TARGET: u64 = 2949;
-pub const FILL_GROW: u64 = 3072;
-pub const FILL_SHRINK: u64 = 1024;
-pub const SMALL_FILL_TARGET: u64 = 2376;
-pub const SMALL_FILL_GROW: u64 = 2458;
-pub const STEP_BYTES: u64 = 128;
-pub const POOLED_PAGES: u64 = 1024;
-const SLOT_LEAST_BYTES: u64 = 40;
+const DEMOTE_BYTES: usize = 1200;
+const RETIRED_PAGES: usize = 512;
+const LEAST_GROUP: usize = 4;
+pub const FILTER_PAGES: usize = 16;
+const LIST_BYTES: u64 = 22;
+const FILTER_READS: usize = 8;
+const FILTER_STEPS: usize = 4 * MOST_LEAVES / FILTER_READS;
+const MOST_PASSED: usize = 4096;
+const SURVEYED_AT_ONCE: u32 = 1024;
 const REPLAY_HANDS: usize = 8;
 const CODE_HANDS: usize = 8;
-const HURRY: u64 = 16;
-const AHEAD: u64 = 512;
-const PORTION: u64 = 32;
-const EXTENTS_AHEAD: usize = 32;
-const PAGES_AHEAD: u32 = 384;
 pub const SCRATCH_PAGES: usize = 257;
 pub const MAX_STRIDE: u64 = 4096;
 pub use crate::job::{FAULT_COMMITTED, FAULT_FOLDED, FAULT_NONE, FAULT_PAGES, FAULT_RECORD, FAULT_STALE, FAULT_TABLE, FAULT_UNSYNCED, FAULTS};
@@ -78,8 +76,8 @@ pub struct Config {
     pub ring_entries: u32,
     pub backing: PageBacking,
     pub direct_io: bool,
-    pub account_bits: u8,
-    pub small_bits: u8,
+    pub group_pages: usize,
+    pub filter_pages: usize,
     pub hot_account_sets: usize,
     pub hot_slot_sets: usize,
     pub undo_blocks: usize,
@@ -104,6 +102,10 @@ pub fn checkpoint_bytes(pool_bytes: usize, threshold: usize) -> usize {
     most_dirty(pool_bytes / PAGE_SIZE, threshold) * PAGE_SIZE
 }
 
+pub fn lists_bytes(pages: u64) -> u64 {
+    pages.saturating_mul(LIST_BYTES)
+}
+
 impl Config {
     fn uncached(&self) -> i64 {
         if self.direct_io { O_DIRECT } else { 0 }
@@ -115,8 +117,8 @@ impl Config {
             ring_entries: 256,
             backing: PageBacking::Transparent,
             direct_io: true,
-            account_bits: 16,
-            small_bits: 12,
+            group_pages: MOST_LEAVES,
+            filter_pages: FILTER_PAGES,
             hot_account_sets: 1 << 15,
             hot_slot_sets: 1 << 18,
             undo_blocks: 2048,
@@ -154,8 +156,17 @@ struct Awaited {
 }
 
 enum Sought<T> {
-    Away(u64),
+    Away(Away),
     Held(T),
+}
+
+type SlotName = ([u8; 20], [u8; 32]);
+
+#[derive(Default)]
+struct Owed {
+    groups: BTreeSet<(u32, u64)>,
+    surveyed: u32,
+    steps: usize,
 }
 
 pub struct Store {
@@ -164,11 +175,11 @@ pub struct Store {
     pub(crate) pool: Pool,
     scratch: HugeArena,
     alloc: Allocator,
-    spill: Spill,
-    accounts: Segment,
-    small: Segment,
-    account_bytes: u64,
-    small_bytes: u64,
+    roster: Roster,
+    saved: Roster,
+    vacant: Vec<u32>,
+    retired: Vec<(Node, u64)>,
+    evicted: u64,
     code: CodeStore,
     wal: Wal,
     wal_first: u64,
@@ -190,7 +201,6 @@ pub struct Store {
     undo: VecDeque<UndoEntry>,
     record: Vec<u8>,
     other: Vec<u8>,
-    overflow: Vec<u64>,
     awaited: Vec<Awaited>,
     awaiting: u64,
     poisoned: bool,
@@ -204,14 +214,18 @@ pub struct Store {
     lends: bool,
     stripes: Vec<Stripe>,
     late: Vec<Find>,
-    relaid: Option<Vec<[u8; 32]>>,
-    relaid_segments: u64,
-    account_mark: u64,
-    small_mark: u64,
-    sweep: Sweep,
+    passed: HashSet<SlotName>,
+    owed: Owed,
     scrub: crate::scrub::ScrubCursor,
     open_nanos: [u64; 3],
     checkpoint_hook: Option<CheckpointHook>,
+}
+
+enum Work {
+    Kept(Home),
+    Shrunk(u32),
+    Folded,
+    Gone(u32),
 }
 
 struct Background {
@@ -287,40 +301,6 @@ fn newest(prefix: &[u8], code: u32) -> Result<(u64, map::Newest, u64), Error> {
     Ok((id, newest, code_len))
 }
 
-pub fn grow_bytes(pages: u64) -> u64 {
-    match pages {
-        1 => 3650,
-        2 | 3 => 3277 * pages,
-        _ => FILL_GROW * pages,
-    }
-}
-
-fn target_bytes(pages: u64) -> u64 {
-    match pages {
-        1 => 3500,
-        2 | 3 => 3150 * pages,
-        _ => FILL_TARGET * pages,
-    }
-}
-
-pub fn ideal_size(bytes: u64) -> u8 {
-    let mut size = segment::fitting(bytes / 3500);
-    while size < segment::LARGEST - 1 && bytes > target_bytes(segment::pages(size)) {
-        size += 1;
-    }
-    size
-}
-
-pub fn global_size(bytes: u64, target: u64, least: u8) -> u8 {
-    let size = segment::fitting(bytes.div_ceil(target));
-    if size < least { least } else { size }
-}
-
-pub fn room_for(size: u8, spare: u8) -> u8 {
-    let order = segment::order(size);
-    if segment::pages(size) > POOLED_PAGES && order + spare <= MAX_BITS { order + spare } else { order }
-}
-
 fn copy_segment(base: &[u8], prefix: &[u8], seq: u64) -> Result<bool, Error> {
     let Some(from) = wal::open_segment(base, seq, READ)? else { return Ok(false) };
     let to = File::made(prefix, wal::segment_name(seq).as_slice())?;
@@ -336,11 +316,6 @@ fn copy_segment(base: &[u8], prefix: &[u8], seq: u64) -> Result<bool, Error> {
         write_all(to.0, bytes, at)?;
         at += got as u64;
     }
-}
-
-pub(crate) fn misshapen(extent: &Segment, bytes: u64) -> bool {
-    let pages = extent.buckets();
-    bytes <= DEMOTE_BYTES || !extent.settled() || bytes > grow_bytes(pages) || (pages > 1 && bytes < FILL_SHRINK * pages)
 }
 
 impl Store {
@@ -373,9 +348,9 @@ impl Store {
             return Err(Error::Corrupt(CORRUPT_BASE));
         }
         let own = map::fresh_id();
-        map::first_table(prefix, own, &recovered.shared.live, BASE_BIT)?;
+        map::first_table(prefix, own, &Layout { live: &recovered.shared.live, roster: &recovered.roster }, BASE_BIT)?;
         let mut blob = recovered.meta;
-        let mut seq = need(manifest::overlay(blob.as_mut_slice()), CORRUPT_BASE)?;
+        let mut seq = need(manifest::overlay(&mut blob), CORRUPT_BASE)?;
         map::first_record(prefix, own, recovered.mark.lsn, 1, 0, blob.as_slice())?;
         io(sys::file::ftruncate(File::made(prefix, b".pages")?.0, 0))?;
         while copy_segment(base, prefix, seq)? {
@@ -411,7 +386,7 @@ impl Store {
         let code_file = File::made(prefix, b".code")?;
         let base_pages = base.as_ref().map_or(-1, |base| base.pages.0);
         let scratch = io(HugeArena::starting_at(SCRATCH_PAGES * PAGE_SIZE, config.backing))?;
-        if config.account_bits > MAX_BITS || config.small_bits > MAX_BITS {
+        if config.group_pages < LEAST_GROUP || config.group_pages > MOST_LEAVES {
             return Err(Error::TooLarge);
         }
         let store_id = named.unwrap_or_else(map::fresh_id);
@@ -437,7 +412,7 @@ impl Store {
         };
         let older = recovered.kept_from.as_ref().and_then(|older| manifest::wal_first(older.as_slice()));
         let wal_floor = older.map_or(0, |first| first.min(saved.wal_first));
-        let Manifest { head, accounts: (accounts, account_bytes), small: (small, small_bytes), code_len, wal_first, alloc } = saved;
+        let Manifest { head, code_len, wal_first } = saved;
         let opened_files = sys::time::monotonic_nanos();
         let own_index = IndexFile::open(prefix, WRITE)?;
         let code_base = base.as_ref().map(Layer::code_base).transpose()?;
@@ -450,12 +425,12 @@ impl Store {
             prefix: prefix.to_vec(),
             pool,
             scratch,
-            alloc,
-            spill: Spill::new(),
-            accounts,
-            small,
-            account_bytes,
-            small_bytes,
+            alloc: Allocator::new(recovered.claims.next, recovered.claims.free, recovered.claims.leftover),
+            saved: recovered.roster.clone(),
+            roster: recovered.roster,
+            vacant: recovered.claims.vacant,
+            retired: Vec::new(),
+            evicted: 0,
             code,
             wal,
             wal_first,
@@ -477,7 +452,6 @@ impl Store {
             undo: VecDeque::with_capacity(config.undo_blocks),
             record: Vec::new(),
             other: Vec::new(),
-            overflow: Vec::new(),
             awaited: Vec::new(),
             awaiting: 0,
             poisoned: false,
@@ -491,18 +465,15 @@ impl Store {
             lends: false,
             stripes: stripes(),
             late: Vec::new(),
-            relaid: None,
-            relaid_segments: 0,
-            account_mark: account_bytes,
-            small_mark: small_bytes,
-            sweep: Sweep::new(),
+            passed: HashSet::default(),
+            owed: Owed::default(),
             scrub: crate::scrub::ScrubCursor::new(),
             open_nanos: [code_done - opened_files, pool_done - code_done, 0],
             checkpoint_hook: None,
         };
         if named.is_none() {
-            store.accounts = store.format(page::KIND_ACCOUNT, 1 << config.account_bits)?;
-            store.small = store.format(page::KIND_SMALL, 1 << config.small_bits)?;
+            store.shaper(0).start(ACCOUNTS)?;
+            store.vacant = (1..FLOOR as u32).rev().collect();
             store.checkpoint_inner(FAULT_NONE)?;
             sync_directory(prefix)?;
             File::write(prefix, b".meta", map::encode_meta(store_id).as_slice())?;
@@ -530,7 +501,7 @@ impl Store {
     }
 
     fn checkpoint_state(&self, seq: u64, lsn: u64) -> CheckpointState {
-        CheckpointState { lsn, seq, accounts: self.accounts, small: self.small, code_len: self.code.len() }
+        CheckpointState { lsn, seq, roster: self.roster.clone(), code_len: self.code.len() }
     }
 
     pub fn snapshot(&self) -> Result<(ReadSnapshot, CheckpointState), Error> {
@@ -577,16 +548,11 @@ impl Store {
         self.check_fault()?;
         let scratch = unsafe { self.scratch.as_mut_slice() };
         let room = scratch.get_mut(0..SCRATCH_PAGES * PAGE_SIZE).ok_or(Error::TooLarge)?;
-        crate::scrub::step(&mut self.pool, room, self.accounts, self.small, &mut self.scrub, max_pages, extent_cap, visit)
+        crate::scrub::step(&mut self.pool, room, &self.roster, &mut self.scrub, max_pages, extent_cap, visit)
     }
 
-    pub fn global_segments(&self) -> (Segment, Segment) {
-        (self.accounts, self.small)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn weights(&self) -> (u64, u64) {
-        (self.account_bytes, self.small_bytes)
+    pub fn roster(&self) -> &Roster {
+        &self.roster
     }
 
     pub fn scrub_passes(&self) -> u64 {
@@ -601,14 +567,6 @@ impl Store {
         self.scrub.next = next;
         self.scrub.passes = passes;
         self.scrub.big = None;
-    }
-
-    pub fn record_relaid(&mut self, on: bool) {
-        self.relaid = if on { Some(Vec::new()) } else { None };
-    }
-
-    pub fn take_relaid(&mut self) -> (Vec<[u8; 32]>, u64) {
-        (self.relaid.as_mut().map(std::mem::take).unwrap_or_default(), std::mem::take(&mut self.relaid_segments))
     }
 
     pub fn reset_stats(&mut self) {
@@ -650,16 +608,8 @@ impl Store {
         Some(landing).filter(|landing| landing.number <= target)
     }
 
-    pub fn account_buckets(&self) -> u64 {
-        self.accounts.buckets()
-    }
-
-    pub fn small_buckets(&self) -> u64 {
-        self.small.buckets()
-    }
-
-    pub fn allocated_pages(&self) -> Option<u64> {
-        self.alloc.allocated_pages()
+    pub fn allocated_pages(&self) -> u64 {
+        self.alloc.allocated()
     }
 
     pub fn dirty_pages(&self) -> usize {
@@ -698,10 +648,9 @@ impl Store {
 
     fn stamp(&self) -> values::Stamp {
         let mut stamp = [0u8; 64];
-        for (at, word) in [self.store_id, self.mark.sum, self.mark.seq, self.lsn].into_iter().enumerate() {
-            stamp[at * 8..at * 8 + 8].copy_from_slice(word.to_le_bytes().as_slice());
-        }
-        stamp[32..].copy_from_slice(self.head.hash.as_slice());
+        let words = [self.store_id, self.mark.sum, self.mark.seq, self.lsn].map(u64::to_le_bytes);
+        let bytes = words.as_flattened().iter().chain(self.head.hash.iter());
+        stamp.iter_mut().zip(bytes).for_each(|(room, byte)| *room = *byte);
         stamp
     }
 
@@ -743,8 +692,7 @@ impl Store {
         let lens = std::sync::Arc::new(Lens {
             index,
             hot: std::mem::replace(&mut self.hot, HotCache::new(1, 1)),
-            accounts: self.accounts,
-            small: self.small,
+            roster: self.roster.clone(),
             stripes: std::mem::take(&mut self.stripes),
             stirred: std::sync::atomic::AtomicU64::new(0),
         });
@@ -806,6 +754,11 @@ impl Store {
         };
         *misses += 1;
         self.pool.stats.page_hits += 1;
+        if let Find::Slot { address, slot, answer } = find {
+            let passed = !self.passed.is_empty() && self.passed.remove(&(*address, *slot));
+            self.pool.stats.filter_denials += (*answer == Answer::Denied) as u64;
+            self.pool.stats.filter_wasted += (passed && *answer == Answer::Page(U256::ZERO)) as u64;
+        }
     }
 
     fn settle_late(&mut self) -> Result<(), Error> {
@@ -824,8 +777,10 @@ impl Store {
     fn look<T>(&mut self, seen: Result<(T, Option<Find>), Miss>, hits: fn(&mut Stats) -> &mut u64) -> Result<Sought<T>, Error> {
         let (value, find) = match seen {
             Ok(seen) => seen,
-            Err(Miss::Need(page)) => return Ok(Sought::Away(page)),
-            Err(Miss::Corrupt) => return self.check_fault().and(Err(Error::Corrupt(CORRUPT_SEGMENT))),
+            Err(miss) => {
+                self.check_fault()?;
+                return miss.pages().map(Sought::Away).ok_or(Error::Corrupt(CORRUPT_SEGMENT));
+            }
         };
         match find {
             None => *hits(&mut self.pool.stats) += 1,
@@ -846,7 +801,61 @@ impl Store {
     }
 
     fn seek_slot(&mut self, address: &[u8; 20], slot: &[u8; 32]) -> Result<Sought<U256>, Error> {
-        self.look(self.sight().slot(address, slot), |stats| &mut stats.hot_slot_hits)
+        let seen = self.sight().slot(address, slot);
+        if let Err(Miss::Passed { storage, head, .. }) = seen {
+            if self.passed.len() >= MOST_PASSED {
+                self.passed.clear();
+            }
+            self.passed.insert((*address, *slot));
+            self.roster.group(storage, head).filter(|group| self.owes(group)).map(|group| self.owed.groups.insert((storage, group.start())));
+        }
+        self.look(seen, |stats| &mut stats.hot_slot_hits)
+    }
+
+    fn owes(&self, group: &Group) -> bool {
+        let crowded = |frame: usize| filter::is_crowded(self.pool.page(frame));
+        group.len() >= self.config.filter_pages && (group.filter() == 0 || self.pool.standing(group.filter() as u64).is_some_and(crowded))
+    }
+
+    fn survey(&mut self) {
+        let from = self.owed.surveyed;
+        self.owed.surveyed = from.saturating_add(SURVEYED_AT_ONCE).min(self.roster.numbers());
+        for storage in (from..self.owed.surveyed).filter(|storage| *storage != ACCOUNTS) {
+            let bare = self.roster.groups(storage).filter(|group| group.filter() == 0 && group.len() >= self.config.filter_pages);
+            self.owed.groups.extend(bare.map(|group| (storage, group.start())));
+        }
+    }
+
+    pub fn filters_owed(&self) -> bool {
+        !self.owed.groups.is_empty() || self.owed.surveyed < self.roster.numbers()
+    }
+
+    pub fn filter_step(&mut self) -> Result<(), Error> {
+        self.check_fault()?;
+        self.pool.drain(0)?;
+        if self.lent.is_some() || self.pool.reads_inflight() > 0 {
+            return Ok(());
+        }
+        self.survey();
+        if let Some((storage, start)) = self.owed.groups.first().copied() {
+            self.mend_filter(storage, start)?;
+        }
+        Ok(())
+    }
+
+    fn mend_filter(&mut self, storage: u32, start: u64) -> Result<(), Error> {
+        let group = self.roster.group(storage, start).filter(|group| self.owes(group) && group.len() * 4 <= self.pool.frames()).cloned();
+        let away: Vec<u64> = group.iter().flat_map(Group::pages).map(u64::from).filter(|page| self.pool.standing(*page).is_none()).take(FILTER_READS).collect();
+        self.owed.steps += 1;
+        if !away.is_empty() && self.owed.steps < FILTER_STEPS {
+            return self.ask(away.as_slice());
+        }
+        self.owed.groups.pop_first();
+        self.owed.steps = 0;
+        match group.filter(|_| away.is_empty()).map(|group| self.shaper(self.lsn).build_filter(storage, &group)) {
+            None | Some(Ok(()) | Err(Error::PoolFull)) => Ok(()),
+            Some(Err(error)) => Err(error),
+        }
     }
 
     pub fn hold_extents(&mut self, round: std::time::Duration) {
@@ -870,20 +879,24 @@ impl Store {
         }
     }
 
-    pub fn extent_hashed(&mut self, key: &[u8; 32]) -> Result<Option<(Segment, u64)>, Error> {
-        let locator = settle(self, |reader| reader.located(key))?;
-        Ok(locator.extent_segment().map(|segment| (segment, locator.bytes)))
+    pub fn storage_home(&mut self, key: &[u8; 32]) -> Result<Home, Error> {
+        settle(self, |reader| reader.home(key))
     }
 
-    pub fn storage_home(&mut self, key: &[u8; 32]) -> Result<u8, Error> {
-        Ok(settle(self, |reader| reader.located(key))?.kind)
+    fn has_slots(&mut self, key: &[u8; 32]) -> Result<bool, Error> {
+        let mut found = false;
+        self.scan_storage(key, &ZERO_KEY, None, &mut |_, _| {
+            found = true;
+            false
+        })?;
+        Ok(found)
     }
 
     pub fn account(&mut self, address: &[u8; 20]) -> Result<Option<AccountValue>, Error> {
         loop {
             match self.seek_account(address)? {
                 Sought::Held(value) => return Ok(value),
-                Sought::Away(page) => self.bring(&[page])?,
+                Sought::Away(away) => self.bring(&[away.page])?,
             }
         }
     }
@@ -892,7 +905,10 @@ impl Store {
         loop {
             match self.seek_slot(address, slot)? {
                 Sought::Held(value) => return Ok(value),
-                Sought::Away(page) => self.bring(&[page])?,
+                Sought::Away(away) => {
+                    self.ask(away.filter.as_slice())?;
+                    self.bring(&[away.page])?;
+                }
             }
         }
     }
@@ -900,8 +916,8 @@ impl Store {
     pub fn poke_account(&mut self, address: &[u8; 20]) -> Result<Option<Option<AccountValue>>, Error> {
         match self.seek_account(address)? {
             Sought::Held(value) => Ok(Some(value)),
-            Sought::Away(page) => {
-                self.awaiting = self.start(page)?;
+            Sought::Away(away) => {
+                self.awaiting = self.start(away.page)?;
                 Ok(None)
             }
         }
@@ -910,11 +926,15 @@ impl Store {
     pub fn poke_storage(&mut self, address: &[u8; 20], slot: &[u8; 32]) -> Result<Option<U256>, Error> {
         match self.seek_slot(address, slot)? {
             Sought::Held(value) => Ok(Some(value)),
-            Sought::Away(page) => {
-                self.awaiting = self.start(page)?;
+            Sought::Away(away) => {
+                self.awaiting = self.start(away.page)?;
+                if let Some(filter) = away.filter {
+                    self.start(filter)?;
+                    self.pool.pair(filter, away.page);
+                }
                 let neighbour = U256::from_be_bytes(slot).overflowing_add(U256::ONE).0.to_be_bytes();
-                if let Err(Miss::Need(page)) = self.sight().slot(address, &neighbour) {
-                    self.start(page)?;
+                if let Some(away) = self.sight().slot(address, &neighbour).err().and_then(Miss::pages) {
+                    self.start(away.page)?;
                 }
                 Ok(None)
             }
@@ -965,7 +985,7 @@ impl Store {
     }
 
     pub fn reader(&self) -> StoreRead<'_> {
-        StoreRead::new(self.pool.view(), self.accounts, self.small)
+        StoreRead::new(self.pool.view(), &self.roster)
     }
 
     pub fn fault_reads(&mut self, count: u32) {
@@ -996,8 +1016,7 @@ impl Store {
                 for (found, item) in found.iter_mut().zip(items).filter(|(found, _)| found.is_none()) {
                     match cached(hot, item).map_or_else(|| look(&read, item), Ok) {
                         Ok(value) => *found = Some(value),
-                        Err(Miss::Need(page)) => missed.push(page),
-                        Err(Miss::Corrupt) => return Err(Error::Corrupt(CORRUPT_SEGMENT)),
+                        Err(miss) => missed.extend(miss.pages().ok_or(Error::Corrupt(CORRUPT_SEGMENT))?.both()),
                     }
                 }
                 Ok(missed)
@@ -1012,7 +1031,7 @@ impl Store {
 
     fn build_record(&mut self, hands: usize, block: &BlockInfo, changes: &ChangeSet, out: &mut Vec<u8>) -> Result<(Vec<Order>, bool), Error> {
         for address in changes.renewed.iter() {
-            if self.storage_home(&keccak::keccak256_20(address))? != LOCATOR_NONE {
+            if self.has_slots(&keccak::keccak256_20(address))? {
                 return Err(Error::InvalidChange);
             }
         }
@@ -1029,16 +1048,16 @@ impl Store {
         }
         let parts = parts_of(changes);
         let held = self.look_all(hands, parts.as_slice(), |_, _| None, |read, part| read.account(&part.key))?;
-        let mut wanted: Vec<(&SlotChange, Locator)> = Vec::with_capacity(changes.slots.len());
+        let mut wanted: Vec<(&SlotChange, Home)> = Vec::with_capacity(changes.slots.len());
         for (part, held) in parts.iter().zip(held.iter()).filter(|(part, _)| !part.deletes()) {
-            let locator = held.map_or(Locator::none(), |(_, locator)| locator);
-            wanted.extend(part.slots.iter().map(|slot| (slot, locator)));
+            let home = held.map_or(Home::Empty, |(_, home)| home);
+            wanted.extend(part.slots.iter().map(|slot| (slot, home)));
         }
         let olds = self.look_all(
             hands,
             wanted.as_slice(),
             |hot, (slot, _)| if slot.plain { hot.slot(&slot.address, &slot.slot) } else { None },
-            |read, (slot, locator)| read.slot(locator, &slot.account_key, &slot.slot_key),
+            |read, (slot, home)| read.slot_to_change(*home, &slot.account_key, &slot.slot_key),
         )?;
         let (mut olds, mut orders, mut expanded) = (olds.into_iter(), Vec::with_capacity(parts.len()), false);
         for (part, held) in parts.iter().zip(held) {
@@ -1050,7 +1069,7 @@ impl Store {
             out.push(flags);
             for value in [before, after].iter().flatten().filter(|_| flags != 0) {
                 let mut encoded = [0u8; ACCOUNT_MAX];
-                let len = encode_account(value, &Locator::none(), &mut encoded);
+                let len = encode_account(value, Home::Empty, &mut encoded);
                 record::push_short(out, need(encoded.get(..len), CORRUPT_RECORD)?);
             }
             let count_at = out.len();
@@ -1070,7 +1089,7 @@ impl Store {
                 }
             } else if part.slots.iter().any(|change| !change.value.is_zero()) {
                 return Err(Error::InvalidChange);
-            } else if held.is_some_and(|(_, locator)| locator.kind != LOCATOR_NONE) {
+            } else if held.is_some_and(|(_, home)| home != Home::Empty) {
                 self.scan_storage(&part.key, &ZERO_KEY, None, &mut |key, old| {
                     push_slot(out, key, old, U256::ZERO);
                     count += 1;
@@ -1089,213 +1108,60 @@ impl Store {
         Ok((orders, expanded))
     }
 
-    fn format(&mut self, kind: u8, buckets: u64) -> Result<Segment, Error> {
-        let size = segment::fitting(buckets.min(self.pool.frames() as u64 / 4));
-        ExtentBuilder::begin(&mut self.alloc, kind, size, room_for(size, 2), 0)?.finish(&mut self.pool)
-    }
-
     pub fn code_layers(&self) -> (usize, u64, u64) {
         self.code.layers()
     }
 
-    fn release(&mut self, old: Segment) -> Result<(), Error> {
-        for &id in self.overflow.iter() {
-            self.pool.discard(id)?;
-            self.alloc.free(id, 0).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
-        }
-        self.overflow.clear();
-        self.pool.discard_range(old.base, old.buckets())?;
-        self.alloc.free(old.base, old.room).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
-        if !old.settled() {
-            let before = old.older();
-            self.pool.discard_range(before.base, before.buckets())?;
-            if before.base != old.base {
-                self.alloc.free(before.base, old.from_room).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
-            }
-        }
+    fn shaper(&mut self, lsn: u64) -> Shaper<'_> {
+        let Store { pool, alloc, roster, vacant, evicted, owed, config, .. } = self;
+        Shaper { pool, alloc, roster, vacant, evicted, owed: &mut owed.groups, most: config.group_pages, filtered: config.filter_pages, lsn }
+    }
+
+    fn vacate(&mut self, storage: u32) -> Result<(), Error> {
+        self.retired.push((need(self.roster.vacate(storage), CORRUPT_SEGMENT)?, 0));
+        self.vacant.push(storage);
         Ok(())
     }
 
-    fn clear(&mut self, old: Segment) -> Result<(), Error> {
-        self.overflow.clear();
-        if !old.settled() {
-            self.chains(&old)?;
-        }
-        self.release(old)
+    fn house(&mut self, fold: Fold, lsn: u64) -> Result<(Home, Vec<u8>), Error> {
+        Ok(match fold {
+            Fold::Empty => (Home::Empty, Vec::new()),
+            Fold::Packed(coded) => (Home::Inline, coded),
+            Fold::Spread(merged) => (Home::Stored(self.shaper(lsn).build(merged.as_slice())?), Vec::new()),
+        })
     }
 
-    fn chains(&mut self, segment: &Segment) -> Result<(), Error> {
-        self.overflow.clear();
-        for (layout, first, end) in segment.spans() {
-            let pages: Vec<u64> = (layout.base + first..layout.base + end).collect();
-            for run in pages.chunks(READAHEAD as usize) {
-                self.ask(run)?;
-                for id in run {
-                    let mut next = *id;
-                    while next != 0 {
-                        let frame = self.pool.fetch(next)?;
-                        next = page::next(self.pool.page(frame));
-                        self.overflow.extend((next != 0).then_some(next));
-                    }
-                }
+    fn lodge(&mut self, storage: u32) -> Result<(Home, Vec<u8>), Error> {
+        let stays = (Home::Stored(storage), Vec::new());
+        let (mut pages, mut room) = (Vec::new(), DEMOTE_BYTES);
+        for group in self.roster.groups(storage) {
+            let first = need(group.pages().next(), CORRUPT_SEGMENT)? as u64;
+            match room.checked_sub(used(&self.pool, first)) {
+                Some(left) if group.len() == 1 => room = left,
+                Some(_) | None => return Ok(stays),
             }
+            pages.push(first);
         }
-        Ok(())
-    }
-
-    fn take_out(&mut self, extent: &Segment) -> Result<Fold, Error> {
-        self.chains(extent)?;
-        let (mut cursor, mut merged, mut count) = (Cursor::new(&ZERO_KEY), Vec::new(), 0usize);
+        self.bring(pages.as_slice())?;
+        let (mut merged, mut count) = (Vec::new(), 0usize);
         settle(self, |reader| {
-            reader.scan_segment(extent, &mut cursor, None, |key, bytes, index| {
-                blob_push(&mut merged, key.as_slice(), page::value_at(bytes, index));
+            merged.clear();
+            count = 0;
+            reader.scan(storage, &mut Cursor::new(&ZERO_KEY), None, |key, bytes, index| {
+                let mut word = [0u8; 32];
+                let len = encode_word(page::word_at(bytes, index).ok_or(Miss::Corrupt)?, &mut word);
+                blob_push(&mut merged, key.as_slice(), word.get(..len).ok_or(Miss::Corrupt)?);
                 count += 1;
                 Ok(true)
             })
         })?;
-        need(Fold::of(merged, count), CORRUPT_SEGMENT)
-    }
-
-    fn house(&mut self, fold: Fold, lsn: u64) -> Result<(Locator, Vec<u8>), Error> {
-        Ok(match fold.home {
-            LOCATOR_NONE => (Locator::none(), Vec::new()),
-            LOCATOR_INLINE => (Locator::inline(), fold.coded),
-            LOCATOR_SMALL => (Locator::small(), fold.coded),
-            _ => (self.lay(fold.merged.as_slice(), fold.count, lsn)?, Vec::new()),
-        })
-    }
-
-    fn lay(&mut self, merged: &[u8], count: usize, lsn: u64) -> Result<Locator, Error> {
-        let size = ideal_size((merged.len() + 3 * count) as u64);
-        let mut builder = ExtentBuilder::begin(&mut self.alloc, page::KIND_SLOT, size, room_for(size, 1), lsn)?;
-        let mut at = 0usize;
-        while at < merged.len() {
-            let (key, value, next) = need(blob_entry(merged, at), CORRUPT_SEGMENT)?;
-            builder.push(&mut self.pool, &mut self.alloc, &key32(key), value)?;
-            at = next;
-        }
-        let bytes = builder.entry_bytes;
-        Ok(Locator::extent(&builder.finish(&mut self.pool)?, bytes))
-    }
-
-    fn sweep(&mut self, segment: &mut Segment, bytes: &mut u64, grown: u64, lsn: u64) -> Result<(), Error> {
-        let mut steps = 1 + grown / STEP_BYTES;
-        if *bytes > FILL_GROW * segment.buckets() {
-            steps *= HURRY;
-        }
-        let ahead = AHEAD.min(self.pool.frames() as u64 / 8);
-        let mut done = 0u64;
-        while steps > 0 && !segment.settled() {
-            if done % PORTION == 0 {
-                self.summon(segment, steps.min(ahead));
-                self.whole_chains(segment, steps.min(PORTION))?;
-            }
-            let shorter = segment::advance(&mut self.pool, &mut self.alloc, &mut self.sweep, segment, lsn)?;
-            *bytes = bytes.wrapping_sub(shorter as u64);
-            steps -= 1;
-            done += 1;
-        }
-        self.summon(segment, done.min(ahead));
-        Ok(())
-    }
-
-    fn whole_chains(&mut self, segment: &Segment, steps: u64) -> Result<(), Error> {
-        let (first, count) = segment.coming(steps).ok_or(Error::Corrupt(CORRUPT_SEGMENT))?;
-        let mut wanted: Vec<u64> = (first..first + count).collect();
-        while !wanted.is_empty() {
-            let mut behind = Vec::new();
-            for id in wanted {
-                let frame = self.pool.fetch(id)?;
-                let next = page::next(self.pool.page(frame));
-                if next != 0 {
-                    if self.pool.prefetch(next).is_err() {
-                        return Ok(());
-                    }
-                    behind.push(next);
-                }
-            }
-            wanted = behind;
-        }
-        Ok(())
-    }
-
-    fn summon(&mut self, segment: &Segment, steps: u64) {
-        if let Some((first, count)) = segment.coming(steps) {
-            self.ask_with_chains(first, count);
-        }
-    }
-
-    fn ask_with_chains(&mut self, first: u64, count: u64) {
-        for id in first..first + count {
-            let mut wanted = id;
-            while let Some(frame) = if wanted == 0 { None } else { self.pool.standing(wanted) } {
-                wanted = page::next(self.pool.page(frame));
-            }
-            if wanted != 0 && self.pool.prefetch(wanted).is_err() {
-                return;
-            }
-        }
-    }
-
-    fn shape(&mut self, account_key: &[u8; 32], mut extent: Segment, mut bytes: u64, before: u64, lsn: u64) -> Result<(Locator, Vec<u8>), Error> {
-        if !misshapen(&extent, bytes) {
-            return Ok((Locator::extent(&extent, bytes), Vec::new()));
-        }
-        if bytes == 0 {
-            self.clear(extent)?;
-            return Ok((Locator::none(), Vec::new()));
-        }
-        if bytes <= DEMOTE_BYTES {
-            let fold = self.take_out(&extent)?;
-            if fold.home != LOCATOR_EXTENT {
-                self.release(extent)?;
-                return self.house(fold, lsn);
-            }
-        }
-        if extent.settled() {
-            let size = ideal_size(bytes);
-            if size == extent.size {
-                return Ok((Locator::extent(&extent, bytes), Vec::new()));
-            }
-            segment::grow(&mut extent, &mut self.alloc, size, room_for(size, 1)).ok_or(Error::Full)?;
-        }
-        let grown = bytes.saturating_sub(before);
-        self.sweep(&mut extent, &mut bytes, grown, lsn)?;
-        let size = ideal_size(bytes);
-        if extent.settled() && bytes > grow_bytes(extent.buckets()) && size != extent.size {
-            if let Some(relaid) = self.relaid.as_mut() {
-                relaid.push(*account_key);
-            }
-            segment::grow(&mut extent, &mut self.alloc, size, room_for(size, 1)).ok_or(Error::Full)?;
-        }
-        Ok((Locator::extent(&extent, bytes), Vec::new()))
-    }
-
-    pub fn most_slots(&mut self, account: &[u8; 32]) -> Result<u64, Error> {
-        Ok(settle(self, |reader| reader.located(account))?.bytes / SLOT_LEAST_BYTES)
-    }
-
-    fn tend(&mut self, mut segment: Segment, mut bytes: u64, mark: u64, grow: u64, target: u64, lsn: u64) -> Result<(Segment, u64), Error> {
-        if segment.settled() && bytes > grow * segment.buckets() && segment.size < segment::LARGEST {
-            let size = global_size(bytes, target, segment.size + 1);
-            segment::grow(&mut segment, &mut self.alloc, size, room_for(size, 2)).ok_or(Error::Full)?;
-        }
-        if !segment.settled() {
-            let grown = bytes.saturating_sub(mark);
-            self.sweep(&mut segment, &mut bytes, grown, lsn)?;
-            if segment.settled() {
-                self.relaid_segments += 1;
-            }
-        }
-        Ok((segment, bytes))
-    }
-
-    fn maintain(&mut self, lsn: u64) -> Result<(), Error> {
-        (self.accounts, self.account_bytes) = self.tend(self.accounts, self.account_bytes, self.account_mark, FILL_GROW, FILL_TARGET, lsn)?;
-        self.account_mark = self.account_bytes;
-        (self.small, self.small_bytes) = self.tend(self.small, self.small_bytes, self.small_mark, SMALL_FILL_GROW, SMALL_FILL_TARGET, lsn)?;
-        self.small_mark = self.small_bytes;
-        Ok(())
+        let packed = match need(Fold::of(merged, count), CORRUPT_SEGMENT)? {
+            Fold::Empty => (Home::Empty, Vec::new()),
+            Fold::Packed(coded) => (Home::Inline, coded),
+            Fold::Spread(_) => return Ok(stays),
+        };
+        self.vacate(storage)?;
+        Ok(packed)
     }
 
     fn apply_codes(&mut self, bytes: &[u8]) -> Result<usize, Error> {
@@ -1308,160 +1174,133 @@ impl Store {
         Ok(reader.at())
     }
 
-    fn edit_all(&mut self, hands: usize, targets: &mut [Target], mut edits: Vec<Edit<'_>>, lsn: u64) -> Result<(), Error> {
-        let mut crowded: Vec<Edit<'_>> = Vec::new();
+    fn edit_all(&mut self, hands: usize, mut edits: Vec<Edit<'_>>, lsn: u64) -> Result<(), Error> {
+        let (mut crowded, mut thin): (Vec<Edit<'_>>, Vec<Edit<'_>>) = (Vec::new(), Vec::new());
         for _ in 0..FETCHES {
+            if edits.is_empty() {
+                break;
+            }
             let least = if hands < 2 { edits.len() } else { self.grain.max(edits.len() / (hands * PIECES_EACH)) };
-            let (index, seen) = (self.pool.sole(), &*targets);
-            let edited = share(hands, runs_of(seen, edits.as_slice(), least), |run| edit_run(index, seen, run, lsn))?;
+            let (index, roster) = (self.pool.sole(), &self.roster);
+            let edited = share(hands, runs_of(roster, edits.as_slice(), least), |run| edit_run(index, roster, run, lsn))?;
             edits = Vec::new();
             let mut away: Vec<u64> = Vec::new();
             for run in edited {
                 let run = run?;
                 run.frames.into_iter().for_each(|frame| self.pool.mark_dirty(frame));
-                for (at, grown) in run.grown {
-                    let target = need(targets.get_mut(at), CORRUPT_RECORD)?;
-                    target.bytes = target.bytes.wrapping_add_signed(grown);
-                }
                 crowded.extend(run.crowded);
-                for (edit, page) in run.away {
-                    edits.push(edit);
-                    away.push(page);
-                }
-            }
-            if edits.is_empty() {
-                break;
+                thin.extend(run.thin);
+                edits.extend(run.away);
+                away.extend(run.missing);
             }
             self.bring(away.as_slice())?;
         }
-        for edit in crowded.into_iter().chain(edits) {
-            self.edit(need(targets.get_mut(edit.target), CORRUPT_RECORD)?, &edit, lsn)?;
-        }
-        Ok(())
+        crowded.extend(edits);
+        crowded.sort_unstable_by_key(|edit| (edit.storage, edit.key));
+        thin.sort_unstable_by_key(|edit| (edit.storage, edit.key));
+        self.reshape(crowded.as_slice(), thin.as_slice(), lsn)
     }
 
-    fn edit(&mut self, target: &mut Target, edit: &Edit<'_>, lsn: u64) -> Result<(), Error> {
-        let Store { pool, alloc, spill, .. } = self;
-        let grown = loop {
-            match segment::edit(pool.sole(), &target.segment, edit.key, edit.value, lsn)? {
-                Placed::Away(page) => pool.fetch(page).map(|_| ())?,
-                Placed::Absent => break 0,
-                Placed::Done { frame, grown } => {
-                    pool.mark_dirty(frame);
-                    break grown;
+    fn reshape(&mut self, crowded: &[Edit<'_>], thin: &[Edit<'_>], lsn: u64) -> Result<(), Error> {
+        let (shaper, mut wanted) = (self.shaper(lsn), Vec::new());
+        for edit in crowded.iter().chain(thin) {
+            wanted.extend(shaper.wanted(edit)?);
+        }
+        self.ask(wanted.as_slice())?;
+        let mut shaper = self.shaper(lsn);
+        for run in crowded.chunk_by(|one, next| one.storage == next.storage) {
+            shaper.fit(run)?;
+        }
+        thin.iter().try_for_each(|edit| shaper.join(edit))
+    }
+
+    fn apply_slots(&mut self, sections: &[Section<'_>], orders: &[Order], hands: usize, lsn: u64) -> Result<Vec<(Home, Vec<u8>)>, Error> {
+        let (mut edits, mut folds, mut plans): (Vec<Edit<'_>>, Vec<(usize, Home)>, Vec<Work>) = (Vec::new(), Vec::new(), Vec::with_capacity(orders.len()));
+        for (at, (section, order)) in sections.iter().zip(orders).enumerate() {
+            let home = order.home();
+            plans.push(match home {
+                Home::Stored(storage) if section.deletes() => Work::Gone(storage),
+                Home::Stored(storage) if section.slots.left > 0 => {
+                    let from = edits.len();
+                    let mut slots = SlotIter { reader: section.slots.reader, left: section.slots.left, failed: false };
+                    while let Some((key, new)) = slots.next() {
+                        edits.push(Edit { storage, key: need(key.first_chunk(), CORRUPT_RECORD)?, value: (!new.is_empty()).then_some(new) });
+                    }
+                    if slots.failed {
+                        return Err(Error::Corrupt(CORRUPT_RECORD));
+                    }
+                    if edits.iter().skip(from).any(|edit| edit.value.is_none()) { Work::Shrunk(storage) } else { Work::Kept(home) }
                 }
-                Placed::Crowded => break match edit.value {
-                    Some(value) => segment::split(pool, alloc, spill, &target.segment, edit.key, value, lsn)?,
-                    None => segment::unlink(pool, alloc, &target.segment, edit.key, lsn)?,
-                },
+                Home::Stored(_) => Work::Kept(home),
+                Home::Empty if section.slots.left == 0 => Work::Kept(home),
+                Home::Empty | Home::Inline => {
+                    folds.push((at, home));
+                    Work::Folded
+                }
+            });
+        }
+        self.edit_all(hands, edits, lsn)?;
+        let mut folds = self.look_all(hands, folds.as_slice(), |_, _| None, |read, (at, home)| {
+            let section = sections.get(*at).ok_or(Miss::Corrupt)?;
+            Fold::read(read, &section.key, *home, &section.slots)
+        })?.into_iter();
+        let mut homes = Vec::with_capacity(orders.len());
+        for (work, section) in plans.into_iter().zip(sections) {
+            let (home, coded) = match work {
+                Work::Kept(home) => (home, Vec::new()),
+                Work::Shrunk(storage) => self.lodge(storage)?,
+                Work::Folded => self.house(need(folds.next(), CORRUPT_RECORD)?, lsn)?,
+                Work::Gone(storage) => {
+                    self.vacate(storage)?;
+                    (Home::Empty, Vec::new())
+                }
+            };
+            if section.deletes() && home != Home::Empty {
+                return Err(Error::Corrupt(CORRUPT_RECORD));
             }
-        };
-        target.bytes = target.bytes.wrapping_add_signed(grown);
-        Ok(())
+            homes.push((home, coded));
+        }
+        Ok(homes)
     }
 
     fn apply(&mut self, record: &[u8], orders: &[Order], hands: usize, lsn: u64) -> Result<Vec<Stored>, Error> {
         self.apply_codes(record)?;
         let mut sections: Vec<Section<'_>> = Vec::with_capacity(orders.len());
-        let (mut targets, mut edits, mut folds): (Vec<Target>, Vec<Edit<'_>>, Vec<(usize, u8)>) = (Vec::new(), Vec::new(), Vec::new());
-        for (at, order) in orders.iter().enumerate() {
+        for order in orders {
             let section = need(Section::read(&mut Reader::new(record, order.start)), CORRUPT_RECORD)?;
             self.scrub.touched(&section.key);
-            let locator = order.locator();
-            if section.slots.left > 0 && locator.kind == LOCATOR_EXTENT {
-                let mut slots = SlotIter { reader: section.slots.reader, left: section.slots.left, failed: false };
-                while let Some((key, new)) = slots.next() {
-                    edits.push(Edit { target: targets.len(), key: need(key.first_chunk(), CORRUPT_RECORD)?, value: (!new.is_empty()).then_some(new) });
-                }
-                if slots.failed {
-                    return Err(Error::Corrupt(CORRUPT_RECORD));
-                }
-                targets.push(Target { segment: locator.segment(), bytes: locator.bytes });
-            } else if section.slots.left > 0 || locator.kind == LOCATOR_INLINE {
-                folds.push((at, locator.kind));
-            }
             sections.push(section);
         }
-        self.edit_all(hands, targets.as_mut_slice(), edits, lsn)?;
-        let mut folds = self.look_all(hands, folds.as_slice(), |_, _| None, |read, (at, home)| {
-            let section = sections.get(*at).ok_or(Miss::Corrupt)?;
-            Fold::read(read, &section.key, *home, &section.slots)
-        })?.into_iter();
-        let bent: Vec<Segment> = targets.iter().filter(|target| misshapen(&target.segment, target.bytes)).map(|target| target.segment).collect();
-        let mut coming = bent.iter();
-        coming.by_ref().take(EXTENTS_AHEAD).for_each(|extent| self.look_over(extent));
-        let (mut targets, mut homes) = (targets.into_iter(), Vec::with_capacity(orders.len()));
-        for (section, order) in sections.iter().zip(orders) {
-            let old = order.locator();
-            let (locator, coded) = if section.slots.left > 0 && old.kind == LOCATOR_EXTENT {
-                let Target { segment, bytes, .. } = need(targets.next(), CORRUPT_RECORD)?;
-                if misshapen(&segment, bytes) {
-                    self.pool.drain(0)?;
-                    coming.by_ref().take(1).for_each(|extent| self.look_over(extent));
-                }
-                self.shape(&section.key, segment, bytes, old.bytes, lsn)?
-            } else if section.slots.left > 0 || old.kind == LOCATOR_INLINE {
-                self.house(need(folds.next(), CORRUPT_RECORD)?, lsn)?
-            } else {
-                (old, Vec::new())
-            };
-            if section.deletes() && locator.kind != LOCATOR_NONE {
-                return Err(Error::Corrupt(CORRUPT_RECORD));
-            }
-            if locator.moved(&old) {
-                if let Some(relaid) = self.relaid.as_mut() {
-                    relaid.push(section.key);
-                }
-            }
-            homes.push((locator, coded));
-        }
-        let mut target = [Target { segment: self.small, bytes: self.small_bytes }];
-        let edits = sections.iter().zip(orders).zip(homes.iter()).filter_map(|((section, order), (locator, coded))| {
-            let value = if locator.kind == LOCATOR_SMALL { Some(coded.as_slice()).filter(|coded| !coded.is_empty()) } else { None };
-            (value.is_some() || (order.locator().kind == LOCATOR_SMALL && locator.kind != LOCATOR_SMALL)).then_some(Edit { target: 0, key: &section.key, value })
-        }).collect();
-        self.edit_all(hands, target.as_mut_slice(), edits, lsn)?;
-        [Target { bytes: self.small_bytes, .. }] = target;
+        let homes = self.apply_slots(sections.as_slice(), orders, hands, lsn)?;
         let (mut stored, mut entries, mut ends): (Vec<Stored>, Vec<u8>, Vec<usize>) = (Vec::with_capacity(orders.len()), Vec::new(), Vec::with_capacity(orders.len()));
-        for ((section, order), (locator, coded)) in sections.iter().zip(orders).zip(homes.iter()) {
+        for ((section, order), (home, coded)) in sections.iter().zip(orders).zip(homes.iter()) {
             let value = match (section.new, order.held) {
                 (Some(new), _) => Some(need(decode_account(new), CORRUPT_RECORD)?.0),
                 (None, _) if section.deletes() => None,
                 (None, Some((value, _))) => Some(value),
                 (None, None) => return Err(Error::Corrupt(CORRUPT_RECORD)),
             };
-            let after = value.map(|value| (value, *locator));
-            if let Some((value, locator)) = after.filter(|_| !coded.is_empty() || after != order.held) {
-                let blob = if locator.kind == LOCATOR_INLINE { coded.as_slice() } else { &[] };
+            let after = value.map(|value| (value, *home));
+            if let Some((value, home)) = after.filter(|_| !coded.is_empty() || after != order.held) {
                 let mut encoded = [0u8; ENTRY_MAX];
-                let len = need(encode_entry(&value, &locator, blob, &mut encoded), CORRUPT_SEGMENT)?;
+                let len = need(encode_entry(&value, home, coded.as_slice(), &mut encoded), CORRUPT_SEGMENT)?;
                 entries.extend_from_slice(need(encoded.get(..len), CORRUPT_SEGMENT)?);
             }
             ends.push(entries.len());
             stored.push(after);
         }
-        let mut target = [Target { segment: self.accounts, bytes: self.account_bytes }];
         let (mut edits, mut from) = (Vec::with_capacity(orders.len()), 0usize);
         for ((section, after), end) in sections.iter().zip(stored.iter()).zip(ends) {
             if end > from || after.is_none() {
-                edits.push(Edit { target: 0, key: &section.key, value: entries.get(from..end).filter(|entry| !entry.is_empty()) });
+                edits.push(Edit { storage: ACCOUNTS, key: &section.key, value: entries.get(from..end).filter(|entry| !entry.is_empty()) });
             }
             from = end;
         }
-        self.edit_all(hands, target.as_mut_slice(), edits, lsn)?;
-        [Target { bytes: self.account_bytes, .. }] = target;
-        self.maintain(lsn)?;
+        self.edit_all(hands, edits, lsn)?;
+        let mut retired = std::mem::take(&mut self.retired);
+        self.shaper(lsn).retire(&mut retired, RETIRED_PAGES)?;
+        self.retired = retired;
         Ok(stored)
-    }
-
-    fn look_over(&mut self, extent: &Segment) {
-        if self.pool.reads_inflight() >= PAGES_AHEAD {
-        } else if extent.settled() {
-            let count = PORTION.min(extent.buckets());
-            self.ask_with_chains(extent.base + extent.buckets() - count, count);
-        } else {
-            self.summon(extent, PORTION);
-        }
     }
 
     fn apply_again(&mut self, bytes: &[u8], lsn: u64) -> Result<(), Error> {
@@ -1512,10 +1351,10 @@ impl Store {
         let mut finds: Vec<Find> = Vec::with_capacity(orders.len() + changes.slots.len());
         for (order, stored) in orders.iter().zip(stored) {
             let key = *need(record.get(order.start..).and_then(|key| key.first_chunk()), CORRUPT_RECORD)?;
-            let locator = stored.map_or(Locator::none(), |(_, locator)| locator);
-            finds.push(Find::Account { address: order.address, account: HotAccount { key, value: stored.map(|(value, _)| value), locator: Some(locator) } });
+            let home = stored.map_or(Home::Empty, |(_, home)| home);
+            finds.push(Find::Account { address: order.address, account: HotAccount { key, value: stored.map(|(value, _)| value), home: Some(home) } });
         }
-        finds.extend(changes.slots.iter().map(|change| Find::Slot { address: change.address, slot: change.slot, value: change.value }));
+        finds.extend(changes.slots.iter().map(|change| Find::Slot { address: change.address, slot: change.slot, answer: Answer::Page(change.value) }));
         self.hot.put_finds(if finds.len() < self.grain { 1 } else { hands }, finds.as_slice())
     }
 
@@ -1540,13 +1379,14 @@ impl Store {
         self.poisoned = true;
         let (seq, offset) = self.append(out.as_slice())?;
         let recorded = sys::time::monotonic_nanos();
+        let evicted = self.evicted;
         let stored = self.apply(out.as_slice(), orders.as_slice(), hands, lsn)?;
         self.pool.stats.ready_nanos += began - entered;
         self.pool.stats.record_nanos += recorded - began;
         self.pool.stats.apply_nanos += sys::time::monotonic_nanos() - recorded;
         self.adopt(out.as_slice());
         self.undo_push(UndoEntry { skipped, seq, offset });
-        if !expanded && changes.accounts.iter().all(|change| change.plain) && changes.slots.iter().all(|change| change.plain) {
+        if !expanded && evicted == self.evicted && changes.accounts.iter().all(|change| change.plain) && changes.slots.iter().all(|change| change.plain) {
             self.cache_changes(hands, changes, orders.as_slice(), stored, out.as_slice())?;
         } else {
             self.hot.clear();
@@ -1735,11 +1575,6 @@ impl Store {
         Ok(())
     }
 
-    fn encode_meta(&self, out: &mut Vec<u8>, seq: u64, wal_first: u64) -> Result<(), Error> {
-        manifest::encode(out, seq, self.lsn, &self.head, (&self.accounts, self.account_bytes), (&self.small, self.small_bytes), self.code.len(), wal_first, &self.alloc)
-            .ok_or(Error::TooLarge)
-    }
-
     fn background_start(&mut self, fault: u8) -> Result<(), Error> {
         self.check_fault()?;
         let began = sys::time::monotonic_nanos();
@@ -1750,10 +1585,7 @@ impl Store {
             return Err(Error::Corrupt(CORRUPT_META));
         }
         let mut meta = Vec::new();
-        if let Err(error) = self.encode_meta(&mut meta, seq, keep) {
-            self.alloc.unfreeze();
-            return Err(error);
-        }
+        manifest::encode(&mut meta, seq, self.lsn, &Manifest { head: self.head, code_len: self.code.len(), wal_first: keep });
         let drops = self.alloc.leaving().to_vec();
         let (epoch, frozen) = self.pool.freeze_dirty();
         let count = frozen.len();
@@ -1773,6 +1605,8 @@ impl Store {
             spare_bytes: self.config.spare_bytes,
             frozen,
             drops,
+            before: std::mem::replace(&mut self.saved, self.roster.clone()),
+            roster: self.roster.clone(),
             meta,
             fault,
             wal_seq: durable.0,
@@ -1822,10 +1656,7 @@ impl Store {
             return Err(error);
         }
         self.pool.clean_before(background.epoch);
-        if self.alloc.settle().is_none() {
-            self.poisoned = true;
-            return Err(Error::Corrupt(CORRUPT_META));
-        }
+        self.alloc.settle();
         self.pool.stats.checkpoint_pages += background.count as u64;
         self.pool.stats.page_writes += background.count as u64;
         self.mark = written.mark;

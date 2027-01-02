@@ -1,0 +1,173 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use is_nil
+from Rattle.page.crate.proofs.Layout use span-middle, splice-middle
+from Rattle.page.specs use span, splice, zeros
+from Rattle.page.specs.Lemmas.Bytes use length-span
+from Rattle.page.specs.Lemmas.Shapes use length-zeros, zeros-none
+from native.List use
+    drop, drop-drop, drop_left, length, length-append, length-drop, length-take_of_le, take, take-add, take-append-drop,
+    take_left
+from std.List use List, [], append_assoc, ◌++◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+no_bytes : (l : List ℕ) (n : ℕ) → length l ≡ n → n ≡ 0 → l ≡ []
+no_bytes l n long none = is_nil l (long ∙ none)
+
+front-of : (a b p : List ℕ) (at : ℕ) → p ≡ a ++ b → at ≡ length a → take at p ≡ a
+front-of a b p at is long = ap (λ n. take n p) long ∙ ap (take (length a)) is ∙ take_left a b
+
+back-of : (a b p : List ℕ) (at : ℕ) → p ≡ a ++ b → at ≡ length a → drop at p ≡ b
+back-of a b p at is long = ap (λ n. drop n p) long ∙ ap (drop (length a)) is ∙ drop_left a b
+
+take-more : (p : List ℕ) (at many : ℕ) → take (at + many) p ≡ take at p ++ span p at many
+unfolding span
+take-more p at many = take-add at many p
+
+drop-more : (p : List ℕ) (at many end : ℕ) → at + many ≡ end → drop at p ≡ span p at many ++ drop end p
+unfolding span
+drop-more p at many end is =
+    sym (take-append-drop many (drop at p)) ∙ ap (λ l. take many (drop at p) ++ l) (drop-drop many at p ∙ ap (λ n. drop n p) is)
+
+-- What `refit_low` writes, in its three cases.
+mod _ (p new a o t z r piece : List ℕ) (at old end : ℕ) (is : p ≡ a ++ (o ++ (t ++ (z ++ r)))) (la : length a ≡ at)
+    (lo : length o ≡ old) (lt : at + old + length t ≡ end) (lz : length z ≡ length piece - old) where
+
+  moved : (q : List ℕ) → q ≡ splice p (at + length piece) (span p (at + old) (end - (at + old)))
+      → q ≡ a ++ (span p at (length piece) ++ (t ++ drop (at + length piece + length t) p))
+  unfolding splice
+  moved q q_is =
+      let many : end - (at + old) ≡ length t = omega lt in
+      let middle : span p (at + old) (end - (at + old)) ≡ t =
+            ap (λ l. span l (at + old) (end - (at + old))) (is ∙ sym (append_assoc a o (t ++ (z ++ r))))
+              ∙ span-middle (a ++ o) t (z ++ r) (at + old) (end - (at + old)) (omega (length-append a o, la, lo)) many in
+      q_is ∙ ap (λ l. take (at + length piece) p ++ (l ++ drop (at + length piece + length l) p)) middle
+        ∙ ap (λ l. l ++ (t ++ drop (at + length piece + length t) p))
+            (take-more p at (length piece) ∙ ap (λ l. l ++ span p at (length piece)) (front-of a (o ++ (t ++ (z ++ r))) p at is (sym la)))
+        ∙ append_assoc a (span p at (length piece)) (t ++ drop (at + length piece + length t) p)
+
+  whole_long : length p ≡ at + (old + (length t + (length z + length r)))
+  whole_long = omega (ap length is, length-append a (o ++ (t ++ (z ++ r))), length-append o (t ++ (z ++ r)), length-append t (z ++ r),
+      length-append z r, la, lo)
+
+  pub low-same : length piece ≡ old → new ≡ splice p at piece → new ≡ a ++ (piece ++ (t ++ (zeros (old - length piece) ++ r)))
+  low-same same e =
+      let none : old - length piece ≡ 0 = omega same in
+      let gone : z ≡ [] = no_bytes z (length piece - old) lz (omega same) in
+      e ∙ ap (λ l. splice l at piece) is ∙ splice-middle a o (t ++ (z ++ r)) piece at (sym la) (omega (same, lo))
+        ∙ ap (λ l. a ++ (piece ++ (t ++ (l ++ r)))) (gone ∙ sym (ap zeros none ∙ zeros-none))
+
+  pub low-longer : (q : List ℕ) → old < length piece
+      → q ≡ splice p (at + length piece) (span p (at + old) (end - (at + old))) → new ≡ splice q at piece
+      → new ≡ a ++ (piece ++ (t ++ (zeros (old - length piece) ++ r)))
+  low-longer q more q_is e =
+      let none : old - length piece ≡ 0 = omega more in
+      let rest : drop (at + length piece + length t) p ≡ r =
+            back-of (a ++ (o ++ (t ++ z))) r p (at + length piece + length t) (is ∙ simp append_assoc)
+              (omega (length-append a (o ++ (t ++ z)), length-append o (t ++ z), length-append t z, la, lo, lz, more)) in
+      e ∙ ap (λ l. splice l at piece) (moved q q_is)
+        ∙ splice-middle a (span p at (length piece)) (t ++ drop (at + length piece + length t) p) piece at (sym la)
+            (sym (length-span p at (length piece) (omega (whole_long, lz, more))))
+        ∙ ap (λ l. a ++ (piece ++ (t ++ l))) (rest ∙ ap (λ l. l ++ r) (sym (ap zeros none ∙ zeros-none)))
+
+  pub low-shorter : (q c : List ℕ) → length piece < old
+      → q ≡ splice p (at + length piece) (span p (at + old) (end - (at + old)))
+      → c ≡ splice q (end - (old - length piece)) (zeros (old - length piece)) → new ≡ splice c at piece
+      → new ≡ a ++ (piece ++ (t ++ (zeros (old - length piece) ++ r)))
+  low-shorter q c fewer q_is c_is e =
+      let d = old - length piece in
+      let gone : z ≡ [] = no_bytes z (length piece - old) lz (omega fewer) in
+      let y = span p at (length piece) in
+      let x = span p (at + length piece + length t) d in
+      let ly : length y ≡ length piece = length-span p at (length piece) (omega (whole_long, fewer)) in
+      let lx : length x ≡ d = length-span p (at + length piece + length t) d (omega (whole_long, fewer)) in
+      let rest : drop end p ≡ r =
+            back-of (a ++ (o ++ t)) r p end (is ∙ ap (λ l. a ++ (o ++ (t ++ (l ++ r)))) gone ∙ simp append_assoc)
+              (omega (length-append a (o ++ t), length-append o t, la, lo, lt)) in
+      let q_parts : q ≡ (a ++ (y ++ t)) ++ (x ++ r) =
+            moved q q_is ∙ ap (λ l. a ++ (y ++ (t ++ l)))
+                (drop-more p (at + length piece + length t) d end (omega (lt, fewer)) ∙ ap (λ l. x ++ l) rest)
+              ∙ simp append_assoc in
+      let c_parts : c ≡ a ++ (y ++ (t ++ (zeros d ++ r))) =
+            c_is ∙ ap (λ l. splice l (end - d) (zeros d)) q_parts
+              ∙ splice-middle (a ++ (y ++ t)) x r (zeros d) (end - d) (omega (length-append a (y ++ t), length-append y t, la, ly, lt, fewer))
+                  (length-zeros d ∙ sym lx)
+              ∙ simp append_assoc in
+      e ∙ ap (λ l. splice l at piece) c_parts ∙ splice-middle a y (t ++ (zeros d ++ r)) piece at (sym la) (sym ly)
+
+-- And what `refit_high` writes.
+mod _ (p new a z t o r piece : List ℕ) (start old end : ℕ) (is : p ≡ a ++ (z ++ (t ++ (o ++ r))))
+    (la : length a + length z ≡ start) (lz : length z ≡ length piece - old) (lo : length o ≡ old)
+    (lt : start + length t + old ≡ end) where
+
+  long-p : length p ≡ start + (length t + (old + length r))
+  long-p = omega (ap length is, length-append a (z ++ (t ++ (o ++ r))), length-append z (t ++ (o ++ r)), length-append t (o ++ r),
+      length-append o r, la, lo)
+
+  shifted : (q : List ℕ) (to : ℕ) → to + length piece + length t ≡ end → q ≡ splice p to (span p start (end - old - start))
+      → q ≡ take to p ++ (t ++ (span p (to + length t) (length piece) ++ r))
+  unfolding splice
+  shifted q to to_is q_is =
+      let middle : span p start (end - old - start) ≡ t =
+            ap (λ l. span l start (end - old - start)) (is ∙ sym (append_assoc a z (t ++ (o ++ r))))
+              ∙ span-middle (a ++ z) t (o ++ r) start (end - old - start) (omega (length-append a z, la)) (omega lt) in
+      let rest : drop end p ≡ r =
+            back-of (a ++ (z ++ (t ++ o))) r p end (is ∙ simp append_assoc)
+              (omega (length-append a (z ++ (t ++ o)), length-append z (t ++ o), length-append t o, la, lo, lt)) in
+      q_is ∙ ap (λ l. take to p ++ (l ++ drop (to + length l) p)) middle
+        ∙ ap (λ l. take to p ++ (t ++ l)) (drop-more p (to + length t) (length piece) end (omega to_is)
+            ∙ ap (λ l. span p (to + length t) (length piece) ++ l) rest)
+
+  pub high-same : length piece ≡ old → new ≡ splice p (end - length piece) piece
+      → new ≡ a ++ (zeros (old - length piece) ++ (t ++ (piece ++ r)))
+  high-same same e =
+      let none : old - length piece ≡ 0 = omega same in
+      let gone : z ≡ [] = no_bytes z (length piece - old) lz (omega same) in
+      e ∙ ap (λ l. splice l (end - length piece) piece) (is ∙ simp append_assoc)
+        ∙ splice-middle (a ++ (z ++ t)) o r piece (end - length piece)
+            (omega (length-append a (z ++ t), length-append z t, la, lt, same)) (omega (same, lo))
+        ∙ ap (λ l. (a ++ (l ++ t)) ++ (piece ++ r)) (gone ∙ sym (ap zeros none ∙ zeros-none)) ∙ simp append_assoc
+
+  pub high-longer : (q : List ℕ) → old < length piece
+      → q ≡ splice p (start + old - length piece) (span p start (end - old - start)) → new ≡ splice q (end - length piece) piece
+      → new ≡ a ++ (zeros (old - length piece) ++ (t ++ (piece ++ r)))
+  high-longer q more q_is e =
+      let none : old - length piece ≡ 0 = omega more in
+      let to = start + old - length piece in
+      let to_is : to + length piece + length t ≡ end = omega (la, lz, lt, more) in
+      let y = span p (to + length t) (length piece) in
+      let ly : length y ≡ length piece = length-span p (to + length t) (length piece) (omega (long-p, to_is, lt)) in
+      let at_a : take to p ≡ a = front-of a (z ++ (t ++ (o ++ r))) p to is (omega (la, lz, more)) in
+      let q_parts : q ≡ (a ++ t) ++ (y ++ r) =
+            shifted q to to_is q_is ∙ ap (λ l. l ++ (t ++ (y ++ r))) at_a ∙ simp append_assoc in
+      e ∙ ap (λ l. splice l (end - length piece) piece) q_parts
+        ∙ splice-middle (a ++ t) y r piece (end - length piece) (omega (length-append a t, la, lz, lt, more)) (sym ly)
+        ∙ append_assoc a t (piece ++ r)
+        ∙ ap (λ l. a ++ (l ++ (t ++ (piece ++ r)))) (sym (ap zeros none ∙ zeros-none))
+
+  pub high-shorter : (q c : List ℕ) → length piece < old
+      → q ≡ splice p (start + old - length piece) (span p start (end - old - start))
+      → c ≡ splice q start (zeros (old - length piece)) → new ≡ splice c (end - length piece) piece
+      → new ≡ a ++ (zeros (old - length piece) ++ (t ++ (piece ++ r)))
+  high-shorter q c fewer q_is c_is e =
+      let d = old - length piece in
+      let gone : z ≡ [] = no_bytes z (length piece - old) lz (omega fewer) in
+      let to = start + old - length piece in
+      let to_is : to + length piece + length t ≡ end = omega (lt, fewer) in
+      let y = span p (to + length t) (length piece) in
+      let x = span p start d in
+      let ly : length y ≡ length piece = length-span p (to + length t) (length piece) (omega (long-p, to_is, lt)) in
+      let lx : length x ≡ d = length-span p start d (omega (long-p, fewer)) in
+      let at_a : take start p ≡ a =
+            front-of a (t ++ (o ++ r)) p start (is ∙ ap (λ l. a ++ (l ++ (t ++ (o ++ r)))) gone) (omega (la, lz, fewer)) in
+      let front : take to p ≡ a ++ x =
+            (let sum : to ≡ start + d = omega fewer in ap (λ n. take n p) sum) ∙ take-more p start d ∙ ap (λ l. l ++ x) at_a in
+      let q_parts : q ≡ a ++ (x ++ (t ++ (y ++ r))) =
+            shifted q to to_is q_is ∙ ap (λ l. l ++ (t ++ (y ++ r))) front ∙ append_assoc a x (t ++ (y ++ r)) in
+      let c_parts : c ≡ (a ++ (zeros d ++ t)) ++ (y ++ r) =
+            c_is ∙ ap (λ l. splice l start (zeros d)) q_parts
+              ∙ splice-middle a x (t ++ (y ++ r)) (zeros d) start (omega (la, lz, fewer)) (length-zeros d ∙ sym lx)
+              ∙ simp append_assoc in
+      e ∙ ap (λ l. splice l (end - length piece) piece) c_parts
+        ∙ splice-middle (a ++ (zeros d ++ t)) y r piece (end - length piece)
+            (omega (length-append a (zeros d ++ t), length-append (zeros d) t, length-zeros d, la, lz, lt, fewer)) (sym ly)
+        ∙ simp append_assoc

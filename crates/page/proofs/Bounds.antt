@@ -1,0 +1,141 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use has_some
+from Rattle.page.crate.proofs.Layout use
+    counts, key_lengths, long_page, mass-append, some_width, sorts, split_at, stores, weight-append, weight-is
+from Rattle.page.crate.proofs.Reads use laid_out, mass-part, read-size, taken-is, used-is
+from Rattle.page.specs use
+    Entry, Head, Holds, LaidOut, coded, count, digits, insert_at, key_length, kind, mass, remove_at, sort, stored, taken,
+    value_length, weight, width
+from native.List use drop, get_elem?, length, length-append, length-take, set, take, take-append-drop
+from native.Nat use mul-le-mul_right
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- What a change reads of a page before it starts.
+pub record Seen (p : List ℕ) (head : Head) (es : List Entry) (n kl w h : ℕ) : Type 0 where
+  pub many : n ≡ length es
+  pub long : kl ≡ 32 - head.skip
+  pub wide : w ≡ width (sort head)
+  pub full : h ≡ mass (sort head) es
+  pub weighs : weight (sort head) es ≡ n * kl + n * w + h
+  pub room : n * kl + n * w + h ≤ 4056
+  pub page : length p ≡ 4096
+  pub keys : 27 ≤ kl × kl ≤ 32
+  pub sizes : 1 ≤ w × w ≤ 2
+
+pub seen : (p : List ℕ) (head : Head) (es : List Entry) → Holds p head es → (n kl w h : ℕ) → n ≡ count p → kl ≡ key_length p
+    → w ≡ width (kind p) → h ≡ stored p → Seen p head es n kl w h
+seen p head es holds n kl w h n_is kl_is w_is h_is =
+    let many_ : n ≡ length es = n_is ∙ counts p head es holds in
+    let long_ : kl ≡ 32 - head.skip = kl_is ∙ key_lengths p head es holds in
+    let wide_ : w ≡ width (sort head) = w_is ∙ ap width (sorts p head es holds) in
+    let full_ : h ≡ mass (sort head) es = h_is ∙ stores p head es holds in
+    let keys_ : length es * (32 - head.skip) ≡ n * kl =
+          ap (λ a. a * (32 - head.skip)) (sym many_) ∙ ap (λ a. n * a) (sym long_) in
+    let sizes_ : length es * width (sort head) ≡ n * w =
+          ap (λ a. a * width (sort head)) (sym many_) ∙ ap (λ a. n * a) (sym wide_) in
+    let weighs_ : weight (sort head) es ≡ n * kl + n * w + h = omega (weight-is head es holds.each, keys_, sizes_, full_) in
+    record {
+      many = many_;
+      long = long_;
+      wide = wide_;
+      full = full_;
+      weighs = weighs_;
+      room = omega (weighs_, holds.room);
+      page = long_page p head es holds;
+      keys = omega (long_, holds.prefix);
+      sizes = elim (some_width (sort head)) [ inl one ↦ omega (wide_, one) | inr two ↦ omega (wide_, two) ];
+    }
+
+pub mass-front : (k i : ℕ) (es : List Entry) → mass k (take i es) ≤ mass k es
+mass-front k i es = omega (ap (mass k) (take-append-drop i es), mass-append k (take i es) (drop i es))
+
+pub length-front_part : (i : ℕ) (es : List Entry) → i ≤ length es → length (take i es) ≡ i
+length-front_part i es fits = omega (length-take i es, fits)
+
+mod _ (p : List ℕ) (head : Head) (es : List Entry) (holds : Holds p head es) (n kl w h : ℕ) (s : Seen p head es n kl w h) (i : ℕ) where
+
+  -- The place between two entries.
+  pub between : i ≤ n → (i * kl ≤ n * kl) × (i * w ≤ n * w) × (taken p i ≤ h) × (taken p i ≡ mass (sort head) (take i es))
+      × (length (take i es) ≡ i)
+  between fits =
+      let is = taken-is p head es holds i (omega (fits, s.many)) in
+      (mul-le-mul_right kl fits, mul-le-mul_right w fits, omega (is, s.full, mass-front (sort head) i es), is,
+        length-front_part i es (omega (fits, s.many)))
+
+  -- The place of an entry.
+  pub inside : i < n → (i * kl + kl ≤ n * kl) × (i * w + w ≤ n * w) × (taken p i + value_length p i ≤ h)
+  inside below =
+      let keys_ : suc i * kl ≤ n * kl = mul-le-mul_right kl below in
+      let sizes_ : suc i * w ≤ n * w = mul-le-mul_right w below in
+      let (it, is) = has_some es i (omega (below, s.many)) in
+      let parts = split_mass es i it is (sort head) in
+      (omega keys_, omega sizes_, omega ((between (omega below)).3, (read-size p head es holds i it is).1, s.full, parts))
+    where
+      split_mass : (es : List Entry) (i : ℕ) (it : Entry) → get_elem? es i ≡ some it → (k : ℕ)
+          → mass k (take i es) + length (coded k it.1).1 ≤ mass k es
+      split_mass [] i it is k = absurd grind
+      split_mass (x ∷ es) zero it is k = (let same : x ≡ it = grind is in omega (ap (λ e. length (coded k e.1).1) same))
+      split_mass (x ∷ es) (suc i) it is k = omega (split_mass es i it is k)
+
+pub weight-insert : (kind i : ℕ) (k v : List ℕ) (es : List Entry)
+    → weight kind (insert_at i (k, v) es) ≡ weight kind es + (length k + width kind + length (coded kind v).1)
+weight-insert kind i k v es =
+    omega (weight-append kind (take i es) ((k, v) ∷ drop i es), weight-append kind (take i es) (drop i es),
+      ap (weight kind) (take-append-drop i es))
+
+pub mass-insert : (kind i : ℕ) (k v : List ℕ) (es : List Entry)
+    → mass kind (insert_at i (k, v) es) ≡ mass kind es + length (coded kind v).1
+mass-insert kind i k v es =
+    omega (mass-append kind (take i es) ((k, v) ∷ drop i es), mass-append kind (take i es) (drop i es),
+      ap (mass kind) (take-append-drop i es))
+
+pub length-insert : (i : ℕ) (x : Entry) (es : List Entry) → length (insert_at i x es) ≡ length es + 1
+length-insert i x es =
+    omega (length-append (take i es) (x ∷ drop i es), length-append (take i es) (drop i es), ap length (take-append-drop i es))
+
+-- The bytes of a size number, as `to_le_bytes` gives them, and a number that `put_u16` cuts to two bytes.
+pub size_bytes : (w s : ℕ) (bytes piece : List ℕ) → (w ≡ 1) ⊎ (w ≡ 2)
+    → bytes ≡ s % 65536 % 256 ∷ (s % 65536 / 256 % 256 ∷ []) → piece ≡ take w bytes → piece ≡ digits w s
+size_bytes w s bytes piece cases is piece_is = elim cases [
+    | inl one ↦
+        let low : s % 65536 % 256 ≡ s % 256 = omega in
+        piece_is ∙ ap (λ n. take n bytes) one ∙ ap (take 1) is ∙ ap (λ x. x ∷ []) low ∙ sym (ap (λ n. digits n s) one)
+    | inr two ↦
+        let low : s % 65536 % 256 ≡ s % 256 = omega in
+        let high : s % 65536 / 256 % 256 ≡ s / 256 % 256 = omega in
+        piece_is ∙ ap (λ n. take n bytes) two ∙ ap (take 2) is ∙ ap (λ x. x ∷ (s % 65536 / 256 % 256 ∷ [])) low
+          ∙ ap (λ y. s % 256 ∷ (y ∷ [])) high ∙ sym (ap (λ n. digits n s) two)
+  ]
+
+pub mass-under : (kind : ℕ) (es : List Entry) → length es + mass kind es ≤ weight kind es
+mass-under kind [] = omega
+mass-under kind (x ∷ es) = elim (some_width kind) [
+    | inl one ↦ omega (one, mass-under kind es)
+    | inr two ↦ omega (two, mass-under kind es)
+  ]
+
+pub set_at : (i : ℕ) (x : Entry) (es : List Entry) → i < length es → set es i x ≡ take i es ++ (x ∷ drop (suc i) es)
+set_at i x [] below = absurd omega
+set_at zero x (y ∷ es) below = refl
+set_at (suc i) x (y ∷ es) below = ap (λ l. y ∷ l) (set_at i x es omega)
+
+-- The entry at `i` taken out, or another value in its place.
+mod _ (kind i : ℕ) (it : Entry) (es : List Entry) (is : get_elem? es i ≡ some it) where
+
+  pub without : (mass kind (take i es ++ drop (suc i) es) + length (coded kind it.1).1 ≡ mass kind es)
+      × (length (take i es ++ drop (suc i) es) + 1 ≡ length es)
+  without =
+      let split = split_at es i is in
+      (omega (ap (mass kind) split, mass-append kind (take i es) (it ∷ drop (suc i) es), mass-append kind (take i es) (drop (suc i) es)),
+        omega (ap length split, length-append (take i es) (it ∷ drop (suc i) es), length-append (take i es) (drop (suc i) es)))
+
+  pub with : (v : List ℕ) → (mass kind (take i es ++ ((it.0, v) ∷ drop (suc i) es)) + length (coded kind it.1).1 ≡ mass kind es + length (coded kind v).1)
+      × (weight kind (take i es ++ ((it.0, v) ∷ drop (suc i) es)) + length (coded kind it.1).1 ≡ weight kind es + length (coded kind v).1)
+  with v =
+      let split = split_at es i is in
+      (omega (ap (mass kind) split, mass-append kind (take i es) (it ∷ drop (suc i) es), mass-append kind (take i es) ((it.0, v) ∷ drop (suc i) es)),
+        omega (ap (weight kind) split, weight-append kind (take i es) (it ∷ drop (suc i) es),
+          weight-append kind (take i es) ((it.0, v) ∷ drop (suc i) es)))

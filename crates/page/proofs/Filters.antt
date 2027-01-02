@@ -1,0 +1,287 @@
+from RattleGenerated.Prelude use ThisTarget, eqb, not
+mod Filters ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.page.crate.needs use
+    filter-block_of-returns-goal, filter-finish-returns-clause-kept-goal, filter-half-blocks-preserved-goal,
+    filter-half-returns-clause-kept-goal, filter-light-returns-clause-rest-goal, filter-light-returns-clause-set-goal,
+    filter-lit-returns-goal, filter-take_in-word-allowed-goal, filter-whole_head-add-allowed-goal,
+    filter-whole_head-div-allowed-goal, filter-whole_head-returns-goal, filter-whole_head-returns-then-skipped-eq0-goal
+from Rattle.page.crate.proofs.Layout use byte-inside, byte-outside
+from Rattle.page.crate.proofs.Pages use roomy
+from Rattle.page.crate.proofs.Pieces use picked
+from Rattle.page.crate.proofs.Reads use inside_page
+from Rattle.page.specs use
+    Knows, block_of, count, digits, head_of, key_length, last_word, lit, number, side_of, skip, span, splice, spot, start
+from Rattle.page.specs.Lemmas.Bytes use Small, length-span, number-under
+from native.Bits use
+    bit_and-two-pow, test_bit, test_bit-bit_or, test_bit-two-pow, two-pow-lt-two-pow, two-pow-pos
+from native.List use
+    drop, elements, get_elem?, get_elem?-eq-none, get_or, get_or-set-ne, get_or-set_same, length, lengths, set, take
+from native.Nat use div-lt_iff_lt-mul, mod-eq_of_lt, mul-le-mul_right, mul-mod_left, mul_assoc, mul_comm, pow-add
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The mask of bit k of a byte.
+mask : (k : ℕ) → k < 8 → (1 * 2 ^ k) % 2 ^ 8 ≡ 2 ^ k
+mask k small = let under : 2 ^ k < 2 ^ 8 = two-pow-lt-two-pow k 8 small in omega under
+
+held-at : (bytes : List ℕ) (i w : ℕ) → get_elem? bytes i ≡ some w → get_or bytes i 0 ≡ w
+held-at [] i w found = cc
+held-at (x ∷ xs) zero w found = cc
+held-at (x ∷ xs) (suc i) w found = held-at xs i w found
+
+inside : (bytes : List ℕ) (i w : ℕ) → get_elem? bytes i ≡ some w → i < length bytes
+inside bytes i w found =
+    let cases : (i < length bytes) ⊎ (length bytes ≤ i) = omega in
+    elim cases [ inl lt ↦ lt | inr ge ↦ grind (found, get_elem?-eq-none bytes ge) ]
+
+read-bit : (w k m : ℕ) → m ≡ 2 ^ k → not (eqb (bit_and w m) 0) ≡ test_bit w k
+read-bit w k m is = grind (bit_and-two-pow k w, is, two-pow-pos k)
+
+or-same : (w k : ℕ) → test_bit (bit_or w (2 ^ k)) k ≡ true
+or-same w k = grind (test_bit-bit_or w (2 ^ k) k, test_bit-two-pow k k)
+
+or-other : (w k j : ℕ) → j ≢ k → test_bit (bit_or w (2 ^ k)) j ≡ test_bit w j
+or-other w k j apart = grind (test_bit-bit_or w (2 ^ k) j, test_bit-two-pow k j, apart)
+
+-- One byte is replaced: its bits are those of the new byte, and the bits of the others stay.
+lit-same : (page : List ℕ) (bit w v : ℕ) → get_elem? page (bit / 8) ≡ some w
+    → lit (set page (bit / 8) v) bit ≡ test_bit v (bit % 8)
+lit-same page bit w v found =
+    ap (λ x. test_bit x (bit % 8)) (get_or-set_same page (bit / 8) v 0 (inside page (bit / 8) w found))
+
+lit-other : (page : List ℕ) (bit other w v : ℕ) → other ≢ bit → get_elem? page (bit / 8) ≡ some w
+    → ((j : ℕ) → j ≢ bit % 8 → test_bit v j ≡ test_bit w j)
+    → lit (set page (bit / 8) v) other ≡ lit page other
+lit-other page bit other w v apart found same =
+    let cases : (other / 8 ≡ bit / 8) ⊎ (other / 8 ≢ bit / 8) = omega in
+    elim cases
+      [ inl here ↦
+          let place : other % 8 ≢ bit % 8 = omega (apart, here) in
+          let new : lit (set page (bit / 8) v) other ≡ test_bit v (other % 8) =
+                ap (λ i. test_bit (get_or (set page (bit / 8) v) i 0) (other % 8)) here
+                  ∙ ap (λ x. test_bit x (other % 8)) (get_or-set_same page (bit / 8) v 0 (inside page (bit / 8) w found)) in
+          let old : lit page other ≡ test_bit w (other % 8) =
+                ap (λ i. test_bit (get_or page i 0) (other % 8)) here
+                  ∙ ap (λ x. test_bit x (other % 8)) (held-at page (bit / 8) w found) in
+          new ∙ same (other % 8) place ∙ sym old
+      | inr there ↦ ap (λ x. test_bit x (other % 8)) (get_or-set-ne page (bit / 8) (other / 8) v 0 (λ e. there (sym e)))
+      ]
+
+pub filter-lit-returns {𝓁} : filter-lit-returns-goal {𝓁}
+filter-lit-returns known =
+    let k = known.args.bit % 8 in
+    let w = known.element-page.value in
+    read-bit w k ((1 * 2 ^ k) % 2 ^ 8) (mask k omega)
+      ∙ ap (λ x. test_bit x k) (sym (held-at known.args.page.now (known.args.bit / 8) w known.element-page.is))
+
+pub filter-light-returns-clause-set {𝓁} : filter-light-returns-clause-set-goal {𝓁}
+filter-light-returns-clause-set known =
+    let bit = known.args.bit in
+    let w = known.element-page.value in
+    let page = known.args.page.old in
+    let new : known.args.page.new ≡ set page (bit / 8) (bit_or w (2 ^ (bit % 8))) =
+          known.end-page ∙ ap (λ m. set page (bit / 8) (bit_or w m)) (mask (bit % 8) omega) in
+    ap (λ p. lit p bit) new ∙ lit-same page bit w (bit_or w (2 ^ (bit % 8))) known.element-page.is ∙ or-same w (bit % 8)
+
+pub filter-light-returns-clause-rest {𝓁} : filter-light-returns-clause-rest-goal {𝓁}
+filter-light-returns-clause-rest known other apart =
+    let bit = known.args.bit in
+    let w = known.element-page.value in
+    let page = known.args.page.old in
+    let new : known.args.page.new ≡ set page (bit / 8) (bit_or w (2 ^ (bit % 8))) =
+          known.end-page ∙ ap (λ m. set page (bit / 8) (bit_or w m)) (mask (bit % 8) omega) in
+    ap (λ p. lit p other) new
+      ∙ lit-other page bit other w (bit_or w (2 ^ (bit % 8))) apart known.element-page.is (λ j ne. or-other w (bit % 8) j ne)
+
+-- Blocks. From bit 64 on nothing of a head is left.
+beyond : (depth head : ℕ) → 64 ≤ depth → head * 2 ^ depth % 2 ^ 64 ≡ 0
+beyond depth head deep =
+    let parts : 2 ^ depth ≡ 2 ^ (depth - 64) * 2 ^ 64 =
+          (let same : depth ≡ depth - 64 + 64 = omega in ap (λ n. 2 ^ n) same) ∙ pow-add 2 (depth - 64) 64 in
+    ap (λ n. head * n % 2 ^ 64) parts ∙ ap (λ n. n % 2 ^ 64) (sym (mul_assoc head (2 ^ (depth - 64)) (2 ^ 64)))
+      ∙ mul-mod_left (head * 2 ^ (depth - 64)) (2 ^ 64)
+
+pub filter-block_of-returns {𝓁} : filter-block_of-returns-goal {𝓁}
+filter-block_of-returns known =
+    let x = known.args.head * 2 ^ known.args.depth in
+    let few : x % 2 ^ 64 / 2 ^ 58 < 64 = omega in
+    elim known.if-depth-ge64.branch [
+      | inl way ↦
+          let none_ : x % 2 ^ 64 ≡ 0 = beyond known.args.depth known.args.head way.if-depth-ge64.is in
+          (omega (way.value-is, none_), omega way.value-is)
+      | inr way ↦
+          let same : known.if-depth-ge64.value ≡ x % 2 ^ 64 / 2 ^ 58 =
+                way.value-is ∙ mod-eq_of_lt (omega (few, roomy known.target.pointer_size)) in
+          (same, omega (same, few))
+    ]
+
+-- A block of a half is a half of a block of the whole.
+pub parent : (depth head : ℕ) → block_of depth head ≡ 32 * side_of depth head + block_of (depth + 1) head / 2
+parent depth head =
+    let x = head * 2 ^ depth in
+    let twice : head * 2 ^ (depth + 1) ≡ x * 2 = ap (λ n. head * n) (pow-add 2 depth 1) ∙ sym (mul_assoc head (2 ^ depth) 2) in
+    let split : x % 2 ^ 64 / 2 ^ 58 ≡ 32 * (x % 2 ^ 64 / 2 ^ 63) + x * 2 % 2 ^ 64 / 2 ^ 58 / 2 = omega in
+    split ∙ ap (λ n. 32 * (x % 2 ^ 64 / 2 ^ 63) + n % 2 ^ 64 / 2 ^ 58 / 2) (sym twice)
+
+under-block : (piece : ℕ) → piece % 65536 * 504 / 65536 < 504
+under-block piece = omega
+
+-- Two blocks with the same bytes have the same bits.
+moved : (new old : List ℕ) (b from piece : ℕ)
+    → ((i : ℕ) → i < 63 → get_or new (64 + 63 * b + i) 0 ≡ get_or old (64 + 63 * from + i) 0)
+    → lit new (spot b piece) ≡ lit old (spot from piece)
+moved new old b from piece same =
+    let k = piece % 65536 * 504 / 65536 in
+    let small : k < 504 = under-block piece in
+    let at : (c : ℕ) → (512 + 504 * c + k) / 8 ≡ 64 + 63 * c + k / 8 = λ c. omega in
+    let rest : (c : ℕ) → (512 + 504 * c + k) % 8 ≡ k % 8 = λ c. omega in
+    ap (λ i. test_bit (get_or new i 0) ((512 + 504 * b + k) % 8)) (at b)
+      ∙ ap (test_bit (get_or new (64 + 63 * b + k / 8) 0)) (rest b)
+      ∙ ap (λ x. test_bit x (k % 8)) (same (k / 8) (omega small))
+      ∙ ap (test_bit (get_or old (64 + 63 * from + k / 8) 0)) (sym (rest from))
+      ∙ ap (λ i. test_bit (get_or old i 0) ((512 + 504 * from + k) % 8)) (sym (at from))
+
+spanned : (bytes : List ℕ) (from i : ℕ) → from + 63 ≤ length bytes → i < 63
+    → get_or (span bytes from 63) i 0 ≡ get_or bytes (from + i) 0
+unfolding span
+spanned bytes from i fits under = grind (elements, lengths, under, fits)
+
+pub filter-half-blocks-preserved {𝓁} : filter-half-blocks-preserved-goal {𝓁}
+filter-half-blocks-preserved known =
+    let block = known.blocks.block in
+    let whole = known.args.whole.now in
+    let piece = known.checked_subslice.result.now in
+    let from = known.from.result in
+    let at = 64 + 63 * block in
+    let fits : from + 63 ≤ length whole = known.checked_subslice.ensures.fits.1 in
+    let bytes : piece ≡ span whole from 63 = known.checked_subslice.ensures.picks ∙ picked whole from 63 in
+    let long : length piece ≡ 63 = ap length bytes ∙ length-span whole from 63 fits in
+    let room : at + length piece ≤ length known.blocks.page = known.write.ensures.fits in
+    (omega (known.block.is, known.blocks-test.is),
+     λ b i under few.
+       let cases : (b < block) ⊎ (b ≡ block) = omega (under, known.block.is) in
+       ap (λ p. get_or p (64 + 63 * b + i) 0) known.write.ensures.value ∙
+       elim cases [
+         | inl before ↦ byte-outside known.blocks.page at piece (64 + 63 * b + i) room (inl (omega (before, few)))
+             ∙ known.blocks.invariant.1 b i before few
+         | inr here ↦
+             ap (λ n. get_or (splice known.blocks.page at piece) (64 + 63 * n + i) 0) here
+               ∙ byte-inside known.blocks.page at piece i room (omega (few, long))
+               ∙ ap (λ l. get_or l i 0) bytes ∙ spanned whole from i fits few
+               ∙ ap (λ n. get_or whole n 0) (omega (known.from.is, here))
+       ])
+
+pub filter-half-returns-clause-kept {𝓁} : filter-half-returns-clause-kept-goal {𝓁}
+filter-half-returns-clause-kept known depth head word deep small side knows =
+    let high = known.args.high in
+    let b = block_of (depth + 1) head in
+    let few : b < 64 = omega in
+    let from : block_of depth head ≡ high * 32 + b / 2 = parent depth head ∙ omega side in
+    let whole = known.args.whole.now in
+    let new = known.args.page.new in
+    let done : b < known.blocks.block = omega (few, known.blocks-test.is) in
+    let bytes : (i : ℕ) → i < 63 → get_or new (64 + 63 * b + i) 0 ≡ get_or whole (64 + 63 * (high * 32 + b / 2) + i) 0 =
+          λ i under. ap (λ p. get_or p (64 + 63 * b + i) 0) known.end-page ∙ known.blocks.invariant.1 b i done under in
+    let bit : (piece : ℕ) → lit whole (spot (block_of depth head) piece) ≡ true → lit new (spot b piece) ≡ true =
+          λ piece was. moved new whole b (high * 32 + b / 2) piece bytes ∙ ap (λ n. lit whole (spot n piece)) (sym from) ∙ was in
+    (bit word knows.0, bit (word / 2 ^ 16) knows.1, bit (word / 2 ^ 32) knows.2, bit (word / 2 ^ 48) knows.3)
+
+pub filter-finish-returns-clause-kept {𝓁} : filter-finish-returns-clause-kept-goal {𝓁}
+filter-finish-returns-clause-kept known block word knows =
+    let old = known.args.page.old in
+    let piece = digits 8 known.if-limit-lt16128.value in
+    let stays : (k : ℕ) → lit old (spot block k) ≡ true → lit known.args.page.new (spot block k) ≡ true =
+          λ k was.
+            ap (λ p. lit p (spot block k)) (known.end-page ∙ known.put_u64.ensures.value)
+              ∙ ap (λ x. test_bit x (spot block k % 8))
+                  (byte-outside old 40 piece (spot block k / 8) known.put_u64.ensures.fits (inr omega))
+              ∙ was in
+    (stays word knows.0, stays (word / 2 ^ 16) knows.1, stays (word / 2 ^ 32) knows.2, stays (word / 2 ^ 48) knows.3)
+
+pub filter-take_in-word-allowed {𝓁} : filter-take_in-word-allowed-goal {𝓁}
+filter-take_in-word-allowed known short =
+    let d = known.args.data.now in
+    let i = known.keys.index in
+    inr (λ laid.
+      let under : i < count d = omega (known.keys-test.is, known.count-keys.ensures.value) in
+      let inside_ = inside_page d i laid under in
+      let fits : start d i + key_length d ≤ length d = omega (inside_.1, inside_.2, laid.0) in
+      let long : length known.key_at.result.now ≡ key_length d =
+            ap length known.key_at.ensures.value ∙ length-span d (start d i) (key_length d) fits in
+      omega (short, long, inside_.0))
+
+-- The head of a key is put together from the border's first bytes and the bytes in the page.
+own_head : (n : ℕ) (bytes : List ℕ) → n < 2 ^ 64 → big_endian 8 n ≡ bytes → n ≡ of_big_endian bytes
+own_head n bytes fits is = sym again ∙ ap of_big_endian is
+  where
+    again : of_big_endian (big_endian 8 n) ≡ n
+    again = omega only fits
+
+skip-small : (page : List ℕ) → Small page → skip page < 256
+skip-small page small = number-under page 1 1 1 small omega
+
+pub filter-whole_head-returns-then-skipped-eq0 {𝓁} : filter-whole_head-returns-then-skipped-eq0-goal {𝓁}
+filter-whole_head-returns-then-skipped-eq0 known =
+    let d = known.args.data.now in
+    let none_ : skip d ≡ 0 =
+          omega (known.skipped.is, known.if-skipped-eq0.is, known.skip.ensures.value,
+            skip-small d (λ j x is. known.ranges.data-items j x is)) in
+    let bytes = span d (start d known.args.index) 8 in
+    let own : known.head_at-own.result ≡ of_big_endian bytes =
+          own_head known.head_at-own.result bytes known.head_at-own.range known.head_at-own.ensures.value in
+    let bare : known.head_at-own.result
+          ≡ known.args.lower / 2 ^ (64 - 8 * 0) * 2 ^ (64 - 8 * 0) + known.head_at-own.result / 2 ^ (8 * 0) =
+          omega known.ranges.lower in
+    bare ∙ ap (λ s. known.args.lower / 2 ^ (64 - 8 * s) * 2 ^ (64 - 8 * s) + known.head_at-own.result / 2 ^ (8 * s)) (sym none_)
+      ∙ ap (λ n. known.args.lower / 2 ^ (64 - 8 * skip d) * 2 ^ (64 - 8 * skip d) + n / 2 ^ (8 * skip d)) own
+
+rest-is : (rest s : ℕ) → rest ≡ 1 * 2 ^ (64 - s) % 2 ^ 64 → s ≢ 0 → s ≤ 64 → rest ≡ 2 ^ (64 - s)
+rest-is rest s is some_ most =
+    let under : 2 ^ (64 - s) < 2 ^ 64 = two-pow-lt-two-pow (64 - s) 64 (omega (some_, most)) in
+    is ∙ omega under
+
+pub filter-whole_head-div-allowed {𝓁} : filter-whole_head-div-allowed-goal {𝓁}
+filter-whole_head-div-allowed known none_ =
+    absurd (omega (none_, two-pow-pos (64 - known.skipped.result),
+      rest-is known.rest.result known.skipped.result known.rest.is known.if-skipped-eq0.is known.sub.passed))
+
+joined-fits : (lower own s : ℕ) → lower < 2 ^ 64 → own < 2 ^ 64 → s ≤ 64
+    → lower / 2 ^ (64 - s) * 2 ^ (64 - s) + own / 2 ^ s < 2 ^ 64
+joined-fits lower own s l o most =
+    let a = 2 ^ s in
+    let r = 2 ^ (64 - s) in
+    let whole : a * r ≡ 2 ^ 64 = sym (pow-add 2 s (64 - s)) ∙ (let same : s + (64 - s) ≡ 64 = omega in ap (λ n. 2 ^ n) same) in
+    let high : lower / r < a = (div-lt_iff_lt-mul (two-pow-pos (64 - s))).1 (omega (whole, l)) in
+    let low : own / a < r = (div-lt_iff_lt-mul (two-pow-pos s)).1 (omega (whole, o, mul_comm a r)) in
+    let more : suc (lower / r) * r ≤ a * r = mul-le-mul_right r high in
+    omega (more, low, whole)
+
+pub filter-whole_head-add-allowed {𝓁} : filter-whole_head-add-allowed-goal {𝓁}
+filter-whole_head-add-allowed known over =
+    let s = known.skipped.result in
+    let is = rest-is known.rest.result s known.rest.is known.if-skipped-eq0.is known.sub.passed in
+    let same : known.args.lower / known.rest.result * known.rest.result + known.head_at-own.result / 2 ^ s
+          ≡ known.args.lower / 2 ^ (64 - s) * 2 ^ (64 - s) + known.head_at-own.result / 2 ^ s =
+          ap (λ r. known.args.lower / r * r + known.head_at-own.result / 2 ^ s) is in
+    absurd (omega (over, same,
+      joined-fits known.args.lower known.head_at-own.result s known.ranges.lower known.head_at-own.range known.sub.passed))
+
+pub filter-whole_head-returns {𝓁} : filter-whole_head-returns-goal {𝓁}
+filter-whole_head-returns known =
+    let d = known.args.data.now in
+    let s = known.skipped.result in
+    let lower = known.args.lower in
+    let bytes = span d (start d known.args.index) 8 in
+    let own : known.head_at-own.result ≡ of_big_endian bytes =
+          own_head known.head_at-own.result bytes known.head_at-own.range known.head_at-own.ensures.value in
+    let skips_ : s ≡ 8 * skip d =
+          omega (known.skipped.is, known.skip.ensures.value, skip-small d (λ j x is. known.ranges.data-items j x is)) in
+    ap (λ r. lower / r * r + known.head_at-own.result / 2 ^ s) (rest-is known.rest.result s known.rest.is known.if-skipped-eq0.is known.sub.passed)
+      ∙ ap (λ n. lower / 2 ^ (64 - n) * 2 ^ (64 - n) + known.head_at-own.result / 2 ^ n) skips_
+      ∙ ap (λ n. lower / 2 ^ (64 - 8 * skip d) * 2 ^ (64 - 8 * skip d) + n / 2 ^ (8 * skip d)) own

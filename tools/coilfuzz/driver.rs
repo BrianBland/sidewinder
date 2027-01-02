@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use keyed::HashMap;
 
+use coil::codec::Home;
 use coil::AccountValue;
 use coil::BlockInfo;
 use coil::ChangeSet;
@@ -56,6 +57,12 @@ impl Rng {
         key
     }
 
+    fn near(&mut self, head: [u8; 5]) -> [u8; 32] {
+        let mut key = self.key();
+        key[..5].copy_from_slice(&head);
+        key
+    }
+
     fn word(&mut self) -> U256 {
         U256([self.next() | 1, if self.below(2) == 0 { 0 } else { self.next() }, 0, 0])
     }
@@ -72,8 +79,8 @@ struct Options {
     seed: u64,
     blocks: u64,
     accounts: usize,
-    account_bits: u8,
-    small_bits: u8,
+    group_pages: usize,
+    filter_pages: usize,
     pool_pages: usize,
     tight: bool,
     unwind: bool,
@@ -104,10 +111,39 @@ fn set_account(changes: &mut ChangeSet, names: &Names, plain: bool, key: &[u8; 3
 }
 
 fn set_slot(changes: &mut ChangeSet, names: &Names, plain: bool, account: &[u8; 32], slot: &[u8; 32], word: U256) {
-    if plain { changes.set_slot(&address(&names[account]), &names[slot], word) } else { changes.set_slot_hashed(account, slot, word) }
+    match names.get(slot) {
+        Some(name) if plain => changes.set_slot(&address(&names[account]), name, word),
+        _ => changes.set_slot_hashed(account, slot, word),
+    }
+}
+
+fn wipe(changes: &mut ChangeSet, names: &Names, plain: bool, key: &[u8; 32]) {
+    if plain { changes.delete_account(&address(&names[key])) } else { changes.delete_account_hashed(key) }
+}
+
+fn pages_listed(store: &Store) -> u64 {
+    let roster = store.roster();
+    let mut pages: Vec<u32> = roster.each_storage().flat_map(|(storage, _)| roster.groups(storage)).flat_map(|group| group.pages()).collect();
+    let listed = pages.len();
+    pages.sort_unstable();
+    pages.dedup();
+    assert!(roster.is_whole() && pages.len() == listed, "a page is listed twice");
+    listed as u64
+}
+
+fn leaks(store: &mut Store, number: u64) -> bool {
+    for step in 0..64 {
+        if store.allocated_pages() == pages_listed(store) {
+            return false;
+        }
+        store.commit(&info(number + step, number + step - 1), &mut ChangeSet::new()).unwrap();
+    }
+    println!("{} pages are held and {} are listed", store.allocated_pages(), pages_listed(store));
+    true
 }
 
 fn commit(store: &mut Store, number: u64, parent: u64, changes: &mut ChangeSet) {
+    store.spell_out_renewed(changes).unwrap();
     if number == parent + 1 {
         store.commit(&info(number, parent), changes).unwrap();
     } else {
@@ -117,7 +153,7 @@ fn commit(store: &mut Store, number: u64, parent: u64, changes: &mut ChangeSet) 
 
 fn open(options: &Options, base: &str, top: &str, rng: &mut Rng, seen: &mut Seen) -> Store {
     seen.disturb(rng, &format!("{}.values", top));
-    let mut config = config(options, true);
+    let mut config = config(options);
     config.older_generation = rng.below(6) == 0 && !seen.at_oldest;
     let mut store = Store::open_overlay(base.as_bytes(), top.as_bytes(), config).unwrap();
     seen.disturbed |= config.older_generation;
@@ -136,6 +172,8 @@ struct Seen {
     at_oldest: bool,
     restored: u64,
     refused: u64,
+    moves: [u64; 3],
+    filters: [u64; 4],
     disturbed: bool,
     image: Vec<u8>,
 }
@@ -171,6 +209,9 @@ impl Seen {
         self.refused += written.hot_refused;
         assert!(written.hot_refused == 0 || self.disturbed, "values of a clean stop were refused");
         self.copies += written.frozen_copies;
+        self.moves = [self.moves[0] + written.page_evens, self.moves[1] + written.page_splits, self.moves[2] + written.page_joins];
+        let filters = [written.filter_denials, written.filter_wasted, written.filter_reads, written.filter_builds];
+        self.filters.iter_mut().zip(filters).for_each(|(sum, count)| *sum += count);
         self.at_oldest &= written.checkpoints == 0;
         self.fallbacks += store.fell_back() as u64;
     }
@@ -227,12 +268,12 @@ impl Reads {
     }
 }
 
-fn config(options: &Options, overlay: bool) -> coil::Config {
+fn config(options: &Options) -> coil::Config {
     let mut config = coil::Config::new();
     config.pool_pages = options.pool_pages;
     config.backing = sysraw::PageBacking::Transparent;
-    config.account_bits = options.account_bits;
-    config.small_bits = options.small_bits;
+    config.group_pages = options.group_pages;
+    config.filter_pages = options.filter_pages;
     config.hot_account_sets = if options.tight { 1 << 5 } else { 1 << 10 };
     config.hot_slot_sets = if options.tight { 1 << 5 } else { 1 << 12 };
     config.undo_blocks = 64;
@@ -274,9 +315,14 @@ fn check(store: &mut Store, accounts: &Accounts, slots: &Slots, which: &[[u8; 32
         .unwrap();
         let want = slots_of(slots, account);
         let coded: usize = want.iter().map(|(key, value)| coil::store::coded_len(key, 32 - value.to_be_bytes().iter().take_while(|byte| **byte == 0).count())).sum();
-        let (home, least) = (store.storage_home(account).unwrap(), coil::store::blob_home(want.len(), coded));
-        if home != least && (home != coil::codec::LOCATOR_EXTENT || want.is_empty()) {
-            println!("{} account {:02x?} with {} slots in {} coded bytes has home {}", tag, &account[..4], want.len(), coded, home);
+        let home = store.storage_home(account).unwrap();
+        let fits = match home {
+            Home::Empty => want.is_empty(),
+            Home::Inline => coil::codec::packs(want.len(), coded) && !want.is_empty(),
+            Home::Stored(_) => !want.is_empty(),
+        };
+        if !fits {
+            println!("{} account {:02x?} with {} slots in {} coded bytes has home {:?}", tag, &account[..4], want.len(), coded, home);
             ok = false;
         }
         if seen != want {
@@ -334,10 +380,6 @@ impl ScrubCheck {
                 println!("scrub account {:02x?} root ok {} want {} got {}", &key[..4], root == want_root, slots_of(slots, &key).len(), seen.len());
                 self.bad += 1;
             }
-        }
-        if step.orphans > 0 {
-            println!("scrub orphans {}", step.orphans);
-            self.bad += 1;
         }
         self.bad
     }
@@ -397,7 +439,8 @@ fn run(options: &Options) -> u64 {
     let growers: Vec<[u8; 32]> = keys[..6].to_vec();
     let targets = [300u64, 900, 2500, 7500, 12000, 20000];
     let mut changes = ChangeSet::new();
-    let mut store = Store::create(base.as_bytes(), config(options, false)).unwrap();
+    let filter_pages = if options.seed % 5 > 1 { options.filter_pages } else { usize::MAX };
+    let mut store = Store::create(base.as_bytes(), coil::Config { filter_pages, ..config(options) }).unwrap();
     let mut number = 1u64;
     for chunk in keys.chunks(400) {
         changes.clear();
@@ -429,7 +472,8 @@ fn run(options: &Options) -> u64 {
     let mut history: Vec<Step> = Vec::new();
     let mut unwinds = 0u64;
     let mut cuts = 0u64;
-    let mut cuts_moving = 0u64;
+    let mut wiped = 0u64;
+    let crowd = (options.seed % 2 == 0).then(|| [0x5a, options.seed as u8, 0xff, 0, 0x81]);
     let mut strides = 0u64;
     let mut scrub = ScrubCheck { held: None, visits: 0, aborts: 0, bad: 0 };
     let mut block = 0u64;
@@ -444,12 +488,31 @@ fn run(options: &Options) -> u64 {
                 continue;
             }
             let have = slots_of(&slots, grower);
+            let fresh = AccountValue { nonce: 1, balance: U256([7, 0, 0, 0]), code_hash: rng.key(), storage_root: rng.key() };
+            before_accounts.insert(*grower, accounts.get(grower).copied());
+            touched.push(*grower);
+            if index < 5 && !have.is_empty() && rng.below(150) == 0 {
+                before_slots.extend(have.iter().map(|(slot, value)| ((*grower, *slot), Some(*value))));
+                slots.retain(|key, _| key.0 != *grower);
+                wiped += 1;
+                if plain && rng.below(2) == 0 {
+                    changes.renew_account(&address(&names[grower]), &fresh);
+                    accounts.insert(*grower, fresh);
+                } else {
+                    wipe(&mut changes, &names, plain, grower);
+                    accounts.remove(grower);
+                }
+                continue;
+            }
             let adds = if (have.len() as u64) < targets[index] { 1 + rng.below(1 + targets[index] / 60) } else { rng.below(10) };
             let shrinks = index < 4 && rng.below(120) == 0;
             let edits = if shrinks { have.len() as u64 * 2 } else if (have.len() as u64) >= targets[index] { rng.below(12) } else { rng.below(3) };
-            set_account(&mut changes, &names, plain, grower, &accounts[grower]);
+            set_account(&mut changes, &names, plain, grower, accounts.entry(*grower).or_insert(fresh));
             for _ in 0..adds {
-                let slot = rng.slot(&mut names);
+                let slot = match crowd {
+                    Some(head) if index == 5 => rng.near(head),
+                    _ => rng.slot(&mut names),
+                };
                 let word = rng.word();
                 before_slots.entry((*grower, slot)).or_insert(slots.get(&(*grower, slot)).copied());
                 set_slot(&mut changes, &names, plain, grower, &slot, word);
@@ -467,7 +530,6 @@ fn run(options: &Options) -> u64 {
                     slots.insert((*grower, slot), word);
                 }
             }
-            touched.push(*grower);
         }
         for _ in 0..rng.below(20) {
             let account = keys[6 + rng.below(keys.len() as u64 - 6) as usize];
@@ -502,7 +564,7 @@ fn run(options: &Options) -> u64 {
             keys.push(account);
         }
         let mut reads = Reads {
-            slots: before_slots.iter().map(|(key, value)| (key.0, key.1, value.unwrap_or(U256::ZERO))).collect(),
+            slots: before_slots.iter().filter(|(key, _)| names.contains_key(&key.1)).map(|(key, value)| (key.0, key.1, value.unwrap_or(U256::ZERO))).collect(),
             accounts: before_accounts.iter().map(|(key, value)| (*key, *value)).collect(),
         };
         reads.accounts.push((rng.account(&mut names), None));
@@ -529,6 +591,9 @@ fn run(options: &Options) -> u64 {
         if options.scrub && scrub.step(&mut store, &accounts, &slots) > 0 {
             failures += 1;
             scrub.bad = 0;
+        }
+        if rng.below(4) == 0 {
+            store.filter_step().unwrap();
         }
         if block % 97 == 0 && !check(&mut store, &accounts, &slots, &touched, &format!("block {}", block)) {
             failures += 1;
@@ -564,12 +629,6 @@ fn run(options: &Options) -> u64 {
         }
         if options.cuts && rng.below(150) == 0 {
             let stage = 1 + rng.below(coil::store::FAULTS as u64) as u8;
-            let (first, second) = store.global_segments();
-            let mut moving = !first.settled() || !second.settled();
-            for grower in growers.iter() {
-                moving |= store.extent_hashed(grower).unwrap().is_some_and(|(extent, _)| !extent.settled());
-            }
-            cuts_moving += moving as u64;
             let cut = store.checkpoint_interrupted(stage);
             if cut.is_err() && cut != Err(coil::Error::Injected) {
                 println!("cut at stage {} of block {} gave {:?}", stage, block, cut);
@@ -607,9 +666,16 @@ fn run(options: &Options) -> u64 {
         failures += 1;
     }
     let passes = store.scrub_passes();
+    while options.scrub && store.scrub_passes() < passes + 2 {
+        failures += scrub.step(&mut store, &accounts, &slots);
+        store.filter_step().unwrap();
+    }
+    if leaks(&mut store, number) {
+        failures += 1;
+    }
     seen.close(store);
     let code_bytes = std::fs::metadata(format!("{top}.code")).unwrap().len();
-    println!("seed {} blocks {} codes {} in {} of {} bytes strides {} unwinds {} cuts {} of them {} with a front moving, growers {:?} scrub_visits {} scrub_aborts {} scrub_passes {} folds {} fallbacks {} copies {} restored {} refused {} failures {}", options.seed, block, codes.len(), code_bytes, codes.iter().map(|(_, code)| code.len()).sum::<usize>(), strides, unwinds, cuts, cuts_moving, sizes, scrub.visits, scrub.aborts, passes, seen.folds, seen.fallbacks, seen.copies, seen.restored, seen.refused, failures);
+    println!("seed {} blocks {} codes {} in {} of {} bytes strides {} unwinds {} cuts {} wiped {} evens, splits, joins {:?}, filters denied, wasted, read, built {:?}, growers {:?} scrub_visits {} scrub_aborts {} scrub_passes {} folds {} fallbacks {} copies {} restored {} refused {} failures {}", options.seed, block, codes.len(), code_bytes, codes.iter().map(|(_, code)| code.len()).sum::<usize>(), strides, unwinds, cuts, wiped, seen.moves, seen.filters, sizes, scrub.visits, scrub.aborts, passes, seen.folds, seen.fallbacks, seen.copies, seen.restored, seen.refused, failures);
     remove(&base);
     remove(&top);
     failures
@@ -629,8 +695,8 @@ fn main() {
         seed: number("seed", 1),
         blocks: number("blocks", 6000),
         accounts: number("accounts", 400) as usize,
-        account_bits: number("account-bits", 8) as u8,
-        small_bits: number("small-bits", 6) as u8,
+        group_pages: number("group-pages", 4) as usize,
+        filter_pages: number("filter-pages", 2) as usize,
         pool_pages: number("pool-pages", 2048) as usize,
         tight: number("tight", 1) == 1,
         unwind: number("unwind", 1) == 1,

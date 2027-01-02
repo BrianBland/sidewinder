@@ -1,0 +1,174 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Inserting ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.page.crate.needs use
+    leaf-insert_stored-count-allowed-goal, leaf-insert_stored-free_bytes-allowed-goal,
+    leaf-insert_stored-held-allowed-goal, leaf-insert_stored-held_before-allowed-goal,
+    leaf-insert_stored-key_len-allowed-goal, leaf-insert_stored-kind-allowed-goal,
+    leaf-insert_stored-put_u16-2-allowed-goal, leaf-insert_stored-put_u16-allowed-goal,
+    leaf-insert_stored-refit_high-allowed-goal, leaf-insert_stored-refit_low-2-allowed-goal,
+    leaf-insert_stored-refit_low-allowed-goal, leaf-insert_stored-returns-goal,
+    leaf-insert_stored-returns-then-free_bytes-need-goal, leaf-insert_stored-sub-end-allowed-goal
+from Rattle.page.crate.proofs.Bounds use
+    between, inside, length-insert, mass-insert, mass-under, seen, size_bytes, weight-insert
+from Rattle.page.crate.proofs.Edits use inserted
+from Rattle.page.crate.proofs.Layout use long_page, some_width
+from Rattle.page.crate.proofs.Reads use laid_out
+from Rattle.page.specs use
+    Entry, Holds, RefitHigh, RefitLow, coded, digits, insert_at, mass, pair, sort, splice, taken, weight, width
+from native.List use drop, length, length-take, take, take-append-drop
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub leaf-insert_stored-count-allowed {𝓁} : leaf-insert_stored-count-allowed-goal {𝓁}
+leaf-insert_stored-count-allowed known bad (head, es, holds) =
+    omega (bad, long_page known.args.page.old head es holds)
+
+pub leaf-insert_stored-key_len-allowed {𝓁} : leaf-insert_stored-key_len-allowed-goal {𝓁}
+leaf-insert_stored-key_len-allowed known bad (head, es, holds) =
+    omega (bad, laid_out known.args.page.old head es holds)
+
+pub leaf-insert_stored-kind-allowed {𝓁} : leaf-insert_stored-kind-allowed-goal {𝓁}
+leaf-insert_stored-kind-allowed known bad (head, es, holds) =
+    omega (bad, long_page known.args.page.old head es holds)
+
+pub leaf-insert_stored-held-allowed {𝓁} : leaf-insert_stored-held-allowed-goal {𝓁}
+leaf-insert_stored-held-allowed known bad (head, es, holds) =
+    omega (bad, long_page known.args.page.old head es holds)
+
+pub leaf-insert_stored-free_bytes-allowed {𝓁} : leaf-insert_stored-free_bytes-allowed-goal {𝓁}
+leaf-insert_stored-free_bytes-allowed known bad (head, es, holds) =
+    bad (laid_out known.args.page.old head es holds)
+
+pub leaf-insert_stored-held_before-allowed {𝓁} : leaf-insert_stored-held_before-allowed-goal {𝓁}
+leaf-insert_stored-held_before-allowed known bad (head, es, holds) =
+    bad (laid_out known.args.page.old head es holds, omega (known.if-index-entries.is, known.count.ensures.value))
+
+pub leaf-insert_stored-sub-end-allowed {𝓁} : leaf-insert_stored-sub-end-allowed-goal {𝓁}
+leaf-insert_stored-sub-end-allowed known over (head, es, holds) =
+    let s = seen known.args.page.old head es holds known.count.result known.key_len.result known.size_width.result known.held.result
+          known.count.ensures.value known.key_len.ensures.value.0 (known.size_width.ensures.value ∙ ap width known.kind.ensures.value)
+          known.held.ensures.value in
+    let at = between known.args.page.old head es holds known.count.result known.key_len.result known.size_width.result known.held.result
+          s known.args.index known.if-index-entries.is in
+    let before : known.held_before.result ≡ taken known.args.page.old known.args.index =
+          known.held_before.ensures.value (laid_out known.args.page.old head es holds) (omega (known.if-index-entries.is, known.count.ensures.value)) in
+    omega (over, before, at.2, s.room)
+
+pub leaf-insert_stored-refit_high-allowed {𝓁} : leaf-insert_stored-refit_high-allowed-goal {𝓁}
+leaf-insert_stored-refit_high-allowed known bad (head, es, holds) =
+    let s = seen known.args.page.old head es holds known.count.result known.key_len.result known.size_width.result known.held.result
+          known.count.ensures.value known.key_len.ensures.value.0 (known.size_width.ensures.value ∙ ap width known.kind.ensures.value)
+          known.held.ensures.value in
+    let at = between known.args.page.old head es holds known.count.result known.key_len.result known.size_width.result known.held.result
+          s known.args.index known.if-index-entries.is in
+    let before : known.held_before.result ≡ taken known.args.page.old known.args.index =
+          known.held_before.ensures.value (laid_out known.args.page.old head es holds) (omega (known.if-index-entries.is, known.count.ensures.value)) in
+    let free = known.free_bytes.ensures.weighs head es holds in
+    omega (bad, before, at.2, s.room, s.page, known.end.is, free, known.if-free_bytes-need.is, known.need.is, known.len.ensures.value, s.weighs)
+
+pub leaf-insert_stored-refit_low-allowed {𝓁} : leaf-insert_stored-refit_low-allowed-goal {𝓁}
+leaf-insert_stored-refit_low-allowed known bad (head, es, holds) =
+    let s = seen known.args.page.old head es holds known.count.result known.key_len.result known.size_width.result known.held.result
+          known.count.ensures.value known.key_len.ensures.value.0 (known.size_width.ensures.value ∙ ap width known.kind.ensures.value)
+          known.held.ensures.value in
+    let at = between known.args.page.old head es holds known.count.result known.key_len.result known.size_width.result known.held.result
+          s known.args.index known.if-index-entries.is in
+    let free = known.free_bytes.ensures.weighs head es holds in
+    let long : length known.checked_subslice.result.now ≡ known.size_width.result =
+          ap length known.checked_subslice.ensures.picks ∙ omega (length-take known.size_width.result known.to_le_bytes.result,
+            known.to_le_bytes.range-length, s.sizes) in
+    omega (bad, at.1, s.room, s.page, known.borrow-refit_high.length, known.sizes.is, known.sizes_end.is, free, known.if-free_bytes-need.is,
+      known.need.is, s.weighs, long)
+
+pub leaf-insert_stored-refit_low-2-allowed {𝓁} : leaf-insert_stored-refit_low-2-allowed-goal {𝓁}
+leaf-insert_stored-refit_low-2-allowed known bad (head, es, holds) =
+    let s = seen known.args.page.old head es holds known.count.result known.key_len.result known.size_width.result known.held.result
+          known.count.ensures.value known.key_len.ensures.value.0 (known.size_width.ensures.value ∙ ap width known.kind.ensures.value)
+          known.held.ensures.value in
+    let at = between known.args.page.old head es holds known.count.result known.key_len.result known.size_width.result known.held.result
+          s known.args.index known.if-index-entries.is in
+    let free = known.free_bytes.ensures.weighs head es holds in
+    omega (bad, at.0, s.room, s.page, known.borrow-refit_high.length, known.borrow-refit_low.length, known.sizes.is, known.sizes_end.is, free,
+      known.if-free_bytes-need.is, known.need.is, s.weighs, known.len-2.ensures.value, known.if-len-key_len.is)
+
+pub leaf-insert_stored-put_u16-allowed {𝓁} : leaf-insert_stored-put_u16-allowed-goal {𝓁}
+leaf-insert_stored-put_u16-allowed known bad (head, es, holds) =
+    omega (bad, long_page known.args.page.old head es holds, known.borrow-refit_high.length, known.borrow-refit_low.length,
+      known.borrow-refit_low-2.length)
+
+pub leaf-insert_stored-put_u16-2-allowed {𝓁} : leaf-insert_stored-put_u16-2-allowed-goal {𝓁}
+leaf-insert_stored-put_u16-2-allowed known bad (head, es, holds) =
+    omega (bad, long_page known.args.page.old head es holds, known.borrow-refit_high.length, known.borrow-refit_low.length,
+      known.borrow-refit_low-2.length, known.borrow-put_u16.length)
+
+pub leaf-insert_stored-returns-then-free_bytes-need {𝓁} : leaf-insert_stored-returns-then-free_bytes-need-goal {𝓁}
+leaf-insert_stored-returns-then-free_bytes-need known head es value holds valid code =
+    let s = seen known.args.page.old head es holds known.count.result known.key_len.result known.size_width.result known.held.result
+          known.count.ensures.value known.key_len.ensures.value.0 (known.size_width.ensures.value ∙ ap width known.kind.ensures.value)
+          known.held.ensures.value in
+    let size : length (coded (sort head) value).1 ≡ length known.args.stored.now = ap (λ c. length c.1) code in
+    let full = weight-insert (sort head) known.args.index known.args.suffix.now value es in
+    inr (refl, λ fits. elim known.after-if-len-key_len-2.branch [
+      | inl way ↦ elim way.after-if-len-key_len-3.branch [
+          | inl odd ↦ odd.if-len-key_len.is (omega (fits.1, s.long, known.len-2.ensures.value))
+          | inr far ↦ omega (fits.0, far.if-index-entries.is, s.many)
+        ]
+      | inr way ↦ omega (fits.3, full, size, fits.1, s.long, s.wide, way.free_bytes.ensures.weighs head es holds, way.if-free_bytes-need.is,
+          known.need.is, known.len.ensures.value)
+    ], known.end-page)
+
+pub leaf-insert_stored-returns {𝓁} : leaf-insert_stored-returns-goal {𝓁}
+leaf-insert_stored-returns known head es value holds valid code =
+    let s = seen known.args.page.old head es holds known.count.result known.key_len.result known.size_width.result known.held.result
+          known.count.ensures.value known.key_len.ensures.value.0 (known.size_width.ensures.value ∙ ap width known.kind.ensures.value)
+          known.held.ensures.value in
+    let at = between known.args.page.old head es holds known.count.result known.key_len.result known.size_width.result known.held.result
+          s known.args.index known.if-index-entries.is in
+    let before : known.held_before.result ≡ taken known.args.page.old known.args.index =
+          known.held_before.ensures.value (laid_out known.args.page.old head es holds) (omega (known.if-index-entries.is, known.count.ensures.value)) in
+    let free = known.free_bytes.ensures.weighs head es holds in
+    let i = known.args.index in let k = known.args.suffix.now in let n = known.count.result in
+    let x : Entry = (k, value) in
+    let size : length (coded (sort head) value).1 ≡ length known.args.stored.now = ap (λ c. length c.1) code in
+    let long : length k ≡ 32 - head.skip = omega (s.long, known.len-2.ensures.value, known.if-len-key_len.is) in
+    let full = weight-insert (sort head) i k value es in
+    let heavy = mass-insert (sort head) i k value es in
+    let more = length-insert i x es in
+    let fits : weight (sort head) (insert_at i x es) ≤ 4056 =
+          omega (full, size, long, s.long, s.wide, free, known.if-free_bytes-need.is, known.need.is, known.len.ensures.value) in
+    let whole : take i es ++ drop i es ≡ es = take-append-drop i es in
+    let all : n * known.key_len.result ≡ length (take i es ++ drop i es) * (32 - head.skip) =
+          ap (λ a. a * known.key_len.result) (s.many ∙ sym (ap length whole)) ∙ ap (λ a. length (take i es ++ drop i es) * a) s.long in
+    let ends : n * known.size_width.result ≡ length (take i es ++ drop i es) * width (sort head) =
+          ap (λ a. a * known.size_width.result) (s.many ∙ sym (ap length whole)) ∙ ap (λ a. length (take i es ++ drop i es) * a) s.wide in
+    let keys_ : i * known.key_len.result ≡ length (take i es) * (32 - head.skip) =
+          ap (λ a. a * known.key_len.result) (sym at.4) ∙ ap (λ a. length (take i es) * a) s.long in
+    let sizes_ : i * known.size_width.result ≡ length (take i es) * width (sort head) =
+          ap (λ a. a * known.size_width.result) (sym at.4) ∙ ap (λ a. length (take i es) * a) s.wide in
+    let piece : known.checked_subslice.result.now ≡ digits (width (sort head)) (coded (sort head) value).0 =
+          size_bytes (width (sort head)) (coded (sort head) value).0 known.to_le_bytes.result known.checked_subslice.result.now
+            (some_width (sort head))
+            (known.to_le_bytes.ensures.value ∙ ap (λ c. c.0 % 65536 % 256 ∷ (c.0 % 65536 / 256 % 256 ∷ [])) (sym code))
+            (known.checked_subslice.ensures.picks ∙ ap (λ m. take m known.to_le_bytes.result) s.wide) in
+    let counted : (n + 1) % 65536 ≡ length (insert_at i x es) = omega (more, s.many, fits, mass-under (sort head) (insert_at i x es)) in
+    let massed : (known.held.result + known.len-3.result) % 65536 ≡ mass (sort head) (insert_at i x es) =
+          omega (heavy, size, s.full, known.len-3.ensures.value, fits, mass-under (sort head) (insert_at i x es)) in
+    inl (refl, (omega (known.if-index-entries.is, s.many), long, valid, fits),
+      inserted head (take i es) (drop i es) k value known.args.page.old known.borrow-refit_high.new known.borrow-refit_low.new
+        known.borrow-refit_low-2.new known.args.page.new (subst (Holds known.args.page.old head) (sym whole) holds) long valid fits
+        (4096 - known.held.result) known.end.result (known.sizes.result + i * known.size_width.result) known.sizes_end.result
+        (40 + i * known.key_len.result) (known.sizes_end.result + known.size_width.result)
+        (omega (ap (mass (sort head)) whole, s.full, s.room)) (omega (known.end.is, before, at.3, at.2, s.room))
+        (omega (known.sizes.is, all, sizes_)) (omega (known.sizes_end.is, known.sizes.is, all, ends)) (omega keys_) (omega s.wide)
+        (subst (λ b. RefitHigh known.args.page.old known.borrow-refit_high.new (4096 - known.held.result) 0 b known.end.result)
+          (sym (ap (λ c. c.1) code)) known.refit_high.ensures.value)
+        (subst (λ b. RefitLow known.borrow-refit_high.new known.borrow-refit_low.new (known.sizes.result + i * known.size_width.result) 0 b
+          known.sizes_end.result) piece known.refit_low.ensures.value)
+        known.refit_low-2.ensures.value
+        (known.end-page ∙ known.put_u16-2.ensures.value
+          ∙ ap (λ l. splice l 4 (pair ((known.held.result + known.len-3.result) % 65536))) known.put_u16.ensures.value
+          ∙ ap (λ a. splice (splice known.borrow-refit_low-2.new 2 (pair a)) 4 (pair ((known.held.result + known.len-3.result) % 65536))) counted
+          ∙ ap (λ a. splice (splice known.borrow-refit_low-2.new 2 (pair (length (insert_at i x es)))) 4 (pair a)) massed))

@@ -47,8 +47,7 @@ fn store_config() -> coil::Config {
     config.pool_pages = 2048;
     config.ring_entries = 32;
     config.backing = PageBacking::Base;
-    config.account_bits = 1;
-    config.small_bits = 0;
+    config.group_pages = 4;
     config.hot_account_sets = 16;
     config.hot_slot_sets = 16;
     config.undo_blocks = 4;
@@ -397,8 +396,7 @@ fn mixed(seed: u64) -> u64 {
 fn parked_workers_read_cold_coil_state_through_the_serving_thread() {
     let prefix = prefix(41);
     remove_files(prefix.as_slice());
-    let mut config = store_config();
-    config.account_bits = 6;
+    let config = store_config();
     let mut store = Store::create(prefix.as_slice(), config).unwrap();
     let mut changes = ChangeSet::new();
     let mut addresses: Vec<Address> = Vec::new();
@@ -517,12 +515,11 @@ fn a_code_or_block_hash_the_store_does_not_have_is_a_failure_of_the_store() {
 fn a_read_that_lands_during_other_work_still_counts_as_landed() {
     let prefix = prefix(43);
     remove_files(prefix.as_slice());
-    let mut config = store_config();
-    config.account_bits = 6;
+    let config = store_config();
     let mut store = Store::create(prefix.as_slice(), config).unwrap();
     let mut changes = ChangeSet::new();
     let mut addresses: Vec<Address> = Vec::new();
-    for at in 0..256u64 {
+    for at in 0..6000u64 {
         let mut address = [0u8; 20];
         address[0..8].copy_from_slice(&mixed(at).to_le_bytes());
         let mut value = coil::AccountValue::empty();
@@ -583,17 +580,13 @@ fn storage_roots_kept_from_earlier_seals_replace_the_ones_a_final_diff_lacks() {
 }
 
 #[test]
-fn relaid_accounts_recompute_the_storage_roots_rootd_committed() {
+fn storages_recompute_the_roots_rootd_committed_and_a_lost_slot_shows() {
     let prefix = prefix(7);
     remove_files(prefix.as_slice());
     let mut store = Store::create(prefix.as_slice(), store_config()).unwrap();
-    store.record_relaid(true);
     let mut roots = RootState::build(&mut store, root_config(), 0).unwrap();
     let mut model = Model { accounts: BTreeMap::new() };
     let mut seed = 0x7e1a1du64;
-    let mut relaid_total = 0usize;
-    let mut check = crate::RelaidCheck::new();
-    let mut asked = 0u64;
     let mut number = 1u64;
     while number <= 160 {
         let mut accounts = Vec::new();
@@ -628,21 +621,10 @@ fn relaid_accounts_recompute_the_storage_roots_rootd_committed() {
         model.apply(&diff);
         let expected = model.root();
         assert_eq!(step(&mut store, &mut roots, &diff, number, &expected), Ok(expected));
-        let (relaid, _) = store.take_relaid();
-        relaid_total += relaid.len();
-        assert!(matches!(crate::verify_storage_roots(&mut store, relaid.as_slice()), Ok(Ok(_))));
-        let waiting = check.waiting();
-        check.add(relaid.as_slice(), 1);
-        asked += (check.waiting() - waiting) as u64;
-        assert!(matches!(check.step(&mut store, 5), Ok(None)));
+        let held: Vec<[u8; 32]> = (0..6u8).map(|owner| keccak::keccak256([0x40 + owner; 20].as_slice())).collect();
+        assert!(matches!(crate::verify_storage_roots(&mut store, held.as_slice()), Ok(Ok(_))));
         number += 1;
     }
-    assert!(relaid_total > 12);
-    assert!(check.waiting() > 0 && check.accounts > 0);
-    while check.waiting() > 0 {
-        assert!(matches!(check.step(&mut store, 7), Ok(None)));
-    }
-    assert_eq!(check.accounts, asked);
     let all: Vec<[u8; 32]> = model.accounts.keys().map(|address| keccak::keccak256(address.as_slice())).collect();
     let mut slots = 0u64;
     for (_, (_, storage)) in model.accounts.iter() {
@@ -664,70 +646,6 @@ fn relaid_accounts_recompute_the_storage_roots_rootd_committed() {
         }
         _ => panic!("corrupted storage verified"),
     }
-    check.add(&[key], 1);
-    let mut steps = 0u64;
-    let mismatch = loop {
-        steps += 1;
-        if let Some(mismatch) = check.step(&mut store, 1).unwrap() {
-            break mismatch;
-        }
-    };
-    assert!(mismatch.stored == roots_of(&model, &victim) && mismatch.computed != mismatch.stored);
-    assert!(steps >= mismatch.slots && check.waiting() == 0);
-    drop(store);
-    remove_files(prefix.as_slice());
-}
-
-#[test]
-fn a_cold_check_of_relaid_accounts_asks_for_the_next_accounts_pages_ahead() {
-    let prefix = prefix(31);
-    remove_files(prefix.as_slice());
-    let mut store = Store::create(prefix.as_slice(), store_config()).unwrap();
-    let mut roots = RootState::build(&mut store, root_config(), 0).unwrap();
-    let mut model = Model { accounts: BTreeMap::new() };
-    let mut accounts = Vec::new();
-    let mut slots = Vec::new();
-    for slot in 0..300u64 {
-        slots.push((slot, slot + 1));
-    }
-    for owner in 0..60u8 {
-        accounts.push(account([0x40 + owner; 20], 1, 1, KECCAK_EMPTY, slots.as_slice()));
-    }
-    let keys: Vec<[u8; 32]> = accounts.iter().map(|owner| keccak::keccak256(owner.address.as_slice())).collect();
-    let many: Vec<(u64, u64)> = (0..3000u64).map(|slot| (slot, slot + 1)).collect();
-    accounts.insert(0, account([0x3f; 20], 1, 1, KECCAK_EMPTY, many.as_slice()));
-    let large = keccak::keccak256([0x3f; 20].as_slice());
-    let diff = StateDiff { accounts, destroyed: vec![], code: vec![] };
-    model.apply(&diff);
-    let expected = model.root();
-    assert_eq!(step(&mut store, &mut roots, &diff, 1, &expected), Ok(expected));
-    store.checkpoint().unwrap();
-    drop(roots);
-    drop(store);
-    let mut plain = Store::open(prefix.as_slice(), store_config()).unwrap();
-    assert!(matches!(crate::verify_storage_roots(&mut plain, keys.as_slice()), Ok(Ok(18_000))));
-    let one_by_one = plain.stats().page_misses;
-    drop(plain);
-    let mut store = Store::open(prefix.as_slice(), store_config()).unwrap();
-    let mut check = crate::RelaidCheck::new();
-    check.add(keys.as_slice(), 1);
-    check.add(&keys[20..40], 1);
-    assert_eq!(check.waiting(), 60);
-    while check.waiting() > 0 {
-        assert!(matches!(check.step(&mut store, 100), Ok(None)));
-    }
-    assert_eq!((check.accounts, check.slots, check.passed), (60, 18_000, 0));
-    let ahead = store.stats().page_misses;
-    assert!(one_by_one >= 60 && ahead * 10 < one_by_one, "{ahead} of {one_by_one}");
-    check.add(keys.as_slice(), 8);
-    assert_eq!((check.waiting(), check.passed), (7, 53));
-    while check.waiting() > 0 {
-        assert!(matches!(check.step(&mut store, 1000), Ok(None)));
-    }
-    check.most = 1000;
-    check.add(&[large], 1);
-    assert!(matches!(check.step(&mut store, 1), Ok(None)));
-    assert_eq!((check.waiting(), check.passed, check.accounts, check.slots), (0, 54, 67, 20_100));
     drop(store);
     remove_files(prefix.as_slice());
 }
@@ -742,7 +660,7 @@ fn a_state_root_beside_execution_asks_for_its_pages_in_portions() {
     let mut roots = RootState::build(&mut store, root_config(), 0).unwrap();
     let mut model = Model { accounts: BTreeMap::new() };
     let owners = |every: usize, bump: u64| {
-        let slots: Vec<(u64, u64)> = (0..600u64).step_by(every).map(|slot| (slot, slot + bump)).collect();
+        let slots: Vec<(u64, u64)> = (0..700u64).step_by(every).map(|slot| (slot, slot + bump)).collect();
         let accounts = (0..60u8).map(|owner| account([0x40 + owner; 20], bump, 1, KECCAK_EMPTY, slots.as_slice())).collect();
         StateDiff { accounts, destroyed: vec![], code: vec![] }
     };
@@ -1012,9 +930,7 @@ fn reseals_and_retreats_keep_rootd_on_the_roots_of_a_full_recompute() {
 fn warmth_reports_cold_ranges_until_rootd_can_apply_without_a_read() {
     let prefix = prefix(10);
     remove_files(prefix.as_slice());
-    let mut spacious = store_config();
-    spacious.account_bits = 5;
-    let mut store = Store::create(prefix.as_slice(), spacious).unwrap();
+    let mut store = Store::create(prefix.as_slice(), store_config()).unwrap();
     let mut changes = ChangeSet::new();
     let mut funded = coil::AccountValue::empty();
     let mut at = 0u64;
@@ -1042,7 +958,7 @@ fn warmth_reports_cold_ranges_until_rootd_can_apply_without_a_read() {
     assert!(roots.storage_trie(&keccak::keccak256(&contract)).is_none());
     store.checkpoint().unwrap();
     drop(store);
-    let mut store = Store::open(prefix.as_slice(), spacious).unwrap();
+    let mut store = Store::open(prefix.as_slice(), store_config()).unwrap();
 
     let mut touched: Vec<Address> = Vec::new();
     at = 0;

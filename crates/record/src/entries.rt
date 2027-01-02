@@ -1,29 +1,28 @@
 #![dialect(Rust)]
 
-use crate::codec::{get_u16, key32};
+use crate::codec::key32;
 use u256::U256;
 
-use page::leaf::{HEADER, count, entry_start, skip};
+use page::leaf::{HEADER, count, skip, slot_at};
 
 #[inline]
-fn value_start(page: &[u8], index: usize) -> Option<(usize, usize)>
+fn key_end(page: &[u8], index: usize) -> Option<(usize, usize)>
     ensures bounds { (end : _) (omitted : _) → result ≡ Some (end, omitted) → (32 ≤ end) × (end ≤ length page.now) × (omitted ≤ 5) }
 {
-    if page.len() < HEADER || index >= count(page) || index >= (page.len() - HEADER) / 2 {
+    if page.len() < HEADER || index >= count(page) {
         return None;
     }
     let omitted = skip(page);
-    let start = entry_start(page, index);
-    let end = start.checked_add(32)?.checked_sub(omitted)?;
-    if omitted > 5 || start < HEADER || end > page.len() {
+    if omitted > 5 {
         return None;
     }
-    Some((end, omitted))
+    let end = HEADER + (index + 1) * (32 - omitted);
+    if end > page.len() { None } else { Some((end, omitted)) }
 }
 
 #[inline]
 pub fn whole_key(page: &[u8], index: usize, head: u64) -> Option<[u8; 32]> {
-    let (end, omitted) = value_start(page, index)?;
+    let (end, omitted) = key_end(page, index)?;
     let skipped = 8 * omitted as u32;
     let mut key = key32(&page[end - 32..end]);
     if let Some(first) = key.first_chunk_mut::<8>() {
@@ -33,33 +32,7 @@ pub fn whole_key(page: &[u8], index: usize, head: u64) -> Option<[u8; 32]> {
     Some(key)
 }
 
-const fn low_bytes() -> [[u64; 4]; 33] {
-    let mut masks = [[0u64; 4]; 33];
-    let mut count = 0usize;
-    while count < 33 {
-        let mut limb = 0usize;
-        while limb < 4 {
-            let bytes = if count > 8 * limb { count - 8 * limb } else { 0 };
-            masks[count][limb] = if bytes >= 8 { u64::MAX } else { (1 << (8 * bytes)) - 1 };
-            limb += 1;
-        }
-        count += 1;
-    }
-    masks
-}
-
-const LOW_BYTES: [[u64; 4]; 33] = low_bytes();
-
 #[inline]
 pub fn word_at(page: &[u8], index: usize) -> Option<U256> {
-    let (at, _) = value_start(page, index)?;
-    if at + 2 > page.len() { return None; }
-    let len = get_u16(page, at) as usize;
-    let end = at + 2 + len;
-    let masks = LOW_BYTES.get(len)?;
-    if end > page.len() || (len > 0 && page[at + 2] == 0) {
-        return None;
-    }
-    let U256(limbs) = U256::from_be_bytes(&key32(&page[end - 32..end]));
-    Some(U256([limbs[0] & masks[0], limbs[1] & masks[1], limbs[2] & masks[2], limbs[3] & masks[3]]))
+    Some(U256::from_be_bytes(&slot_at(page, index)?))
 }

@@ -47,7 +47,7 @@ fn store_config(pool_pages: usize) -> coil::Config {
 fn open_store(prefix: &str, overlay: &str, pool_pages: usize) -> Store {
     let started = Instant::now();
     let store = Store::open_overlay(prefix.as_bytes(), overlay.as_bytes(), store_config(pool_pages)).expect("open overlay");
-    println!("store open {:.2}s pages {}", started.elapsed().as_secs_f64(), store.allocated_pages().expect("invalid page accounting"));
+    println!("store open {:.2}s pages {}", started.elapsed().as_secs_f64(), store.allocated_pages());
     store
 }
 
@@ -85,14 +85,12 @@ fn main() {
     let mut wanted = [0u8; 32];
     unhex(&required(&flags, "--expected"), &mut wanted);
     let mut config = Config::new();
-    config.account_leaves = 1;
-    config.storage_leaves = 8;
     config.arena_bytes = (number(&flags, "--arena-gb", 16) as usize) << 30;
     config.backing = PageBacking::Transparent;
     config.root_lanes = number(&flags, "--threads", 1) as usize;
     let mut store = open_store(&prefix, &overlay, (number(&flags, "--pool-gb", 8) as usize) << 18);
     let head = store.head();
-    println!("store head {} hash 0x{} account_buckets {}", head.number, hex(&head.hash), store.account_buckets());
+    println!("store head {} hash 0x{}", head.number, hex(&head.hash));
     let started = Instant::now();
     let mut state = RootState::build(&mut store, config, head.number).expect("build");
     println!("build wall {:.1}s", started.elapsed().as_secs_f64());

@@ -50,10 +50,7 @@ impl Range {
             Some(account_key) => reader.scan_storage(account_key, &mut Cursor::new(&start), end.as_ref(), |_, _| true),
             None => reader.scan_accounts(&mut Cursor::new(&start), end.as_ref(), |_, _| true),
         };
-        match scanned {
-            Err(Miss::Need(page)) => Some(page),
-            _ => None,
-        }
+        scanned.err().and_then(Miss::pages).map(|away| away.page)
     }
 
     fn post(&self, store: &mut Store, page: u64) {

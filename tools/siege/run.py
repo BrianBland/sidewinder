@@ -845,18 +845,18 @@ def full_disk(siege):
     log = siege.path("full.log")
     if siege.askers:
         siege.askers.log = log
-    script = "mount -t tmpfs -o size=1200M none %s && { head -c %dM /dev/zero > %s/ballast; %s; echo EXIT $?; rm %s/ballast; %s; echo EXIT $?; }"
+    script = "mount -t tmpfs -o size=1200M none %s && { head -c %dK /dev/zero > %s/ballast; %s; echo EXIT $?; rm %s/ballast; %s; echo EXIT $?; }"
     stops = 0
     for size in siege.options.sizes:
         command = " ".join([*siege.command(enodes, 1800, os.path.join("small", "data")), *siege.to_the_tip()])
         with open(log, "w") as out:
-            subprocess.run(["unshare", "-Urm", "sh", "-c", script % (small, 1200 - size, small, command, small, command)], stdout=out, stderr=subprocess.STDOUT, timeout=900)
+            subprocess.run(["unshare", "-Urm", "sh", "-c", script % (small, (1200 << 10) - size, small, command, small, command)], stdout=out, stderr=subprocess.STDOUT, timeout=900)
         text = open(log, errors="replace").read()
         first, second = re.findall(r"^EXIT (\d+)", text, re.M)
         if first != "0":
             stops += 1
-            expect(first == "1" and "the disk is full" in text.split("EXIT")[0], "room %d MB: exit %s\n%s" % (size, first, text.split("EXIT")[0][-1500:]))
-        expect(second == "0", "room %d MB: no recovery\n%s" % (size, text[-1500:]))
+            expect(first == "1" and "the disk is full" in text.split("EXIT")[0], "room %d KB: exit %s\n%s" % (size, first, text.split("EXIT")[0][-1500:]))
+        expect(second == "0", "room %d KB: no recovery\n%s" % (size, text[-1500:]))
         head_is(log, BLOCKS, digest)
     expect(stops, "the disk never filled up")
     siege.note = "%d sizes, %d stops" % (len(siege.options.sizes), stops)
@@ -1157,7 +1157,7 @@ def main():
     parser.add_argument("--build-only", action="store_true")
     parser.add_argument("--keep", action="store_true")
     parser.add_argument("--seed", type=int, default=1)
-    parser.add_argument("--sizes", type=lambda text: [int(size) for size in text.split(",")], default=[2, 280, 300, 340])
+    parser.add_argument("--sizes", type=lambda text: [int(size) for size in text.split(",")], default=[100, 400, 1000, 1700], help="room on the small disk in KB")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--rpc", action="store_true")
     options = parser.parse_args()

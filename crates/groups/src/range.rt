@@ -1,0 +1,109 @@
+#![dialect(Rust)]
+
+use crate::words::{DEEPEST, Leaf, border_at, depth, many};
+
+pub const WAYS: usize = 16;
+pub const BITS: u32 = 4;
+pub const LEVELS: u32 = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Span {
+    pub first: usize,
+    pub many: usize,
+}
+
+#[inline(always)]
+pub fn slot(head: u64, level: u32) -> usize
+    total_if { ⊤ }
+    ensures value { level < 16 → result ≡ specs.slot head level }
+    ensures bound { result < 16 }
+    panics_only_if { 16 ≤ level }
+{
+    ((head >> (60 - BITS * level)) % 16) as usize
+}
+
+pub fn span(start: u64, depth: u32, level: u32) -> Option<Span>
+    ensures { (span : types.range-Span) → result ≡ Some span → specs.IsSpan start depth level span.first span.many }
+{
+    if level >= LEVELS || depth < BITS * level || depth > BITS * (level + 1) {
+        return None;
+    }
+    let many = WAYS >> (depth - BITS * level);
+    let first = slot(start, level);
+    if first % many == 0 { Some(Span { first, many }) } else { None }
+}
+
+pub fn middle(start: u64, depth: u32) -> Option<u64>
+    ensures { (middle : ℕ) → result ≡ Some middle → (depth < 64) × (middle ≡ start + 2 ^ (63 - depth)) }
+{
+    if depth >= DEEPEST {
+        return None;
+    }
+    start.checked_add(1u64 << (DEEPEST - 1 - depth))
+}
+
+pub fn between(last: u64, first: u64) -> u64
+    ensures { last < first → (last < result) × (result ≤ first) }
+{
+    if last >= first {
+        return first;
+    }
+    let mut bits = 63u32.saturating_sub((last ^ first).leading_zeros());
+    'apart: while bits > 0 && first >> bits == last >> bits {
+        bits -= 1;
+    }
+    (first >> bits) << bits
+}
+
+pub fn below(leaves: &[Leaf], head: u64) -> usize
+    ensures bound { result ≤ length leaves.now }
+    ensures under { specs.Under head (take result leaves.now) }
+    ensures next { result < length leaves.now → head ≤ specs.border_of leaves.now result }
+{
+    let mut at = 0;
+    'below: while at < leaves.len() && leaves[at].border < head {
+        at += 1;
+    }
+    at
+}
+
+fn aligned(start: u64, deep: u32) -> bool
+    ensures { result ≡ true → start % 2 ^ (64 - deep) ≡ 0 }
+    panics_only_if { 64 < deep }
+{
+    if deep == 0 { start == 0 } else { start % (1u64 << (DEEPEST - deep)) == 0 }
+}
+
+fn within(start: u64, deep: u32, border: u64) -> bool
+    ensures { result ≡ true → border < start + 2 ^ (64 - deep) }
+    panics_only_if { 64 < deep }
+{
+    deep == 0 || border < start || border - start < 1u64 << (DEEPEST - deep)
+}
+
+fn climbs(words: &[u32], many: usize) -> bool
+    ensures { result ≡ true → many ≡ specs.many words.now → specs.Ascending words.now }
+    panics_only_if { length words.now ≤ 1 + many ⊎ 65536 ≤ many }
+{
+    let mut at = 1;
+    'climb: while at < many {
+        if border_at(words, at) <= border_at(words, at - 1) {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
+pub fn sound(words: &[u32], start: u64, deep: u32) -> bool
+    ensures { result ≡ true → specs.Sound words.now start deep }
+{
+    if words.len() < 2 || deep > DEEPEST || depth(words) != deep {
+        return false;
+    }
+    let many = many(words);
+    if many == 0 || (words.len() != 2 + 2 * many && words.len() != 2 + 3 * many) {
+        return false;
+    }
+    border_at(words, 0) == start && aligned(start, deep) && within(start, deep, border_at(words, many - 1)) && climbs(words, many)
+}

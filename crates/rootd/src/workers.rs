@@ -41,6 +41,7 @@ struct Awaited {
     need: Need,
     page: u64,
     landed: bool,
+    had: Vec<u64>,
 }
 
 pub fn settle(store: &mut dyn Leaves, needs: Vec<Need>) -> Result<(), Error> {
@@ -51,7 +52,7 @@ pub fn settle(store: &mut dyn Leaves, needs: Vec<Need>) -> Result<(), Error> {
         while open.len() < SETTLE_WIDTH {
             let Some(need) = rest.next() else { break };
             if let Some(page) = need.reach(store)?.waits_for() {
-                open.push(Awaited { need, page, landed: false });
+                open.push(Awaited { need, page, landed: false, had: Vec::new() });
             }
         }
         if open.is_empty() {
@@ -63,16 +64,19 @@ pub fn settle(store: &mut dyn Leaves, needs: Vec<Need>) -> Result<(), Error> {
         let mut kept: Vec<Awaited> = Vec::with_capacity(SETTLE_WIDTH);
         for mut one in open {
             moved |= one.landed;
-            if one.landed || fruitless > 0 {
+            if one.landed {
+                one.had.push(one.page);
+            }
+            if one.landed || (fruitless > 0 && left == 0) {
                 match one.need.reach(store)?.waits_for() {
-                    Some(page) => one.page = page,
-                    None => continue,
+                    Some(page) if !one.had.contains(&page) => one.page = page,
+                    Some(_) | None => continue,
                 }
             }
             kept.push(one);
         }
         open = kept;
-        fruitless = if moved || left > 0 { 0 } else { fruitless + 1 };
+        fruitless = if moved { 0 } else { fruitless + (left == 0) as u32 };
     }
     Ok(())
 }

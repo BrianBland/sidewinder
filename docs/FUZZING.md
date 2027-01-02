@@ -41,7 +41,7 @@ python3 -I tools/fuzz/run.py --compare                    whole corpus: native b
 ## The store
 ```
 python3 -I tools/coilfuzz/run.py --seeds 48 --blocks 4000             random blocks against a model, 8 seeds at a time
-python3 -I tools/coilfuzz/run.py --seeds 16 --crowded                 many accounts in few buckets
+python3 -I tools/coilfuzz/run.py --seeds 16 --crowded                 many accounts, groups of up to 64 pages instead of 4
 ```
 Each seed commits invented blocks and strides to an overlay of a small store and keeps the same state in ordered maps. Contracts grow to 20,000 slots, some lose most of theirs again, checkpoints are cut at four stages, blocks are unwound and committed anew, and the store is closed and opened. Before every commit the old values of all touched accounts and slots, and some that do not exist, are read the way the node reads them (`poke_account`, `poke_storage`, or a `Lens` while the store is lent).
 

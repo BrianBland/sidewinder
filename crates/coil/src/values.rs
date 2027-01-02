@@ -1,6 +1,6 @@
 use sys::numbers::AT_FDCWD;
 
-use crate::codec::{ACCOUNT_MAX, AccountValue, LOCATOR_INLINE, Locator, decode_account, encode_account, get_u64, key32, wide_sum};
+use crate::codec::{ACCOUNT_MAX, AccountValue, Home, decode_account, encode_account, get_u64, key32, wide_sum};
 use crate::hot::{HotAccount, HotCache};
 use crate::io::{CORRUPT_RECORD, Error, File, READ, io, path, read_full, write_all};
 use u256::U256;
@@ -65,9 +65,9 @@ impl Sheet {
     }
 }
 
-fn encode_line((address, key, stored): (&[u8; 20], &[u8; 32], Option<(AccountValue, Locator)>), out: &mut Vec<u8>) {
+fn encode_line((address, key, stored): (&[u8; 20], &[u8; 32], Option<(AccountValue, Home)>), out: &mut Vec<u8>) {
     let mut entry = [0u8; ACCOUNT_MAX];
-    let length = stored.map_or(0, |(value, locator)| encode_account(&value, &locator, &mut entry) + (locator.kind == LOCATOR_INLINE) as usize);
+    let length = stored.map_or(0, |(value, home)| encode_account(&value, home, &mut entry) + (home == Home::Inline) as usize);
     out.extend_from_slice(address.as_slice());
     out.extend_from_slice(key.as_slice());
     out.push(length as u8);
@@ -78,11 +78,11 @@ fn decode_line(line: &[u8]) -> Option<([u8; 20], HotAccount)> {
     let (address, rest) = line.split_first_chunk::<20>()?;
     let (key, rest) = rest.split_first_chunk::<32>()?;
     let (length, entry) = rest.split_first()?;
-    let (value, locator) = match *length {
-        0 => (None, Locator::none()),
-        length => decode_account(entry.get(..length as usize)?).map(|(value, locator)| (Some(value), locator))?,
+    let (value, home) = match *length {
+        0 => (None, Home::Empty),
+        length => decode_account(entry.get(..length as usize)?).map(|(value, home)| (Some(value), home))?,
     };
-    Some((*address, HotAccount { key: *key, value, locator: Some(locator) }))
+    Some((*address, HotAccount { key: *key, value, home: Some(home) }))
 }
 
 pub(crate) fn save(prefix: &[u8], stamp: &Stamp, hot: &HotCache) -> Result<u64, Error> {

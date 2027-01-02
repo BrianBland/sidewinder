@@ -130,6 +130,7 @@ pub fn cores() -> usize {
 
 pub struct Wants {
     pub roots_on_disk: u64,
+    pub state_pages: u64,
     pub fetches: bool,
     pub rpc: u64,
     pub l1: u64,
@@ -151,8 +152,12 @@ impl Wants {
             ("code", crate::run::CODE_CACHE as u64),
             ("txpool", bytes(sizes.txpool_mb + sizes.txpool_blob_mb)),
         ];
-        Wants { roots_on_disk: 0, fetches: true, rpc: 0, l1: 0, peers: 0, blocks_kept: 0, parts, arena: bytes(sizes.arena_mb) }
+        Wants { roots_on_disk: 0, state_pages: 0, fetches: true, rpc: 0, l1: 0, peers: 0, blocks_kept: 0, parts, arena: bytes(sizes.arena_mb) }
     }
+}
+
+pub fn pages_on_disk(stores: [String; 2]) -> u64 {
+    stores.map(|prefix| std::fs::metadata(format!("{}.pages", prefix)).map_or(0, |file| file.len() / coil::PAGE_SIZE as u64)).iter().sum()
 }
 
 pub fn roots_on_disk(persist: &str, roots: &str) -> u64 {
@@ -223,6 +228,7 @@ fn check(have: u64, wants: &Wants) -> Result<Plan, String> {
     let idle = (have / 32).clamp(LEAST_IDLE, MOST_IDLE);
     let mut others = wants.parts.clone();
     others.extend([
+        ("page_lists", coil::lists_bytes(wants.state_pages)),
         ("waiting_blocks", if wants.fetches { 3 * queue(have) } else { 0 }),
         ("rpc", wants.rpc),
         ("l1", wants.l1),

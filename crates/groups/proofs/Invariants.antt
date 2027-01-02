@@ -1,0 +1,80 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.groups.crate.given use
+    cuts-cut-given, cuts-even-given, cuts-run_of-given, range-below-given, range-between-given, range-climbs-given,
+    words-ascending-given, words-find-given, words-narrow-given, words-push_highs-given, words-push_lows-given,
+    words-push_pages-given
+from Rattle.groups.specs use
+    Parts, Running, Under, Zeros, border, border_of, head_of, highs, lows, many, pages, reach
+from RattleGenerated.Prelude use
+    length, take, ℕ, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+
+abbrev pub words-find {𝓁} : words-find-given {𝓁, _}
+words-find = record {
+  up = λ now. ((now.at < now.many) ⊎ (now.at ≡ 0)) × (now.many ≡ many now.words.now);
+  up-measure = λ now. now.many - now.at;
+  down = λ now. ((now.at < now.many) ⊎ (now.at ≡ 0)) × (now.many ≡ many now.words.now)
+      × ((now.many ≤ now.at + 1) ⊎ (now.head < border now.words.now (now.at + 1)));
+  down-measure = λ now. now.at;
+}
+
+abbrev pub words-push_highs {𝓁} : words-push_highs-given {𝓁, _}
+words-push_highs = record {
+  highs = λ now. now.out.old ++ highs now.highs-iterator ≡ now.args.out.old ++ highs now.leaves.now;
+}
+
+abbrev pub words-push_pages {𝓁} : words-push_pages-given {𝓁, _}
+words-push_pages = record {
+  pages = λ now. now.out.old ++ pages now.pages-iterator ≡ now.args.out.old ++ pages now.leaves.now;
+}
+
+abbrev pub words-push_lows {𝓁} : words-push_lows-given {𝓁, _}
+words-push_lows = record {
+  lows = λ now. now.out.old ++ lows now.lows-iterator ≡ now.args.out.old ++ lows now.leaves.now;
+}
+
+abbrev pub words-ascending {𝓁} : words-ascending-given {𝓁, _}
+words-ascending = record {
+  climb = λ now. (1 ≤ now.at) × ((i : ℕ) → i + 1 < now.at → i + 1 < length now.leaves.now
+      → border_of now.leaves.now i < border_of now.leaves.now (i + 1));
+}
+
+abbrev pub words-narrow {𝓁} : words-narrow-given {𝓁, _}
+words-narrow = record {
+  narrow = λ now. Zeros (lows now.narrow-iterator) → Zeros (lows now.leaves.now);
+}
+
+abbrev pub range-below {𝓁} : range-below-given {𝓁, _}
+range-below = record {
+  below = λ now. (now.at ≤ length now.leaves.now) × Under now.head (take now.at now.leaves.now);
+}
+
+abbrev pub range-between {𝓁} : range-between-given {𝓁, _}
+range-between = record {
+  apart = λ now. now.bits ≤ 63;
+}
+
+abbrev pub range-climbs {𝓁} : range-climbs-given {𝓁, _}
+range-climbs = record {
+  climb = λ now. (1 ≤ now.at) × ((i : ℕ) → i + 1 < now.at → i + 1 < now.many
+      → border now.words.now i < border now.words.now (i + 1));
+}
+
+abbrev pub cuts-run_of {𝓁} : cuts-run_of-given {𝓁, _}
+cuts-run_of = record {
+  run = λ now. (now.from ≤ now.end) × (now.end ≤ length now.entries.now) × (now.bytes ≤ now.limit)
+      × (reach now.entries.now now.end ≡ reach now.entries.now now.from + now.bytes)
+      × (((now.end ≡ now.from) × (head_of now.entries.now now.from ≡ now.head)) ⊎ (head_of now.entries.now (now.end - 1) ≡ now.head));
+}
+
+abbrev pub cuts-cut {𝓁} : cuts-cut-given {𝓁, _}
+cuts-cut = record {
+  runs = λ now. Running now.entries.now now.limit now.ends now.at now.used;
+}
+
+abbrev pub cuts-even {𝓁} : cuts-even-given {𝓁, _}
+cuts-even = record {
+  halve = λ now. (now.low ≤ now.high) × (now.high ≤ now.limit) × Parts now.entries.now now.limit now.best
+      × (length now.best ≤ now.parts);
+}

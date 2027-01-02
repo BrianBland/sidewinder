@@ -7,14 +7,14 @@ from Rattle.core.specs.Numbers.Bits use big_endian, little_endian
 from Rattle.page.crate.needs use
     bytes-compare-loop-shared-preserved-goal, bytes-compare-returns-goal, bytes-compare-returns-then-from-to-goal,
     bytes-compare-returns-then-left-right-goal, bytes-compare-tail-preserved-goal,
-    bytes-get_u16-returns-goal, bytes-get_u64-loop-i-init-goal, bytes-get_u64-loop-i-preserved-goal,
+    bytes-get_u16-returns-goal,
     bytes-key32-returns-goal, bytes-put_u16-returns-goal, bytes-put_u64-loop-i-init-goal,
     bytes-put_u64-loop-i-preserved-goal, bytes-write-returns-goal
 from Rattle.page.specs.Lemmas.Bytes use
     Small, number-none, number-step, number-two, number-under, put_next, put_pair, shifted_in, splice-between,
     splice-none
 from Rattle.page.specs.Lemmas.Order use neither_less
-from Rattle.page.crate.proofs.Words use bytes-apart, bytes-same, less-ended, less-longer, read_back, words-apart, words-same
+from Rattle.page.crate.proofs.Words use bytes-apart, level-bytes, less-ended, less-longer, read_back, words-apart, words-same
 from Rattle.page.specs use digits, less, number, span, splice
 from native.List use drop, get_elem?, length, length-set, length-take_of_le, set, take
 from std.Bool use false, true
@@ -38,27 +38,6 @@ bytes-put_u16-returns known =
       ∙ ap (λ x. set (set bytes at x) (at + 1) known.element-encoded-2.value) first
       ∙ ap (λ x. set (set bytes at (known.args.value % 256)) (at + 1) x) second
       ∙ put_pair bytes at (known.args.value % 256) (known.args.value / 256 % 256) (at_bound bytes at known.element-bytes.is) (grind (length-set, known.check_bound-4.ensures.value))
-
-pub bytes-get_u64-loop-i-init {𝓁} : bytes-get_u64-loop-i-init-goal {𝓁}
-bytes-get_u64-loop-i-init known = (omega, inl refl, sym (number-none known.args.bytes.now (known.args.at + 8)))
-
-pub bytes-get_u64-loop-i-preserved {𝓁} : bytes-get_u64-loop-i-preserved-goal {𝓁}
-bytes-get_u64-loop-i-preserved known =
-    let bytes = known.args.bytes.now in
-    let at = known.args.at in
-    let i = known.i.result in
-    let left = 8 - known.loop-i.i in
-    let same : known.loop-i.i ≡ i + 1 = omega in
-    let old : known.loop-i.value ≡ number bytes (at + i + 1) left =
-          known.loop-i.invariant.2 ∙ (let sum : at + known.loop-i.i ≡ at + i + 1 = omega in ap (λ n. number bytes n left) sum) in
-    let under : number bytes (at + i + 1) left < 2 ^ 56 =
-          number-under bytes (at + i + 1) left 7 (λ j x is. known.ranges.bytes-items j x is) omega in
-    let small : known.loop-i.value < 2 ^ 56 = omega (old, under) in
-    let joined = shifted_in known.loop-i.value known.element-bytes.value small known.ranges-bytes.value in
-    let next : suc left ≡ 8 - i = omega in
-    let last : at + i < length bytes = known.check_bound.ensures.value in
-    (omega, inr (omega (known.loop-i.invariant.1, last, same)), joined ∙ ap (λ n. known.element-bytes.value + 256 * n) old
-      ∙ sym (number-step bytes (at + i) left known.element-bytes.is) ∙ ap (number bytes (at + i)) next)
 
 pub bytes-put_u64-loop-i-init {𝓁} : bytes-put_u64-loop-i-init-goal {𝓁}
 bytes-put_u64-loop-i-init known = (omega, inl refl, sym (splice-none known.args.bytes.old known.args.at))
@@ -157,9 +136,9 @@ bytes-compare-tail-preserved known =
     let i = known.tail.i in
     let next = sym known.i.is in
     (omega
-    , known.tail.invariant.1 ∙ bytes-same l r i known.element-left.is known.element-right.is known.if-left-right.is
+    , known.tail.invariant.1 ∙ level-bytes l r i known.element-left.is known.element-right.is known.if-left-right.is
         ∙ ap (λ n. less (drop n l) (drop n r)) next
-    , known.tail.invariant.2 ∙ bytes-same r l i known.element-right.is known.element-left.is (sym known.if-left-right.is)
+    , known.tail.invariant.2 ∙ level-bytes r l i known.element-right.is known.element-left.is (sym known.if-left-right.is)
         ∙ ap (λ n. less (drop n r) (drop n l)) next)
 
 pub bytes-compare-returns {𝓁} : bytes-compare-returns-goal {𝓁}

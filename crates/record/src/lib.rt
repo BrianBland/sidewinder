@@ -21,7 +21,6 @@ pub mod layout;
 pub mod manifest;
 pub mod number;
 pub mod read;
-pub mod segment;
 pub mod snapshot;
 pub mod word;
 #[cfg(test)]

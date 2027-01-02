@@ -95,7 +95,6 @@ impl Scrubber {
         self.totals.big_started += step.big_started;
         self.totals.big_done += step.big_done;
         self.totals.unstable += step.unstable;
-        self.totals.orphans += step.orphans;
         if !batch.is_empty() {
             self.inflight.fetch_add(1, Ordering::AcqRel);
             self.jobs.as_ref().and_then(|jobs| jobs.send(batch).ok()).ok_or(coil::Error::Poisoned)?;

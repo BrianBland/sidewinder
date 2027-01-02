@@ -213,10 +213,18 @@ fn saved_tops(options: &Options) -> u64 {
     memory::roots_on_disk(&persist_of(home), &format!("{}/roots", home))
 }
 
+fn state_pages(options: &Options) -> u64 {
+    if must_sync(options) {
+        return options.network.pages_after_the_first_sync();
+    }
+    memory::pages_on_disk(["base", "live"].map(|name| beside(&options.shared.home, name)))
+}
+
 pub fn fit(options: &mut Options) -> Result<memory::Plan, String> {
-    let roots_on_disk = saved_tops(options);
+    let (roots_on_disk, state_pages) = (saved_tops(options), state_pages(options));
     let (sizes, plan) = options.shared.asked.fit(Kind::Ethereum, |sizes| memory::Wants {
         roots_on_disk,
+        state_pages,
         rpc: rpc_service::most_memory(&rpc_config(&options.shared, sizes)).saturating_add(follow::MOST_WINDOW_BYTES as u64),
         peers: elnet::serve::MOST_MEMORY as u64,
         blocks_kept: crate::chain::MOST_BYTES_KEPT as u64,

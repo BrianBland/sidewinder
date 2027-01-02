@@ -1,0 +1,158 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Removing ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some
+from Rattle.page.crate.needs use
+    leaf-remove-count-allowed-goal, leaf-remove-held-allowed-goal, leaf-remove-held_before-allowed-goal,
+    leaf-remove-key_len-allowed-goal, leaf-remove-kind-allowed-goal, leaf-remove-length_at-old-allowed-goal,
+    leaf-remove-put_u16-2-allowed-goal, leaf-remove-put_u16-allowed-goal, leaf-remove-refit_high-allowed-goal,
+    leaf-remove-refit_low-2-allowed-goal, leaf-remove-refit_low-allowed-goal, leaf-remove-returns-goal,
+    leaf-remove-sub-4-allowed-goal, leaf-remove-sub-allowed-goal, leaf-remove-sub-end-allowed-goal
+from Rattle.page.crate.proofs.Bounds use between, inside, seen, without
+from Rattle.page.crate.proofs.Changes use removed
+from Rattle.page.crate.proofs.Layout use counts, long_page, split_at
+from Rattle.page.crate.proofs.Reads use laid_out, read-size
+from Rattle.page.specs use Holds, RefitHigh, RefitLow, coded, count, mass, pair, sort, splice, taken, width
+from native.List use drop, get_elem?, length, length-take, set, take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub leaf-remove-count-allowed {𝓁} : leaf-remove-count-allowed-goal {𝓁}
+leaf-remove-count-allowed known bad ((head, es, holds), below) =
+    omega (bad, laid_out known.args.page.old head es holds)
+
+pub leaf-remove-key_len-allowed {𝓁} : leaf-remove-key_len-allowed-goal {𝓁}
+leaf-remove-key_len-allowed known bad ((head, es, holds), below) =
+    omega (bad, laid_out known.args.page.old head es holds)
+
+pub leaf-remove-kind-allowed {𝓁} : leaf-remove-kind-allowed-goal {𝓁}
+leaf-remove-kind-allowed known bad ((head, es, holds), below) =
+    omega (bad, laid_out known.args.page.old head es holds)
+
+pub leaf-remove-held-allowed {𝓁} : leaf-remove-held-allowed-goal {𝓁}
+leaf-remove-held-allowed known bad ((head, es, holds), below) =
+    omega (bad, laid_out known.args.page.old head es holds)
+
+pub leaf-remove-length_at-old-allowed {𝓁} : leaf-remove-length_at-old-allowed-goal {𝓁}
+leaf-remove-length_at-old-allowed known bad ((head, es, holds), below) =
+    bad (laid_out known.args.page.old head es holds, below)
+
+pub leaf-remove-held_before-allowed {𝓁} : leaf-remove-held_before-allowed-goal {𝓁}
+leaf-remove-held_before-allowed known bad ((head, es, holds), below) =
+    bad (laid_out known.args.page.old head es holds, omega below)
+
+pub leaf-remove-sub-end-allowed {𝓁} : leaf-remove-sub-end-allowed-goal {𝓁}
+leaf-remove-sub-end-allowed known over ((head, es, holds), below) =
+    let s = seen known.args.page.old head es holds known.count.result known.key_len.result known.size_width.result known.held.result
+          known.count.ensures.value known.key_len.ensures.value.0 (known.size_width.ensures.value ∙ ap width known.kind.ensures.value)
+          known.held.ensures.value in
+    let at = between known.args.page.old head es holds known.count.result known.key_len.result known.size_width.result known.held.result s known.args.index (omega (below, known.count.ensures.value)) in
+    let one = inside known.args.page.old head es holds known.count.result known.key_len.result known.size_width.result known.held.result s known.args.index (omega (below, known.count.ensures.value)) in
+    let before : known.held_before.result ≡ taken known.args.page.old known.args.index =
+          known.held_before.ensures.value (laid_out known.args.page.old head es holds) (omega below) in
+    omega (over, before, at.2, s.room)
+
+pub leaf-remove-sub-allowed {𝓁} : leaf-remove-sub-allowed-goal {𝓁}
+leaf-remove-sub-allowed known over ((head, es, holds), below) =
+    let s = seen known.args.page.old head es holds known.count.result known.key_len.result known.size_width.result known.held.result
+          known.count.ensures.value known.key_len.ensures.value.0 (known.size_width.ensures.value ∙ ap width known.kind.ensures.value)
+          known.held.ensures.value in
+    omega (over, s.room)
+
+pub leaf-remove-refit_high-allowed {𝓁} : leaf-remove-refit_high-allowed-goal {𝓁}
+leaf-remove-refit_high-allowed known bad ((head, es, holds), below) =
+    let s = seen known.args.page.old head es holds known.count.result known.key_len.result known.size_width.result known.held.result
+          known.count.ensures.value known.key_len.ensures.value.0 (known.size_width.ensures.value ∙ ap width known.kind.ensures.value)
+          known.held.ensures.value in
+    let at = between known.args.page.old head es holds known.count.result known.key_len.result known.size_width.result known.held.result s known.args.index (omega (below, known.count.ensures.value)) in
+    let one = inside known.args.page.old head es holds known.count.result known.key_len.result known.size_width.result known.held.result s known.args.index (omega (below, known.count.ensures.value)) in
+    let before : known.held_before.result ≡ taken known.args.page.old known.args.index =
+          known.held_before.ensures.value (laid_out known.args.page.old head es holds) (omega below) in
+    omega (bad, before, one.2, s.room, s.page, known.end.is, known.length_at-old.ensures.value)
+
+pub leaf-remove-refit_low-allowed {𝓁} : leaf-remove-refit_low-allowed-goal {𝓁}
+leaf-remove-refit_low-allowed known bad ((head, es, holds), below) =
+    let s = seen known.args.page.old head es holds known.count.result known.key_len.result known.size_width.result known.held.result
+          known.count.ensures.value known.key_len.ensures.value.0 (known.size_width.ensures.value ∙ ap width known.kind.ensures.value)
+          known.held.ensures.value in
+    let at = between known.args.page.old head es holds known.count.result known.key_len.result known.size_width.result known.held.result s known.args.index (omega (below, known.count.ensures.value)) in
+    let one = inside known.args.page.old head es holds known.count.result known.key_len.result known.size_width.result known.held.result s known.args.index (omega (below, known.count.ensures.value)) in
+    omega (bad, one.1, s.room, s.page, known.borrow-refit_high.length, known.sizes.is, known.sizes_end.is)
+
+pub leaf-remove-refit_low-2-allowed {𝓁} : leaf-remove-refit_low-2-allowed-goal {𝓁}
+leaf-remove-refit_low-2-allowed known bad ((head, es, holds), below) =
+    let s = seen known.args.page.old head es holds known.count.result known.key_len.result known.size_width.result known.held.result
+          known.count.ensures.value known.key_len.ensures.value.0 (known.size_width.ensures.value ∙ ap width known.kind.ensures.value)
+          known.held.ensures.value in
+    let at = between known.args.page.old head es holds known.count.result known.key_len.result known.size_width.result known.held.result s known.args.index (omega (below, known.count.ensures.value)) in
+    let one = inside known.args.page.old head es holds known.count.result known.key_len.result known.size_width.result known.held.result s known.args.index (omega (below, known.count.ensures.value)) in
+    omega (bad, one.0, one.1, s.room, s.page, known.borrow-refit_high.length, known.borrow-refit_low.length, known.sizes.is,
+      known.sizes_end.is)
+
+pub leaf-remove-put_u16-allowed {𝓁} : leaf-remove-put_u16-allowed-goal {𝓁}
+leaf-remove-put_u16-allowed known bad ((head, es, holds), below) =
+    omega (bad, long_page known.args.page.old head es holds, known.borrow-refit_high.length, known.borrow-refit_low.length,
+      known.borrow-refit_low-2.length)
+
+pub leaf-remove-sub-4-allowed {𝓁} : leaf-remove-sub-4-allowed-goal {𝓁}
+leaf-remove-sub-4-allowed known over ((head, es, holds), below) =
+    let s = seen known.args.page.old head es holds known.count.result known.key_len.result known.size_width.result known.held.result
+          known.count.ensures.value known.key_len.ensures.value.0 (known.size_width.ensures.value ∙ ap width known.kind.ensures.value)
+          known.held.ensures.value in
+    let at = between known.args.page.old head es holds known.count.result known.key_len.result known.size_width.result known.held.result s known.args.index (omega (below, known.count.ensures.value)) in
+    let one = inside known.args.page.old head es holds known.count.result known.key_len.result known.size_width.result known.held.result s known.args.index (omega (below, known.count.ensures.value)) in
+    omega (over, one.2, known.length_at-old.ensures.value)
+
+pub leaf-remove-put_u16-2-allowed {𝓁} : leaf-remove-put_u16-2-allowed-goal {𝓁}
+leaf-remove-put_u16-2-allowed known bad ((head, es, holds), below) =
+    omega (bad, long_page known.args.page.old head es holds, known.borrow-refit_high.length, known.borrow-refit_low.length,
+      known.borrow-refit_low-2.length, known.borrow-put_u16.length)
+
+pub leaf-remove-returns {𝓁} : leaf-remove-returns-goal {𝓁}
+leaf-remove-returns known head es holds within =
+    let i = known.args.index in
+    let below : i < count known.args.page.old = omega (within, counts known.args.page.old head es holds) in
+    let (it, is) = has_some es i within in
+    let s = seen known.args.page.old head es holds known.count.result known.key_len.result known.size_width.result known.held.result
+          known.count.ensures.value known.key_len.ensures.value.0 (known.size_width.ensures.value ∙ ap width known.kind.ensures.value)
+          known.held.ensures.value in
+    let at = between known.args.page.old head es holds known.count.result known.key_len.result known.size_width.result known.held.result s known.args.index (omega (below, known.count.ensures.value)) in
+    let one = inside known.args.page.old head es holds known.count.result known.key_len.result known.size_width.result known.held.result s known.args.index (omega (below, known.count.ensures.value)) in
+    let before : known.held_before.result ≡ taken known.args.page.old known.args.index =
+          known.held_before.ensures.value (laid_out known.args.page.old head es holds) (omega below) in
+    let whole : take i es ++ (it ∷ drop (suc i) es) ≡ es = sym (split_at es i is) in
+    let all : known.count.result * known.key_len.result ≡ length (take i es ++ (it ∷ drop (suc i) es)) * (32 - head.skip) =
+          ap (λ a. a * known.key_len.result) (s.many ∙ sym (ap length whole)) ∙ ap (λ a. length (take i es ++ (it ∷ drop (suc i) es)) * a) s.long in
+    let ends : known.count.result * known.size_width.result ≡ length (take i es ++ (it ∷ drop (suc i) es)) * width (sort head) =
+          ap (λ a. a * known.size_width.result) (s.many ∙ sym (ap length whole)) ∙ ap (λ a. length (take i es ++ (it ∷ drop (suc i) es)) * a) s.wide in
+    let keys_ : i * known.key_len.result ≡ length (take i es) * (32 - head.skip) =
+          ap (λ a. a * known.key_len.result) (sym at.4) ∙ ap (λ a. length (take i es) * a) s.long in
+    let sizes_ : i * known.size_width.result ≡ length (take i es) * width (sort head) =
+          ap (λ a. a * known.size_width.result) (sym at.4) ∙ ap (λ a. length (take i es) * a) s.wide in
+    let old : known.length_at-old.result ≡ length (coded (sort head) it.1).1 =
+          known.length_at-old.ensures.value ∙ (read-size known.args.page.old head es holds i it is).1 in
+    let left = without (sort head) i it es is in
+    let counted : (known.count.result - 1) % 65536 ≡ length (take i es ++ drop (suc i) es) =
+          omega (left.1, s.many, known.count.ensures.small) in
+    let massed : (known.held.result - known.length_at-old.result) % 65536 ≡ mass (sort head) (take i es ++ drop (suc i) es) =
+          omega (left.0, s.full, old, known.held.ensures.small) in
+    let sizes_at_ = known.sizes.result + i * known.size_width.result in
+    let keys_end = known.sizes_end.result - known.size_width.result in
+    removed head (take i es) (drop (suc i) es) it.0 it.1 known.args.page.old known.borrow-refit_high.new (subst (Holds known.args.page.old head) (sym whole) holds)
+      known.borrow-refit_low.new known.borrow-refit_low-2.new known.args.page.new
+      (4096 - known.held.result) known.end.result sizes_at_ known.sizes_end.result (40 + i * known.key_len.result) keys_end
+      (omega (ap (mass (sort head)) whole, s.full, s.room)) (omega (known.end.is, before, at.3, at.2, s.room))
+      (omega (known.sizes.is, all, sizes_)) (omega (known.sizes_end.is, known.sizes.is, all, ends)) (omega keys_)
+      (omega (s.wide, known.sizes_end.is, one.1))
+      (subst (λ b. RefitHigh known.args.page.old known.borrow-refit_high.new (4096 - known.held.result) b [] known.end.result) old
+        known.refit_high.ensures.value)
+      (subst (λ b. RefitLow known.borrow-refit_high.new known.borrow-refit_low.new sizes_at_ b [] known.sizes_end.result) s.wide
+        known.refit_low.ensures.value)
+      (subst (λ b. RefitLow known.borrow-refit_low.new known.borrow-refit_low-2.new (40 + i * known.key_len.result) b [] keys_end) s.long
+        known.refit_low-2.ensures.value)
+      (known.end-page ∙ known.put_u16-2.ensures.value
+        ∙ ap (λ l. splice l 4 (pair ((known.held.result - known.length_at-old.result) % 65536))) known.put_u16.ensures.value
+        ∙ ap (λ a. splice (splice known.borrow-refit_low-2.new 2 (pair a)) 4 (pair ((known.held.result - known.length_at-old.result) % 65536))) counted
+        ∙ ap (λ a. splice (splice known.borrow-refit_low-2.new 2 (pair (length (take i es ++ drop (suc i) es)))) 4 (pair a)) massed)

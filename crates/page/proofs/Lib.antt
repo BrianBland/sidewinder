@@ -1,20 +1,34 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
-pub mod Tables
+pub mod Layout
+pub mod Edits
+pub mod Changes
+pub mod Pieces
+pub mod Reads
+pub mod Headers
 pub mod Maps
 pub mod Words
-pub mod Layout
-pub mod Changes
-pub mod Packing
+pub mod Refits
 pub mod Places
-pub mod Steps
+pub mod Searches
+pub mod Totals
 pub mod Pages
-pub mod Edits
+pub mod Bounds
+pub mod Changing
+pub mod Inserting
+pub mod Laying
+pub mod Removing
+pub mod Replacing
 pub mod Sums
 pub mod Folds
-pub mod Seals
 pub mod Digests
+pub mod Seals
+pub mod Sealing
+pub mod Slots
+pub mod Hashes
+pub mod Packing
 pub mod Goals
+pub mod Filters
 
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic

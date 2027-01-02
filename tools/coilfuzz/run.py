@@ -32,9 +32,9 @@ def main():
         command = [binary, "--dir", DATA, "--seed", str(seed), "--blocks", str(args.blocks),
                    "--tight", str(int(seed % 4 != 0)), "--hands", str((4, 4, 1, 0)[seed // 2 % 4])]
         if args.crowded:
-            command += ["--accounts", "5000", "--account-bits", "4", "--small-bits", "1"]
+            command += ["--accounts", "5000", "--group-pages", "64", "--filter-pages", "16"]
         result = subprocess.run(command + args.extra, capture_output=True, text=True)
-        return seed, result.returncode, result.stdout.strip().splitlines()
+        return seed, result.returncode, (result.stdout + result.stderr).strip().splitlines()
 
     failed = []
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:

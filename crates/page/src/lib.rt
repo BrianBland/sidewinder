@@ -2,7 +2,9 @@
 #![never_panics]
 
 pub mod bytes;
+pub mod filter;
 pub mod leaf;
 pub mod sum;
+pub mod word;
 #[cfg(test)]
 mod tests;

@@ -1,0 +1,127 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Slots ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.core.specs.Numbers.Int use SomeIf
+from Rattle.page.crate.needs use
+    leaf-slot_at-returns-goal, leaf-slot_at-returns-in_err-end-goal, leaf-slot_at-returns-in_err-start-goal,
+    leaf-slot_at-returns-then-index-count-goal
+from Rattle.page.crate.proofs.Layout use counts, sorts
+from Rattle.page.crate.proofs.Pieces use picked
+from Rattle.page.crate.proofs.Reads use laid_out, read-size, stored-is, valid-is
+from Rattle.page.crate.proofs.Totals use shapes-taken
+from Rattle.page.specs use
+    Entry, Head, Holds, LaidOut, coded, count, kind, number, pack, shapes_total, size, sizes_at, sort, span, stored_length, taken,
+    unpack, value_length, whole, width
+from Rattle.page.specs.Lemmas.Bytes use number-one
+from Rattle.page.specs.Lemmas.Shapes use pack-right
+from native.Bool use eqb
+from native.List use drop, get_elem?, length, take
+from std.Bool use cond, false, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- What is known of a slot that is there.
+pub record Slot (p : List ℕ) (i : ℕ) (word : List ℕ) : Type 0 where
+  pub laid : LaidOut p
+  pub kinds : kind p ≡ 3
+  pub below : i < count p
+  pub before : shapes_total (span p (sizes_at p) i) ≡ taken p i
+  pub room : taken p i + stored_length (number p (sizes_at p + i) 1) ≤ 4056
+  pub reads : (at many : ℕ) → many ≡ stored_length (number p (sizes_at p + i) 1) → at + many + taken p i ≡ 4096
+      → unpack (number p (sizes_at p + i) 1) (span p at many) ≡ some (whole word)
+
+slot-is : (p : List ℕ) (head : Head) (es : List Entry) (i : ℕ) (it : Entry) → Holds p head es → sort head ≡ 3
+    → get_elem? es i ≡ some it → Slot p i it.1
+slot-is p head es i it holds slot is =
+    let laid_ = laid_out p head es holds in
+    let kinds_ : kind p ≡ 3 = sorts p head es holds ∙ slot in
+    let below_ : i < count p = omega (at_bound es i is, counts p head es holds) in
+    let at = stored-is p head es holds i it is in
+    let one : width (kind p) ≡ 1 = ap width kinds_ in
+    let place : sizes_at p + i * 1 ≡ sizes_at p + i = omega in
+    let size_is : size p i ≡ number p (sizes_at p + i) 1 =
+          ap (λ w. number p (sizes_at p + i * w) w) one ∙ ap (λ a. number p a 1) place in
+    let long : value_length p i ≡ stored_length (number p (sizes_at p + i) 1) =
+          ap (λ k. cond (eqb k 3) (stored_length (size p i)) (size p i)) kinds_ ∙ ap stored_length size_is in
+    let code : coded (sort head) it.1 ≡ pack it.1 = ap (λ k. coded k it.1) slot in
+    let shape : number p (sizes_at p + i) 1 ≡ (pack it.1).0 =
+          sym size_is ∙ (read-size p head es holds i it is).0 ∙ ap (λ c. c.0) code in
+    record {
+      laid = laid_;
+      kinds = kinds_;
+      below = below_;
+      before = shapes-taken p laid_ kinds_ i (omega below_);
+      room = omega (at.0, long);
+      reads = λ from many many_is ends.
+        ap (λ s. unpack s (span p from many)) shape
+          ∙ ap (unpack (pack it.1).0) (at.1 from many (many_is ∙ sym long) ends ∙ ap (λ c. c.1) code)
+          ∙ (pack-right it.1 (valid-is p head es holds i it is slot)).3;
+    }
+
+pub leaf-slot_at-returns-then-index-count {𝓁} : leaf-slot_at-returns-then-index-count-goal {𝓁}
+leaf-slot_at-returns-then-index-count known head es it holds slot is =
+    let s = slot-is known.args.page.now head es known.args.index it holds slot is in
+    absurd (elim known.after-if-not-is_laid_out-2.branch [
+      | inl way ↦ elim way.after-if-not-is_laid_out-3.branch [
+          | inl odd ↦ grind only (known.is_laid_out.ensures.value.1 s.laid, odd.if-not-is_laid_out.is)
+          | inr other ↦ other.if-kind-ne3.is (other.kind.ensures.value ∙ s.kinds)
+        ]
+      | inr way ↦ omega (way.if-index-count.is, way.count.ensures.value, s.below)
+    ])
+
+-- What `checked_sub` gives when it gives anything, and that it gives something when the numbers fit.
+mod _ (result : Option ℕ) (big small : ℕ) (said : SomeIf result (small ≤ big) (big - small)) where
+  given-is : (x : ℕ) → result ≡ some x → x ≡ big - small
+  given-is x is = grind (said, is)
+
+  given-some : result ≡ none → small ≤ big → ⊥
+  given-some is fits = grind (said, is, fits)
+
+pub leaf-slot_at-returns-in_err-end {𝓁} : leaf-slot_at-returns-in_err-end-goal {𝓁}
+leaf-slot_at-returns-in_err-end known head es it holds slot is =
+    let p = known.args.page.now in let i = known.args.index in
+    let s = slot-is p head es i it holds slot is in
+    let total : known.shapes_total.result ≡ taken p i =
+          known.shapes_total.ensures.value ∙ ap (λ a. shapes_total (span p a i)) known.sizes_start.ensures.value.0 ∙ s.before in
+    absurd (given-some known.checked_sub-end.result 4096 known.shapes_total.result known.checked_sub-end.ensures.value known.in_err-end.is
+      (omega (total, s.room)))
+
+pub leaf-slot_at-returns-in_err-start {𝓁} : leaf-slot_at-returns-in_err-start-goal {𝓁}
+leaf-slot_at-returns-in_err-start known head es it holds slot is =
+    let p = known.args.page.now in let i = known.args.index in
+    let s = slot-is p head es i it holds slot is in
+    let total : known.shapes_total.result ≡ taken p i =
+          known.shapes_total.ensures.value ∙ ap (λ a. shapes_total (span p a i)) known.sizes_start.ensures.value.0 ∙ s.before in
+    let end = given-is known.checked_sub-end.result 4096 known.shapes_total.result known.checked_sub-end.ensures.value
+          known.in_ok-end.field-0 known.in_ok-end.is in
+    let shape : known.element-page.value ≡ number p (sizes_at p + i) 1 =
+          sym (number-one p (known.sizes_start-2.result + i) known.element-page.is)
+            ∙ ap (λ a. number p (a + i) 1) known.sizes_start-2.ensures.value.0 in
+    let long = known.stored_length.ensures.value ∙ ap stored_length shape in
+    absurd (given-some known.checked_sub-start.result known.in_ok-end.field-0 known.stored_length.result
+      known.checked_sub-start.ensures.value known.in_err-start.is (omega (total, s.room, end, long)))
+
+pub leaf-slot_at-returns {𝓁} : leaf-slot_at-returns-goal {𝓁}
+leaf-slot_at-returns known head es it holds slot is =
+    let p = known.args.page.now in let i = known.args.index in
+    let s = slot-is p head es i it holds slot is in
+    let total : known.shapes_total.result ≡ taken p i =
+          known.shapes_total.ensures.value ∙ ap (λ a. shapes_total (span p a i)) known.sizes_start.ensures.value.0 ∙ s.before in
+    let end = given-is known.checked_sub-end.result 4096 known.shapes_total.result known.checked_sub-end.ensures.value
+          known.in_ok-end.field-0 known.in_ok-end.is in
+    let from = known.in_ok-start.field-0 in let many = known.stored_length.result in
+    let start = given-is known.checked_sub-start.result known.in_ok-end.field-0 many known.checked_sub-start.ensures.value from
+          known.in_ok-start.is in
+    let shape : known.element-page.value ≡ number p (sizes_at p + i) 1 =
+          sym (number-one p (known.sizes_start-2.result + i) known.element-page.is)
+            ∙ ap (λ a. number p (a + i) 1) known.sizes_start-2.ensures.value.0 in
+    let long : many ≡ stored_length (number p (sizes_at p + i) 1) = known.stored_length.ensures.value ∙ ap stored_length shape in
+    let whole_ : known.in_ok-end.field-0 ≡ from + many = omega (start, end, total, s.room, long) in
+    let bytes : known.checked_subslice.result.now ≡ span p from many =
+          known.checked_subslice.ensures.picks ∙ ap (λ n. drop from (take n p)) whole_ ∙ picked p from many in
+    known.unpack.ensures.value ∙ ap (λ x. unpack x known.checked_subslice.result.now) shape
+      ∙ ap (unpack (number p (sizes_at p + i) 1)) bytes ∙ s.reads from many long (omega (start, end, total, s.room, long))
