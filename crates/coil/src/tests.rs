@@ -1014,6 +1014,7 @@ fn cold_reads_cost_one_page_per_table_and_batches_use_prefetch() {
     for at in 0..120 {
         let before = store.stats().page_reads;
         assert_eq!(store.storage_hashed(&holder, &slot_keys[at]).unwrap(), words[at]);
+        while store.prefetch_poll(true).unwrap() > 0 {}
         let cost = store.stats().page_reads - before;
         let first = slot_pages.insert(page_of(&store, home, &slot_keys[at]));
         assert_eq!(cost, first as u64 + (first && filter_of(&store, home, &slot_keys[at]).is_some_and(|page| filters.insert(page))) as u64);

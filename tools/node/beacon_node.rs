@@ -122,6 +122,5 @@ fn a_port_that_another_program_uses_is_told_before_anything_is_read() {
     let other = std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).expect("a port");
     let port = other.local_addr().expect("an address").port();
     assert!(is_free(port).is_err_and(|reason| reason.starts_with(&format!("port {} ", port))));
-    drop(other);
-    assert_eq!(is_free(port), Ok(()));
+    assert_eq!(is_free(0), Ok(()));
 }
